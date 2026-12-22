@@ -25,56 +25,58 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
-import engine/reactor/darwin
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/reactor/darwin (send-dma, sendfile-fd, sendfile-dma)
 import engine/timer
 import engine/types
-import net/http/types
-import net/http/v1/conn
+import net/http/types (method-code-get, method-code-head, status-of)
+import net/http/v1/conn (
+  write-status-line-dma, write-date-header-dma, write-content-length-dma, write-connection-header-dma,
+  write-crlf-dma)
 import prim/atomic
 import prim/sys/io/darwin hiding (is-err)
 
 -- Path confinement constants, POD result, and resolvers
-export static-max-path-len
-export static-path-ok, static-path-err-empty, static-path-err-no-leading-slash
-export static-path-err-too-long, static-path-err-bad-escape, static-path-err-nul-byte
-export static-path-err-encoded-sep, static-path-err-backslash, static-path-err-traversal
-export static-path-err-double-encoded, static-path-err-control-char
-export static-path-err-buf-too-small, static-path-err-bad-index
-export StaticPathResult (..)
-export static-resolve-path-dma, static-resolve-full-path-dma, static-resolve-path
+export max-path-len
+export path-ok, path-err-empty, path-err-no-leading-slash
+export path-err-too-long, path-err-bad-escape, path-err-nul-byte
+export path-err-encoded-sep, path-err-backslash, path-err-traversal
+export path-err-double-encoded, path-err-control-char
+export path-err-buf-too-small, path-err-bad-index
+export PathResult (..)
+export resolve-path-dma, resolve-full-path-dma, resolve-path
 
 -- MIME codes & #[no-alloc] extension detection
 export mime-octet-stream, mime-html, mime-css, mime-js, mime-json
 export mime-svg, mime-png, mime-jpeg, mime-webp, mime-avif
 export mime-woff2, mime-wasm, mime-txt, mime-xml, mime-pdf, mime-ico
-export static-mime-id-for-path-dma, static-mime-id-for-bytes
-export static-mime-string, static-mime-for-path, static-write-mime-header-dma
+export mime-id-for-path-dma, mime-id-for-bytes
+export mime-string, mime-for-path, write-mime-header-dma
 
 -- Pre-compressed variant negotiation (`Accept-Encoding`)
-export static-enc-identity, static-enc-gzip, static-enc-br, static-enc-zstd
+export enc-identity, enc-gzip, enc-br, enc-zstd
 export accept-enc-gzip, accept-enc-br, accept-enc-zstd, accept-enc-any
-export static-parse-accept-encoding-dma, static-negotiate-encoding
-export static-encoding-name, static-write-content-encoding-dma
+export parse-accept-encoding-dma, negotiate-encoding
+export encoding-name, write-content-encoding-dma
 
 -- Deterministic ETag, `If-None-Match`, and RFC 9110 `Range`
-export static-format-etag-dma, static-if-none-match-dma
-export static-range-none, static-range-ok, static-range-unsatisfiable
-export StaticRangeResult (..), static-parse-range-dma
+export format-etag-dma, if-none-match-dma
+export range-none, range-ok, range-unsatisfiable
+export RangeResult (..), parse-range-dma
 
 -- Per-core DMA-backed FD + stat + ETag + MIME LRU cache
-export static-lookup-ok, static-lookup-not-found, static-lookup-bad-path
-export static-lookup-forbidden, static-lookup-io-error
-export StaticFileCache (..), StaticFileView (..)
-export static-cache-new, static-cache-destroy, static-cache-set-precompressed
-export static-cache-capacity, static-cache-count
-export static-cache-hits, static-cache-misses, static-cache-evictions
-export static-cache-get-hit-dma, static-cache-lookup-dma, static-cache-len-scratch-addr
+export lookup-ok, lookup-not-found, lookup-bad-path
+export lookup-forbidden, lookup-io-error
+export FileCache (..), FileView (..)
+export cache-new, cache-destroy, cache-set-precompressed
+export cache-capacity, cache-count
+export cache-hits, cache-misses, cache-evictions
+export cache-get-hit-dma, cache-lookup-dma, cache-len-scratch-addr
 
 -- Response planning, zero-alloc DMA header serialization, and Darwin sendfile
-export StaticResponsePlan (..)
-export static-plan-response-dma, static-format-headers-dma
-export static-send-response-darwin, static-send-file-darwin
+export ResponsePlan (..)
+export plan-response-dma, format-headers-dma
+export send-response-darwin, send-file-darwin
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean, byte, hex, decimal & DMA helpers
@@ -311,65 +313,65 @@ darwin-s-ifreg = 0x8000
 -- =========================================================================
 
 #[no-alloc]
-static-max-path-len: U32
-static-max-path-len = 1024
+max-path-len: U32
+max-path-len = 1024
 
 #[no-alloc]
-static-path-ok: U8
-static-path-ok = 0
+path-ok: U8
+path-ok = 0
 
 #[no-alloc]
-static-path-err-empty: U8
-static-path-err-empty = 1
+path-err-empty: U8
+path-err-empty = 1
 
 #[no-alloc]
-static-path-err-no-leading-slash: U8
-static-path-err-no-leading-slash = 2
+path-err-no-leading-slash: U8
+path-err-no-leading-slash = 2
 
 #[no-alloc]
-static-path-err-too-long: U8
-static-path-err-too-long = 3
+path-err-too-long: U8
+path-err-too-long = 3
 
 #[no-alloc]
-static-path-err-bad-escape: U8
-static-path-err-bad-escape = 4
+path-err-bad-escape: U8
+path-err-bad-escape = 4
 
 #[no-alloc]
-static-path-err-nul-byte: U8
-static-path-err-nul-byte = 5
+path-err-nul-byte: U8
+path-err-nul-byte = 5
 
 #[no-alloc]
-static-path-err-encoded-sep: U8
-static-path-err-encoded-sep = 6
+path-err-encoded-sep: U8
+path-err-encoded-sep = 6
 
 #[no-alloc]
-static-path-err-backslash: U8
-static-path-err-backslash = 7
+path-err-backslash: U8
+path-err-backslash = 7
 
 #[no-alloc]
-static-path-err-traversal: U8
-static-path-err-traversal = 8
+path-err-traversal: U8
+path-err-traversal = 8
 
 #[no-alloc]
-static-path-err-double-encoded: U8
-static-path-err-double-encoded = 9
+path-err-double-encoded: U8
+path-err-double-encoded = 9
 
 #[no-alloc]
-static-path-err-control-char: U8
-static-path-err-control-char = 10
+path-err-control-char: U8
+path-err-control-char = 10
 
 #[no-alloc]
-static-path-err-buf-too-small: U8
-static-path-err-buf-too-small = 11
+path-err-buf-too-small: U8
+path-err-buf-too-small = 11
 
 #[no-alloc]
-static-path-err-bad-index: U8
-static-path-err-bad-index = 12
+path-err-bad-index: U8
+path-err-bad-index = 12
 
 -- | 8-byte POD result returned by `static-resolve-path-dma` and
 -- `static-resolve-full-path-dma`.
 #[repr(C, value)]
-data StaticPathResult = {
+data PathResult = {
   sp-status: U8,
   sp-pad0: U8,
   sp-pad1: U16,
@@ -378,13 +380,13 @@ data StaticPathResult = {
 }
 #[inline(always)]
 #[no-alloc]
-sp-err: U8 -> StaticPathResult
-sp-err code = StaticPathResult code 0 0 0
+sp-err: U8 -> PathResult
+sp-err code = PathResult code 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-sp-ok: U32 -> StaticPathResult
-sp-ok len = StaticPathResult static-path-ok 0 0 len
+sp-ok: U32 -> PathResult
+sp-ok len = PathResult path-ok 0 0 len
 
 #[inline(always)]
 #[no-alloc]
@@ -441,21 +443,21 @@ static-utf8-step st b =
 #[no-alloc]
 scan-query-safe: I64 -> U32 -> U32 -> [MVar] U8
 scan-query-safe addr i len =
-  if ge-u32 i len then static-path-ok
+  if ge-u32 i len then path-ok
   else do
     b <- raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i))
-    if eq-u8 b 0 then static-path-err-nul-byte
-      else if either (lt-u8 b 32) (eq-u8 b 127) then static-path-err-control-char
+    if eq-u8 b 0 then path-err-nul-byte
+      else if either (lt-u8 b 32) (eq-u8 b 127) then path-err-control-char
       else if eq-u8 b 37 then
-        if lt-u32 (saturating-sub-u32 len i) 3 then static-path-err-bad-escape
+        if lt-u32 (saturating-sub-u32 len i) 3 then path-err-bad-escape
         else do
           hi <- hex-nibble-val (raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 (wrapping-add-u32 i 1))))
           lo <- hex-nibble-val (raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 (wrapping-add-u32 i 2))))
-          if either (ge-u8 hi 16) (ge-u8 lo 16) then static-path-err-bad-escape
+          if either (ge-u8 hi 16) (ge-u8 lo 16) then path-err-bad-escape
             else
               let dec = bit-or-u8 (wrapping-shl-u8 hi 4) lo in
-              if eq-u8 dec 0 then static-path-err-nul-byte
-              else if either (eq-u8 dec 10) (eq-u8 dec 13) then static-path-err-control-char
+              if eq-u8 dec 0 then path-err-nul-byte
+              else if either (eq-u8 dec 10) (eq-u8 dec 13) then path-err-control-char
               else scan-query-safe addr (wrapping-add-u32 i 3) len
       else scan-query-safe addr (wrapping-add-u32 i 1) len
 
@@ -491,9 +493,9 @@ find-query-pos addr i len =
 
 -- Write default `"index.html"` (10 bytes) into `out-addr[pos..cap)`.
 #[no-alloc]
-write-default-index: I64 -> U32 -> U32 -> [MVar] StaticPathResult
+write-default-index: I64 -> U32 -> U32 -> [MVar] PathResult
 write-default-index out-addr pos cap =
-  if gt-u32 10 (saturating-sub-u32 cap pos) then sp-err static-path-err-buf-too-small
+  if gt-u32 10 (saturating-sub-u32 cap pos) then sp-err path-err-buf-too-small
   else do
     p1 <- put8 out-addr pos 105 110 100 101 120 46 104 116 -- "index.ht"
     p2 <- put2 out-addr p1 109 108                        -- "ml"
@@ -501,16 +503,16 @@ write-default-index out-addr pos cap =
     sp-ok p2
 
 #[no-alloc]
-append-index-name: I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] StaticPathResult
+append-index-name: I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] PathResult
 append-index-name out-addr pos cap idx-addr idx-len = do
   p-sep <- (
     if gt-u32 pos 0 then
       if ge-u32 pos cap then wrapping-add-u32 cap 1
       else put1 out-addr pos 47
     else pos)
-  if gt-u32 p-sep cap then sp-err static-path-err-buf-too-small
+  if gt-u32 p-sep cap then sp-err path-err-buf-too-small
     else if eq-u32 idx-len 0 then write-default-index out-addr p-sep cap
-    else if gt-u32 idx-len (saturating-sub-u32 cap p-sep) then sp-err static-path-err-buf-too-small
+    else if gt-u32 idx-len (saturating-sub-u32 cap p-sep) then sp-err path-err-buf-too-small
     else do
       _c <- dma-copy-raw (wrapping-add-i64 out-addr (u32-to-i64 p-sep)) idx-addr idx-len
       let end-pos = wrapping-add-u32 p-sep idx-len
@@ -523,12 +525,12 @@ append-index-name out-addr pos cap idx-addr idx-len = do
 -- (or multi-dot `"..."`, Tomcat `"..;"`, Windows drive `"C:"`) or invalid/
 -- overlong UTF-8 byte sequence (raw or percent-decoded) is strictly rejected.
 #[no-alloc]
-resolve-scan-loop: I64 -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> U32 -> Bool -> Bool -> U8 -> [MVar] StaticPathResult
+resolve-scan-loop: I64 -> U32 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> U32 -> Bool -> Bool -> U8 -> [MVar] PathResult
 resolve-scan-loop req i eff-len idx-addr idx-len out-addr out-cap out-pos seg-pre-pos seg-len seg-all-dots ends-slash utf8-st =
   if ge-u32 i eff-len then
     -- Finalize trailing segment
-    if ne-u8 utf8-st 0 then sp-err static-path-err-control-char
-    else if both seg-all-dots (ge-u32 seg-len 2) then sp-err static-path-err-traversal
+    if ne-u8 utf8-st 0 then sp-err path-err-control-char
+    else if both seg-all-dots (ge-u32 seg-len 2) then sp-err path-err-traversal
     else
       let final-pos = if both seg-all-dots (eq-u32 seg-len 1) then seg-pre-pos else out-pos in
       let final-slash = if both seg-all-dots (eq-u32 seg-len 1) then b-true else ends-slash in
@@ -539,40 +541,40 @@ resolve-scan-loop req i eff-len idx-addr idx-len out-addr out-cap out-pos seg-pr
         sp-ok final-pos
   else do
     raw-b <- raw-load-u8 (wrapping-add-i64 req (u32-to-i64 i))
-    if eq-u8 raw-b 0 then sp-err static-path-err-nul-byte
-      else if eq-u8 raw-b 92 then sp-err static-path-err-backslash
-      else if is-bad-byte raw-b then sp-err static-path-err-control-char
+    if eq-u8 raw-b 0 then sp-err path-err-nul-byte
+      else if eq-u8 raw-b 92 then sp-err path-err-backslash
+      else if is-bad-byte raw-b then sp-err path-err-control-char
       else if eq-u8 raw-b 47 then
         -- Raw '/' segment boundary; collapse duplicate slashes & '.' segments; reject '..' & '...'
-        if ne-u8 utf8-st 0 then sp-err static-path-err-control-char
+        if ne-u8 utf8-st 0 then sp-err path-err-control-char
         else if eq-u32 seg-len 0 then
           resolve-scan-loop req (wrapping-add-u32 i 1) eff-len idx-addr idx-len out-addr out-cap out-pos out-pos 0 b-true b-true 0
         else if both seg-all-dots (ge-u32 seg-len 2) then
-          sp-err static-path-err-traversal
+          sp-err path-err-traversal
         else if both seg-all-dots (eq-u32 seg-len 1) then
           resolve-scan-loop req (wrapping-add-u32 i 1) eff-len idx-addr idx-len out-addr out-cap seg-pre-pos seg-pre-pos 0 b-true b-true 0
         else
           resolve-scan-loop req (wrapping-add-u32 i 1) eff-len idx-addr idx-len out-addr out-cap out-pos out-pos 0 b-true b-true 0
       else if eq-u8 raw-b 37 then
         -- Percent-encoded `%XX` byte
-        if lt-u32 (saturating-sub-u32 eff-len i) 3 then sp-err static-path-err-bad-escape
+        if lt-u32 (saturating-sub-u32 eff-len i) 3 then sp-err path-err-bad-escape
         else do
           hi <- hex-nibble-val (raw-load-u8 (wrapping-add-i64 req (u32-to-i64 (wrapping-add-u32 i 1))))
           lo <- hex-nibble-val (raw-load-u8 (wrapping-add-i64 req (u32-to-i64 (wrapping-add-u32 i 2))))
-          if either (ge-u8 hi 16) (ge-u8 lo 16) then sp-err static-path-err-bad-escape
+          if either (ge-u8 hi 16) (ge-u8 lo 16) then sp-err path-err-bad-escape
             else
               let dec = bit-or-u8 (wrapping-shl-u8 hi 4) lo in
-              if eq-u8 dec 0 then sp-err static-path-err-nul-byte
-              else if either (eq-u8 dec 47) (eq-u8 dec 92) then sp-err static-path-err-encoded-sep
-              else if eq-u8 dec 37 then sp-err static-path-err-double-encoded
-              else if is-bad-byte dec then sp-err static-path-err-control-char
+              if eq-u8 dec 0 then sp-err path-err-nul-byte
+              else if either (eq-u8 dec 47) (eq-u8 dec 92) then sp-err path-err-encoded-sep
+              else if eq-u8 dec 37 then sp-err path-err-double-encoded
+              else if is-bad-byte dec then sp-err path-err-control-char
               else
                 let u1 = static-utf8-step utf8-st dec in
-                if eq-u8 u1 1 then sp-err static-path-err-control-char
+                if eq-u8 u1 1 then sp-err path-err-control-char
                 else if both (eq-u8 dec 59) (both seg-all-dots (ge-u32 seg-len 2)) then
-                  sp-err static-path-err-traversal
+                  sp-err path-err-traversal
                 else if both (eq-u8 dec 58) (both (eq-u32 seg-pre-pos 0) (both (eq-u32 seg-len 1) (is-ascii-alpha (raw-load-u8 out-addr)))) then
-                  sp-err static-path-err-traversal
+                  sp-err path-err-traversal
                 else do
                   let pre-pos = if eq-u32 seg-len 0 then out-pos else seg-pre-pos
                   p1 <- (
@@ -580,7 +582,7 @@ resolve-scan-loop req i eff-len idx-addr idx-len out-addr out-cap out-pos seg-pr
                       if ge-u32 out-pos out-cap then wrapping-add-u32 out-cap 1
                       else put1 out-addr out-pos 47
                     else out-pos)
-                  if ge-u32 p1 out-cap then sp-err static-path-err-buf-too-small
+                  if ge-u32 p1 out-cap then sp-err path-err-buf-too-small
                     else do
                       p2 <- put1 out-addr p1 dec
                       let next-dots = both seg-all-dots (eq-u8 dec 46)
@@ -588,11 +590,11 @@ resolve-scan-loop req i eff-len idx-addr idx-len out-addr out-cap out-pos seg-pr
       else
         -- Ordinary segment byte
         let u1 = static-utf8-step utf8-st raw-b in
-        if eq-u8 u1 1 then sp-err static-path-err-control-char
+        if eq-u8 u1 1 then sp-err path-err-control-char
         else if both (eq-u8 raw-b 59) (both seg-all-dots (ge-u32 seg-len 2)) then
-          sp-err static-path-err-traversal
+          sp-err path-err-traversal
         else if both (eq-u8 raw-b 58) (both (eq-u32 seg-pre-pos 0) (both (eq-u32 seg-len 1) (is-ascii-alpha (raw-load-u8 out-addr)))) then
-          sp-err static-path-err-traversal
+          sp-err path-err-traversal
         else do
           let pre-pos = if eq-u32 seg-len 0 then out-pos else seg-pre-pos
           p1 <- (
@@ -600,7 +602,7 @@ resolve-scan-loop req i eff-len idx-addr idx-len out-addr out-cap out-pos seg-pr
               if ge-u32 out-pos out-cap then wrapping-add-u32 out-cap 1
               else put1 out-addr out-pos 47
             else out-pos)
-          if ge-u32 p1 out-cap then sp-err static-path-err-buf-too-small
+          if ge-u32 p1 out-cap then sp-err path-err-buf-too-small
             else do
               p2 <- put1 out-addr p1 raw-b
               let next-dots = both seg-all-dots (eq-u8 raw-b 46)
@@ -620,17 +622,17 @@ resolve-scan-loop req i eff-len idx-addr idx-len out-addr out-cap out-pos seg-pr
 --   * Maps `/` and trailing `/` to `idx-addr[0..idx-len)` (default `"index.html"`).
 --   * Writes a strictly confined relative path (no leading `/`) into `out-addr`.
 #[no-alloc]
-static-resolve-path-dma: I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] StaticPathResult
-static-resolve-path-dma req-addr req-len idx-addr idx-len out-addr out-cap =
-  if eq-u32 req-len 0 then sp-err static-path-err-empty
-  else if gt-u32 req-len static-max-path-len then sp-err static-path-err-too-long
-  else if either (eq-i64 req-addr 0) (eq-i64 out-addr 0) then sp-err static-path-err-buf-too-small
-  else if ne-u8 (raw-load-u8 req-addr) 47 then sp-err static-path-err-no-leading-slash
-  else if not-b (is-valid-index-name idx-addr idx-len) then sp-err static-path-err-bad-index
+resolve-path-dma: I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] PathResult
+resolve-path-dma req-addr req-len idx-addr idx-len out-addr out-cap =
+  if eq-u32 req-len 0 then sp-err path-err-empty
+  else if gt-u32 req-len max-path-len then sp-err path-err-too-long
+  else if either (eq-i64 req-addr 0) (eq-i64 out-addr 0) then sp-err path-err-buf-too-small
+  else if ne-u8 (raw-load-u8 req-addr) 47 then sp-err path-err-no-leading-slash
+  else if not-b (is-valid-index-name idx-addr idx-len) then sp-err path-err-bad-index
   else do
     eff-len <- find-query-pos req-addr 0 req-len
-    q-err <- if lt-u32 eff-len req-len then scan-query-safe req-addr eff-len req-len else static-path-ok
-    if ne-u8 q-err static-path-ok then sp-err q-err
+    q-err <- if lt-u32 eff-len req-len then scan-query-safe req-addr eff-len req-len else path-ok
+    if ne-u8 q-err path-ok then sp-err q-err
       else resolve-scan-loop req-addr 0 eff-len idx-addr idx-len out-addr out-cap 0 0 0 b-true b-true 0
 
 -- Strip trailing '/' characters from `root-addr` (leaving 1 byte if root is "/").
@@ -645,21 +647,21 @@ trim-root-slashes root-addr rlen =
 -- | Zero-allocation confined full filesystem path resolver: writes
 -- `<root>/<confined_rel_path>\0` into `out-addr[0..out-cap)`.
 #[no-alloc]
-static-resolve-full-path-dma: I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] StaticPathResult
-static-resolve-full-path-dma root-addr root-len req-addr req-len idx-addr idx-len out-addr out-cap =
-  if either (eq-u32 root-len 0) (eq-i64 root-addr 0) then sp-err static-path-err-empty
+resolve-full-path-dma: I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] PathResult
+resolve-full-path-dma root-addr root-len req-addr req-len idx-addr idx-len out-addr out-cap =
+  if either (eq-u32 root-len 0) (eq-i64 root-addr 0) then sp-err path-err-empty
   else do
     clean-root <- trim-root-slashes root-addr root-len
     is-slash-root <- both (eq-u32 clean-root 1) (eq-u8 (raw-load-u8 root-addr) 47)
     let prefix-len = if is-slash-root then (1: U32) else wrapping-add-u32 clean-root 1
-    if ge-u32 prefix-len out-cap then sp-err static-path-err-buf-too-small
+    if ge-u32 prefix-len out-cap then sp-err path-err-buf-too-small
       else do
         _c <- dma-copy-raw out-addr root-addr clean-root
         _s <- if not-b is-slash-root then raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 clean-root)) 47 else ()
         let rel-dst = wrapping-add-i64 out-addr (u32-to-i64 prefix-len)
         let rel-cap = wrapping-sub-u32 out-cap prefix-len
-        res <- static-resolve-path-dma req-addr req-len idx-addr idx-len rel-dst rel-cap
-        if ne-u8 res.sp-status static-path-ok then res
+        res <- resolve-path-dma req-addr req-len idx-addr idx-len rel-dst rel-cap
+        if ne-u8 res.sp-status path-ok then res
           else do
             let total = wrapping-add-u32 prefix-len res.sp-len
             _z <- if lt-u32 total out-cap then raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 total)) 0 else ()
@@ -675,8 +677,8 @@ copy-dma-to-bytes src dst i n =
 
 -- | High-level strict lexical path confinement returning `Ok "<root>/<rel>"`
 -- or `Err status-code` for any traversal/malformed path.
-static-resolve-path: String -> String -> String -> [MVar] Result U8 String
-static-resolve-path root-dir req-path index-name = do
+resolve-path: String -> String -> String -> [MVar] Result U8 String
+resolve-path root-dir req-path index-name = do
   let rb = to-bytes root-dir
   let pb = to-bytes req-path
   let ib = to-bytes index-name
@@ -687,15 +689,15 @@ static-resolve-path root-dir req-path index-name = do
   let out-buf = new out-cap-nat
   let out-cap = wrapping-i64-to-u32 (len-i64 out-buf)
   res <- held rb (held pb (held ib (held out-buf (
-    static-resolve-full-path-dma (bytes-data rb) rlen (bytes-data pb) plen (bytes-data ib) ilen (bytes-data out-buf) out-cap))))
-  if ne-u8 res.sp-status static-path-ok then Err res.sp-status
+    resolve-full-path-dma (bytes-data rb) rlen (bytes-data pb) plen (bytes-data ib) ilen (bytes-data out-buf) out-cap))))
+  if ne-u8 res.sp-status path-ok then Err res.sp-status
     else do
       let n = u32-to-nat res.sp-len
       let exact = new n
       _c <- held out-buf (copy-dma-to-bytes (bytes-data out-buf) exact 0 n)
       case from-bytes exact of
           Some s -> Ok s
-          None -> Err static-path-err-control-char
+          None -> Err path-err-control-char
 
 -- =========================================================================
 -- 2. #[no-alloc] Content-Type / MIME Detection Table
@@ -822,8 +824,8 @@ pack-ext-dma addr pos end-pos shift acc =
 
 -- | Zero-allocation MIME ID lookup for a path in DMA memory `[addr, addr + len)`.
 #[no-alloc]
-static-mime-id-for-path-dma: I64 -> U32 -> [MVar] U8
-static-mime-id-for-path-dma addr len =
+mime-id-for-path-dma: I64 -> U32 -> [MVar] U8
+mime-id-for-path-dma addr len =
   if either (eq-u32 len 0) (eq-i64 addr 0) then mime-octet-stream
   else do
     dot <- find-last-dot-dma addr len
@@ -858,8 +860,8 @@ pack-ext-bytes b pos end-pos shift acc =
   else acc
 
 -- | Pure MIME ID lookup from a `Bytes` path.
-static-mime-id-for-bytes: Bytes -> U8
-static-mime-id-for-bytes b =
+mime-id-for-bytes: Bytes -> U8
+mime-id-for-bytes b =
   let len = len-i64 b in
   if le-i64 len 0 then mime-octet-stream
   else
@@ -875,8 +877,8 @@ static-mime-id-for-bytes b =
 
 -- | Return the canonical immortal (`rc == 0`) MIME `Content-Type` string for `mime-id`.
 #[no-alloc]
-static-mime-string: U8 -> String
-static-mime-string mid =
+mime-string: U8 -> String
+mime-string mid =
   if eq-u8 mid mime-html then "text/html; charset=utf-8"
   else if eq-u8 mid mime-css then "text/css; charset=utf-8"
   else if eq-u8 mid mime-js then "text/javascript; charset=utf-8"
@@ -895,14 +897,14 @@ static-mime-string mid =
   else "application/octet-stream"
 
 -- | Pure MIME `Content-Type` lookup for a file path `String`.
-static-mime-for-path: String -> String
-static-mime-for-path path =
-  static-mime-string (static-mime-id-for-bytes (to-bytes path))
+mime-for-path: String -> String
+mime-for-path path =
+  mime-string (mime-id-for-bytes (to-bytes path))
 
 -- | Zero-allocation writer appending `"Content-Type: <mime>\r\n"` into DMA buffer.
 #[no-alloc]
-static-write-mime-header-dma: I64 -> U32 -> U32 -> U8 -> [MVar] U32
-static-write-mime-header-dma base pos cap mid =
+write-mime-header-dma: I64 -> U32 -> U32 -> U8 -> [MVar] U32
+write-mime-header-dma base pos cap mid =
   let rem = saturating-sub-u32 cap pos in
   if lt-u32 rem 48 then wrapping-add-u32 cap 1
   else do
@@ -999,20 +1001,20 @@ static-write-mime-header-dma base pos cap mid =
 -- =========================================================================
 
 #[no-alloc]
-static-enc-identity: U8
-static-enc-identity = 0
+enc-identity: U8
+enc-identity = 0
 
 #[no-alloc]
-static-enc-gzip: U8
-static-enc-gzip = 1
+enc-gzip: U8
+enc-gzip = 1
 
 #[no-alloc]
-static-enc-br: U8
-static-enc-br = 2
+enc-br: U8
+enc-br = 2
 
 #[no-alloc]
-static-enc-zstd: U8
-static-enc-zstd = 3
+enc-zstd: U8
+enc-zstd = 3
 
 #[no-alloc]
 accept-enc-gzip: U8
@@ -1140,8 +1142,8 @@ parse-ae-loop addr pos end-pos acc-mask rej-mask star-acc =
 -- bitmask (`accept-enc-gzip | accept-enc-br | accept-enc-zstd`), honoring
 -- `;q=0` exclusions and `*` wildcards with zero heap allocation.
 #[no-alloc]
-static-parse-accept-encoding-dma: I64 -> U32 -> [MVar] U8
-static-parse-accept-encoding-dma addr len =
+parse-accept-encoding-dma: I64 -> U32 -> [MVar] U8
+parse-accept-encoding-dma addr len =
   if either (eq-u32 len 0) (eq-i64 addr 0) then 0
   else parse-ae-loop addr 0 len 0 0 b-false
 
@@ -1149,37 +1151,37 @@ static-parse-accept-encoding-dma addr len =
 -- `.zst` (`zstd`) > `.br` (`br`) > `.gz` (`gzip`) > identity.
 #[inline(always)]
 #[no-alloc]
-static-negotiate-encoding: U8 -> U8 -> U8
-static-negotiate-encoding accept-mask avail-mask =
+negotiate-encoding: U8 -> U8 -> U8
+negotiate-encoding accept-mask avail-mask =
   let common = bit-and-u8 accept-mask avail-mask in
-  if ne-u8 (bit-and-u8 common accept-enc-zstd) 0 then static-enc-zstd
-  else if ne-u8 (bit-and-u8 common accept-enc-br) 0 then static-enc-br
-  else if ne-u8 (bit-and-u8 common accept-enc-gzip) 0 then static-enc-gzip
-  else static-enc-identity
+  if ne-u8 (bit-and-u8 common accept-enc-zstd) 0 then enc-zstd
+  else if ne-u8 (bit-and-u8 common accept-enc-br) 0 then enc-br
+  else if ne-u8 (bit-and-u8 common accept-enc-gzip) 0 then enc-gzip
+  else enc-identity
 
 -- | Return the canonical immortal (`rc == 0`) `Content-Encoding` token string.
 #[no-alloc]
-static-encoding-name: U8 -> String
-static-encoding-name enc =
-  if eq-u8 enc static-enc-zstd then "zstd"
-  else if eq-u8 enc static-enc-br then "br"
-  else if eq-u8 enc static-enc-gzip then "gzip"
+encoding-name: U8 -> String
+encoding-name enc =
+  if eq-u8 enc enc-zstd then "zstd"
+  else if eq-u8 enc enc-br then "br"
+  else if eq-u8 enc enc-gzip then "gzip"
   else "identity"
 
 -- | Append `"Content-Encoding: zstd|br|gzip\r\n"` for non-identity encodings.
 #[no-alloc]
-static-write-content-encoding-dma: I64 -> U32 -> U32 -> U8 -> [MVar] U32
-static-write-content-encoding-dma base pos cap enc =
-  if eq-u8 enc static-enc-identity then pos
+write-content-encoding-dma: I64 -> U32 -> U32 -> U8 -> [MVar] U32
+write-content-encoding-dma base pos cap enc =
+  if eq-u8 enc enc-identity then pos
   else if lt-u32 (saturating-sub-u32 cap pos) 24 then wrapping-add-u32 cap 1
   else do
     p1 <- put8 base pos 67 111 110 116 101 110 116 45 -- "Content-"
     p2 <- put8 base p1 69 110 99 111 100 105 110 103  -- "Encoding"
     p3 <- put2 base p2 58 32                          -- ": "
-    if eq-u8 enc static-enc-zstd then do
+    if eq-u8 enc enc-zstd then do
         p4 <- put4 base p3 122 115 116 100
         put2 base p4 13 10
-      else if eq-u8 enc static-enc-br then
+      else if eq-u8 enc enc-br then
         put4 base p3 98 114 13 10
       else do
         p4 <- put4 base p3 103 122 105 112
@@ -1194,8 +1196,8 @@ static-write-content-encoding-dma base pos cap enc =
 --   * weak   (`weak == True`):  `W/"<size_hex>-<mtime_hex>"`
 -- Returns number of bytes written (`0` on insufficient capacity). Zero alloc.
 #[no-alloc]
-static-format-etag-dma: I64 -> U32 -> U64 -> U64 -> Bool -> [MVar] U32
-static-format-etag-dma out-addr out-cap size mtime-sec weak =
+format-etag-dma: I64 -> U32 -> U64 -> U64 -> Bool -> [MVar] U32
+format-etag-dma out-addr out-cap size mtime-sec weak =
   let sd = u64-hex-digits size in
   let md = u64-hex-digits mtime-sec in
   let prefix-len = if weak then (3: U32) else 1 in -- W/" vs "
@@ -1262,8 +1264,8 @@ inm-loop inm-addr pos inm-len etag-addr etag-len = do
 -- | RFC 9110 §13.1.2 `If-None-Match` weak comparison against `etag-addr[0..etag-len)`.
 -- Supports `*`, single ETags, weak `W/"..."`, and comma-separated lists. Zero alloc.
 #[no-alloc]
-static-if-none-match-dma: I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-static-if-none-match-dma inm-addr inm-len etag-addr etag-len =
+if-none-match-dma: I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+if-none-match-dma inm-addr inm-len etag-addr etag-len =
   if either (eq-u32 inm-len 0) (either (eq-u32 etag-len 0) (either (eq-i64 inm-addr 0) (eq-i64 etag-addr 0))) then
     b-false
   else do
@@ -1276,20 +1278,20 @@ static-if-none-match-dma inm-addr inm-len etag-addr etag-len =
     inm-loop inm-addr 0 inm-len ea el
 
 #[no-alloc]
-static-range-none: U8
-static-range-none = 0
+range-none: U8
+range-none = 0
 
 #[no-alloc]
-static-range-ok: U8
-static-range-ok = 1
+range-ok: U8
+range-ok = 1
 
 #[no-alloc]
-static-range-unsatisfiable: U8
-static-range-unsatisfiable = 2
+range-unsatisfiable: U8
+range-unsatisfiable = 2
 
 -- | 32-byte POD result of RFC 9110 `Range` header parsing.
 #[repr(C, value)]
-data StaticRangeResult = {
+data RangeResult = {
   sr-status: U8,
   sr-pad0: U8,
   sr-pad1: U16,
@@ -1301,13 +1303,13 @@ data StaticRangeResult = {
 }
 #[inline(always)]
 #[no-alloc]
-range-res-none: Unit -> StaticRangeResult
-range-res-none _ = StaticRangeResult static-range-none 0 0 0 0 0 0
+range-res-none: Unit -> RangeResult
+range-res-none _ = RangeResult range-none 0 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-range-res-unsat: Unit -> StaticRangeResult
-range-res-unsat _ = StaticRangeResult static-range-unsatisfiable 0 0 0 0 0 0
+range-res-unsat: Unit -> RangeResult
+range-res-unsat _ = RangeResult range-unsatisfiable 0 0 0 0 0 0
 
 -- Internal POD for decimal U64 parse result.
 #[repr(C, value)]
@@ -1346,8 +1348,8 @@ parse-u64-dec-loop addr i end-pos acc digits =
 -- clamped inclusive `(sr-start, sr-end)` and `sr-len = end - start + 1`, or
 -- `static-range-unsatisfiable` (416) on invalid/out-of-bounds ranges.
 #[no-alloc]
-static-parse-range-dma: I64 -> U32 -> U64 -> [MVar] StaticRangeResult
-static-parse-range-dma hdr-addr hdr-len file-size =
+parse-range-dma: I64 -> U32 -> U64 -> [MVar] RangeResult
+parse-range-dma hdr-addr hdr-len file-size =
   if either (eq-u32 hdr-len 0) (eq-i64 hdr-addr 0) then range-res-none ()
   else do
     s0 <- skip-ows-dma hdr-addr 0 hdr-len
@@ -1374,10 +1376,10 @@ static-parse-range-dma hdr-addr hdr-len file-size =
                   else
                     let last = wrapping-sub-u64 file-size 1 in
                     if ge-u64 suf.dp-val file-size then
-                      StaticRangeResult static-range-ok 0 0 0 0 last file-size
+                      RangeResult range-ok 0 0 0 0 last file-size
                     else
                       let st = wrapping-sub-u64 file-size suf.dp-val in
-                      StaticRangeResult static-range-ok 0 0 0 st last suf.dp-val
+                      RangeResult range-ok 0 0 0 st last suf.dp-val
               else do
                 -- `bytes=start-` or `bytes=start-end`
                 st-res <- parse-u64-dec-loop hdr-addr p0 e0 0 0
@@ -1391,7 +1393,7 @@ static-parse-range-dma hdr-addr hdr-len file-size =
                       else
                         let last = wrapping-sub-u64 file-size 1 in
                         let rlen = wrapping-sub-u64 file-size st-res.dp-val in
-                        StaticRangeResult static-range-ok 0 0 0 st-res.dp-val last rlen
+                        RangeResult range-ok 0 0 0 st-res.dp-val last rlen
                     else do
                       -- Closed: `bytes=start-end`
                       en-res <- parse-u64-dec-loop hdr-addr after-dash e0 0 0
@@ -1402,59 +1404,59 @@ static-parse-range-dma hdr-addr hdr-len file-size =
                           let last-possible = wrapping-sub-u64 file-size 1 in
                           let clamped-end = if gt-u64 en-res.dp-val last-possible then last-possible else en-res.dp-val in
                           let rlen = wrapping-add-u64 (wrapping-sub-u64 clamped-end st-res.dp-val) 1 in
-                          StaticRangeResult static-range-ok 0 0 0 st-res.dp-val clamped-end rlen
+                          RangeResult range-ok 0 0 0 st-res.dp-val clamped-end rlen
 
 -- =========================================================================
 -- 5. Per-Core DMA-Backed FD + Stat + ETag + MIME LRU Cache (`StaticFileCache`)
 -- =========================================================================
 
 #[no-alloc]
-static-lookup-ok: U8
-static-lookup-ok = 0
+lookup-ok: U8
+lookup-ok = 0
 
 #[no-alloc]
-static-lookup-not-found: U8
-static-lookup-not-found = 1
+lookup-not-found: U8
+lookup-not-found = 1
 
 #[no-alloc]
-static-lookup-bad-path: U8
-static-lookup-bad-path = 2
+lookup-bad-path: U8
+lookup-bad-path = 2
 
 #[no-alloc]
-static-lookup-forbidden: U8
-static-lookup-forbidden = 3
+lookup-forbidden: U8
+lookup-forbidden = 3
 
 #[no-alloc]
-static-lookup-io-error: U8
-static-lookup-io-error = 4
+lookup-io-error: U8
+lookup-io-error = 4
 
 -- | Handle to a per-core DMA-backed static file FD + stat + ETag + MIME LRU cache.
-data StaticFileCache = {
-  sfc-base: U64,
+data FileCache = {
+  base: U64,
 
 }
 -- | 48-byte `#[repr(C, value)]` POD metadata view returned by cache lookup
 -- with zero heap allocations.
 #[repr(C, value)]
-data StaticFileView = {
-  sfv-status: U8,
-  sfv-mime: U8,
-  sfv-encoding: U8,
-  sfv-etag-len: U8,
-  sfv-fd: I32,
-  sfv-slot: U32,
-  sfv-cache-hit: U8,
-  sfv-vary: U8,
-  sfv-pad: U16,
-  sfv-size: U64,
-  sfv-mtime-sec: U64,
-  sfv-etag-addr: I64,
+data FileView = {
+  status: U8,
+  mime: U8,
+  encoding: U8,
+  etag-len: U8,
+  fd: I32,
+  slot: U32,
+  cache-hit: U8,
+  vary: U8,
+  pad: U16,
+  size: U64,
+  mtime-sec: U64,
+  etag-addr: I64,
 
 }
 #[inline(always)]
 #[no-alloc]
-sfv-err: U8 -> StaticFileView
-sfv-err st = StaticFileView st 0 0 0 (-1) 4294967295 0 0 0 0 0 0
+sfv-err: U8 -> FileView
+sfv-err st = FileView st 0 0 0 (-1) 4294967295 0 0 0 0 0 0
 
 -- DMA Slab Header Offsets:
 #[no-alloc]
@@ -1725,7 +1727,7 @@ bucket-find-loop base cur hv key-addr key-len accept-mask =
         bucket-find-loop base (raw-load-u32 (addr-at sb 8)) hv key-addr key-len accept-mask
 
 #[no-alloc]
-slot-to-view: U64 -> U32 -> U8 -> [MVar] StaticFileView
+slot-to-view: U64 -> U32 -> U8 -> [MVar] FileView
 slot-to-view base idx hit-flag = do
   sb <- slot-base base idx
   fd <- wrapping-u32-to-i32 (raw-load-u32 (addr-at sb 24))
@@ -1736,7 +1738,7 @@ slot-to-view base idx hit-flag = do
   elen <- raw-load-u8 (addr-at sb 59)
   vary <- raw-load-u8 (addr-at sb 61)
   let eaddr = addr-at sb 64
-  StaticFileView static-lookup-ok mime enc elen fd idx hit-flag vary 0 sz mt eaddr
+  FileView lookup-ok mime enc elen fd idx hit-flag vary 0 sz mt eaddr
 
 init-buckets-loop: U64 -> U32 -> U32 -> [MVar] Unit
 init-buckets-loop base i n =
@@ -1763,8 +1765,8 @@ init-slots-loop base i cap =
 -- with default directory index `index-file` (defaults to `"index.html"` if empty),
 -- fixed entry capacity `cap` (`1..=65536`), and stat TTL `ttl-ns` (e.g. 5s =
 -- `5000000000`; `0` disables TTL expiry).
-static-cache-new: Bytes -> Bytes -> U32 -> U64 -> [IO, MVar] Option StaticFileCache
-static-cache-new root-dir index-file cap ttl-ns =
+cache-new: Bytes -> Bytes -> U32 -> U64 -> [IO, MVar] Option FileCache
+cache-new root-dir index-file cap ttl-ns =
   let rlen0 = len-i64 root-dir in
   let ilen0 = len-i64 index-file in
   if eq-u32 cap 0 || gt-u32 cap 65536 then None
@@ -1812,7 +1814,7 @@ static-cache-new root-dir index-file cap ttl-ns =
             _g <- raw-store-u32 (addr-at base sfc-off-precomp) 1
             _ib <- init-buckets-loop base 0 nbuckets
             _is <- init-slots-loop base 0 cap
-            Some (StaticFileCache base)
+            Some (FileCache base)
 
 close-all-slots-loop: U64 -> U32 -> U32 -> [IO, MVar] Unit
 close-all-slots-loop base i cap =
@@ -1828,9 +1830,9 @@ close-all-slots-loop base i cap =
 
 -- | Close every cached file descriptor cleanly and unmap the cache DMA slab.
 -- Idempotent on already-destroyed caches.
-static-cache-destroy: StaticFileCache -> [IO, MVar] Unit
-static-cache-destroy cache =
-  let base = cache.sfc-base in
+cache-destroy: FileCache -> [IO, MVar] Unit
+cache-destroy cache =
+  let base = cache.base in
   if eq-u64 base 0 then ()
   else do
     dead <- raw-load-u32 (addr-at base sfc-off-destroyed)
@@ -1845,43 +1847,43 @@ static-cache-destroy cache =
 
 -- | Enable (`True`) or disable (`False`) pre-compressed `.zst`/`.br`/`.gz` probing.
 #[no-alloc]
-static-cache-set-precompressed: StaticFileCache -> Bool -> [MVar] Unit
-static-cache-set-precompressed cache enabled =
-  let base = cache.sfc-base in
+cache-set-precompressed: FileCache -> Bool -> [MVar] Unit
+cache-set-precompressed cache enabled =
+  let base = cache.base in
   if eq-u64 base 0 then ()
   else raw-store-u32 (addr-at base sfc-off-precomp) (if enabled then 1 else 0)
 
 #[inline(always)]
 #[no-alloc]
-static-cache-capacity: StaticFileCache -> [MVar] U32
-static-cache-capacity cache = raw-load-u32 (addr-at cache.sfc-base sfc-off-capacity)
+cache-capacity: FileCache -> [MVar] U32
+cache-capacity cache = raw-load-u32 (addr-at cache.base sfc-off-capacity)
 
 #[inline(always)]
 #[no-alloc]
-static-cache-count: StaticFileCache -> [MVar] U32
-static-cache-count cache = raw-load-u32 (addr-at cache.sfc-base sfc-off-count)
+cache-count: FileCache -> [MVar] U32
+cache-count cache = raw-load-u32 (addr-at cache.base sfc-off-count)
 
 #[inline(always)]
 #[no-alloc]
-static-cache-hits: StaticFileCache -> [MVar] U64
-static-cache-hits cache = raw-load-u64 (addr-at cache.sfc-base sfc-off-hits)
+cache-hits: FileCache -> [MVar] U64
+cache-hits cache = raw-load-u64 (addr-at cache.base sfc-off-hits)
 
 #[inline(always)]
 #[no-alloc]
-static-cache-misses: StaticFileCache -> [MVar] U64
-static-cache-misses cache = raw-load-u64 (addr-at cache.sfc-base sfc-off-misses)
+cache-misses: FileCache -> [MVar] U64
+cache-misses cache = raw-load-u64 (addr-at cache.base sfc-off-misses)
 
 #[inline(always)]
 #[no-alloc]
-static-cache-evictions: StaticFileCache -> [MVar] U64
-static-cache-evictions cache = raw-load-u64 (addr-at cache.sfc-base sfc-off-evictions)
+cache-evictions: FileCache -> [MVar] U64
+cache-evictions cache = raw-load-u64 (addr-at cache.base sfc-off-evictions)
 
 -- | Return the 8-byte aligned DMA scratch address inside `cache` suitable for
 -- passing as `len-scratch-addr` to `darwin-sendfile-dma`.
 #[inline(always)]
 #[no-alloc]
-static-cache-len-scratch-addr: StaticFileCache -> I64
-static-cache-len-scratch-addr cache = addr-at cache.sfc-base sfc-off-len-scratch
+cache-len-scratch-addr: FileCache -> I64
+cache-len-scratch-addr cache = addr-at cache.base sfc-off-len-scratch
 
 -- | Pure `#[no-alloc]` cache-hit probe (zero syscalls, zero heap allocs).
 -- Resolves `req-path` lexically, probes the LRU hash table for a live
@@ -1890,17 +1892,17 @@ static-cache-len-scratch-addr cache = addr-at cache.sfc-base sfc-off-len-scratch
 -- Returns `static-lookup-bad-path` on path traversal/malformed path, or
 -- `static-lookup-not-found` on cache miss or TTL expiry.
 #[no-alloc]
-static-cache-get-hit-dma: StaticFileCache -> I64 -> U32 -> U8 -> U64 -> [MVar] StaticFileView
-static-cache-get-hit-dma cache req-addr req-len accept-mask now-ns =
-  let base = cache.sfc-base in
-  if eq-u64 base 0 then sfv-err static-lookup-io-error
-  else if ne-u32 (raw-load-u32 (addr-at base sfc-off-destroyed)) 0 then sfv-err static-lookup-io-error
+cache-get-hit-dma: FileCache -> I64 -> U32 -> U8 -> U64 -> [MVar] FileView
+cache-get-hit-dma cache req-addr req-len accept-mask now-ns =
+  let base = cache.base in
+  if eq-u64 base 0 then sfv-err lookup-io-error
+  else if ne-u32 (raw-load-u32 (addr-at base sfc-off-destroyed)) 0 then sfv-err lookup-io-error
   else do
     let idx-addr = addr-at base sfc-off-index-buf
     idx-len <- raw-load-u32 (addr-at base sfc-off-index-len)
     let rel-addr = addr-at base sfc-off-rel-scratch
-    r <- static-resolve-path-dma req-addr req-len idx-addr idx-len rel-addr sfc-slot-max-key
-    if ne-u8 r.sp-status static-path-ok then sfv-err static-lookup-bad-path
+    r <- resolve-path-dma req-addr req-len idx-addr idx-len rel-addr sfc-slot-max-key
+    if ne-u8 r.sp-status path-ok then sfv-err lookup-bad-path
       else do
         precomp <- raw-load-u32 (addr-at base sfc-off-precomp)
         let eff-am = if ne-u32 precomp 0 then bit-and-u8 accept-mask 7 else 0
@@ -1909,13 +1911,13 @@ static-cache-get-hit-dma cache req-addr req-len accept-mask now-ns =
         let b = bit-and-u32 (wrapping-u64-to-u32 hv) bmask
         head <- raw-load-u32 (bucket-addr base b)
         slot <- bucket-find-loop base head hv rel-addr r.sp-len eff-am
-        if eq-u32 slot nil-slot then sfv-err static-lookup-not-found
+        if eq-u32 slot nil-slot then sfv-err lookup-not-found
           else do
             sb <- slot-base base slot
             ttl <- raw-load-u64 (addr-at base sfc-off-ttl-ns)
             loaded <- raw-load-u64 (addr-at sb 48)
             let exp-u8 = if gt-u64 ttl 0 then (if ge-u64 (saturating-sub-u64 now-ns loaded) ttl then (1: U8) else 0) else 0
-            if ne-u8 exp-u8 0 then sfv-err static-lookup-not-found
+            if ne-u8 exp-u8 0 then sfv-err lookup-not-found
               else do
                 _mru <- lru-move-to-front base slot
                 hits <- raw-load-u64 (addr-at base sfc-off-hits)
@@ -1938,9 +1940,9 @@ build-disk-path base rel-len enc = do
   _c1 <- dma-copy-raw (wrapping-add-i64 dst (u32-to-i64 p1)) rel-addr rel-len
   let p2 = wrapping-add-u32 p1 rel-len
   p3 <- (
-    if eq-u8 enc static-enc-zstd then put4 dst p2 46 122 115 116      -- ".zst"
-    else if eq-u8 enc static-enc-br then put3 dst p2 46 98 114        -- ".br"
-    else if eq-u8 enc static-enc-gzip then put3 dst p2 46 103 122     -- ".gz"
+    if eq-u8 enc enc-zstd then put4 dst p2 46 122 115 116      -- ".zst"
+    else if eq-u8 enc enc-br then put3 dst p2 46 98 114        -- ".br"
+    else if eq-u8 enc enc-gzip then put3 dst p2 46 103 122     -- ".gz"
     else p2)
   _z <- raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 p3)) 0
   p3
@@ -1962,41 +1964,41 @@ probe-variant-disk base rel-len enc = do
   _len <- build-disk-path base rel-len enc
   fd <- static-c-open (addr-at base sfc-off-path-scratch) 0 0
   if lt-i32 fd 0 then
-      DiskProbeResult static-lookup-not-found enc 0 (-1) 0 0
+      DiskProbeResult lookup-not-found enc 0 (-1) 0 0
     else do
       let st-addr = addr-at base sfc-off-stat-scratch
       rc <- static-c-fstat fd st-addr
       if ne-i32 rc 0 then do
           _cl <- static-c-close fd
-          DiskProbeResult static-lookup-io-error enc 0 (-1) 0 0
+          DiskProbeResult lookup-io-error enc 0 (-1) 0 0
         else do
           mode-u32 <- bit-and-u32 (raw-load-u32 (wrapping-add-i64 st-addr darwin-stat-off-mode)) 65535
           if ne-u32 (bit-and-u32 mode-u32 darwin-s-ifmt) darwin-s-ifreg then do
               _cl <- static-c-close fd
-              DiskProbeResult static-lookup-forbidden enc 0 (-1) 0 0
+              DiskProbeResult lookup-forbidden enc 0 (-1) 0 0
             else do
               sz <- raw-load-u64 (wrapping-add-i64 st-addr darwin-stat-off-size)
               mt <- raw-load-u64 (wrapping-add-i64 st-addr darwin-stat-off-mtime-sec)
-              DiskProbeResult static-lookup-ok enc 0 fd sz mt
+              DiskProbeResult lookup-ok enc 0 fd sz mt
 
 -- Probe `.zst` > `.br` > `.gz` > identity based on `eff-am`.
 probe-negotiated-disk: U64 -> U32 -> U8 -> [IO, MVar] DiskProbeResult
 probe-negotiated-disk base rel-len eff-am = do
   r-zst <- (
-    if ne-u8 (bit-and-u8 eff-am accept-enc-zstd) 0 then probe-variant-disk base rel-len static-enc-zstd
-    else DiskProbeResult static-lookup-not-found static-enc-zstd 0 (-1) 0 0)
-  if eq-u8 r-zst.dp-status static-lookup-ok then r-zst
+    if ne-u8 (bit-and-u8 eff-am accept-enc-zstd) 0 then probe-variant-disk base rel-len enc-zstd
+    else DiskProbeResult lookup-not-found enc-zstd 0 (-1) 0 0)
+  if eq-u8 r-zst.dp-status lookup-ok then r-zst
     else do
       r-br <- (
-        if ne-u8 (bit-and-u8 eff-am accept-enc-br) 0 then probe-variant-disk base rel-len static-enc-br
-        else DiskProbeResult static-lookup-not-found static-enc-br 0 (-1) 0 0)
-      if eq-u8 r-br.dp-status static-lookup-ok then r-br
+        if ne-u8 (bit-and-u8 eff-am accept-enc-br) 0 then probe-variant-disk base rel-len enc-br
+        else DiskProbeResult lookup-not-found enc-br 0 (-1) 0 0)
+      if eq-u8 r-br.dp-status lookup-ok then r-br
         else do
           r-gz <- (
-            if ne-u8 (bit-and-u8 eff-am accept-enc-gzip) 0 then probe-variant-disk base rel-len static-enc-gzip
-            else DiskProbeResult static-lookup-not-found static-enc-gzip 0 (-1) 0 0)
-          if eq-u8 r-gz.dp-status static-lookup-ok then r-gz
-            else probe-variant-disk base rel-len static-enc-identity
+            if ne-u8 (bit-and-u8 eff-am accept-enc-gzip) 0 then probe-variant-disk base rel-len enc-gzip
+            else DiskProbeResult lookup-not-found enc-gzip 0 (-1) 0 0)
+          if eq-u8 r-gz.dp-status lookup-ok then r-gz
+            else probe-variant-disk base rel-len enc-identity
 
 -- Evict slot `slot` completely, closing its FD and pushing it onto `free-head`.
 release-slot-to-free: U64 -> U32 -> [IO, MVar] Unit
@@ -2044,8 +2046,8 @@ populate-slot: U64 -> U32 -> U64 -> U32 -> U8 -> DiskProbeResult -> U64 -> U8 ->
 populate-slot base slot hv rel-len eff-am pr now-ns vary-flag = do
   sb <- slot-base base slot
   let rel-addr = addr-at base sfc-off-rel-scratch
-  mime <- static-mime-id-for-path-dma rel-addr rel-len
-  etag-len <- static-format-etag-dma (addr-at sb 64) 48 pr.dp-size pr.dp-mtime-sec b-false
+  mime <- mime-id-for-path-dma rel-addr rel-len
+  etag-len <- format-etag-dma (addr-at sb 64) 48 pr.dp-size pr.dp-mtime-sec b-false
   _0 <- raw-store-u64 (addr-at sb 16) hv
   _1 <- raw-store-u32 (addr-at sb 24) (wrapping-i32-to-u32 pr.dp-fd)
   _2 <- raw-store-u32 (addr-at sb 28) rel-len
@@ -2070,17 +2072,17 @@ populate-slot base slot hv rel-len eff-am pr now-ns vary-flag = do
 -- * On cache MISS: negotiates `.zst` > `.br` > `.gz` > identity on disk,
 --   opens & `fstat`s regular file, evicts LRU tail (closing its old FD) if
 --   full, inserts into hash+LRU, returns `sfv-cache-hit == 0`.
-static-cache-lookup-dma: StaticFileCache -> I64 -> U32 -> U8 -> U64 -> [IO, MVar] StaticFileView
-static-cache-lookup-dma cache req-addr req-len accept-mask now-ns =
-  let base = cache.sfc-base in
-  if eq-u64 base 0 then sfv-err static-lookup-io-error
-  else if ne-u32 (raw-load-u32 (addr-at base sfc-off-destroyed)) 0 then sfv-err static-lookup-io-error
+cache-lookup-dma: FileCache -> I64 -> U32 -> U8 -> U64 -> [IO, MVar] FileView
+cache-lookup-dma cache req-addr req-len accept-mask now-ns =
+  let base = cache.base in
+  if eq-u64 base 0 then sfv-err lookup-io-error
+  else if ne-u32 (raw-load-u32 (addr-at base sfc-off-destroyed)) 0 then sfv-err lookup-io-error
   else do
     let idx-addr = addr-at base sfc-off-index-buf
     idx-len <- raw-load-u32 (addr-at base sfc-off-index-len)
     let rel-addr = addr-at base sfc-off-rel-scratch
-    r <- static-resolve-path-dma req-addr req-len idx-addr idx-len rel-addr sfc-slot-max-key
-    if ne-u8 r.sp-status static-path-ok then sfv-err static-lookup-bad-path
+    r <- resolve-path-dma req-addr req-len idx-addr idx-len rel-addr sfc-slot-max-key
+    if ne-u8 r.sp-status path-ok then sfv-err lookup-bad-path
       else do
         precomp <- raw-load-u32 (addr-at base sfc-off-precomp)
         let eff-am = if ne-u32 precomp 0 then bit-and-u8 accept-mask 7 else 0
@@ -2105,7 +2107,7 @@ static-cache-lookup-dma cache req-addr req-len accept-mask now-ns =
                 misses <- raw-load-u64 (addr-at base sfc-off-misses)
                 _m <- raw-store-u64 (addr-at base sfc-off-misses) (wrapping-add-u64 misses 1)
                 pr <- probe-negotiated-disk base r.sp-len eff-am
-                if ne-u8 pr.dp-status static-lookup-ok then do
+                if ne-u8 pr.dp-status lookup-ok then do
                     _rel <- release-slot-to-free base existing
                     sfv-err pr.dp-status
                   else do
@@ -2119,12 +2121,12 @@ static-cache-lookup-dma cache req-addr req-len accept-mask now-ns =
             misses <- raw-load-u64 (addr-at base sfc-off-misses)
             _m <- raw-store-u64 (addr-at base sfc-off-misses) (wrapping-add-u64 misses 1)
             pr <- probe-negotiated-disk base r.sp-len eff-am
-            if ne-u8 pr.dp-status static-lookup-ok then sfv-err pr.dp-status
+            if ne-u8 pr.dp-status lookup-ok then sfv-err pr.dp-status
               else do
                 slot <- acquire-cache-slot base
                 if eq-u32 slot nil-slot then do
                     _cl <- if ge-i32 pr.dp-fd 0 then static-c-close pr.dp-fd else 0
-                    sfv-err static-lookup-io-error
+                    sfv-err lookup-io-error
                   else do
                     _pop <- populate-slot base slot hv r.sp-len eff-am pr now-ns vary-flag
                     _bl <- bucket-link base slot b
@@ -2138,67 +2140,67 @@ static-cache-lookup-dma cache req-addr req-len accept-mask now-ns =
 -- | 64-byte `#[repr(C, value)]` POD response execution plan covering
 -- GET/HEAD, 200/206/304/400/403/404/405/416, Range slices, and ETag/Vary.
 #[repr(C, value)]
-data StaticResponsePlan = {
-  srp-http-status: U16,
-  srp-mime: U8,
-  srp-encoding: U8,
-  srp-send-body: U8,
-  srp-vary: U8,
-  srp-etag-len: U8,
-  srp-has-range: U8,
-  srp-fd: I32,
-  srp-pad: U32,
-  srp-body-off: U64,
-  srp-body-len: U64,
-  srp-content-length: U64,
-  srp-total-size: U64,
-  srp-range-end: U64,
-  srp-etag-addr: I64,
+data ResponsePlan = {
+  http-status: U16,
+  mime: U8,
+  encoding: U8,
+  send-body: U8,
+  vary: U8,
+  etag-len: U8,
+  has-range: U8,
+  fd: I32,
+  pad: U32,
+  body-off: U64,
+  body-len: U64,
+  content-length: U64,
+  total-size: U64,
+  range-end: U64,
+  etag-addr: I64,
 
 }
 #[inline(always)]
 #[no-alloc]
-plan-error: U16 -> StaticResponsePlan
-plan-error code = StaticResponsePlan code 0 0 0 0 0 0 (-1) 0 0 0 0 0 0 0
+plan-error: U16 -> ResponsePlan
+plan-error code = ResponsePlan code 0 0 0 0 0 0 (-1) 0 0 0 0 0 0 0
 
 -- | Plan the complete static HTTP response (`200`, `206`, `304`, `400`, `403`,
 -- `404`, `405`, `416`) from `method-code` (`method-code-get` / `method-code-head`),
 -- a `StaticFileView`, optional `If-None-Match`, and optional `Range`.
 -- 100% `#[no-alloc]`.
 #[no-alloc]
-static-plan-response-dma: U8 -> StaticFileView -> I64 -> U32 -> I64 -> U32 -> [MVar] StaticResponsePlan
-static-plan-response-dma method-code view inm-addr inm-len range-addr range-len =
+plan-response-dma: U8 -> FileView -> I64 -> U32 -> I64 -> U32 -> [MVar] ResponsePlan
+plan-response-dma method-code view inm-addr inm-len range-addr range-len =
   let method-ok = (
     if eq-u8 method-code method-code-get then (1: U8)
     else if eq-u8 method-code method-code-head then 1
     else 0) in
   if eq-u8 method-ok 0 then plan-error 405
-  else if eq-u8 view.sfv-status static-lookup-bad-path then plan-error 400
-  else if eq-u8 view.sfv-status static-lookup-forbidden then plan-error 403
-  else if eq-u8 view.sfv-status static-lookup-not-found then plan-error 404
-  else if ne-u8 view.sfv-status static-lookup-ok then plan-error 500
+  else if eq-u8 view.status lookup-bad-path then plan-error 400
+  else if eq-u8 view.status lookup-forbidden then plan-error 403
+  else if eq-u8 view.status lookup-not-found then plan-error 404
+  else if ne-u8 view.status lookup-ok then plan-error 500
   else do
     -- Check `If-None-Match` -> `304 Not Modified`
-    inm-u8 <- b2u8 (static-if-none-match-dma inm-addr inm-len view.sfv-etag-addr (u8-to-u32 view.sfv-etag-len))
+    inm-u8 <- b2u8 (if-none-match-dma inm-addr inm-len view.etag-addr (u8-to-u32 view.etag-len))
     if ne-u8 inm-u8 0 then
-        StaticResponsePlan 304 view.sfv-mime view.sfv-encoding 0 view.sfv-vary view.sfv-etag-len 0
-          view.sfv-fd 0 0 0 0 view.sfv-size 0 view.sfv-etag-addr
+        ResponsePlan 304 view.mime view.encoding 0 view.vary view.etag-len 0
+          view.fd 0 0 0 0 view.size 0 view.etag-addr
       else do
         -- Check `Range` -> `206 Partial Content` or `416 Range Not Satisfiable`
-        rr <- static-parse-range-dma range-addr range-len view.sfv-size
-        if eq-u8 rr.sr-status static-range-unsatisfiable then
-            StaticResponsePlan 416 view.sfv-mime view.sfv-encoding 0 view.sfv-vary view.sfv-etag-len 2
-              view.sfv-fd 0 0 0 0 view.sfv-size 0 view.sfv-etag-addr
-          else if eq-u8 rr.sr-status static-range-ok then
+        rr <- parse-range-dma range-addr range-len view.size
+        if eq-u8 rr.sr-status range-unsatisfiable then
+            ResponsePlan 416 view.mime view.encoding 0 view.vary view.etag-len 2
+              view.fd 0 0 0 0 view.size 0 view.etag-addr
+          else if eq-u8 rr.sr-status range-ok then
             let send-b = if eq-u8 method-code method-code-head then (0: U8) else 1 in
             let blen = if eq-u8 method-code method-code-head then (0: U64) else rr.sr-len in
-            StaticResponsePlan 206 view.sfv-mime view.sfv-encoding send-b view.sfv-vary view.sfv-etag-len 1
-              view.sfv-fd 0 rr.sr-start blen rr.sr-len view.sfv-size rr.sr-end view.sfv-etag-addr
+            ResponsePlan 206 view.mime view.encoding send-b view.vary view.etag-len 1
+              view.fd 0 rr.sr-start blen rr.sr-len view.size rr.sr-end view.etag-addr
           else
             let send-b = if eq-u8 method-code method-code-head then (0: U8) else 1 in
-            let blen = if eq-u8 method-code method-code-head then (0: U64) else view.sfv-size in
-            StaticResponsePlan 200 view.sfv-mime view.sfv-encoding send-b view.sfv-vary view.sfv-etag-len 0
-              view.sfv-fd 0 0 blen view.sfv-size view.sfv-size 0 view.sfv-etag-addr
+            let blen = if eq-u8 method-code method-code-head then (0: U64) else view.size in
+            ResponsePlan 200 view.mime view.encoding send-b view.vary view.etag-len 0
+              view.fd 0 0 blen view.size view.size 0 view.etag-addr
 
 -- Write `"HTTP/1.1 416 Range Not Satisfiable\r\n"` (36 bytes) or delegate to `h1-write-status-line-dma`.
 #[no-alloc]
@@ -2213,7 +2215,7 @@ write-static-status-line-dma base pos cap code =
       p4 <- put8 base p3 97 116 105 115 102 105 97 98 -- "atisfiab"
       put4 base p4 108 101 13 10                           -- "le\r\n"
   else
-    h1-write-status-line-dma base pos cap (status-of code)
+    write-status-line-dma base pos cap (status-of code)
 
 -- Append `"Accept-Ranges: bytes\r\n"` (22 bytes).
 #[no-alloc]
@@ -2318,30 +2320,30 @@ write-content-range-unsat-dma base pos cap rtotal =
 -- Returns the updated write cursor (`<= out-cap`) on success, or `out-cap + 1`
 -- on buffer overflow. Zero heap allocations and zero atomic RC traffic.
 #[no-alloc]
-static-format-headers-dma: I64 -> U32 -> U32 -> StaticResponsePlan -> CoarseClockCache -> Bool -> I64 -> U32 -> [MVar] U32
-static-format-headers-dma base pos cap plan clk keep-alive cc-addr cc-len = do
-  let st = plan.srp-http-status
+format-headers-dma: I64 -> U32 -> U32 -> ResponsePlan -> CoarseClockCache -> Bool -> I64 -> U32 -> [MVar] U32
+format-headers-dma base pos cap plan clk keep-alive cc-addr cc-len = do
+  let st = plan.http-status
   p1 <- write-static-status-line-dma base pos cap st
   if gt-u32 p1 cap then wrapping-add-u32 cap 1
     else do
-      p2 <- h1-write-date-header-dma base p1 cap clk
+      p2 <- write-date-header-dma base p1 cap clk
       if gt-u32 p2 cap then wrapping-add-u32 cap 1
         else if either (eq-u16 st 200) (eq-u16 st 206) then do
-          p3 <- static-write-mime-header-dma base p2 cap plan.srp-mime
+          p3 <- write-mime-header-dma base p2 cap plan.mime
           if gt-u32 p3 cap then wrapping-add-u32 cap 1
             else do
               p4 <- write-accept-ranges-dma base p3 cap
               if gt-u32 p4 cap then wrapping-add-u32 cap 1
                 else do
-                  p5 <- static-write-content-encoding-dma base p4 cap plan.srp-encoding
+                  p5 <- write-content-encoding-dma base p4 cap plan.encoding
                   if gt-u32 p5 cap then wrapping-add-u32 cap 1
                     else do
-                      p6 <- if ne-u8 plan.srp-vary 0 then write-vary-ae-dma base p5 cap else p5
+                      p6 <- if ne-u8 plan.vary 0 then write-vary-ae-dma base p5 cap else p5
                       if gt-u32 p6 cap then wrapping-add-u32 cap 1
                         else do
                           p7 <- (
-                            if gt-u8 plan.srp-etag-len 0 then
-                              write-etag-header-dma base p6 cap plan.srp-etag-addr (u8-to-u32 plan.srp-etag-len)
+                            if gt-u8 plan.etag-len 0 then
+                              write-etag-header-dma base p6 cap plan.etag-addr (u8-to-u32 plan.etag-len)
                             else p6)
                           if gt-u32 p7 cap then wrapping-add-u32 cap 1
                             else do
@@ -2352,24 +2354,24 @@ static-format-headers-dma base pos cap plan clk keep-alive cc-addr cc-len = do
                               if gt-u32 p8 cap then wrapping-add-u32 cap 1
                                 else do
                                   p9 <- (
-                                    if eq-u8 plan.srp-has-range 1 then
-                                      write-content-range-partial-dma base p8 cap plan.srp-body-off plan.srp-range-end plan.srp-total-size
+                                    if eq-u8 plan.has-range 1 then
+                                      write-content-range-partial-dma base p8 cap plan.body-off plan.range-end plan.total-size
                                     else p8)
                                   if gt-u32 p9 cap then wrapping-add-u32 cap 1
                                     else do
-                                      p10 <- h1-write-content-length-dma base p9 cap plan.srp-content-length
+                                      p10 <- write-content-length-dma base p9 cap plan.content-length
                                       if gt-u32 p10 cap then wrapping-add-u32 cap 1
                                         else do
-                                          p11 <- h1-write-connection-header-dma base p10 cap keep-alive
+                                          p11 <- write-connection-header-dma base p10 cap keep-alive
                                           if gt-u32 p11 cap then wrapping-add-u32 cap 1
-                                            else h1-write-crlf-dma base p11 cap
+                                            else write-crlf-dma base p11 cap
         else if eq-u16 st 304 then do
-          p3 <- if ne-u8 plan.srp-vary 0 then write-vary-ae-dma base p2 cap else p2
+          p3 <- if ne-u8 plan.vary 0 then write-vary-ae-dma base p2 cap else p2
           if gt-u32 p3 cap then wrapping-add-u32 cap 1
             else do
               p4 <- (
-                if gt-u8 plan.srp-etag-len 0 then
-                  write-etag-header-dma base p3 cap plan.srp-etag-addr (u8-to-u32 plan.srp-etag-len)
+                if gt-u8 plan.etag-len 0 then
+                  write-etag-header-dma base p3 cap plan.etag-addr (u8-to-u32 plan.etag-len)
                 else p3)
               if gt-u32 p4 cap then wrapping-add-u32 cap 1
                 else do
@@ -2379,64 +2381,64 @@ static-format-headers-dma base pos cap plan clk keep-alive cc-addr cc-len = do
                     else p4)
                   if gt-u32 p5 cap then wrapping-add-u32 cap 1
                     else do
-                      p6 <- h1-write-connection-header-dma base p5 cap keep-alive
+                      p6 <- write-connection-header-dma base p5 cap keep-alive
                       if gt-u32 p6 cap then wrapping-add-u32 cap 1
-                        else h1-write-crlf-dma base p6 cap
+                        else write-crlf-dma base p6 cap
         else if eq-u16 st 416 then do
-          p3 <- write-content-range-unsat-dma base p2 cap plan.srp-total-size
+          p3 <- write-content-range-unsat-dma base p2 cap plan.total-size
           if gt-u32 p3 cap then wrapping-add-u32 cap 1
             else do
-              p4 <- h1-write-content-length-dma base p3 cap 0
+              p4 <- write-content-length-dma base p3 cap 0
               if gt-u32 p4 cap then wrapping-add-u32 cap 1
                 else do
-                  p5 <- h1-write-connection-header-dma base p4 cap keep-alive
+                  p5 <- write-connection-header-dma base p4 cap keep-alive
                   if gt-u32 p5 cap then wrapping-add-u32 cap 1
-                    else h1-write-crlf-dma base p5 cap
+                    else write-crlf-dma base p5 cap
         else if eq-u16 st 405 then do
           p3 <- write-allow-get-head-dma base p2 cap
           if gt-u32 p3 cap then wrapping-add-u32 cap 1
             else do
-              p4 <- h1-write-content-length-dma base p3 cap 0
+              p4 <- write-content-length-dma base p3 cap 0
               if gt-u32 p4 cap then wrapping-add-u32 cap 1
                 else do
-                  p5 <- h1-write-connection-header-dma base p4 cap keep-alive
+                  p5 <- write-connection-header-dma base p4 cap keep-alive
                   if gt-u32 p5 cap then wrapping-add-u32 cap 1
-                    else h1-write-crlf-dma base p5 cap
+                    else write-crlf-dma base p5 cap
         else do
-          p3 <- h1-write-content-length-dma base p2 cap 0
+          p3 <- write-content-length-dma base p2 cap 0
           if gt-u32 p3 cap then wrapping-add-u32 cap 1
             else do
-              p4 <- h1-write-connection-header-dma base p3 cap keep-alive
+              p4 <- write-connection-header-dma base p3 cap keep-alive
               if gt-u32 p4 cap then wrapping-add-u32 cap 1
-                else h1-write-crlf-dma base p4 cap
+                else write-crlf-dma base p4 cap
 
 -- | Zero-copy Darwin `sendfile(2)` helper streaming `plan.srp-body-len` bytes
 -- starting at `plan.srp-body-off` from the cached FD onto `sock-fd` via
 -- `darwin-sendfile-fd`. Returns bytes sent (`>= 0`) or `-errno`.
-static-send-file-darwin: Fd -> StaticResponsePlan -> U64 -> [IO, MVar] I64
-static-send-file-darwin sock-fd plan already-sent =
-  if eq-u8 plan.srp-send-body 0 then 0
-  else if ge-u64 already-sent plan.srp-body-len then 0
+send-file-darwin: Fd -> ResponsePlan -> U64 -> [IO, MVar] I64
+send-file-darwin sock-fd plan already-sent =
+  if eq-u8 plan.send-body 0 then 0
+  else if ge-u64 already-sent plan.body-len then 0
   else
-    let off = wrapping-add-u64 plan.srp-body-off already-sent in
-    let rem = wrapping-sub-u64 plan.srp-body-len already-sent in
-    darwin-sendfile-fd (fd-of plan.srp-fd) sock-fd off rem
+    let off = wrapping-add-u64 plan.body-off already-sent in
+    let rem = wrapping-sub-u64 plan.body-len already-sent in
+    sendfile-fd (fd-of plan.fd) sock-fd off rem
 
 -- | Non-blocking one-step Darwin response delivery: sends serialized DMA
 -- header bytes `[hdr-addr, hdr-addr + hdr-len)` and (if headers complete and
 -- `plan.srp-send-body == 1`) streams file body bytes directly via
 -- `darwin-sendfile-dma` with zero heap allocation.
 -- Returns total bytes written (`>= 0`) or `-errno`.
-static-send-response-darwin: Fd -> I64 -> U32 -> StaticResponsePlan -> I64 -> [IO, MVar] I64
-static-send-response-darwin sock-fd hdr-addr hdr-len plan len-scratch-addr = do
-  nw <- darwin-send-dma sock-fd hdr-addr hdr-len
+send-response-darwin: Fd -> I64 -> U32 -> ResponsePlan -> I64 -> [IO, MVar] I64
+send-response-darwin sock-fd hdr-addr hdr-len plan len-scratch-addr = do
+  nw <- send-dma sock-fd hdr-addr hdr-len
   if lt-i32 nw 0 then i32-to-i64 nw
     else
       let nw-u64 = u32-to-u64 (wrapping-i32-to-u32 nw) in
       if lt-u32 (wrapping-i32-to-u32 nw) hdr-len then wrapping-u64-to-i64 nw-u64
-      else if eq-u8 plan.srp-send-body 0 || eq-u64 plan.srp-body-len 0 then wrapping-u64-to-i64 nw-u64
+      else if eq-u8 plan.send-body 0 || eq-u64 plan.body-len 0 then wrapping-u64-to-i64 nw-u64
       else do
-        sf <- darwin-sendfile-dma (fd-of plan.srp-fd) sock-fd plan.srp-body-off plan.srp-body-len len-scratch-addr
+        sf <- sendfile-dma (fd-of plan.fd) sock-fd plan.body-off plan.body-len len-scratch-addr
         if lt-i64 sf 0 then
             if eq-i64 sf -35 || eq-i64 sf -4 then wrapping-u64-to-i64 nw-u64
             else sf

@@ -1,6 +1,7 @@
 -- | cinch/meta/schema: schema extraction, source attribute parsing, stratified
 -- indexed fixpoint evaluation with row provenance, and `schema`/`stats` output.
 
+import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/ast (DGeneratedGroup, DMeta, Decl, EApp, EBind, ECon, EDo, EDoLet, ELet, EProject, ERecord, ERecordField, ERecordInit, EVar, Expr, FactCell, FactRow, MetaAttr, MetaFact, MetaLattice, MetaRule, MetaTable, Module, Program, TypeParam, decls-of, exprs-of, module-decls)
 import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
@@ -10,14 +11,14 @@ import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVChar, M
 import cinch/soa/index (u64-to-nat-clamped)
 import cinch/parallel (parse-nat-word)
 import data/bool (not)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/list (List, elem, find, foldl, lookup, map, reverse)
 import data/nat (to-int)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/string (compare, from-bytes)
 import prim/machine (le-i64)
-import text/lex (line)
+import text/lex as lex
 import text/lex/token (Span)
 import text/scan (string-contains, string-drop, join, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (int-to-string, nat-to-string)
@@ -271,7 +272,7 @@ collect-schemas-in-mod mname src-lines cur-attrs ds acc = case ds of
           inner-res = reverse (collect-schemas-in-mod mname src-lines inner-attrs (decls-of inner) [])
       in collect-schemas-in-mod mname src-lines cur-attrs rest (inner-res <> acc)
     DMeta sp (MetaTable _ tname fields) ->
-      let ln = u64-to-nat-s (line sp)
+      let ln = u64-to-nat-s (lex/span-line sp)
           src-attrs = scan-preceding-attrs src-lines ln
           k-final = case cur-attrs.ra-keys of [] -> src-attrs.ra-keys; ks -> ks
           c-final = case cur-attrs.ra-checks of [] -> src-attrs.ra-checks; cs -> cs
@@ -282,7 +283,7 @@ collect-schemas-in-mod mname src-lines cur-attrs ds acc = case ds of
           sch = MetaSchema tname canon mname "Table" cols k-final None c-final b-final ln
       in collect-schemas-in-mod mname src-lines empty-raw-attrs rest (sch : acc)
     DMeta sp (MetaLattice _ tname params val-ty) ->
-      let ln = u64-to-nat-s (line sp)
+      let ln = u64-to-nat-s (lex/span-line sp)
           src-attrs = scan-preceding-attrs src-lines ln
           c-final = case cur-attrs.ra-checks of [] -> src-attrs.ra-checks; cs -> cs
           b-final = case cur-attrs.ra-badge of Some b -> Some b; None -> src-attrs.ra-badge
@@ -347,7 +348,7 @@ collect-rules-in-mod mname src-lines cur-attrs ds acc = case ds of
           inner-res = reverse (collect-rules-in-mod mname src-lines inner-attrs (decls-of inner) [])
       in collect-rules-in-mod mname src-lines cur-attrs rest (inner-res <> acc)
     DMeta sp (MetaRule _ _ rname _ body) ->
-      let ln = u64-to-nat-s (line sp)
+      let ln = u64-to-nat-s (lex/span-line sp)
           src-attrs = scan-preceding-attrs src-lines ln
           lim = if cur-attrs.ra-limit > src-attrs.ra-limit then cur-attrs.ra-limit else src-attrs.ra-limit
           (head-tbl, prems) = analyze-rule-body mname body
@@ -415,19 +416,19 @@ seed-facts-in-mod fn-env smap mname ds store traces = case ds of
           let row = eval-fact-row-fields st fs []
               rk = row-key-string canon row
               store1 = table-insert-row canon row store
-              traces1 = hash-map-insert rk FactOrigin traces
+              traces1 = hash-map/insert rk FactOrigin traces
           in seed-facts-in-mod fn-env smap mname rest store1 traces1
         FactCell kexprs vexpr ->
           let kvals = map (\ke -> case eval-meta-expr 8000 st [] ke of (v, _) -> v) kexprs
               (val, _) = eval-meta-expr 8000 st [] vexpr
-              (knames, jkind) = case hash-map-lookup canon smap of
+              (knames, jkind) = case hash-map/lookup canon smap of
                 Some sch -> (sch.ms-key-cols, case sch.ms-lattice-join of Some j -> j; None -> "Max")
                 None -> (["key"], "Max")
               kvs = zip-kv knames kvals
               existing = table-rows canon store
               merged = merge-lat-row existing kvs jkind val False []
               store1 = table-replace-rows canon merged store
-              traces1 = foldl (\tr r -> hash-map-insert (row-key-string canon r) FactOrigin tr) traces merged
+              traces1 = foldl (\tr r -> hash-map/insert (row-key-string canon r) FactOrigin tr) traces merged
           in seed-facts-in-mod fn-env smap mname rest store1 traces1
     _ -> seed-facts-in-mod fn-env smap mname rest store traces
 
@@ -450,17 +451,17 @@ idx-key canon col val = canon <> "|" <> col <> "|" <> format-meta-val val
 add-row-to-state: String -> List (String, MetaVal) -> Derivation -> EngineState -> (Bool, EngineState)
 add-row-to-state canon row deriv es =
   let rk = row-key-string canon row
-  in case hash-map-lookup rk es.es-seen of
+  in case hash-map/lookup rk es.es-seen of
     Some True -> (False, es)
     _ ->
-      let prev = case hash-map-lookup canon es.es-rows of Some rs -> rs; None -> []
-          rows1 = hash-map-insert canon (row : prev) es.es-rows
-          seen1 = hash-map-insert rk True es.es-seen
-          traces1 = hash-map-insert rk deriv es.es-traces
+      let prev = case hash-map/lookup canon es.es-rows of Some rs -> rs; None -> []
+          rows1 = hash-map/insert canon (row : prev) es.es-rows
+          seen1 = hash-map/insert rk True es.es-seen
+          traces1 = hash-map/insert rk deriv es.es-traces
           idx1 = foldl (\im (c, v) ->
             let ik = idx-key canon c v
-                cur = case hash-map-lookup ik im of Some xs -> xs; None -> []
-            in hash-map-insert ik (row : cur) im) es.es-index row
+                cur = case hash-map/lookup ik im of Some xs -> xs; None -> []
+            in hash-map/insert ik (row : cur) im) es.es-index row
       in (True, EngineState rows1 seen1 traces1 idx1 es.es-fn-env es.es-store)
 
 init-engine-state: List MetaSchema -> MetaFnEnv -> MetaTableStore -> HashMap String Derivation -> EngineState
@@ -468,7 +469,7 @@ init-engine-state schemas fn-env store traces =
   foldl (\es sch ->
     let rows = table-rows sch.ms-canonical store
     in foldl (\s r -> case add-row-to-state sch.ms-canonical r FactOrigin s of (_, s1) -> s1) es rows
-  ) (EngineState hash-map-empty hash-map-empty traces hash-map-empty fn-env store) schemas
+  ) (EngineState empty empty traces empty fn-env store) schemas
 
 -- Fast binary/unary rule firing with delta-driven lookup for recursive rules
 extract-insert-expr: Expr -> Option (String, Expr)
@@ -536,14 +537,14 @@ resolve-premise-rows es env p delta-override = case delta-override of
       [b, fld] -> case lookup b env of
         Some brow -> case lookup fld brow of
           Some want ->
-            let bucket = case hash-map-lookup (idx-key p.rp-canonical col want) es.es-index of Some rs -> rs; None -> []
+            let bucket = case hash-map/lookup (idx-key p.rp-canonical col want) es.es-index of Some rs -> rs; None -> []
             in filter-prem-rows env more bucket
           None -> []
         None -> []
       _ ->
-        let all-r = case hash-map-lookup p.rp-canonical es.es-rows of Some rs -> rs; None -> []
+        let all-r = case hash-map/lookup p.rp-canonical es.es-rows of Some rs -> rs; None -> []
         in filter-prem-rows env p.rp-filters all-r
-    [] -> case hash-map-lookup p.rp-canonical es.es-rows of Some rs -> rs; None -> []
+    [] -> case hash-map/lookup p.rp-canonical es.es-rows of Some rs -> rs; None -> []
 
 filter-prem-rows: List (String, List (String, MetaVal)) -> List (String, String) -> List (List (String, MetaVal)) -> List (List (String, MetaVal))
 filter-prem-rows env filters rows = case filters of
@@ -720,7 +721,7 @@ collect-attr-schemas-in-mod mname ds acc = case ds of
     let inner-res = reverse (collect-attr-schemas-in-mod mname (decls-of inner) [])
     in collect-attr-schemas-in-mod mname rest (inner-res <> acc)
   DMeta sp (MetaAttr _ aname _ _ _) : rest ->
-    let ln = u64-to-nat-s (line sp)
+    let ln = u64-to-nat-s (lex/span-line sp)
         tname = "attr/" <> aname
         cols = build-columns [("target", "Symbol"), ("module", "ModulePath"), ("span", "Span"), ("field", "Option String"), ("value", "List MetaVal")] [] 0
         sch = MetaSchema tname tname mname "Table" cols [] None [] None ln
@@ -738,16 +739,16 @@ run-meta-engine prog src-text =
       schemas = collect-all-schemas prog.modules src-lines []
       attr-schemas = collect-all-attr-schemas prog.modules []
       all-schemas = builtin-reflection-schemas <> attr-schemas <> schemas
-      smap = foldl (\m s -> hash-map-insert s.ms-canonical s (hash-map-insert s.ms-short s m)) hash-map-empty all-schemas
+      smap = foldl (\m s -> hash-map/insert s.ms-canonical s (hash-map/insert s.ms-short s m)) empty all-schemas
       rules0 = collect-all-rules prog.modules src-lines []
       fn-env = build-fn-env prog
       refl-store = populate-reflection-tables prog empty-table-store
-      (store0, traces0) = seed-all-facts fn-env smap prog.modules refl-store hash-map-empty
+      (store0, traces0) = seed-all-facts fn-env smap prog.modules refl-store empty
       es0 = init-engine-state all-schemas fn-env store0 traces0
       groups = group-strata rules0 0 []
       (es1, strata, rules1) = run-all-strata groups 0 es0 [] []
-      final-store = foldl (\st (k, rs) -> table-replace-rows k (reverse rs) st) store0 (hash-map-to-list es1.es-rows)
-      sorted-rows = foldl (\m (k, rs) -> hash-map-insert k (sort-meta-rows rs) m) hash-map-empty (hash-map-to-list es1.es-rows)
+      final-store = foldl (\st (k, rs) -> table-replace-rows k (reverse rs) st) store0 (to-list es1.es-rows)
+      sorted-rows = foldl (\m (k, rs) -> hash-map/insert k (sort-meta-rows rs) m) empty (to-list es1.es-rows)
   in MetaInspection prog schemas smap final-store sorted-rows es1.es-traces rules1 strata
 
 collect-all-schemas: List Module -> List String -> List MetaSchema -> List MetaSchema
@@ -790,9 +791,9 @@ cmp-meta-row a b = case (a, b) of
 resolve-meta-schema: MetaInspection -> String -> Option MetaSchema
 resolve-meta-schema insp raw =
   let norm = normalize-table-name raw
-  in case hash-map-lookup norm insp.mi-schema-map of
+  in case hash-map/lookup norm insp.mi-schema-map of
     Some s -> Some s
-    None -> hash-map-lookup (short-name-of norm) insp.mi-schema-map
+    None -> hash-map/lookup (short-name-of norm) insp.mi-schema-map
 
 sorted-meta-schemas: MetaInspection -> List MetaSchema
 sorted-meta-schemas insp = foldl insert-sorted-schema [] insp.mi-schemas
@@ -804,7 +805,7 @@ insert-sorted-schema sorted s = case sorted of
 
 find-matching-row: MetaInspection -> MetaSchema -> String -> Option (List (String, MetaVal))
 find-matching-row insp sch key-str =
-  let rows = case hash-map-lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> []
+  let rows = case hash-map/lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> []
       parts = map string-strip (string-split-on "," key-str)
   in find-row-by-parts parts rows
 
@@ -872,7 +873,7 @@ render-stats-text insp =
         "  " <> r.mr-full <> ": iters=" <> nat-to-string r.mr-iters <> " derived=" <> nat-to-string r.mr-derived) insp.mi-rules
       t-head = "Tables (" <> nat-to-string (list-count insp.mi-schemas) <> "):"
       t-lines = map (\sch ->
-        let n = list-count (case hash-map-lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> [])
+        let n = list-count (case hash-map/lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> [])
         in "  " <> sch.ms-canonical <> "=" <> nat-to-string n) (sorted-meta-schemas insp)
   in join "\n" ((s-head : s-lines) <> (r-head : r-lines) <> (t-head : t-lines))
 

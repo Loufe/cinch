@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import cinch/ast as ast
 import data/list as list
 import data/string as string
@@ -34,9 +35,9 @@ import cinch/document
 import text/lex/token (Span)
 import text/parse (Parsed)
 import algebra/semigroup
-import data/array
+import data/array as array
 import data/array-list (ArrayList, arraylist-empty, arraylist-push)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
+import data/hash-map (HashMap)
 import cinch/native-mutation (NativePool, native-materialized-value-contracts)
 
 import cinch/elaboration (BindingTable, CheckedBinding, DataFamilyInfo)
@@ -406,9 +407,9 @@ compile-promoted-clauses cs = case cs of
 index-sig-returns-nat: list/List Decl -> HashMap String Bool -> HashMap String Bool
 index-sig-returns-nat ds acc = case ds of
   [] -> acc
-  (DSig _ n ty) : rest -> case hash-map-lookup n acc of
+  (DSig _ n ty) : rest -> case hash-map/lookup n acc of
     Some _ -> index-sig-returns-nat rest acc
-    None -> index-sig-returns-nat rest (hash-map-insert n (sig-returns-nat ty) acc)
+    None -> index-sig-returns-nat rest (hash-map/insert n (sig-returns-nat ty) acc)
   _ : rest -> index-sig-returns-nat rest acc
 
 collect-promoted-rejections: list/List Decl -> TypeContext -> TypeContext
@@ -428,7 +429,7 @@ collect-promoted-rejections ds kinds = case ds of
 
 collect-promoted-fns: list/List Decl -> list/List Decl -> TypeContext -> TypeContext
 collect-promoted-fns all ds kinds =
-  collect-promoted-fns-indexed (clause-index all) (index-sig-returns-nat all hash-map-empty) hash-map-empty ds kinds
+  collect-promoted-fns-indexed (clause-index all) (index-sig-returns-nat all hash-map/empty) hash-map/empty ds kinds
 
 collect-promoted-fns-indexed: HashMap String (list/List (list/List Pat, Expr)) -> HashMap String Bool -> HashMap String Nat -> list/List Decl -> TypeContext -> TypeContext
 collect-promoted-fns-indexed clauses nat-sigs seen ds kinds = case ds of
@@ -436,7 +437,7 @@ collect-promoted-fns-indexed clauses nat-sigs seen ds kinds = case ds of
   (DFun _ name cs) : rest ->
     if indexed name seen then collect-promoted-fns-indexed clauses nat-sigs seen rest kinds
     else
-      let seen1 = hash-map-insert name 0 seen in
+      let seen1 = hash-map/insert name 0 seen in
       let next = case lookup-promoted-rejection kinds name of
             Some _ -> kinds
             None -> case lookup-promoted-fn-in kinds name of
@@ -449,7 +450,7 @@ collect-promoted-fns-indexed clauses nat-sigs seen ds kinds = case ds of
                     let arity = length-nat ps in
                     case compile-promoted-clauses all-cs of
                       Some pclauses ->
-                        let ret-nat = case hash-map-lookup name nat-sigs of Some b -> b; None -> False in
+                        let ret-nat = case hash-map/lookup name nat-sigs of Some b -> b; None -> False in
                         let fn = PromotedFn (canonical-identity name) arity ret-nat pclauses in
                         context-add-promoted-fn fn kinds
                       None -> kinds in
@@ -503,8 +504,8 @@ check-refinement-row: Span -> Json -> HashMap String String -> Store -> (HashMap
 check-refinement-row sp row seen st = case (field "kind" row, field "identity" row) of
   (JStr kind, JStr identity) -> if kind /= "refinement" then (seen, st)
     else let key = refinement-contract-key row in
-      case hash-map-lookup identity seen of
-        None -> (hash-map-insert identity key seen, st)
+      case hash-map/lookup identity seen of
+        None -> (hash-map/insert identity key seen, st)
         Some prior -> (seen, if key == prior then st else add-error sp "conflicting defining refinement contracts" st)
   other -> (seen, st)
 check-refinement-rows: Span -> Json -> HashMap String String -> Store -> (HashMap String String, Store)
@@ -574,7 +575,7 @@ collect-nominal-kinds index ds kinds st = case ds of
     Some text -> if resolved-entry-valid metadata then
       (case collect-nominal-rows s (resolved-nominals metadata) kinds st of (ks, sk) -> collect-nominal-kinds index rest ks sk)
       else collect-nominal-kinds index rest kinds (add-error s "invalid resolved nominal contract" st)
-  (DInterface sp name hash metadata) : rest -> case (case hash-map-lookup name (index.projections) of
+  (DInterface sp name hash metadata) : rest -> case (case hash-map/lookup name (index.projections) of
     Some entry -> interface-nominal-kinds sp (entry.projected-rows) (entry.projected-plan) metadata kinds st
     None -> walk-interface-nominals sp (contract-usage-nominals metadata) metadata kinds st) of
     (closed, done) -> collect-nominal-kinds index rest closed done
@@ -604,7 +605,7 @@ closed-parameter-kind-to result rows seen = case rows of
   JArr row rest -> case (field "name" row, field "kind" row, field "implicit" row) of
     (JStr name, JStr text, JBool only) | not (referenced name seen) ->
       (case closed-imported-kind text of
-        Some k -> case closed-parameter-kind-to result rest (hash-map-insert name True seen) of
+        Some k -> case closed-parameter-kind-to result rest (hash-map/insert name True seen) of
           Some more -> Some (KFun k more)
           None -> None
         None -> None)
@@ -621,7 +622,7 @@ project-nominal-row row backwards = case field "identity" row of
     (case field "kind" row of
       JStr variety | variety /= "refinement" ->
         let result = if variety == "effect" then KEffect else KType in
-        (case closed-parameter-kind-to result (field "parameters" row) hash-map-empty of
+        (case closed-parameter-kind-to result (field "parameters" row) hash-map/empty of
           Some k -> Some ((ClosedNominalKind name k) : backwards)
           None -> Some ((ContextualNominalKind name row) : backwards))
       other -> Some ((ContextualNominalKind name row) : backwards))
@@ -665,16 +666,16 @@ project-constructor-kinds row backwards = project-nominal-array project-nominal-
 compact-nominal-plan: list/List NominalStep -> HashMap String Kind -> list/List NominalStep
 compact-nominal-plan steps seen = case steps of
   [] -> []
-  (ClosedNominalKind name k) : rest -> case hash-map-lookup name seen of
+  (ClosedNominalKind name k) : rest -> case hash-map/lookup name seen of
     Some prior | kind-equal prior k -> compact-nominal-plan rest seen
-    other -> (ClosedNominalKind name k) : (compact-nominal-plan rest (hash-map-insert name k seen))
+    other -> (ClosedNominalKind name k) : (compact-nominal-plan rest (hash-map/insert name k seen))
   step : rest -> step : (compact-nominal-plan rest seen)
 prepare-interface-nominal-plan: list/List Json -> Json -> Option (list/List NominalStep)
 prepare-interface-nominal-plan usage document = let exports = field "exports" document in
   case project-usage-kinds usage [] of
     Some seeds -> case project-nominal-array project-instance-kinds (field "instances" exports) seeds of
       Some instances -> case project-nominal-array project-constructor-kinds (field "types" exports) instances of
-        Some backwards -> Some (compact-nominal-plan (reverse backwards) hash-map-empty)
+        Some backwards -> Some (compact-nominal-plan (reverse backwards) hash-map/empty)
         None -> None
       None -> None
     None -> None
@@ -775,7 +776,7 @@ checked-imported-classes remaining rows classes kinds descriptions seen = case r
         (local-kinds, prepared) -> case store-errors prepared of
           [] -> (case imported-typed-class zero owner rows classes local-kinds prepared of
             (Some description, checked) -> case store-errors checked of
-              [] -> checked-imported-classes rest rows classes kinds (description : descriptions) (hash-map-insert owner True seen)
+              [] -> checked-imported-classes rest rows classes kinds (description : descriptions) (hash-map/insert owner True seen)
               other -> checked-imported-classes rest rows classes kinds descriptions seen
             other -> checked-imported-classes rest rows classes kinds descriptions seen)
           other -> checked-imported-classes rest rows classes kinds descriptions seen)
@@ -783,7 +784,7 @@ class-kinds: list/List (String, Json) -> TypeContext -> HashMap String Bool -> l
 class-kinds rows kinds seen found = case rows of
   [] -> found
   (name, row) : rest -> case context-kind name kinds of
-    Some kind | not (referenced name seen) -> class-kinds rest kinds (hash-map-insert name True seen) ((name, kind) : found)
+    Some kind | not (referenced name seen) -> class-kinds rest kinds (hash-map/insert name True seen) ((name, kind) : found)
     other -> class-kinds rest kinds seen found
 method-slot-valid: String -> String -> Nat -> ImportedClasses -> Bool
 method-slot-valid owner name slot rows = case imported-class-row owner rows of
@@ -832,20 +833,20 @@ data NominalIndex = {
   projections: HashMap String NominalProjection,
 }
 empty-nominal-index: NominalIndex
-empty-nominal-index = NominalIndex hash-map-empty
+empty-nominal-index = NominalIndex hash-map/empty
 project-interface: LoadedInterface -> NominalProjection
 project-interface iface =
   let rows = contract-usage-nominals (iface.doc)
   in NominalProjection iface rows (prepare-interface-nominal-plan rows (iface.doc)) (project-tables (iface.doc))
 add-projection: NominalIndex -> NominalProjection -> NominalIndex
 add-projection index entry =
-  NominalIndex (hash-map-insert (entry.projected-interface.name) entry (index.projections))
+  NominalIndex (hash-map/insert (entry.projected-interface.name) entry (index.projections))
 projected-usage: NominalIndex -> String -> Json -> list/List Json
-projected-usage index name doc = case hash-map-lookup name (index.projections) of
+projected-usage index name doc = case hash-map/lookup name (index.projections) of
   Some entry -> entry.projected-rows
   None -> contract-usage-nominals doc
 interface-tables: NominalIndex -> String -> Json -> ArrayList RuntimeTable
-interface-tables index name doc = case hash-map-lookup name (index.projections) of
+interface-tables index name doc = case hash-map/lookup name (index.projections) of
   Some entry -> entry.projected-tables
   None -> project-tables doc
 project-interfaces: list/List LoadedInterface -> NominalIndex
@@ -858,7 +859,7 @@ data ContractCache = {
   request-nominals: Option NominalIndex,
 }
 empty-contract-cache: ContractCache
-empty-contract-cache = ContractCache empty-usage-cache hash-map-empty None
+empty-contract-cache = ContractCache empty-usage-cache hash-map/empty None
 with-nominal-index: ContractCache -> NominalIndex -> ContractCache
 with-nominal-index (ContractCache usage parsed _) index = ContractCache usage parsed (Some index)
 
@@ -878,10 +879,10 @@ prepare-instance-syntax rows parsed = prepare-resolved-rows "id" rows parsed
 prepare-resolved-rows: String -> Json -> HashMap String ImportedSyntax -> HashMap String ImportedSyntax
 prepare-resolved-rows key rows parsed = case rows of
   JArr row rest -> (case (field key row, resolved-text row) of
-    (JStr identity, Some text) -> (case hash-map-lookup identity parsed of
+    (JStr identity, Some text) -> (case hash-map/lookup identity parsed of
       Some (QualifiedImport prior ty) | json-eq prior (field "resolved" row) -> prepare-resolved-rows key rest parsed
       other -> let entry = prepare-resolved-row row text in
-        prepare-resolved-rows key rest (hash-map-insert identity entry parsed))
+        prepare-resolved-rows key rest (hash-map/insert identity entry parsed))
     other -> prepare-resolved-rows key rest parsed)
   other -> parsed
 prepare-resolved-row: Json -> String -> ImportedSyntax
@@ -901,19 +902,19 @@ prepare-import-syntax materialized declarations parsed = case declarations of
   (DExternal sp name category syntax metadata) : rest -> case (field "symbol" metadata, resolved-text metadata) of
     (JStr symbol, Some text) -> (case syntax of
       Some qualified | materialized && elem category ["value", "constructor", "method"] ->
-        prepare-import-syntax materialized rest (hash-map-insert symbol (QualifiedImport (field "resolved" metadata) qualified) parsed)
-      other -> (case hash-map-lookup symbol parsed of
+        prepare-import-syntax materialized rest (hash-map/insert symbol (QualifiedImport (field "resolved" metadata) qualified) parsed)
+      other -> (case hash-map/lookup symbol parsed of
         Some (ParsedImport prior result) | (prior == text) -> prepare-import-syntax materialized rest parsed
-        previous -> prepare-import-syntax materialized rest (hash-map-insert symbol (ParsedImport text (read-import-scheme text)) parsed)))
+        previous -> prepare-import-syntax materialized rest (hash-map/insert symbol (ParsedImport text (read-import-scheme text)) parsed)))
     other -> prepare-import-syntax materialized rest parsed
   other : rest -> prepare-import-syntax materialized rest parsed
 source-native-transition-contracts: Option NativePool -> list/List Decl -> Store -> (HashMap String Json, Store)
 source-native-transition-contracts pool declarations st = case native-materialized-value-contracts pool declarations of
   Ok contracts -> (contracts, st)
-  Err message -> (hash-map-empty, add-error zero message st)
+  Err message -> (hash-map/empty, add-error zero message st)
 native-transition-observations: list/List ByteObservation -> HashMap String Json
 native-transition-observations observations = case observations of
-  [] -> hash-map-empty
+  [] -> hash-map/empty
   NativeTransitionsObservation contracts : rest -> contracts
   other : rest -> native-transition-observations rest
 context-native-transitions: TypeContext -> HashMap String Json
@@ -928,13 +929,13 @@ context-with-native-transitions: HashMap String Json -> TypeContext -> TypeConte
 context-with-native-transitions contracts context = case context of
   TypeContext handling kinds aliases active observers effects source-classes payloads fams ->
     let previous = native-transition-observations observers in
-    if hash-map-is-empty previous && hash-map-is-empty contracts then context else
-      let retained = if hash-map-is-empty previous then observers else without-native-transition-observation observers
-          current = if hash-map-is-empty contracts then retained else NativeTransitionsObservation contracts : retained
+    if hash-map/is-empty previous && hash-map/is-empty contracts then context else
+      let retained = if hash-map/is-empty previous then observers else without-native-transition-observation observers
+          current = if hash-map/is-empty contracts then retained else NativeTransitionsObservation contracts : retained
       in TypeContext handling kinds aliases active current effects source-classes payloads fams
 -- A checked native-contract row is a body annotation, not an imported body.
 native-transition-contract: HashMap String Json -> String -> Json -> Bool
-native-transition-contract transitions name metadata = case hash-map-lookup name transitions of
+native-transition-contract transitions name metadata = case hash-map/lookup name transitions of
   Some pair -> case (field "category" pair, field "native_contract" pair) of
     (JStr category, JNull) -> False
     (JStr category, declared) -> (category == "function" || category == "primitive") && json-eq metadata declared
@@ -943,7 +944,7 @@ native-transition-contract transitions name metadata = case hash-map-lookup name
 -- Only the full defining factory header can retire imported authority.
 native-transition-instance: HashMap String Json -> Json -> Bool
 native-transition-instance transitions row = case field "id" row of
-  JStr identity -> case hash-map-lookup (interface-global identity) transitions of
+  JStr identity -> case hash-map/lookup (interface-global identity) transitions of
     Some pair -> case (field "category" pair, field "header" pair, field "native_contract" pair) of
       (JStr "instance", JNull, declared) -> False
       (JStr "instance", header, JNull) -> False
@@ -1179,7 +1180,7 @@ matching-imported-foreign rows = case rows of
 imported-foreign-row: String -> TypeContext -> Option Json
 imported-foreign-row identity context = case context of
   TypeContext handling kinds (aliases, refinements, parsed, foreign-rows, records) active observers effects source-classes payloads fams ->
-    (case hash-map-lookup identity foreign-rows of
+    (case hash-map/lookup identity foreign-rows of
       Some rows -> matching-imported-foreign rows
       None -> None)
 -- | Keep defining total bodies and legacy display-only values on their existing paths without granting new intrinsic authority.
@@ -1351,14 +1352,14 @@ register-foreign word-bits is-jpl decls sp symbol name syntax classes kinds env 
         Some prior -> (env, add-error sp "duplicate foreign binding" checked)
         None -> ((MkForeignBinding name actual plan) : env, checked))
 clause-index: list/List Decl -> HashMap String (list/List (list/List Pat, Expr))
-clause-index ds = index-clauses-backwards (reverse ds) hash-map-empty
+clause-index ds = index-clauses-backwards (reverse ds) hash-map/empty
 index-clauses-backwards: list/List Decl -> HashMap String (list/List (list/List Pat, Expr)) -> HashMap String (list/List (list/List Pat, Expr))
 index-clauses-backwards ds index = case ds of
   [] -> index
-  (DFun s name cs) : rest -> index-clauses-backwards rest (hash-map-insert name (cs <> indexed-clauses name index) index)
+  (DFun s name cs) : rest -> index-clauses-backwards rest (hash-map/insert name (cs <> indexed-clauses name index) index)
   other : rest -> index-clauses-backwards rest index
 indexed-clauses: String -> HashMap String (list/List (list/List Pat, Expr)) -> list/List (list/List Pat, Expr)
-indexed-clauses name index = case hash-map-lookup name index of Some cs -> cs; None -> []
+indexed-clauses name index = case hash-map/lookup name index of Some cs -> cs; None -> []
 usage-json-rows: list/List Json -> Json
 usage-json-rows rows = case rows of
   [] -> JArrEnd

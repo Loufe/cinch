@@ -20,33 +20,34 @@
 --     authenticated by a hardware-accelerated LRAT-verified Castagnoli
 --     `Engine.Simd.Crc32c` footer.
 
+import engine/simd/crc32c as crc32c
 import data/bool
 import data/core
 import data/machine
 import data/wide
-import engine/simd/crc32c
+import engine/simd/crc32c (finish, update-dma)
 import engine/types
 import prim/atomic
 
 -- Constants & layout sizing
-export bloom-block-bytes, bloom-block-bits, bloom-k-lanes
-export bloom-header-bytes, bloom-footer-bytes
-export bloom-header-magic, bloom-footer-magic, bloom-format-version
-export bloom-blocks-for-keys, bloom-serialized-size
+export block-bytes, block-bits, k-lanes
+export header-bytes, footer-bytes
+export header-magic, footer-magic, format-version
+export blocks-for-keys, serialized-size
 
 -- Zero-alloc wyhash primitives
 export wyhash-mix, wyhash-u64, wyhash-raw
 
 -- Cache-line-aligned BlockedBloom handle & lifecycle
-export BlockedBloom (..), bloom-invalid, bloom-is-valid, bloom-is-cacheline-aligned
-export bloom-create, bloom-create-blocks, bloom-destroy, bloom-clear
+export BlockedBloom (..), invalid, is-valid, is-cacheline-aligned
+export create, create-blocks, destroy, clear
 
 -- #[no-alloc] hot-path insertion & single-cache-line membership probing
-export bloom-add-hash, bloom-add-raw
-export bloom-may-contain-hash, bloom-may-contain-raw
+export add-hash, add-raw
+export may-contain-hash, may-contain-raw
 
 -- Zero-copy 4 KiB-aligned DMA serialization & CRC32C-verified attachment
-export bloom-serialize-raw, bloom-attach-raw
+export serialize-raw, attach-raw
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean & DMA helpers
@@ -121,57 +122,57 @@ copy-dma dst src len =
 -- | Size of one cache-line Bloom block in bytes (`64` bytes = 8 x `U64`).
 #[inline(always)]
 #[no-alloc]
-bloom-block-bytes: U32
-bloom-block-bytes = 64
+block-bytes: U32
+block-bytes = 64
 
 -- | Number of bits per cache-line Bloom block (`512` bits).
 #[inline(always)]
 #[no-alloc]
-bloom-block-bits: U32
-bloom-block-bits = 512
+block-bits: U32
+block-bits = 512
 
 -- | Number of hash probes per key (`k = 8`, 1 bit in each `U64` lane).
 #[inline(always)]
 #[no-alloc]
-bloom-k-lanes: U32
-bloom-k-lanes = 8
+k-lanes: U32
+k-lanes = 8
 
 -- | Serialized header size in bytes (`64` bytes, preserving 64B alignment of blocks).
 #[inline(always)]
 #[no-alloc]
-bloom-header-bytes: U32
-bloom-header-bytes = 64
+header-bytes: U32
+header-bytes = 64
 
 -- | Serialized footer size in bytes (`16` bytes carrying magic, CRC32C, and total length).
 #[inline(always)]
 #[no-alloc]
-bloom-footer-bytes: U32
-bloom-footer-bytes = 16
+footer-bytes: U32
+footer-bytes = 16
 
 -- | Little-endian header magic `"CBLM"` (`0x4D4C4243`).
 #[inline(always)]
 #[no-alloc]
-bloom-header-magic: U32
-bloom-header-magic = 0x4D4C4243
+header-magic: U32
+header-magic = 0x4D4C4243
 
 -- | Little-endian footer magic `"CBLF"` (`0x464C4243`).
 #[inline(always)]
 #[no-alloc]
-bloom-footer-magic: U32
-bloom-footer-magic = 0x464C4243
+footer-magic: U32
+footer-magic = 0x464C4243
 
 -- | Serialized Blocked Bloom filter format version (`1`).
 #[inline(always)]
 #[no-alloc]
-bloom-format-version: U32
-bloom-format-version = 1
+format-version: U32
+format-version = 1
 
 -- | Compute the number of 512-bit (64B) blocks needed for `num-keys` at
 -- `bits-per-key`: `max(1, ceil(num-keys * bits-per-key / 512))`.
 #[inline(always)]
 #[no-alloc]
-bloom-blocks-for-keys: U32 -> U32 -> U32
-bloom-blocks-for-keys num-keys bits-per-key =
+blocks-for-keys: U32 -> U32 -> U32
+blocks-for-keys num-keys bits-per-key =
   let bpk = if eq-u32 bits-per-key 0 then 10 else bits-per-key in
   let total-bits = wrapping-mul-u64 (u32-to-u64 num-keys) (u32-to-u64 bpk) in
   let blocks = wrapping-shr-u64 (wrapping-add-u64 total-bits 511) 9 in
@@ -183,9 +184,9 @@ bloom-blocks-for-keys num-keys bits-per-key =
 -- `BlockedBloom` with `num-blocks` cache-line blocks.
 #[inline(always)]
 #[no-alloc]
-bloom-serialized-size: U32 -> U32
-bloom-serialized-size num-blocks =
-  wrapping-add-u32 (wrapping-add-u32 bloom-header-bytes bloom-footer-bytes) (wrapping-shl-u32 num-blocks 6)
+serialized-size: U32 -> U32
+serialized-size num-blocks =
+  wrapping-add-u32 (wrapping-add-u32 header-bytes footer-bytes) (wrapping-shl-u32 num-blocks 6)
 
 -- =========================================================================
 -- 2. Zero-Allocation 64-Bit wyhash (`wyhash-mix`, `wyhash-u64`, `wyhash-raw`)
@@ -317,14 +318,14 @@ data BlockedBloom = {
 -- | Construct an invalid sentinel `BlockedBloom`.
 #[inline(always)]
 #[no-alloc]
-bloom-invalid: Unit -> BlockedBloom
-bloom-invalid _ = BlockedBloom 0 0 0 0 0
+invalid: Unit -> BlockedBloom
+invalid _ = BlockedBloom 0 0 0 0 0
 
 -- | Return `True` iff `bf` points to a valid non-empty filter array.
 #[inline(always)]
 #[no-alloc]
-bloom-is-valid: BlockedBloom -> Bool
-bloom-is-valid bf =
+is-valid: BlockedBloom -> Bool
+is-valid bf =
   let base = bf.bloom-base-addr in
   let nb = bf.bloom-num-blocks in
   na-and (ne-i64 base 0) (gt-u32 nb 0)
@@ -332,36 +333,36 @@ bloom-is-valid bf =
 -- | Return `True` iff `bf`'s filter block array starts on a 64-byte cache-line boundary.
 #[inline(always)]
 #[no-alloc]
-bloom-is-cacheline-aligned: BlockedBloom -> Bool
-bloom-is-cacheline-aligned bf =
-  na-and (bloom-is-valid bf) (eq-u64 (bit-and-u64 (wrapping-i64-to-u64 bf.bloom-base-addr) 63) 0)
+is-cacheline-aligned: BlockedBloom -> Bool
+is-cacheline-aligned bf =
+  na-and (is-valid bf) (eq-u64 (bit-and-u64 (wrapping-i64-to-u64 bf.bloom-base-addr) 63) 0)
 
 -- | Allocate a zeroed, 4 KiB-aligned (and 64B cache-line-aligned)
 -- `BlockedBloom` with an explicit `num-blocks` count (`>= 1`).
 -- Returns `bloom-invalid ()` on invalid arguments or mapping failure.
-bloom-create-blocks: U32 -> [IO, MVar] BlockedBloom
-bloom-create-blocks num-blocks =
-  if eq-u32 num-blocks 0 then bloom-invalid ()
+create-blocks: U32 -> [IO, MVar] BlockedBloom
+create-blocks num-blocks =
+  if eq-u32 num-blocks 0 then invalid ()
   else do
     let raw-bytes = wrapping-shl-u64 (u32-to-u64 num-blocks) 6
     let slab-bytes = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
     slab-u64 <- engine-dma-alloc slab-bytes 4096
     case eq-u64 slab-u64 0 of
-      True -> bloom-invalid ()
+      True -> invalid ()
       False ->
         let base = wrapping-u64-to-i64 slab-u64 in
         BlockedBloom base base slab-bytes num-blocks 1
 
 -- | Allocate a zeroed `BlockedBloom` sized for `num-keys` at `bits-per-key`
 -- (`num-blocks = max(1, ceil(num-keys * bits-per-key / 512))`).
-bloom-create: U32 -> U32 -> [IO, MVar] BlockedBloom
-bloom-create num-keys bits-per-key =
-  bloom-create-blocks (bloom-blocks-for-keys num-keys bits-per-key)
+create: U32 -> U32 -> [IO, MVar] BlockedBloom
+create num-keys bits-per-key =
+  create-blocks (blocks-for-keys num-keys bits-per-key)
 
 -- | Release the DMA slab backing an owned `BlockedBloom`.
 -- Safe no-op on zero-copy attached filters (`bloom-owned == 0`) or invalid handles.
-bloom-destroy: BlockedBloom -> [IO, MVar] Unit
-bloom-destroy bf =
+destroy: BlockedBloom -> [IO, MVar] Unit
+destroy bf =
   if eq-u32 bf.bloom-owned 0 then ()
   else if eq-i64 bf.bloom-slab-addr 0 then ()
   else if eq-u64 bf.bloom-slab-bytes 0 then ()
@@ -371,9 +372,9 @@ bloom-destroy bf =
 
 -- | Reset all bits in `bf` to zero without reallocating (`#[no-alloc]`).
 #[no-alloc]
-bloom-clear: BlockedBloom -> [MVar] Unit
-bloom-clear bf =
-  if not (bloom-is-valid bf) then ()
+clear: BlockedBloom -> [MVar] Unit
+clear bf =
+  if not (is-valid bf) then ()
   else zero-dma bf.bloom-base-addr (wrapping-shl-u32 bf.bloom-num-blocks 6)
 
 -- =========================================================================
@@ -417,8 +418,8 @@ set-lane-bit blk off mask =
 -- (1 bit in each of the 8 `U64` words) inside one 64-byte cache line (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-bloom-add-hash: BlockedBloom -> U64 -> [MVar] Unit
-bloom-add-hash bf h1 =
+add-hash: BlockedBloom -> U64 -> [MVar] Unit
+add-hash bf h1 =
   let base = bf.bloom-base-addr in
   let nb = bf.bloom-num-blocks in
   if na-or (eq-i64 base 0) (eq-u32 nb 0) then ()
@@ -438,9 +439,9 @@ bloom-add-hash bf h1 =
 -- into `bf` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-bloom-add-raw: BlockedBloom -> I64 -> U32 -> [MVar] Unit
-bloom-add-raw bf key-addr key-len =
-  bloom-add-hash bf (wyhash-raw key-addr key-len 0x424C4F4F4D353132)
+add-raw: BlockedBloom -> I64 -> U32 -> [MVar] Unit
+add-raw bf key-addr key-len =
+  add-hash bf (wyhash-raw key-addr key-len 0x424C4F4F4D353132)
 
 -- | Lane-wise left shift (each lane masked mod 64) on 2 U64 lanes.
 -- Compiles to a single `ushl.2d` on ARM64 NEON (no `neg.2d` needed) and
@@ -461,8 +462,8 @@ prim simd-u64x2-shl-lanes: U128 -> U128 -> U128
 -- cache line (`#[no-alloc]`). Returns `False` iff the key is definitely absent.
 #[inline(always)]
 #[no-alloc]
-bloom-may-contain-hash: BlockedBloom -> U64 -> [MVar] Bool
-bloom-may-contain-hash bf h1 =
+may-contain-hash: BlockedBloom -> U64 -> [MVar] Bool
+may-contain-hash bf h1 =
   let base = bf.bloom-base-addr in
   let nb = bf.bloom-num-blocks in
   if na-or (eq-i64 base 0) (eq-u32 nb 0) then na-false
@@ -490,9 +491,9 @@ bloom-may-contain-hash bf h1 =
 -- `bf` in at most 1 cache-line fetch (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-bloom-may-contain-raw: BlockedBloom -> I64 -> U32 -> [MVar] Bool
-bloom-may-contain-raw bf key-addr key-len =
-  bloom-may-contain-hash bf (wyhash-raw key-addr key-len 0x424C4F4F4D353132)
+may-contain-raw: BlockedBloom -> I64 -> U32 -> [MVar] Bool
+may-contain-raw bf key-addr key-len =
+  may-contain-hash bf (wyhash-raw key-addr key-len 0x424C4F4F4D353132)
 
 -- =========================================================================
 -- 5. Zero-Copy 4 KiB-Aligned DMA Serialization & CRC32C Attachment
@@ -518,27 +519,27 @@ bloom-may-contain-raw bf key-addr key-len =
 -- Returns total bytes written (`bloom-serialized-size bf.bloom-num-blocks`),
 -- or `0` if `bf` is invalid, `dst-addr` is null/unaligned, or `dst-cap` is too small.
 #[no-alloc]
-bloom-serialize-raw: BlockedBloom -> I64 -> U32 -> [MVar] U32
-bloom-serialize-raw bf dst-addr dst-cap =
-  if not (bloom-is-valid bf) then 0
+serialize-raw: BlockedBloom -> I64 -> U32 -> [MVar] U32
+serialize-raw bf dst-addr dst-cap =
+  if not (is-valid bf) then 0
   else if eq-i64 dst-addr 0 then 0
   else if ne-u64 (bit-and-u64 (wrapping-i64-to-u64 dst-addr) 63) 0 then 0
   else
     let payload-bytes = wrapping-shl-u32 bf.bloom-num-blocks 6 in
-    let footer-off = wrapping-add-u32 bloom-header-bytes payload-bytes in
-    let total = wrapping-add-u32 footer-off bloom-footer-bytes in
+    let footer-off = wrapping-add-u32 header-bytes payload-bytes in
+    let total = wrapping-add-u32 footer-off footer-bytes in
     if gt-u32 total dst-cap then 0
     else do
-      _ <- raw-store-u32 dst-addr bloom-header-magic
-      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 4) bloom-format-version
+      _ <- raw-store-u32 dst-addr header-magic
+      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 4) format-version
       _ <- raw-store-u32 (wrapping-add-i64 dst-addr 8) bf.bloom-num-blocks
-      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 12) bloom-k-lanes
+      _ <- raw-store-u32 (wrapping-add-i64 dst-addr 12) k-lanes
       _ <- zero-dma (wrapping-add-i64 dst-addr 16) 48
       _ <- copy-dma (wrapping-add-i64 dst-addr 64) bf.bloom-base-addr payload-bytes
-      raw-crc <- crc32c-update-dma crc32c-init dst-addr footer-off
-      let crc = crc32c-finish raw-crc
+      raw-crc <- update-dma crc32c/init dst-addr footer-off
+      let crc = finish raw-crc
       let fptr = wrapping-add-i64 dst-addr (u32-to-i64 footer-off)
-      _ <- raw-store-u32 fptr bloom-footer-magic
+      _ <- raw-store-u32 fptr footer-magic
       _ <- raw-store-u32 (wrapping-add-i64 fptr 4) crc
       _ <- raw-store-u64 (wrapping-add-i64 fptr 8) (u32-to-u64 total)
       total
@@ -549,36 +550,36 @@ bloom-serialize-raw bf dst-addr dst-cap =
 -- Returns a valid non-owning `BlockedBloom` (`bloom-owned == 0`), or
 -- `bloom-invalid ()` on any corruption, truncation, or alignment error.
 #[no-alloc]
-bloom-attach-raw: I64 -> U32 -> [MVar] BlockedBloom
-bloom-attach-raw src-addr src-len =
-  if eq-i64 src-addr 0 then bloom-invalid ()
-  else if ne-u64 (bit-and-u64 (wrapping-i64-to-u64 src-addr) 63) 0 then bloom-invalid ()
-  else if lt-u32 src-len (wrapping-add-u32 bloom-header-bytes bloom-footer-bytes) then bloom-invalid ()
+attach-raw: I64 -> U32 -> [MVar] BlockedBloom
+attach-raw src-addr src-len =
+  if eq-i64 src-addr 0 then invalid ()
+  else if ne-u64 (bit-and-u64 (wrapping-i64-to-u64 src-addr) 63) 0 then invalid ()
+  else if lt-u32 src-len (wrapping-add-u32 header-bytes footer-bytes) then invalid ()
   else do
     magic <- raw-load-u32 src-addr
     ver <- raw-load-u32 (wrapping-add-i64 src-addr 4)
     num-blocks <- raw-load-u32 (wrapping-add-i64 src-addr 8)
     k-lanes <- raw-load-u32 (wrapping-add-i64 src-addr 12)
-    case na-or (ne-u32 magic bloom-header-magic) (ne-u32 ver bloom-format-version) of
-      True -> bloom-invalid ()
+    case na-or (ne-u32 magic header-magic) (ne-u32 ver format-version) of
+      True -> invalid ()
       False ->
-        if na-or (eq-u32 num-blocks 0) (ne-u32 k-lanes bloom-k-lanes) then bloom-invalid ()
-        else if gt-u32 num-blocks 67108864 then bloom-invalid ()
+        if na-or (eq-u32 num-blocks 0) (ne-u32 k-lanes store/lsm/bloom/k-lanes) then invalid ()
+        else if gt-u32 num-blocks 67108864 then invalid ()
         else
           let payload-bytes = wrapping-shl-u32 num-blocks 6 in
-          let footer-off = wrapping-add-u32 bloom-header-bytes payload-bytes in
-          let total = wrapping-add-u32 footer-off bloom-footer-bytes in
-          if gt-u32 total src-len then bloom-invalid ()
+          let footer-off = wrapping-add-u32 header-bytes payload-bytes in
+          let total = wrapping-add-u32 footer-off footer-bytes in
+          if gt-u32 total src-len then invalid ()
           else do
             let fptr = wrapping-add-i64 src-addr (u32-to-i64 footer-off)
             fmagic <- raw-load-u32 fptr
             stored-crc <- raw-load-u32 (wrapping-add-i64 fptr 4)
             stored-total <- raw-load-u64 (wrapping-add-i64 fptr 8)
-            case na-or (ne-u32 fmagic bloom-footer-magic) (ne-u64 stored-total (u32-to-u64 total)) of
-              True -> bloom-invalid ()
+            case na-or (ne-u32 fmagic footer-magic) (ne-u64 stored-total (u32-to-u64 total)) of
+              True -> invalid ()
               False -> do
-                raw-crc <- crc32c-update-dma crc32c-init src-addr footer-off
-                let calc-crc = crc32c-finish raw-crc
+                raw-crc <- update-dma crc32c/init src-addr footer-off
+                let calc-crc = finish raw-crc
                 case ne-u32 calc-crc stored-crc of
-                  True -> bloom-invalid ()
+                  True -> invalid ()
                   False -> BlockedBloom (wrapping-add-i64 src-addr 64) 0 0 num-blocks 0

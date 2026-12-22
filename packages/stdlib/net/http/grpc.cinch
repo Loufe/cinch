@@ -26,77 +26,88 @@
 --     gRPC streaming modes (`GrpcUnary`, `GrpcServerStreaming`,
 --     `GrpcClientStreaming`, `GrpcBidiStreaming`).
 
+import net/http/v2/conn as conn
 import data/bool
 import data/core
 import data/machine
 import engine/types
-import engine/mem/dma-pool
-import net/http/types
-import net/http/hpack/codec
-import net/http/v2/frame
+import engine/mem/dma-pool (Slice, slice-empty)
+import net/http/types (hdr-method, hdr-path, hdr-status, hdr-content-type, hdr-te)
+import net/http/hpack/codec (
+  ok, header-read-at, encode-int-raw, encoder-flush-size-updates, encode-indexed, decode-block)
+import net/http/v2/frame (
+  header-len, default-max-frame-size, default-initial-window-size, max-window-size, frame-data,
+  frame-headers, frame-rst-stream, frame-settings, frame-ping, frame-goaway, frame-window-update,
+  flag-end-stream, flag-end-headers, flag-priority, err-no-error, err-protocol-error,
+  err-internal-error, err-flow-control-error, err-stream-closed, err-frame-size-error,
+  err-refused-stream, err-cancel, err-compression-error, err-enhance-your-calm,
+  err-inadequate-security, read-be32, write-be32, frame-read-header-dma, frame-write-headroom-raw,
+  frame-validate-header, frame-strip-padding-dma, write-window-update-dma)
 import net/http/v2/stream
-import net/http/v2/conn
+import net/http/v2/conn (
+  feed-goaway, feed-error, Conn, valid, streams, hpack-encoder, hpack-decoder, peer-initial-window,
+  peer-max-frame-size, decoded-hdrs-addr, decoded-text-addr, decoded-hdr-count, feed, frame-data-slice)
 import prim/atomic
 
 -- Canonical 17 gRPC status codes (auto-niched enum + U8 codes)
-export GrpcStatus, GrpcOk, GrpcCancelled, GrpcUnknown, GrpcInvalidArgument
+export Status, GrpcOk, GrpcCancelled, GrpcUnknown, GrpcInvalidArgument
 export GrpcDeadlineExceeded, GrpcNotFound, GrpcAlreadyExists, GrpcPermissionDenied
 export GrpcResourceExhausted, GrpcFailedPrecondition, GrpcAborted, GrpcOutOfRange
 export GrpcUnimplemented, GrpcInternal, GrpcUnavailable, GrpcDataLoss, GrpcUnauthenticated
-export grpc-code-ok, grpc-code-cancelled, grpc-code-unknown, grpc-code-invalid-argument
-export grpc-code-deadline-exceeded, grpc-code-not-found, grpc-code-already-exists
-export grpc-code-permission-denied, grpc-code-resource-exhausted
-export grpc-code-failed-precondition, grpc-code-aborted, grpc-code-out-of-range
-export grpc-code-unimplemented, grpc-code-internal, grpc-code-unavailable
-export grpc-code-data-loss, grpc-code-unauthenticated
-export grpc-status-to-u8, grpc-status-from-u8, grpc-status-eq, grpc-status-name
-export grpc-status-code-from-http, grpc-status-from-http, grpc-status-from-rst-error
+export code-ok, code-cancelled, code-unknown, code-invalid-argument
+export code-deadline-exceeded, code-not-found, code-already-exists
+export code-permission-denied, code-resource-exhausted
+export code-failed-precondition, code-aborted, code-out-of-range
+export code-unimplemented, code-internal, code-unavailable
+export code-data-loss, code-unauthenticated
+export status-to-u8, status-from-u8, status-eq, status-name
+export to-grpc-status-code, status-from-http, status-from-rst-error
 
 -- 5-byte length-prefixed framing constants, POD types & codecs
-export grpc-frame-header-len, grpc-h2-headroom-len, grpc-default-max-message-size
-export grpc-decode-ok, grpc-decode-need-more, grpc-decode-error
-export GrpcFrameWriteResult (..), GrpcFrameDecodeResult (..), GrpcFrameAssembler (..)
-export grpc-frame-encode-raw, grpc-frame-encode-headroom-raw, grpc-frame-encode-headroom
-export grpc-frame-decode-raw
-export grpc-assembler-init, grpc-assembler-reset, grpc-assembler-valid
-export grpc-frame-decode-incremental
+export frame-header-len, h2-headroom-len, default-max-message-size
+export decode-ok, decode-need-more, decode-error
+export FrameWriteResult (..), FrameDecodeResult (..), FrameAssembler (..)
+export frame-encode-raw, frame-encode-headroom-raw, frame-encode-headroom
+export frame-decode-raw
+export assembler-init, assembler-reset, assembler-valid
+export frame-decode-incremental
 
 -- grpc-timeout parser & formatter
-export grpc-timeout-ok, grpc-timeout-err-short, grpc-timeout-err-too-long
-export grpc-timeout-err-bad-digit, grpc-timeout-err-bad-unit, grpc-timeout-err-overflow
-export GrpcTimeoutResult (..), grpc-parse-timeout-dma, grpc-format-timeout-dma
+export timeout-ok, timeout-err-short, timeout-err-too-long
+export timeout-err-bad-digit, timeout-err-bad-unit, timeout-err-overflow
+export TimeoutResult (..), parse-timeout-dma, format-timeout-dma
 
 -- grpc-message percent-encoding / decoding
-export GrpcCodecResult (..), grpc-message-encoded-len-dma
-export grpc-message-encode-dma, grpc-message-decode-dma
+export CodecResult (..), message-encoded-len-dma
+export message-encode-dma, message-decode-dma
 
 -- Content-Type, path & request/response header validation
-export grpc-ct-invalid, grpc-ct-default, grpc-ct-proto, grpc-ct-json, grpc-ct-other
-export GrpcPathSpans (..), GrpcRequestMeta (..), GrpcResponseMeta (..)
-export grpc-validate-content-type-dma, grpc-parse-path-dma
-export grpc-validate-request-headers, grpc-parse-response-headers
+export ct-invalid, ct-default, ct-proto, ct-json, ct-other
+export PathSpans (..), RequestMeta (..), ResponseMeta (..)
+export validate-content-type-dma, parse-path-dma
+export validate-request-headers, parse-response-headers
 
 -- Wire emitters & client HTTP/2 frame dispatcher over Net.Http.V2.Conn
-export grpc-send-request-headers, grpc-send-response-headers
-export grpc-send-message, grpc-send-message-slice, grpc-send-end-stream
-export grpc-send-trailers, grpc-send-trailers-only
-export grpc-cf-ok, grpc-cf-need-more, grpc-cf-response-headers, grpc-cf-data
-export grpc-cf-trailers, grpc-cf-trailers-only, grpc-cf-stream-reset
-export grpc-cf-goaway, grpc-cf-error
-export GrpcClientFeedResult (..), grpc-client-feed
+export send-request-headers, send-response-headers
+export send-message, send-message-slice, send-end-stream
+export send-trailers, send-trailers-only
+export cf-ok, cf-need-more, cf-response-headers, cf-data
+export cf-trailers, cf-trailers-only, cf-stream-reset
+export cf-goaway, cf-error
+export ClientFeedResult (..), client-feed
 
 -- All 4 RPC streaming modes & full client+server GrpcCallState machine
-export GrpcRpcMode, GrpcUnary, GrpcServerStreaming, GrpcClientStreaming, GrpcBidiStreaming
-export grpc-mode-unary, grpc-mode-server-streaming, grpc-mode-client-streaming, grpc-mode-bidi-streaming
-export grpc-rpc-mode-to-u8, grpc-rpc-mode-from-u8, grpc-rpc-mode-eq
-export grpc-role-server, grpc-role-client
-export grpc-phase-idle, grpc-phase-active, grpc-phase-half-closed-req
-export grpc-phase-closed, grpc-phase-failed
-export GrpcCallState (..), grpc-call-new-server, grpc-call-new-client
-export grpc-server-accept-call, grpc-server-on-req-message, grpc-server-on-req-end
-export grpc-server-send-headers, grpc-server-send-message, grpc-server-finish
-export grpc-client-start-call, grpc-client-send-message, grpc-client-half-close
-export grpc-client-apply-feed, grpc-client-on-resp-message
+export RpcMode, Unary, ServerStreaming, ClientStreaming, BidiStreaming
+export mode-unary, mode-server-streaming, mode-client-streaming, mode-bidi-streaming
+export rpc-mode-to-u8, rpc-mode-from-u8, rpc-mode-eq
+export role-server, role-client
+export phase-idle, phase-active, phase-half-closed-req
+export phase-closed, phase-failed
+export CallState (..), call-new-server, call-new-client
+export server-accept-call, server-on-req-message, server-on-req-end
+export server-send-headers, server-send-message, server-finish
+export client-start-call, client-send-message, client-half-close
+export client-apply-feed, client-on-resp-message
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] Boolean, Byte-Packing & DMA Helpers
@@ -162,114 +173,114 @@ dma-copy dst src rem =
 -- =========================================================================
 
 -- | All 17 canonical gRPC status codes (auto-niched single-word Raw enum).
-data GrpcStatus
-  | GrpcOk: GrpcStatus
-  | GrpcCancelled: GrpcStatus
-  | GrpcUnknown: GrpcStatus
-  | GrpcInvalidArgument: GrpcStatus
-  | GrpcDeadlineExceeded: GrpcStatus
-  | GrpcNotFound: GrpcStatus
-  | GrpcAlreadyExists: GrpcStatus
-  | GrpcPermissionDenied: GrpcStatus
-  | GrpcResourceExhausted: GrpcStatus
-  | GrpcFailedPrecondition: GrpcStatus
-  | GrpcAborted: GrpcStatus
-  | GrpcOutOfRange: GrpcStatus
-  | GrpcUnimplemented: GrpcStatus
-  | GrpcInternal: GrpcStatus
-  | GrpcUnavailable: GrpcStatus
-  | GrpcDataLoss: GrpcStatus
-  | GrpcUnauthenticated: GrpcStatus
+data Status
+  | GrpcOk: Status
+  | GrpcCancelled: Status
+  | GrpcUnknown: Status
+  | GrpcInvalidArgument: Status
+  | GrpcDeadlineExceeded: Status
+  | GrpcNotFound: Status
+  | GrpcAlreadyExists: Status
+  | GrpcPermissionDenied: Status
+  | GrpcResourceExhausted: Status
+  | GrpcFailedPrecondition: Status
+  | GrpcAborted: Status
+  | GrpcOutOfRange: Status
+  | GrpcUnimplemented: Status
+  | GrpcInternal: Status
+  | GrpcUnavailable: Status
+  | GrpcDataLoss: Status
+  | GrpcUnauthenticated: Status
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-ok: U8
-grpc-code-ok = 0
+code-ok: U8
+code-ok = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-cancelled: U8
-grpc-code-cancelled = 1
+code-cancelled: U8
+code-cancelled = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-unknown: U8
-grpc-code-unknown = 2
+code-unknown: U8
+code-unknown = 2
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-invalid-argument: U8
-grpc-code-invalid-argument = 3
+code-invalid-argument: U8
+code-invalid-argument = 3
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-deadline-exceeded: U8
-grpc-code-deadline-exceeded = 4
+code-deadline-exceeded: U8
+code-deadline-exceeded = 4
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-not-found: U8
-grpc-code-not-found = 5
+code-not-found: U8
+code-not-found = 5
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-already-exists: U8
-grpc-code-already-exists = 6
+code-already-exists: U8
+code-already-exists = 6
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-permission-denied: U8
-grpc-code-permission-denied = 7
+code-permission-denied: U8
+code-permission-denied = 7
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-resource-exhausted: U8
-grpc-code-resource-exhausted = 8
+code-resource-exhausted: U8
+code-resource-exhausted = 8
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-failed-precondition: U8
-grpc-code-failed-precondition = 9
+code-failed-precondition: U8
+code-failed-precondition = 9
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-aborted: U8
-grpc-code-aborted = 10
+code-aborted: U8
+code-aborted = 10
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-out-of-range: U8
-grpc-code-out-of-range = 11
+code-out-of-range: U8
+code-out-of-range = 11
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-unimplemented: U8
-grpc-code-unimplemented = 12
+code-unimplemented: U8
+code-unimplemented = 12
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-internal: U8
-grpc-code-internal = 13
+code-internal: U8
+code-internal = 13
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-unavailable: U8
-grpc-code-unavailable = 14
+code-unavailable: U8
+code-unavailable = 14
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-data-loss: U8
-grpc-code-data-loss = 15
+code-data-loss: U8
+code-data-loss = 15
 
 #[inline(always)]
 #[no-alloc]
-grpc-code-unauthenticated: U8
-grpc-code-unauthenticated = 16
+code-unauthenticated: U8
+code-unauthenticated = 16
 
 -- | Convert `GrpcStatus` to its wire `U8` code (`0..16`).
 #[no-alloc]
-grpc-status-to-u8: GrpcStatus -> U8
-grpc-status-to-u8 st = case st of
+status-to-u8: Status -> U8
+status-to-u8 st = case st of
   GrpcOk -> 0
   GrpcCancelled -> 1
   GrpcUnknown -> 2
@@ -290,8 +301,8 @@ grpc-status-to-u8 st = case st of
 
 -- | Decode a `U8` code into `GrpcStatus` (unknown codes map to `GrpcUnknown`).
 -- Auto-niched single-word Raw enum: zero runtime heap allocation.
-grpc-status-from-u8: U8 -> GrpcStatus
-grpc-status-from-u8 code =
+status-from-u8: U8 -> Status
+status-from-u8 code =
   if eq-u8 code 0 then GrpcOk
   else if eq-u8 code 1 then GrpcCancelled
   else if eq-u8 code 2 then GrpcUnknown
@@ -313,13 +324,13 @@ grpc-status-from-u8 code =
 
 #[inline(always)]
 #[no-alloc]
-grpc-status-eq: GrpcStatus -> GrpcStatus -> Bool
-grpc-status-eq a b = eq-u8 (grpc-status-to-u8 a) (grpc-status-to-u8 b)
+status-eq: Status -> Status -> Bool
+status-eq a b = eq-u8 (status-to-u8 a) (status-to-u8 b)
 
 -- | Return the canonical gRPC status name as an immortal (`rc == 0`) string.
 #[no-alloc]
-grpc-status-name: GrpcStatus -> String
-grpc-status-name st = case st of
+status-name: Status -> String
+status-name st = case st of
   GrpcOk -> "OK"
   GrpcCancelled -> "CANCELLED"
   GrpcUnknown -> "UNKNOWN"
@@ -341,32 +352,32 @@ grpc-status-name st = case st of
 -- | Official gRPC HTTP-to-gRPC status code mapping (`http-grpc-status-mapping.md`)
 -- returning the `U8` gRPC status code (`#[no-alloc]`).
 #[no-alloc]
-grpc-status-code-from-http: U16 -> U8
-grpc-status-code-from-http http-code =
-  if eq-u16 http-code 400 then grpc-code-internal
-  else if eq-u16 http-code 401 then grpc-code-unauthenticated
-  else if eq-u16 http-code 403 then grpc-code-permission-denied
-  else if eq-u16 http-code 404 then grpc-code-unimplemented
-  else if eq-u16 http-code 429 then grpc-code-unavailable
-  else if eq-u16 http-code 502 then grpc-code-unavailable
-  else if eq-u16 http-code 503 then grpc-code-unavailable
-  else if eq-u16 http-code 504 then grpc-code-unavailable
-  else grpc-code-unknown
+to-grpc-status-code: U16 -> U8
+to-grpc-status-code http-code =
+  if eq-u16 http-code 400 then code-internal
+  else if eq-u16 http-code 401 then code-unauthenticated
+  else if eq-u16 http-code 403 then code-permission-denied
+  else if eq-u16 http-code 404 then code-unimplemented
+  else if eq-u16 http-code 429 then code-unavailable
+  else if eq-u16 http-code 502 then code-unavailable
+  else if eq-u16 http-code 503 then code-unavailable
+  else if eq-u16 http-code 504 then code-unavailable
+  else code-unknown
 
 -- | Official gRPC HTTP-to-gRPC status code mapping (`http-grpc-status-mapping.md`).
-grpc-status-from-http: U16 -> GrpcStatus
-grpc-status-from-http http-code =
-  grpc-status-from-u8 (grpc-status-code-from-http http-code)
+status-from-http: U16 -> Status
+status-from-http http-code =
+  status-from-u8 (to-grpc-status-code http-code)
 
 -- | Official gRPC HTTP/2 `RST_STREAM` error code -> gRPC status code mapping.
 #[no-alloc]
-grpc-status-from-rst-error: U32 -> U8
-grpc-status-from-rst-error h2-err =
-  if eq-u32 h2-err h2-err-refused-stream then grpc-code-unavailable
-  else if eq-u32 h2-err h2-err-cancel then grpc-code-cancelled
-  else if eq-u32 h2-err h2-err-enhance-your-calm then grpc-code-resource-exhausted
-  else if eq-u32 h2-err h2-err-inadequate-security then grpc-code-permission-denied
-  else grpc-code-internal
+status-from-rst-error: U32 -> U8
+status-from-rst-error h2-err =
+  if eq-u32 h2-err err-refused-stream then code-unavailable
+  else if eq-u32 h2-err err-cancel then code-cancelled
+  else if eq-u32 h2-err err-enhance-your-calm then code-resource-exhausted
+  else if eq-u32 h2-err err-inadequate-security then code-permission-denied
+  else code-internal
 
 -- =========================================================================
 -- 2. 5-Byte Length-Prefixed Message Framing (`#[no-alloc]`)
@@ -374,39 +385,39 @@ grpc-status-from-rst-error h2-err =
 
 #[inline(always)]
 #[no-alloc]
-grpc-frame-header-len: U32
-grpc-frame-header-len = 5
+frame-header-len: U32
+frame-header-len = 5
 
 -- | Combined HTTP/2 (9B) + gRPC (5B) zero-copy headroom bytes.
 #[inline(always)]
 #[no-alloc]
-grpc-h2-headroom-len: U32
-grpc-h2-headroom-len = 14
+h2-headroom-len: U32
+h2-headroom-len = 14
 
 -- | Default gRPC maximum message size (4 MiB = 4,194,304 bytes).
 #[inline(always)]
 #[no-alloc]
-grpc-default-max-message-size: U32
-grpc-default-max-message-size = 4194304
+default-max-message-size: U32
+default-max-message-size = 4194304
 
 #[inline(always)]
 #[no-alloc]
-grpc-decode-ok: U8
-grpc-decode-ok = 0
+decode-ok: U8
+decode-ok = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-decode-need-more: U8
-grpc-decode-need-more = 1
+decode-need-more: U8
+decode-need-more = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-decode-error: U8
-grpc-decode-error = 2
+decode-error: U8
+decode-error = 2
 
 -- | 12-byte POD result from `grpc-frame-encode-raw`.
 #[repr(C, value)]
-data GrpcFrameWriteResult = {
+data FrameWriteResult = {
   gfw-status: U8,
   gfw-pad0: U8,
   gfw-pad1: U16,
@@ -416,7 +427,7 @@ data GrpcFrameWriteResult = {
 }
 -- | 24-byte POD result from `grpc-frame-decode-raw` and `grpc-frame-decode-incremental`.
 #[repr(C, value)]
-data GrpcFrameDecodeResult = {
+data FrameDecodeResult = {
   gfd-state: U8,
   gfd-grpc-status: U8,
   gfd-compressed: U8,
@@ -437,10 +448,10 @@ data GrpcFrameDecodeResult = {
 --   +10..31 : reserved
 --   +32..   : reassembly payload buffer (`[5B gRPC hdr][message payload]`)
 #[repr(C, value)]
-data GrpcFrameAssembler = {
-  gfa-slab-addr: I64,
-  gfa-buf-cap: U32,
-  gfa-max-msg-size: U32,
+data FrameAssembler = {
+  slab-addr: I64,
+  buf-cap: U32,
+  max-msg-size: U32,
 
 }
 #[inline(always)]
@@ -451,88 +462,88 @@ gfa-hdr-size = 32
 -- | Encode a 5-byte gRPC length-prefixed message (`compressed:1B | len:4B BE | payload`)
 -- into DMA `[dst + pos, dst + cap)`.
 #[no-alloc]
-grpc-frame-encode-raw: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> [MVar] GrpcFrameWriteResult
-grpc-frame-encode-raw dst pos cap compressed msg-addr msg-len =
-  if eq-i64 dst 0 then GrpcFrameWriteResult grpc-code-internal 0 0 pos 0
-  else if gt-u8 compressed 1 then GrpcFrameWriteResult grpc-code-internal 0 0 pos 0
+frame-encode-raw: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> [MVar] FrameWriteResult
+frame-encode-raw dst pos cap compressed msg-addr msg-len =
+  if eq-i64 dst 0 then FrameWriteResult code-internal 0 0 pos 0
+  else if gt-u8 compressed 1 then FrameWriteResult code-internal 0 0 pos 0
   else
     let avail = saturating-sub-u32 cap pos in
     let need-u64 = wrapping-add-u64 (u32-to-u64 msg-len) 5 in
     if gt-u64 need-u64 (u32-to-u64 avail) then
-      GrpcFrameWriteResult grpc-code-resource-exhausted 0 0 pos 0
+      FrameWriteResult code-resource-exhausted 0 0 pos 0
     else do
       let p = wrapping-add-i64 dst (u32-to-i64 pos)
       _ <- raw-store-u8 p compressed
-      _ <- h2-write-be32 (wrapping-add-i64 p 1) msg-len
+      _ <- write-be32 (wrapping-add-i64 p 1) msg-len
       _ <- (if gt-u32 msg-len 0 then dma-copy (wrapping-add-i64 p 5) msg-addr msg-len else ())
       let total = wrapping-u64-to-u32 need-u64
-      GrpcFrameWriteResult grpc-code-ok 0 0 (wrapping-add-u32 pos total) total
+      FrameWriteResult code-ok 0 0 (wrapping-add-u32 pos total) total
 
 -- | Zero-copy 5-byte headroom framing: writes `compressed:1B | msg_len:4B BE`
 -- directly at `payload-addr - 5` ahead of an already-serialized message payload.
 #[inline(always)]
 #[no-alloc]
-grpc-frame-encode-headroom-raw: I64 -> U8 -> U32 -> [MVar] Bool
-grpc-frame-encode-headroom-raw payload-addr compressed msg-len =
+frame-encode-headroom-raw: I64 -> U8 -> U32 -> [MVar] Bool
+frame-encode-headroom-raw payload-addr compressed msg-len =
   if eq-i64 payload-addr 0 then b-false
   else if gt-u8 compressed 1 then b-false
   else do
     let hdr-addr = wrapping-sub-i64 payload-addr 5
     _ <- raw-store-u8 hdr-addr compressed
-    _ <- h2-write-be32 (wrapping-add-i64 hdr-addr 1) msg-len
+    _ <- write-be32 (wrapping-add-i64 hdr-addr 1) msg-len
     b-true
 
 -- | Zero-copy 5-byte headroom framing on a `DmaSlice` (with `slice-off >= 5`,
 -- e.g. reserved with `dma-slice-reserve-headroom sl 14` so 9 bytes still remain
 -- for `h2-conn-frame-data-slice`). Returns combined `DmaSlice` or `dma-slice-empty ()`.
 #[no-alloc]
-grpc-frame-encode-headroom: DmaSlice -> U8 -> U32 -> [MVar] DmaSlice
-grpc-frame-encode-headroom payload-slice compressed msg-len =
-  if eq-i64 payload-slice.slice-addr 0 then dma-slice-empty ()
-  else if gt-u8 compressed 1 then dma-slice-empty ()
-  else if lt-u32 payload-slice.slice-off grpc-frame-header-len then dma-slice-empty ()
-  else if gt-u32 msg-len payload-slice.slice-cap then dma-slice-empty ()
+frame-encode-headroom: Slice -> U8 -> U32 -> [MVar] Slice
+frame-encode-headroom payload-slice compressed msg-len =
+  if eq-i64 payload-slice.slice-addr 0 then slice-empty ()
+  else if gt-u8 compressed 1 then slice-empty ()
+  else if lt-u32 payload-slice.slice-off frame-header-len then slice-empty ()
+  else if gt-u32 msg-len payload-slice.slice-cap then slice-empty ()
   else do
     let hdr-addr = wrapping-sub-i64 payload-slice.slice-addr 5
-    let hdr-off = wrapping-sub-u32 payload-slice.slice-off grpc-frame-header-len
+    let hdr-off = wrapping-sub-u32 payload-slice.slice-off frame-header-len
     _ <- raw-store-u8 hdr-addr compressed
-    _ <- h2-write-be32 (wrapping-add-i64 hdr-addr 1) msg-len
-    DmaSlice
+    _ <- write-be32 (wrapping-add-i64 hdr-addr 1) msg-len
+    Slice
         payload-slice.slice-buf-id
         hdr-off
-        (wrapping-add-u32 msg-len grpc-frame-header-len)
-        (wrapping-add-u32 payload-slice.slice-cap grpc-frame-header-len)
+        (wrapping-add-u32 msg-len frame-header-len)
+        (wrapping-add-u32 payload-slice.slice-cap frame-header-len)
         hdr-addr
 
 -- | Decode one 5-byte length-prefixed gRPC frame from DMA `[src + off, src + end)`.
 -- Enforces `compressed <= 1` (`GrpcInternal = 13`) and `msg-len <= max-msg-size`
 -- (`GrpcResourceExhausted = 8`) immediately once the 5-byte prefix is present.
 #[no-alloc]
-grpc-frame-decode-raw: I64 -> U32 -> U32 -> U32 -> [MVar] GrpcFrameDecodeResult
-grpc-frame-decode-raw src off end max-msg-size =
-  if eq-i64 src 0 then GrpcFrameDecodeResult grpc-decode-error grpc-code-internal 0 0 0 0 0 0
+frame-decode-raw: I64 -> U32 -> U32 -> U32 -> [MVar] FrameDecodeResult
+frame-decode-raw src off end max-msg-size =
+  if eq-i64 src 0 then FrameDecodeResult decode-error code-internal 0 0 0 0 0 0
   else
     let avail = saturating-sub-u32 end off in
-    if lt-u32 avail grpc-frame-header-len then
-      GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok 0 0 0 0 0 0
+    if lt-u32 avail frame-header-len then
+      FrameDecodeResult decode-need-more code-ok 0 0 0 0 0 0
     else do
       let p = wrapping-add-i64 src (u32-to-i64 off)
       comp <- raw-load-u8 p
-      mlen <- h2-read-be32 (wrapping-add-i64 p 1)
+      mlen <- read-be32 (wrapping-add-i64 p 1)
       if gt-u8 comp 1 then
-          GrpcFrameDecodeResult grpc-decode-error grpc-code-internal comp 0 0 mlen 0 0
+          FrameDecodeResult decode-error code-internal comp 0 0 mlen 0 0
         else if gt-u32 mlen max-msg-size then
-          GrpcFrameDecodeResult grpc-decode-error grpc-code-resource-exhausted comp 0 0 mlen 0 0
+          FrameDecodeResult decode-error code-resource-exhausted comp 0 0 mlen 0 0
         else
           let need-u64 = wrapping-add-u64 (u32-to-u64 mlen) 5 in
           if gt-u64 need-u64 (u32-to-u64 avail) then
-            GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok comp 0 0 mlen 0 0
+            FrameDecodeResult decode-need-more code-ok comp 0 0 mlen 0 0
           else
-            let msg-off = wrapping-add-u32 off grpc-frame-header-len in
+            let msg-off = wrapping-add-u32 off frame-header-len in
             let msg-addr = wrapping-add-i64 src (u32-to-i64 msg-off) in
-            GrpcFrameDecodeResult
-              grpc-decode-ok
-              grpc-code-ok
+            FrameDecodeResult
+              decode-ok
+              code-ok
               comp
               0
               (wrapping-u64-to-u32 need-u64)
@@ -543,28 +554,28 @@ grpc-frame-decode-raw src off end max-msg-size =
 -- | Initialize an incremental gRPC frame reassembler in caller-owned DMA memory
 -- `[slab-addr, slab-addr + slab-len)` (`slab-len >= 64`).
 #[no-alloc]
-grpc-assembler-init: I64 -> U32 -> U32 -> [MVar] GrpcFrameAssembler
-grpc-assembler-init slab-addr slab-len max-msg-size =
-  if either (eq-i64 slab-addr 0) (lt-u32 slab-len 64) then GrpcFrameAssembler 0 0 0
+assembler-init: I64 -> U32 -> U32 -> [MVar] FrameAssembler
+assembler-init slab-addr slab-len max-msg-size =
+  if either (eq-i64 slab-addr 0) (lt-u32 slab-len 64) then FrameAssembler 0 0 0
   else do
     _ <- raw-store-u32 slab-addr 0
     _ <- raw-store-u32 (wrapping-add-i64 slab-addr 4) 0
     _ <- raw-store-u8 (wrapping-add-i64 slab-addr 8) 0
     _ <- raw-store-u8 (wrapping-add-i64 slab-addr 9) 0
-    GrpcFrameAssembler slab-addr (wrapping-sub-u32 slab-len gfa-hdr-size) max-msg-size
+    FrameAssembler slab-addr (wrapping-sub-u32 slab-len gfa-hdr-size) max-msg-size
 
 #[inline(always)]
 #[no-alloc]
-grpc-assembler-valid: GrpcFrameAssembler -> Bool
-grpc-assembler-valid asm =
-  both (ne-i64 asm.gfa-slab-addr 0) (ge-u32 asm.gfa-buf-cap 32)
+assembler-valid: FrameAssembler -> Bool
+assembler-valid asm =
+  both (ne-i64 asm.slab-addr 0) (ge-u32 asm.buf-cap 32)
 
 #[inline(always)]
 #[no-alloc]
-grpc-assembler-reset: GrpcFrameAssembler -> [MVar] Unit
-grpc-assembler-reset asm =
-  if grpc-assembler-valid asm then do
-    let base = asm.gfa-slab-addr
+assembler-reset: FrameAssembler -> [MVar] Unit
+assembler-reset asm =
+  if assembler-valid asm then do
+    let base = asm.slab-addr
     _ <- raw-store-u32 base 0
     _ <- raw-store-u32 (wrapping-add-i64 base 4) 0
     _ <- raw-store-u8 (wrapping-add-i64 base 8) 0
@@ -575,72 +586,72 @@ grpc-assembler-reset asm =
 -- multiple HTTP/2 `DATA` frames (including splits inside the 5-byte prefix).
 -- Zero-copy fast path when a complete frame sits directly in `[src + off, src + end)`.
 #[no-alloc]
-grpc-frame-decode-incremental: GrpcFrameAssembler -> I64 -> U32 -> U32 -> [MVar] GrpcFrameDecodeResult
-grpc-frame-decode-incremental asm src off end =
-  if not-bool (grpc-assembler-valid asm) then
-    GrpcFrameDecodeResult grpc-decode-error grpc-code-internal 0 0 0 0 0 0
+frame-decode-incremental: FrameAssembler -> I64 -> U32 -> U32 -> [MVar] FrameDecodeResult
+frame-decode-incremental asm src off end =
+  if not-bool (assembler-valid asm) then
+    FrameDecodeResult decode-error code-internal 0 0 0 0 0 0
   else if eq-i64 src 0 then
-    GrpcFrameDecodeResult grpc-decode-error grpc-code-internal 0 0 0 0 0 0
+    FrameDecodeResult decode-error code-internal 0 0 0 0 0 0
   else do
-    let base = asm.gfa-slab-addr
+    let base = asm.slab-addr
     let buf = wrapping-add-i64 base (u32-to-i64 gfa-hdr-size)
     let avail = saturating-sub-u32 end off
     buffered <- raw-load-u32 base
     if eq-u32 avail 0 then
-        GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok 0 0 0 0 0 0
+        FrameDecodeResult decode-need-more code-ok 0 0 0 0 0 0
       else if eq-u32 buffered 0 then do
         -- Fast path: try zero-copy decode directly from input buffer!
-        r0 <- grpc-frame-decode-raw src off end asm.gfa-max-msg-size
-        if eq-u8 r0.gfd-state grpc-decode-ok then r0
-          else if eq-u8 r0.gfd-state grpc-decode-error then r0
+        r0 <- frame-decode-raw src off end asm.max-msg-size
+        if eq-u8 r0.gfd-state decode-ok then r0
+          else if eq-u8 r0.gfd-state decode-error then r0
           else
             -- Partial frame in input: copy available bytes into reassembly slab.
-            if gt-u32 avail asm.gfa-buf-cap then
-              GrpcFrameDecodeResult grpc-decode-error grpc-code-resource-exhausted 0 0 0 0 0 0
+            if gt-u32 avail asm.buf-cap then
+              FrameDecodeResult decode-error code-resource-exhausted 0 0 0 0 0 0
             else do
               _ <- dma-copy buf (wrapping-add-i64 src (u32-to-i64 off)) avail
               _ <- raw-store-u32 base avail
-              if ge-u32 avail grpc-frame-header-len then do
+              if ge-u32 avail frame-header-len then do
                   comp <- raw-load-u8 buf
-                  mlen <- h2-read-be32 (wrapping-add-i64 buf 1)
+                  mlen <- read-be32 (wrapping-add-i64 buf 1)
                   let total-u64 = wrapping-add-u64 (u32-to-u64 mlen) 5
-                  if gt-u64 total-u64 (u32-to-u64 asm.gfa-buf-cap) then do
-                      _ <- grpc-assembler-reset asm
-                      GrpcFrameDecodeResult grpc-decode-error grpc-code-resource-exhausted comp 0 avail mlen 0 0
+                  if gt-u64 total-u64 (u32-to-u64 asm.buf-cap) then do
+                      _ <- assembler-reset asm
+                      FrameDecodeResult decode-error code-resource-exhausted comp 0 avail mlen 0 0
                     else do
                       _ <- raw-store-u32 (wrapping-add-i64 base 4) mlen
                       _ <- raw-store-u8 (wrapping-add-i64 base 8) 1
                       _ <- raw-store-u8 (wrapping-add-i64 base 9) comp
-                      GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok comp 0 avail mlen 0 0
+                      FrameDecodeResult decode-need-more code-ok comp 0 avail mlen 0 0
                 else
-                  GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok 0 0 avail 0 0 0
+                  FrameDecodeResult decode-need-more code-ok 0 0 avail 0 0 0
       else do
         -- Continuation path: we already have `buffered > 0` bytes in `buf`.
         parsed <- raw-load-u8 (wrapping-add-i64 base 8)
         if eq-u8 parsed 0 then do
             -- Still finishing the 5-byte gRPC prefix.
-            let hdr-need = wrapping-sub-u32 grpc-frame-header-len buffered
+            let hdr-need = wrapping-sub-u32 frame-header-len buffered
             let take-hdr = if lt-u32 avail hdr-need then avail else hdr-need
             _ <- dma-copy (wrapping-add-i64 buf (u32-to-i64 buffered)) (wrapping-add-i64 src (u32-to-i64 off)) take-hdr
             let new-buf = wrapping-add-u32 buffered take-hdr
             _ <- raw-store-u32 base new-buf
-            if lt-u32 new-buf grpc-frame-header-len then
-                GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok 0 0 take-hdr 0 0 0
+            if lt-u32 new-buf frame-header-len then
+                FrameDecodeResult decode-need-more code-ok 0 0 take-hdr 0 0 0
               else do
                 -- Just completed the 5-byte prefix! Validate immediately.
                 comp <- raw-load-u8 buf
-                mlen <- h2-read-be32 (wrapping-add-i64 buf 1)
+                mlen <- read-be32 (wrapping-add-i64 buf 1)
                 if gt-u8 comp 1 then do
-                    _ <- grpc-assembler-reset asm
-                    GrpcFrameDecodeResult grpc-decode-error grpc-code-internal comp 0 take-hdr mlen 0 0
-                  else if gt-u32 mlen asm.gfa-max-msg-size then do
-                    _ <- grpc-assembler-reset asm
-                    GrpcFrameDecodeResult grpc-decode-error grpc-code-resource-exhausted comp 0 take-hdr mlen 0 0
+                    _ <- assembler-reset asm
+                    FrameDecodeResult decode-error code-internal comp 0 take-hdr mlen 0 0
+                  else if gt-u32 mlen asm.max-msg-size then do
+                    _ <- assembler-reset asm
+                    FrameDecodeResult decode-error code-resource-exhausted comp 0 take-hdr mlen 0 0
                   else
                     let total-u64 = wrapping-add-u64 (u32-to-u64 mlen) 5 in
-                    if gt-u64 total-u64 (u32-to-u64 asm.gfa-buf-cap) then do
-                      _ <- grpc-assembler-reset asm
-                      GrpcFrameDecodeResult grpc-decode-error grpc-code-resource-exhausted comp 0 take-hdr mlen 0 0
+                    if gt-u64 total-u64 (u32-to-u64 asm.buf-cap) then do
+                      _ <- assembler-reset asm
+                      FrameDecodeResult decode-error code-resource-exhausted comp 0 take-hdr mlen 0 0
                     else do
                       _ <- raw-store-u32 (wrapping-add-i64 base 4) mlen
                       _ <- raw-store-u8 (wrapping-add-i64 base 8) 1
@@ -650,26 +661,26 @@ grpc-frame-decode-incremental asm src off end =
                       _ <- (if gt-u32 take-body 0 then dma-copy (wrapping-add-i64 buf 5) (wrapping-add-i64 src (u32-to-i64 (wrapping-add-u32 off take-hdr))) take-body else ())
                       let total-cons = wrapping-add-u32 take-hdr take-body
                       if eq-u32 take-body mlen then do
-                          _ <- grpc-assembler-reset asm
-                          GrpcFrameDecodeResult grpc-decode-ok grpc-code-ok comp 0 total-cons mlen 0 (wrapping-add-i64 buf 5)
+                          _ <- assembler-reset asm
+                          FrameDecodeResult decode-ok code-ok comp 0 total-cons mlen 0 (wrapping-add-i64 buf 5)
                         else do
                           _ <- raw-store-u32 base (wrapping-add-u32 5 take-body)
-                          GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok comp 0 total-cons mlen 0 0
+                          FrameDecodeResult decode-need-more code-ok comp 0 total-cons mlen 0 0
           else do
             -- Header already parsed; collecting remaining payload bytes.
             mlen <- raw-load-u32 (wrapping-add-i64 base 4)
             comp <- raw-load-u8 (wrapping-add-i64 base 9)
-            let total-frame = wrapping-add-u32 mlen grpc-frame-header-len
+            let total-frame = wrapping-add-u32 mlen frame-header-len
             let rem-need = saturating-sub-u32 total-frame buffered
             let take = if lt-u32 avail rem-need then avail else rem-need
             _ <- (if gt-u32 take 0 then dma-copy (wrapping-add-i64 buf (u32-to-i64 buffered)) (wrapping-add-i64 src (u32-to-i64 off)) take else ())
             let new-buf = wrapping-add-u32 buffered take
             if ge-u32 new-buf total-frame then do
-                _ <- grpc-assembler-reset asm
-                GrpcFrameDecodeResult grpc-decode-ok grpc-code-ok comp 0 take mlen 0 (wrapping-add-i64 buf 5)
+                _ <- assembler-reset asm
+                FrameDecodeResult decode-ok code-ok comp 0 take mlen 0 (wrapping-add-i64 buf 5)
               else do
                 _ <- raw-store-u32 base new-buf
-                GrpcFrameDecodeResult grpc-decode-need-more grpc-code-ok comp 0 take mlen 0 0
+                FrameDecodeResult decode-need-more code-ok comp 0 take mlen 0 0
 
 #[inline(always)]
 #[no-alloc]
@@ -682,37 +693,37 @@ not-bool b = if b then b-false else b-true
 
 #[inline(always)]
 #[no-alloc]
-grpc-timeout-ok: U8
-grpc-timeout-ok = 0
+timeout-ok: U8
+timeout-ok = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-timeout-err-short: U8
-grpc-timeout-err-short = 1
+timeout-err-short: U8
+timeout-err-short = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-timeout-err-too-long: U8
-grpc-timeout-err-too-long = 2
+timeout-err-too-long: U8
+timeout-err-too-long = 2
 
 #[inline(always)]
 #[no-alloc]
-grpc-timeout-err-bad-digit: U8
-grpc-timeout-err-bad-digit = 3
+timeout-err-bad-digit: U8
+timeout-err-bad-digit = 3
 
 #[inline(always)]
 #[no-alloc]
-grpc-timeout-err-bad-unit: U8
-grpc-timeout-err-bad-unit = 4
+timeout-err-bad-unit: U8
+timeout-err-bad-unit = 4
 
 #[inline(always)]
 #[no-alloc]
-grpc-timeout-err-overflow: U8
-grpc-timeout-err-overflow = 5
+timeout-err-overflow: U8
+timeout-err-overflow = 5
 
 -- | 16-byte POD result from `grpc-parse-timeout-dma`.
 #[repr(C, value)]
-data GrpcTimeoutResult = {
+data TimeoutResult = {
   gt-ok: U8,
   gt-unit: U8,
   gt-err: U8,
@@ -752,27 +763,27 @@ parse-timeout-digits addr i n acc =
 -- | Parse a gRPC `grpc-timeout` header value (`<1..8 ASCII digits><H|M|S|m|u|n>`)
 -- from DMA `[addr, addr + len)` into `U64` nanoseconds (`#[no-alloc]`).
 #[no-alloc]
-grpc-parse-timeout-dma: I64 -> U32 -> [MVar] GrpcTimeoutResult
-grpc-parse-timeout-dma addr len =
+parse-timeout-dma: I64 -> U32 -> [MVar] TimeoutResult
+parse-timeout-dma addr len =
   if either (eq-i64 addr 0) (lt-u32 len 2) then
-    GrpcTimeoutResult 0 0 grpc-timeout-err-short 0 0 0
+    TimeoutResult 0 0 timeout-err-short 0 0 0
   else
     let num-len = wrapping-sub-u32 len 1 in
     if gt-u32 num-len 8 then
-      GrpcTimeoutResult 0 0 grpc-timeout-err-too-long 0 0 0
+      TimeoutResult 0 0 timeout-err-too-long 0 0 0
     else do
       unit <- dma-byte-at addr num-len
       let mult = timeout-unit-mult unit
       if eq-u64 mult 0 then
-          GrpcTimeoutResult 0 unit grpc-timeout-err-bad-unit 0 0 0
+          TimeoutResult 0 unit timeout-err-bad-unit 0 0 0
         else do
           val <- parse-timeout-digits addr 0 num-len 0
           if eq-u64 val max-bound-u64 then
-              GrpcTimeoutResult 0 unit grpc-timeout-err-bad-digit 0 0 0
+              TimeoutResult 0 unit timeout-err-bad-digit 0 0 0
             else if gt-u64 val (timeout-unit-max-val unit) then
-              GrpcTimeoutResult 0 unit grpc-timeout-err-overflow 0 0 0
+              TimeoutResult 0 unit timeout-err-overflow 0 0 0
             else
-              GrpcTimeoutResult 1 unit grpc-timeout-ok 0 0 (wrapping-mul-u64 val mult)
+              TimeoutResult 1 unit timeout-ok 0 0 (wrapping-mul-u64 val mult)
 
 #[no-alloc]
 count-u64-digits: U64 -> U32
@@ -811,8 +822,8 @@ write-timeout-pair dst pos cap val unit =
 -- (`<= 8` digits + unit `H|M|S|m|u|n`) into `[dst + pos, dst + cap)`.
 -- Returns `next-pos`, or `0` on insufficient capacity.
 #[no-alloc]
-grpc-format-timeout-dma: U64 -> I64 -> U32 -> U32 -> [MVar] U32
-grpc-format-timeout-dma ns dst pos cap =
+format-timeout-dma: U64 -> I64 -> U32 -> U32 -> [MVar] U32
+format-timeout-dma ns dst pos cap =
   if eq-i64 dst 0 then 0
   else if eq-u64 ns 0 then write-timeout-pair dst pos cap 0 110 -- "0n"
   else if both (eq-u64 (rem-u64 ns 3600000000000) 0) (le-u64 (div-u64 ns 3600000000000) 99999999) then
@@ -851,7 +862,7 @@ grpc-format-timeout-dma ns dst pos cap =
 
 -- | 16-byte POD result from `grpc-message-encode-dma` / `grpc-message-decode-dma`.
 #[repr(C, value)]
-data GrpcCodecResult = {
+data CodecResult = {
   gc-ok: U8,
   gc-had-invalid: U8,
   gc-pad: U16,
@@ -895,26 +906,26 @@ msg-encoded-len-loop src i len acc =
 
 -- | Compute the exact percent-encoded byte length of `grpc-message` bytes.
 #[no-alloc]
-grpc-message-encoded-len-dma: I64 -> U32 -> [MVar] U32
-grpc-message-encoded-len-dma src src-len =
+message-encoded-len-dma: I64 -> U32 -> [MVar] U32
+message-encoded-len-dma src src-len =
   if either (eq-i64 src 0) (eq-u32 src-len 0) then 0
   else msg-encoded-len-loop src 0 src-len 0
 
 #[no-alloc]
-msg-encode-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] GrpcCodecResult
+msg-encode-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] CodecResult
 msg-encode-loop src i src-len dst pos cap start-pos =
   if ge-u32 i src-len then
-    GrpcCodecResult 1 0 0 pos (wrapping-sub-u32 pos start-pos) 0
+    CodecResult 1 0 0 pos (wrapping-sub-u32 pos start-pos) 0
   else do
     b <- dma-byte-at src i
     if is-grpc-msg-unencoded b then
-        if ge-u32 pos cap then GrpcCodecResult 0 0 0 pos (wrapping-sub-u32 pos start-pos) 0
+        if ge-u32 pos cap then CodecResult 0 0 0 pos (wrapping-sub-u32 pos start-pos) 0
         else do
           p1 <- dma-put-u8 dst pos b
           msg-encode-loop src (wrapping-add-u32 i 1) src-len dst p1 cap start-pos
       else
         if lt-u32 (saturating-sub-u32 cap pos) 3 then
-          GrpcCodecResult 0 0 0 pos (wrapping-sub-u32 pos start-pos) 0
+          CodecResult 0 0 0 pos (wrapping-sub-u32 pos start-pos) 0
         else do
           p1 <- dma-put-u8 dst pos 37 -- '%'
           p2 <- dma-put-u8 dst p1 (hex-upper-nibble (wrapping-shr-u8 b 4))
@@ -925,19 +936,19 @@ msg-encode-loop src i src-len dst pos cap start-pos =
 -- `[dst + pos, dst + cap)` per gRPC over HTTP/2 (`%x20-%x24 / %x26-%x7E`
 -- unencoded, all other bytes encoded as `%XX` uppercase hex).
 #[no-alloc]
-grpc-message-encode-dma: I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] GrpcCodecResult
-grpc-message-encode-dma src src-len dst pos cap =
-  if eq-u32 src-len 0 then GrpcCodecResult 1 0 0 pos 0 0
-  else if either (eq-i64 src 0) (eq-i64 dst 0) then GrpcCodecResult 0 0 0 pos 0 0
+message-encode-dma: I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] CodecResult
+message-encode-dma src src-len dst pos cap =
+  if eq-u32 src-len 0 then CodecResult 1 0 0 pos 0 0
+  else if either (eq-i64 src 0) (eq-i64 dst 0) then CodecResult 0 0 0 pos 0 0
   else msg-encode-loop src 0 src-len dst pos cap pos
 
 #[no-alloc]
-msg-decode-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> U8 -> [MVar] GrpcCodecResult
+msg-decode-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> U8 -> [MVar] CodecResult
 msg-decode-loop src i src-len dst pos cap start-pos had-inv =
   if ge-u32 i src-len then
-    GrpcCodecResult 1 had-inv 0 pos (wrapping-sub-u32 pos start-pos) 0
+    CodecResult 1 had-inv 0 pos (wrapping-sub-u32 pos start-pos) 0
   else if ge-u32 pos cap then
-    GrpcCodecResult 0 had-inv 0 pos (wrapping-sub-u32 pos start-pos) 0
+    CodecResult 0 had-inv 0 pos (wrapping-sub-u32 pos start-pos) 0
   else do
     b <- dma-byte-at src i
     if eq-u8 b 37 then
@@ -964,10 +975,10 @@ msg-decode-loop src i src-len dst pos cap start-pos had-inv =
 -- decoded and malformed `%` sequences are preserved verbatim with
 -- `gc-had-invalid = 1`.
 #[no-alloc]
-grpc-message-decode-dma: I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] GrpcCodecResult
-grpc-message-decode-dma src src-len dst pos cap =
-  if eq-u32 src-len 0 then GrpcCodecResult 1 0 0 pos 0 0
-  else if either (eq-i64 src 0) (eq-i64 dst 0) then GrpcCodecResult 0 0 0 pos 0 0
+message-decode-dma: I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] CodecResult
+message-decode-dma src src-len dst pos cap =
+  if eq-u32 src-len 0 then CodecResult 1 0 0 pos 0 0
+  else if either (eq-i64 src 0) (eq-i64 dst 0) then CodecResult 0 0 0 pos 0 0
   else msg-decode-loop src 0 src-len dst pos cap pos 0
 
 -- =========================================================================
@@ -976,32 +987,32 @@ grpc-message-decode-dma src src-len dst pos cap =
 
 #[inline(always)]
 #[no-alloc]
-grpc-ct-invalid: U8
-grpc-ct-invalid = 0
+ct-invalid: U8
+ct-invalid = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-ct-default: U8
-grpc-ct-default = 1
+ct-default: U8
+ct-default = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-ct-proto: U8
-grpc-ct-proto = 2
+ct-proto: U8
+ct-proto = 2
 
 #[inline(always)]
 #[no-alloc]
-grpc-ct-json: U8
-grpc-ct-json = 3
+ct-json: U8
+ct-json = 3
 
 #[inline(always)]
 #[no-alloc]
-grpc-ct-other: U8
-grpc-ct-other = 4
+ct-other: U8
+ct-other = 4
 
 -- | 36-byte POD spans extracted from a gRPC `:path` (`/<package>.<Service>/<Method>`).
 #[repr(C, value)]
-data GrpcPathSpans = {
+data PathSpans = {
   gp-valid: U8,
   gp-has-package: U8,
   gp-pad: U16,
@@ -1017,25 +1028,25 @@ data GrpcPathSpans = {
 }
 -- | 48-byte POD metadata produced by `grpc-validate-request-headers`.
 #[repr(C, value)]
-data GrpcRequestMeta = {
-  grm-valid: U8,
-  grm-err-status: U8,
-  grm-content-type: U8,
-  grm-has-timeout: U8,
-  grm-path-off: U32,
-  grm-path-len: U32,
-  grm-service-off: U32,
-  grm-service-len: U32,
-  grm-method-off: U32,
-  grm-method-len: U32,
-  grm-timeout-ns: U64,
-  grm-package-off: U32,
-  grm-package-len: U32,
+data RequestMeta = {
+  valid: U8,
+  err-status: U8,
+  content-type: U8,
+  has-timeout: U8,
+  path-off: U32,
+  path-len: U32,
+  service-off: U32,
+  service-len: U32,
+  method-off: U32,
+  method-len: U32,
+  timeout-ns: U64,
+  package-off: U32,
+  package-len: U32,
 
 }
 -- | 24-byte POD metadata produced by `grpc-parse-response-headers`.
 #[repr(C, value)]
-data GrpcResponseMeta = {
+data ResponseMeta = {
   gres-http-status: U16,
   gres-has-http-status: U8,
   gres-content-type: U8,
@@ -1069,34 +1080,34 @@ eq-exact4 addr off c0 c1 c2 c3 =
 -- | Validate `content-type` for gRPC (`application/grpc`, `application/grpc+proto`,
 -- `application/grpc+json`, or `application/grpc+<sub|;params>`).
 #[no-alloc]
-grpc-validate-content-type-dma: I64 -> U32 -> [MVar] U8
-grpc-validate-content-type-dma addr len =
-  if either (eq-i64 addr 0) (lt-u32 len 16) then grpc-ct-invalid
+validate-content-type-dma: I64 -> U32 -> [MVar] U8
+validate-content-type-dma addr len =
+  if either (eq-i64 addr 0) (lt-u32 len 16) then ct-invalid
   else do
     -- Match "application/grpc" (16 bytes, ASCII case-insensitive)
     p0 <- eq-ci4 addr 0 97 112 112 108  -- "appl"
     p1 <- eq-ci4 addr 4 105 99 97 116  -- "icat"
     p2 <- eq-ci4 addr 8 105 111 110 47 -- "ion/"
     p3 <- eq-ci4 addr 12 103 114 112 99 -- "grpc"
-    if not-bool (both (both p0 p1) (both p2 p3)) then grpc-ct-invalid
-      else if eq-u32 len 16 then grpc-ct-default
+    if not-bool (both (both p0 p1) (both p2 p3)) then ct-invalid
+      else if eq-u32 len 16 then ct-default
       else do
         sep <- dma-byte-at addr 16
-        if eq-u8 sep 59 then grpc-ct-default -- ';' parameter after application/grpc
+        if eq-u8 sep 59 then ct-default -- ';' parameter after application/grpc
           else if eq-u8 sep 43 then            -- '+' subtype
-            if eq-u32 len 17 then grpc-ct-invalid
+            if eq-u32 len 17 then ct-invalid
             else if both (ge-u32 len 22)
                          (both (eq-ci4 addr 17 112 114 111 116)
                                (eq-u8 (ascii-lower (dma-byte-at addr 21)) 111)) then
               -- "+proto" followed by end or ';'
-              if either (eq-u32 len 22) (eq-u8 (dma-byte-at addr 22) 59) then grpc-ct-proto
-              else grpc-ct-other
+              if either (eq-u32 len 22) (eq-u8 (dma-byte-at addr 22) 59) then ct-proto
+              else ct-other
             else if both (ge-u32 len 21) (eq-ci4 addr 17 106 115 111 110) then
               -- "+json" followed by end or ';'
-              if either (eq-u32 len 21) (eq-u8 (dma-byte-at addr 21) 59) then grpc-ct-json
-              else grpc-ct-other
-            else grpc-ct-other
-          else grpc-ct-invalid
+              if either (eq-u32 len 21) (eq-u8 (dma-byte-at addr 21) 59) then ct-json
+              else ct-other
+            else ct-other
+          else ct-invalid
 
 #[no-alloc]
 scan-path-loop: I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U64
@@ -1118,37 +1129,37 @@ scan-path-loop addr i len slash2 last-dot =
 -- | Parse and validate a gRPC `:path` (`/<package>.<Service>/<Method>` or
 -- `/<Service>/<Method>`), returning zero-copy byte offsets & lengths.
 #[no-alloc]
-grpc-parse-path-dma: I64 -> U32 -> [MVar] GrpcPathSpans
-grpc-parse-path-dma addr len =
+parse-path-dma: I64 -> U32 -> [MVar] PathSpans
+parse-path-dma addr len =
   if either (eq-i64 addr 0) (lt-u32 len 4) then
-    GrpcPathSpans 0 0 0 0 0 0 0 0 0 0 0
+    PathSpans 0 0 0 0 0 0 0 0 0 0 0
   else if ne-u8 (dma-byte-at addr 0) 47 then
-    GrpcPathSpans 0 0 0 0 0 0 0 0 0 0 0
+    PathSpans 0 0 0 0 0 0 0 0 0 0 0
   else do
     res <- scan-path-loop addr 1 len 0 0
     if eq-u64 res max-bound-u64 then
-        GrpcPathSpans 0 0 0 0 0 0 0 0 0 0 0
+        PathSpans 0 0 0 0 0 0 0 0 0 0 0
       else
         let slash2 = wrapping-u64-to-u32 (wrapping-shr-u64 res 32) in
         let last-dot = wrapping-u64-to-u32 res in
         if either (le-u32 slash2 1) (ge-u32 (wrapping-add-u32 slash2 1) len) then
-          GrpcPathSpans 0 0 0 0 0 0 0 0 0 0 0
+          PathSpans 0 0 0 0 0 0 0 0 0 0 0
         else
           let full-svc-off = 1 in
           let full-svc-len = wrapping-sub-u32 slash2 1 in
           let meth-off = wrapping-add-u32 slash2 1 in
           let meth-len = wrapping-sub-u32 len meth-off in
           if eq-u32 last-dot 0 then
-            GrpcPathSpans 1 0 0 full-svc-off full-svc-len 0 0 full-svc-off full-svc-len meth-off meth-len
+            PathSpans 1 0 0 full-svc-off full-svc-len 0 0 full-svc-off full-svc-len meth-off meth-len
           else
             -- Dot present: require non-empty package before dot & non-empty service after dot
             let pkg-len = wrapping-sub-u32 last-dot 1 in
             let svc-off = wrapping-add-u32 last-dot 1 in
             let svc-len = saturating-sub-u32 slash2 svc-off in
             if either (eq-u32 pkg-len 0) (eq-u32 svc-len 0) then
-              GrpcPathSpans 0 0 0 0 0 0 0 0 0 0 0
+              PathSpans 0 0 0 0 0 0 0 0 0 0 0
             else
-              GrpcPathSpans 1 1 0 full-svc-off full-svc-len 1 pkg-len svc-off svc-len meth-off meth-len
+              PathSpans 1 1 0 full-svc-off full-svc-len 1 pkg-len svc-off svc-len meth-off meth-len
 
 #[no-alloc]
 is-name-grpc-timeout: I64 -> U32 -> [MVar] Bool
@@ -1229,30 +1240,30 @@ parse-http-status-u16 addr len =
 validate-req-loop: I64 -> I64 -> U32 -> U32
   -> U8 -> U8 -> U8 -> U8 -> U8
   -> U32 -> U32 -> U64
-  -> [MVar] GrpcRequestMeta
+  -> [MVar] RequestMeta
 validate-req-loop hdrs-addr text-addr i count has-post ct-kind has-te has-to bad-to path-off path-len timeout-ns =
   if ge-u32 i count then
     if eq-u8 has-post 0 then
-      GrpcRequestMeta 0 grpc-code-internal ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
-    else if eq-u8 ct-kind grpc-ct-invalid then
-      GrpcRequestMeta 0 grpc-code-internal ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
+      RequestMeta 0 code-internal ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
+    else if eq-u8 ct-kind ct-invalid then
+      RequestMeta 0 code-internal ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
     else if eq-u8 has-te 0 then
-      GrpcRequestMeta 0 grpc-code-internal ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
+      RequestMeta 0 code-internal ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
     else if ne-u8 bad-to 0 then
-      GrpcRequestMeta 0 grpc-code-invalid-argument ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
+      RequestMeta 0 code-invalid-argument ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
     else if eq-u32 path-len 0 then
-      GrpcRequestMeta 0 grpc-code-unimplemented ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
+      RequestMeta 0 code-unimplemented ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
     else do
-      ps <- grpc-parse-path-dma (wrapping-add-i64 text-addr (u32-to-i64 path-off)) path-len
+      ps <- parse-path-dma (wrapping-add-i64 text-addr (u32-to-i64 path-off)) path-len
       if eq-u8 ps.gp-valid 0 then
-          GrpcRequestMeta 0 grpc-code-unimplemented ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
+          RequestMeta 0 code-unimplemented ct-kind has-to path-off path-len 0 0 0 0 timeout-ns 0 0
         else
           let abs-svc-off = wrapping-add-u32 path-off ps.gp-full-service-off in
           let abs-meth-off = wrapping-add-u32 path-off ps.gp-method-off in
           let abs-pkg-off = if ne-u8 ps.gp-has-package 0 then wrapping-add-u32 path-off ps.gp-package-off else 0 in
-          GrpcRequestMeta
+          RequestMeta
             1
-            grpc-code-ok
+            code-ok
             ct-kind
             has-to
             path-off
@@ -1265,23 +1276,23 @@ validate-req-loop hdrs-addr text-addr i count has-post ct-kind has-te has-to bad
             abs-pkg-off
             ps.gp-package-len
   else do
-    h <- hpack-header-read-at hdrs-addr i
-    let nptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-name-off)
-    let vptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-val-off)
+    h <- header-read-at hdrs-addr i
+    let nptr = wrapping-add-i64 text-addr (u32-to-i64 h.name-off)
+    let vptr = wrapping-add-i64 text-addr (u32-to-i64 h.val-off)
     let nxt = wrapping-add-u32 i 1
-    if eq-u8 h.hh-known hdr-method then do
-        hp <- if is-val-post vptr h.hh-val-len then 1 else 0
+    if eq-u8 h.known hdr-method then do
+        hp <- if is-val-post vptr h.val-len then 1 else 0
         validate-req-loop hdrs-addr text-addr nxt count hp ct-kind has-te has-to bad-to path-off path-len timeout-ns
-      else if eq-u8 h.hh-known hdr-path then
-        validate-req-loop hdrs-addr text-addr nxt count has-post ct-kind has-te has-to bad-to h.hh-val-off h.hh-val-len timeout-ns
-      else if eq-u8 h.hh-known hdr-content-type then do
-        ct <- grpc-validate-content-type-dma vptr h.hh-val-len
+      else if eq-u8 h.known hdr-path then
+        validate-req-loop hdrs-addr text-addr nxt count has-post ct-kind has-te has-to bad-to h.val-off h.val-len timeout-ns
+      else if eq-u8 h.known hdr-content-type then do
+        ct <- validate-content-type-dma vptr h.val-len
         validate-req-loop hdrs-addr text-addr nxt count has-post ct has-te has-to bad-to path-off path-len timeout-ns
-      else if eq-u8 h.hh-known hdr-te then do
-        te <- if is-val-trailers vptr h.hh-val-len then 1 else 0
+      else if eq-u8 h.known hdr-te then do
+        te <- if is-val-trailers vptr h.val-len then 1 else 0
         validate-req-loop hdrs-addr text-addr nxt count has-post ct-kind te has-to bad-to path-off path-len timeout-ns
-      else if is-name-grpc-timeout nptr h.hh-name-len then do
-        tr <- grpc-parse-timeout-dma vptr h.hh-val-len
+      else if is-name-grpc-timeout nptr h.name-len then do
+        tr <- parse-timeout-dma vptr h.val-len
         if ne-u8 tr.gt-ok 0 then
             validate-req-loop hdrs-addr text-addr nxt count has-post ct-kind has-te 1 bad-to path-off path-len tr.gt-nanos
           else
@@ -1294,51 +1305,51 @@ validate-req-loop hdrs-addr text-addr i count has-post ct-kind has-te has-to bad
 -- HTTP/2 conformance (`POST`, `application/grpc*`, `te: trailers`, valid
 -- `/<package>.<Service>/<Method>` path, optional `grpc-timeout`).
 #[no-alloc]
-grpc-validate-request-headers: I64 -> I64 -> U32 -> [MVar] GrpcRequestMeta
-grpc-validate-request-headers hdrs-addr text-addr hdr-count =
+validate-request-headers: I64 -> I64 -> U32 -> [MVar] RequestMeta
+validate-request-headers hdrs-addr text-addr hdr-count =
   if either (eq-i64 hdrs-addr 0) (eq-i64 text-addr 0) then
-    GrpcRequestMeta 0 grpc-code-internal 0 0 0 0 0 0 0 0 0 0 0
+    RequestMeta 0 code-internal 0 0 0 0 0 0 0 0 0 0 0
   else
-    validate-req-loop hdrs-addr text-addr 0 hdr-count 0 grpc-ct-invalid 0 0 0 0 0 0
+    validate-req-loop hdrs-addr text-addr 0 hdr-count 0 ct-invalid 0 0 0 0 0 0
 
 #[no-alloc]
 parse-resp-loop: I64 -> I64 -> U32 -> U32
   -> U16 -> U8 -> U8 -> U8 -> U8 -> U8 -> U32 -> U32
-  -> [MVar] GrpcResponseMeta
+  -> [MVar] ResponseMeta
 parse-resp-loop hdrs-addr text-addr i count hstat has-hs ct has-gs gs has-gm gm-off gm-len =
   if ge-u32 i count then
-    GrpcResponseMeta hstat has-hs ct has-gs gs has-gm 0 gm-off gm-len 0
+    ResponseMeta hstat has-hs ct has-gs gs has-gm 0 gm-off gm-len 0
   else do
-    h <- hpack-header-read-at hdrs-addr i
-    let nptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-name-off)
-    let vptr = wrapping-add-i64 text-addr (u32-to-i64 h.hh-val-off)
+    h <- header-read-at hdrs-addr i
+    let nptr = wrapping-add-i64 text-addr (u32-to-i64 h.name-off)
+    let vptr = wrapping-add-i64 text-addr (u32-to-i64 h.val-off)
     let nxt = wrapping-add-u32 i 1
-    if eq-u8 h.hh-known hdr-status then do
-        st <- parse-http-status-u16 vptr h.hh-val-len
+    if eq-u8 h.known hdr-status then do
+        st <- parse-http-status-u16 vptr h.val-len
         parse-resp-loop hdrs-addr text-addr nxt count st 1 ct has-gs gs has-gm gm-off gm-len
-      else if eq-u8 h.hh-known hdr-content-type then do
-        nct <- grpc-validate-content-type-dma vptr h.hh-val-len
+      else if eq-u8 h.known hdr-content-type then do
+        nct <- validate-content-type-dma vptr h.val-len
         parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs nct has-gs gs has-gm gm-off gm-len
-      else if is-name-grpc-status nptr h.hh-name-len then do
-        code <- parse-u8-decimal vptr h.hh-val-len
+      else if is-name-grpc-status nptr h.name-len then do
+        code <- parse-u8-decimal vptr h.val-len
         if le-u8 code 16 then
             parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs ct 1 code has-gm gm-off gm-len
           else
-            parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs ct 1 grpc-code-unknown has-gm gm-off gm-len
-      else if is-name-grpc-message nptr h.hh-name-len then
-        parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs ct has-gs gs 1 h.hh-val-off h.hh-val-len
+            parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs ct 1 code-unknown has-gm gm-off gm-len
+      else if is-name-grpc-message nptr h.name-len then
+        parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs ct has-gs gs 1 h.val-off h.val-len
       else
         parse-resp-loop hdrs-addr text-addr nxt count hstat has-hs ct has-gs gs has-gm gm-off gm-len
 
 -- | Parse decoded HTTP/2 response headers / trailers (`:status`, `content-type`,
 -- `grpc-status`, `grpc-message`).
 #[no-alloc]
-grpc-parse-response-headers: I64 -> I64 -> U32 -> [MVar] GrpcResponseMeta
-grpc-parse-response-headers hdrs-addr text-addr hdr-count =
+parse-response-headers: I64 -> I64 -> U32 -> [MVar] ResponseMeta
+parse-response-headers hdrs-addr text-addr hdr-count =
   if either (eq-i64 hdrs-addr 0) (eq-i64 text-addr 0) then
-    GrpcResponseMeta 0 0 0 0 grpc-code-unknown 0 0 0 0 0
+    ResponseMeta 0 0 0 0 code-unknown 0 0 0 0 0
   else
-    parse-resp-loop hdrs-addr text-addr 0 hdr-count 0 0 grpc-ct-invalid 0 grpc-code-unknown 0 0 0
+    parse-resp-loop hdrs-addr text-addr 0 hdr-count 0 0 ct-invalid 0 code-unknown 0 0 0
 
 -- =========================================================================
 -- 6. Zero-Alloc HPACK Header Block Emitters for gRPC Wire Headers & Trailers
@@ -1348,11 +1359,11 @@ grpc-parse-response-headers hdrs-addr text-addr hdr-count =
 #[no-alloc]
 hpack-put-indexed-name-raw: I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
 hpack-put-indexed-name-raw dst pos cap name-idx val-addr val-len = do
-  r0 <- hpack-encode-int-raw dst pos cap 4 0 (u32-to-u64 name-idx)
-  if ne-u32 r0.hw-status hpack-ok then 0
+  r0 <- encode-int-raw dst pos cap 4 0 (u32-to-u64 name-idx)
+  if ne-u32 r0.hw-status ok then 0
     else do
-      r1 <- hpack-encode-int-raw dst r0.hw-next-pos cap 7 0 (u32-to-u64 val-len)
-      if ne-u32 r1.hw-status hpack-ok then 0
+      r1 <- encode-int-raw dst r0.hw-next-pos cap 7 0 (u32-to-u64 val-len)
+      if ne-u32 r1.hw-status ok then 0
         else if lt-u32 (saturating-sub-u32 cap r1.hw-next-pos) val-len then 0
         else do
           _ <- (if gt-u32 val-len 0 then dma-copy (wrapping-add-i64 dst (u32-to-i64 r1.hw-next-pos)) val-addr val-len else ())
@@ -1427,7 +1438,7 @@ hpack-put-grpc-timeout dst pos cap timeout-ns =
     p13 <- dma-put-u8 dst p12 116  -- 't'
     -- Reserve 1 byte at p13 for raw string length (timeout is always 2..9 bytes < 127)
     let val-start = wrapping-add-u32 p13 1
-    val-end <- grpc-format-timeout-dma timeout-ns dst val-start cap
+    val-end <- format-timeout-dma timeout-ns dst val-start cap
     if eq-u32 val-end 0 then 0
       else do
         let vlen = wrapping-sub-u32 val-end val-start
@@ -1438,7 +1449,7 @@ hpack-put-grpc-timeout dst pos cap timeout-ns =
 #[no-alloc]
 hpack-put-grpc-status: I64 -> U32 -> U32 -> U8 -> [MVar] U32
 hpack-put-grpc-status dst pos cap code =
-  let clamped = if gt-u8 code 16 then grpc-code-unknown else code in
+  let clamped = if gt-u8 code 16 then code-unknown else code in
   let vlen = if lt-u8 clamped 10 then (1: U32) else (2: U32) in
   let need = wrapping-add-u32 14 vlen in
   if lt-u32 (saturating-sub-u32 cap pos) need then 0
@@ -1469,7 +1480,7 @@ hpack-put-grpc-message: I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
 hpack-put-grpc-message dst pos cap msg-addr msg-len =
   if either (eq-u32 msg-len 0) (eq-i64 msg-addr 0) then pos
   else do
-    enc-len <- grpc-message-encoded-len-dma msg-addr msg-len
+    enc-len <- message-encoded-len-dma msg-addr msg-len
     if lt-u32 (saturating-sub-u32 cap pos) (wrapping-add-u32 16 enc-len) then 0
       else do
         p0 <- dma-put-u8 dst pos 0
@@ -1486,10 +1497,10 @@ hpack-put-grpc-message dst pos cap msg-addr msg-len =
         p11 <- dma-put-u8 dst p10 97   -- 'a'
         p12 <- dma-put-u8 dst p11 103  -- 'g'
         p13 <- dma-put-u8 dst p12 101  -- 'e'
-        rl <- hpack-encode-int-raw dst p13 cap 7 0 (u32-to-u64 enc-len)
-        if ne-u32 rl.hw-status hpack-ok then 0
+        rl <- encode-int-raw dst p13 cap 7 0 (u32-to-u64 enc-len)
+        if ne-u32 rl.hw-status ok then 0
           else do
-            cr <- grpc-message-encode-dma msg-addr msg-len dst rl.hw-next-pos cap
+            cr <- message-encode-dma msg-addr msg-len dst rl.hw-next-pos cap
             if eq-u8 cr.gc-ok 0 then 0 else cr.gc-next-pos
 
 -- =========================================================================
@@ -1500,36 +1511,36 @@ hpack-put-grpc-message dst pos cap msg-addr msg-len =
 -- (`:method: POST`, `:scheme: http`, `:path`, `:authority`,
 -- `content-type: application/grpc`, `te: trailers`, optional `grpc-timeout`).
 #[no-alloc]
-grpc-send-request-headers: H2Conn -> U32
+send-request-headers: Conn -> U32
   -> I64 -> U32 -> I64 -> U32 -> U64
   -> I64 -> U32 -> U32
-  -> [MVar] H2WriteResult
-grpc-send-request-headers conn sid path-addr path-len auth-addr auth-len timeout-ns tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then H2WriteResult h2-err-internal-error tx-pos sid 0
+  -> [MVar] conn/WriteResult
+send-request-headers conn sid path-addr path-len auth-addr auth-len timeout-ns tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then conn/WriteResult err-internal-error tx-pos sid 0
   else if either (eq-u32 sid 0) (eq-u32 (bit-and-u32 sid 1) 0) then
-    H2WriteResult h2-err-protocol-error tx-pos sid 0
+    conn/WriteResult err-protocol-error tx-pos sid 0
   else if lt-u32 (saturating-sub-u32 tx-cap tx-pos) 48 then
-    H2WriteResult h2-err-internal-error tx-pos sid 0
+    conn/WriteResult err-internal-error tx-pos sid 0
   else do
-    st <- h2-conn-streams conn
-    send-init <- u32-to-i64 (h2-conn-peer-initial-window conn)
-    let recv-init = u32-to-i64 h2-default-initial-window-size
-    slot <- h2-stream-open st sid send-init recv-init
-    if eq-u32 slot h2-slot-none then H2WriteResult h2-err-refused-stream tx-pos sid 0
+    st <- streams conn
+    send-init <- u32-to-i64 (peer-initial-window conn)
+    let recv-init = u32-to-i64 default-initial-window-size
+    slot <- stream-open st sid send-init recv-init
+    if eq-u32 slot slot-none then conn/WriteResult err-refused-stream tx-pos sid 0
       else do
-        let hdr-start = wrapping-add-u32 tx-pos h2-frame-header-len
-        enc <- h2-conn-hpack-encoder conn
-        r-sz <- hpack-encoder-flush-size-updates enc tx-addr hdr-start tx-cap
-        if ne-u32 r-sz.hw-status hpack-ok then do
-            _ <- h2-stream-close st sid
-            H2WriteResult h2-err-internal-error tx-pos sid 0
+        let hdr-start = wrapping-add-u32 tx-pos header-len
+        enc <- hpack-encoder conn
+        r-sz <- encoder-flush-size-updates enc tx-addr hdr-start tx-cap
+        if ne-u32 r-sz.hw-status ok then do
+            _ <- stream-close st sid
+            conn/WriteResult err-internal-error tx-pos sid 0
           else do
             -- `:method: POST` (idx 3), `:scheme: http` (idx 6)
-            r-m <- hpack-encode-indexed tx-addr r-sz.hw-next-pos tx-cap 3
-            r-s <- if eq-u32 r-m.hw-status hpack-ok then hpack-encode-indexed tx-addr r-m.hw-next-pos tx-cap 6 else r-m
-            if ne-u32 r-s.hw-status hpack-ok then do
-                _ <- h2-stream-close st sid
-                H2WriteResult h2-err-internal-error tx-pos sid 0
+            r-m <- encode-indexed tx-addr r-sz.hw-next-pos tx-cap 3
+            r-s <- if eq-u32 r-m.hw-status ok then encode-indexed tx-addr r-m.hw-next-pos tx-cap 6 else r-m
+            if ne-u32 r-s.hw-status ok then do
+                _ <- stream-close st sid
+                conn/WriteResult err-internal-error tx-pos sid 0
               else do
                 p1 <- hpack-put-indexed-name-raw tx-addr r-s.hw-next-pos tx-cap 4 path-addr path-len
                 p2 <- if ne-u32 p1 0 then hpack-put-indexed-name-raw tx-addr p1 tx-cap 1 auth-addr auth-len else 0
@@ -1537,80 +1548,80 @@ grpc-send-request-headers conn sid path-addr path-len auth-addr auth-len timeout
                 p4 <- if ne-u32 p3 0 then hpack-put-te-trailers tx-addr p3 tx-cap else 0
                 p5 <- if ne-u32 p4 0 then hpack-put-grpc-timeout tx-addr p4 tx-cap timeout-ns else 0
                 if eq-u32 p5 0 then do
-                    _ <- h2-stream-close st sid
-                    H2WriteResult h2-err-internal-error tx-pos sid 0
+                    _ <- stream-close st sid
+                    conn/WriteResult err-internal-error tx-pos sid 0
                   else do
                     let hlen = wrapping-sub-u32 p5 hdr-start
-                    _ <- h2-frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) h2-frame-headers h2-flag-end-headers sid hlen
-                    H2WriteResult h2-err-no-error p5 sid 0
+                    _ <- frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) frame-headers flag-end-headers sid hlen
+                    conn/WriteResult err-no-error p5 sid 0
 
 -- | Server: emit initial gRPC response `HEADERS` (`:status: 200`,
 -- `content-type: application/grpc`, `END_HEADERS`, NO `END_STREAM`).
 #[no-alloc]
-grpc-send-response-headers: H2Conn -> U32 -> I64 -> U32 -> U32 -> [MVar] H2WriteResult
-grpc-send-response-headers conn sid tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then H2WriteResult h2-err-internal-error tx-pos sid 0
+send-response-headers: Conn -> U32 -> I64 -> U32 -> U32 -> [MVar] conn/WriteResult
+send-response-headers conn sid tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then conn/WriteResult err-internal-error tx-pos sid 0
   else do
-    st <- h2-conn-streams conn
-    slot <- h2-stream-lookup st sid
-    if eq-u32 slot h2-slot-none then H2WriteResult h2-err-stream-closed tx-pos sid 0
+    st <- streams conn
+    slot <- stream-lookup st sid
+    if eq-u32 slot slot-none then conn/WriteResult err-stream-closed tx-pos sid 0
       else do
-        cur-st <- h2-stream-slot-state st slot
-        if both (ne-u8 cur-st h2-st-open) (ne-u8 cur-st h2-st-half-closed-remote) then
-            H2WriteResult h2-err-stream-closed tx-pos sid 0
+        cur-st <- stream-slot-state st slot
+        if both (ne-u8 cur-st st-open) (ne-u8 cur-st st-half-closed-remote) then
+            conn/WriteResult err-stream-closed tx-pos sid 0
           else if lt-u32 (saturating-sub-u32 tx-cap tx-pos) 32 then
-            H2WriteResult h2-err-internal-error tx-pos sid 0
+            conn/WriteResult err-internal-error tx-pos sid 0
           else do
-            let hdr-start = wrapping-add-u32 tx-pos h2-frame-header-len
-            enc <- h2-conn-hpack-encoder conn
-            r-sz <- hpack-encoder-flush-size-updates enc tx-addr hdr-start tx-cap
-            if ne-u32 r-sz.hw-status hpack-ok then H2WriteResult h2-err-internal-error tx-pos sid 0
+            let hdr-start = wrapping-add-u32 tx-pos header-len
+            enc <- hpack-encoder conn
+            r-sz <- encoder-flush-size-updates enc tx-addr hdr-start tx-cap
+            if ne-u32 r-sz.hw-status ok then conn/WriteResult err-internal-error tx-pos sid 0
               else do
-                r-st <- hpack-encode-indexed tx-addr r-sz.hw-next-pos tx-cap 8 -- `:status: 200`
-                if ne-u32 r-st.hw-status hpack-ok then H2WriteResult h2-err-internal-error tx-pos sid 0
+                r-st <- encode-indexed tx-addr r-sz.hw-next-pos tx-cap 8 -- `:status: 200`
+                if ne-u32 r-st.hw-status ok then conn/WriteResult err-internal-error tx-pos sid 0
                   else do
                     p1 <- hpack-put-ct-grpc tx-addr r-st.hw-next-pos tx-cap
-                    if eq-u32 p1 0 then H2WriteResult h2-err-internal-error tx-pos sid 0
+                    if eq-u32 p1 0 then conn/WriteResult err-internal-error tx-pos sid 0
                       else do
                         let hlen = wrapping-sub-u32 p1 hdr-start
-                        _ <- h2-frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) h2-frame-headers h2-flag-end-headers sid hlen
-                        H2WriteResult h2-err-no-error p1 sid 0
+                        _ <- frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) frame-headers flag-end-headers sid hlen
+                        conn/WriteResult err-no-error p1 sid 0
 
 -- Internal loop: emit remaining message payload chunks across one or more
 -- HTTP/2 `DATA` frames respecting `peer-max-frame-size` and flow control.
 #[no-alloc]
 #[diverges]
-send-msg-chunks: H2Conn -> U32 -> U8
+send-msg-chunks: Conn -> U32 -> U8
   -> I64 -> U32 -> U32 -> U8
   -> I64 -> U32 -> U32 -> U32 -> U32
-  -> [MVar] H2WriteResult
+  -> [MVar] conn/WriteResult
 send-msg-chunks conn sid compressed msg-addr msg-off msg-len end-stream tx-addr tx-pos tx-cap sent-hdr total-sent =
   let rem-body = saturating-sub-u32 msg-len msg-off in
-  let hdr-bytes = if eq-u32 sent-hdr 0 then grpc-frame-header-len else 0 in
+  let hdr-bytes = if eq-u32 sent-hdr 0 then frame-header-len else 0 in
   let rem-total = wrapping-add-u32 hdr-bytes rem-body in
   if both (ne-u32 sent-hdr 0) (eq-u32 rem-body 0) then
-    H2WriteResult h2-err-no-error tx-pos sid total-sent
+    conn/WriteResult err-no-error tx-pos sid total-sent
   else
     let avail-tx = saturating-sub-u32 tx-cap tx-pos in
-    if le-u32 avail-tx h2-frame-header-len then
-      H2WriteResult h2-err-internal-error tx-pos sid total-sent
+    if le-u32 avail-tx header-len then
+      conn/WriteResult err-internal-error tx-pos sid total-sent
     else do
-      peer-mfs <- h2-conn-peer-max-frame-size conn
-      let cap-chunk = wrapping-sub-u32 avail-tx h2-frame-header-len
+      peer-mfs <- peer-max-frame-size conn
+      let cap-chunk = wrapping-sub-u32 avail-tx header-len
       let max-c0 = if lt-u32 peer-mfs cap-chunk then peer-mfs else cap-chunk
       let chunk = if lt-u32 rem-total max-c0 then rem-total else max-c0
-      if both (eq-u32 sent-hdr 0) (lt-u32 chunk grpc-frame-header-len) then
-          H2WriteResult h2-err-internal-error tx-pos sid total-sent
+      if both (eq-u32 sent-hdr 0) (lt-u32 chunk frame-header-len) then
+          conn/WriteResult err-internal-error tx-pos sid total-sent
         else do
           let is-final = eq-u32 chunk rem-total
           let frame-es = if both is-final (ne-u8 end-stream 0) then (1: U8) else (0: U8)
-          let payload-pos = wrapping-add-u32 tx-pos h2-frame-header-len
+          let payload-pos = wrapping-add-u32 tx-pos header-len
           let payload-addr = wrapping-add-i64 tx-addr (u32-to-i64 payload-pos)
           let body-chunk = wrapping-sub-u32 chunk hdr-bytes
           _ <- (
             if eq-u32 sent-hdr 0 then do
               _ <- raw-store-u8 payload-addr compressed
-              _ <- h2-write-be32 (wrapping-add-i64 payload-addr 1) msg-len
+              _ <- write-be32 (wrapping-add-i64 payload-addr 1) msg-len
               if gt-u32 body-chunk 0 then
                   dma-copy (wrapping-add-i64 payload-addr 5) (wrapping-add-i64 msg-addr (u32-to-i64 msg-off)) body-chunk
                 else ()
@@ -1621,16 +1632,16 @@ send-msg-chunks conn sid compressed msg-addr msg-off msg-len end-stream tx-addr 
           -- Construct a DmaSlice with >= 9B headroom pointing at `payload-addr`
           -- so `h2-conn-frame-data-slice` writes the 9B DATA header AND updates
           -- both connection + stream flow-control windows & stream state!
-          let sl = DmaSlice 0 payload-pos chunk cap-chunk payload-addr
-          framed <- h2-conn-frame-data-slice conn sid sl chunk frame-es
+          let sl = Slice 0 payload-pos chunk cap-chunk payload-addr
+          framed <- frame-data-slice conn sid sl chunk frame-es
           if eq-i64 framed.slice-addr 0 then
-              H2WriteResult h2-err-flow-control-error tx-pos sid total-sent
+              conn/WriteResult err-flow-control-error tx-pos sid total-sent
             else
               let next-tx = wrapping-add-u32 payload-pos chunk in
               let next-off = wrapping-add-u32 msg-off body-chunk in
               let next-sent = wrapping-add-u32 total-sent chunk in
               if is-final then
-                H2WriteResult h2-err-no-error next-tx sid next-sent
+                conn/WriteResult err-no-error next-tx sid next-sent
               else
                 send-msg-chunks conn sid compressed msg-addr next-off msg-len end-stream tx-addr next-tx tx-cap 1 next-sent
 
@@ -1638,21 +1649,21 @@ send-msg-chunks conn sid compressed msg-addr msg-off msg-len end-stream tx-addr 
 -- frame(s) on `conn` stream `sid`, deducting flow-control windows via
 -- `h2-conn-frame-data-slice` (`#[no-alloc]`).
 #[no-alloc]
-grpc-send-message: H2Conn -> U32 -> U8
+send-message: Conn -> U32 -> U8
   -> I64 -> U32 -> U8
   -> I64 -> U32 -> U32
-  -> [MVar] H2WriteResult
-grpc-send-message conn sid compressed msg-addr msg-len end-stream tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then H2WriteResult h2-err-internal-error tx-pos sid 0
-  else if gt-u8 compressed 1 then H2WriteResult h2-err-protocol-error tx-pos sid 0
+  -> [MVar] conn/WriteResult
+send-message conn sid compressed msg-addr msg-len end-stream tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then conn/WriteResult err-internal-error tx-pos sid 0
+  else if gt-u8 compressed 1 then conn/WriteResult err-protocol-error tx-pos sid 0
   else do
-    st <- h2-conn-streams conn
-    slot <- h2-stream-lookup st sid
-    if eq-u32 slot h2-slot-none then H2WriteResult h2-err-stream-closed tx-pos sid 0
+    st <- streams conn
+    slot <- stream-lookup st sid
+    if eq-u32 slot slot-none then conn/WriteResult err-stream-closed tx-pos sid 0
       else do
-        cur-st <- h2-stream-slot-state st slot
-        if both (ne-u8 cur-st h2-st-open) (ne-u8 cur-st h2-st-half-closed-remote) then
-            H2WriteResult h2-err-stream-closed tx-pos sid 0
+        cur-st <- stream-slot-state st slot
+        if both (ne-u8 cur-st st-open) (ne-u8 cur-st st-half-closed-remote) then
+            conn/WriteResult err-stream-closed tx-pos sid 0
           else
             send-msg-chunks conn sid compressed msg-addr 0 msg-len end-stream tx-addr tx-pos tx-cap 0 0
 
@@ -1660,37 +1671,37 @@ grpc-send-message conn sid compressed msg-addr msg-len end-stream tx-addr tx-pos
 -- directly on a `DmaSlice` (with `slice-off >= 14`). Writes zero payload copies
 -- and deducts HTTP/2 flow-control windows via `h2-conn-frame-data-slice`.
 #[no-alloc]
-grpc-send-message-slice: H2Conn -> U32 -> U8 -> DmaSlice -> U32 -> U8 -> [MVar] DmaSlice
-grpc-send-message-slice conn sid compressed payload-slice msg-len end-stream = do
-  grpc-sl <- grpc-frame-encode-headroom payload-slice compressed msg-len
-  if eq-i64 grpc-sl.slice-addr 0 then dma-slice-empty ()
-    else h2-conn-frame-data-slice conn sid grpc-sl grpc-sl.slice-len end-stream
+send-message-slice: Conn -> U32 -> U8 -> Slice -> U32 -> U8 -> [MVar] Slice
+send-message-slice conn sid compressed payload-slice msg-len end-stream = do
+  grpc-sl <- frame-encode-headroom payload-slice compressed msg-len
+  if eq-i64 grpc-sl.slice-addr 0 then slice-empty ()
+    else frame-data-slice conn sid grpc-sl grpc-sl.slice-len end-stream
 
 -- | Emit a 0-length HTTP/2 `DATA` frame with `END_STREAM` to half-close the
 -- local send side of stream `sid` (used by Client-Streaming / Bidi-Streaming).
 #[no-alloc]
-grpc-send-end-stream: H2Conn -> U32 -> I64 -> U32 -> U32 -> [MVar] H2WriteResult
-grpc-send-end-stream conn sid tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then H2WriteResult h2-err-internal-error tx-pos sid 0
-  else if lt-u32 (saturating-sub-u32 tx-cap tx-pos) h2-frame-header-len then
-    H2WriteResult h2-err-internal-error tx-pos sid 0
+send-end-stream: Conn -> U32 -> I64 -> U32 -> U32 -> [MVar] conn/WriteResult
+send-end-stream conn sid tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then conn/WriteResult err-internal-error tx-pos sid 0
+  else if lt-u32 (saturating-sub-u32 tx-cap tx-pos) header-len then
+    conn/WriteResult err-internal-error tx-pos sid 0
   else do
-    let payload-pos = wrapping-add-u32 tx-pos h2-frame-header-len
+    let payload-pos = wrapping-add-u32 tx-pos header-len
     let payload-addr = wrapping-add-i64 tx-addr (u32-to-i64 payload-pos)
-    let sl = DmaSlice 0 payload-pos 0 (saturating-sub-u32 tx-cap payload-pos) payload-addr
-    framed <- h2-conn-frame-data-slice conn sid sl 0 1
-    if eq-i64 framed.slice-addr 0 then H2WriteResult h2-err-stream-closed tx-pos sid 0
-      else H2WriteResult h2-err-no-error payload-pos sid 0
+    let sl = Slice 0 payload-pos 0 (saturating-sub-u32 tx-cap payload-pos) payload-addr
+    framed <- frame-data-slice conn sid sl 0 1
+    if eq-i64 framed.slice-addr 0 then conn/WriteResult err-stream-closed tx-pos sid 0
+      else conn/WriteResult err-no-error payload-pos sid 0
 
 -- Internal helper: transition stream state on local END_STREAM and close if Closed.
 #[no-alloc]
-close-local-stream: H2StreamTable -> U32 -> U32 -> [MVar] Unit
+close-local-stream: Table -> U32 -> U32 -> [MVar] Unit
 close-local-stream st slot sid = do
-  cur-st <- h2-stream-slot-state st slot
-  let nxt-st = h2-stream-transition cur-st h2-sev-send-end-stream
-  _ <- h2-stream-slot-set-state st slot nxt-st
-  if eq-u8 nxt-st h2-st-closed then do
-      _ <- h2-stream-close st sid
+  cur-st <- stream-slot-state st slot
+  let nxt-st = stream-transition cur-st sev-send-end-stream
+  _ <- stream-slot-set-state st slot nxt-st
+  if eq-u8 nxt-st st-closed then do
+      _ <- stream-close st sid
       ()
     else ()
 
@@ -1698,37 +1709,37 @@ close-local-stream st slot sid = do
 -- `grpc-status` + optional percent-encoded `grpc-message`, closing stream `sid`
 -- once both sides are finished.
 #[no-alloc]
-grpc-send-trailers: H2Conn -> U32 -> U8
+send-trailers: Conn -> U32 -> U8
   -> I64 -> U32
   -> I64 -> U32 -> U32
-  -> [MVar] H2WriteResult
-grpc-send-trailers conn sid grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then H2WriteResult h2-err-internal-error tx-pos sid 0
+  -> [MVar] conn/WriteResult
+send-trailers conn sid grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then conn/WriteResult err-internal-error tx-pos sid 0
   else do
-    st <- h2-conn-streams conn
-    slot <- h2-stream-lookup st sid
-    if eq-u32 slot h2-slot-none then H2WriteResult h2-err-stream-closed tx-pos sid 0
+    st <- streams conn
+    slot <- stream-lookup st sid
+    if eq-u32 slot slot-none then conn/WriteResult err-stream-closed tx-pos sid 0
       else do
-        cur-st <- h2-stream-slot-state st slot
-        if both (ne-u8 cur-st h2-st-open) (ne-u8 cur-st h2-st-half-closed-remote) then
-            H2WriteResult h2-err-stream-closed tx-pos sid 0
+        cur-st <- stream-slot-state st slot
+        if both (ne-u8 cur-st st-open) (ne-u8 cur-st st-half-closed-remote) then
+            conn/WriteResult err-stream-closed tx-pos sid 0
           else if lt-u32 (saturating-sub-u32 tx-cap tx-pos) 32 then
-            H2WriteResult h2-err-internal-error tx-pos sid 0
+            conn/WriteResult err-internal-error tx-pos sid 0
           else do
-            let hdr-start = wrapping-add-u32 tx-pos h2-frame-header-len
-            enc <- h2-conn-hpack-encoder conn
-            r-sz <- hpack-encoder-flush-size-updates enc tx-addr hdr-start tx-cap
-            if ne-u32 r-sz.hw-status hpack-ok then H2WriteResult h2-err-internal-error tx-pos sid 0
+            let hdr-start = wrapping-add-u32 tx-pos header-len
+            enc <- hpack-encoder conn
+            r-sz <- encoder-flush-size-updates enc tx-addr hdr-start tx-cap
+            if ne-u32 r-sz.hw-status ok then conn/WriteResult err-internal-error tx-pos sid 0
               else do
                 p1 <- hpack-put-grpc-status tx-addr r-sz.hw-next-pos tx-cap grpc-status
                 p2 <- if ne-u32 p1 0 then hpack-put-grpc-message tx-addr p1 tx-cap msg-addr msg-len else 0
-                if eq-u32 p2 0 then H2WriteResult h2-err-internal-error tx-pos sid 0
+                if eq-u32 p2 0 then conn/WriteResult err-internal-error tx-pos sid 0
                   else do
                     let hlen = wrapping-sub-u32 p2 hdr-start
-                    let hflags = bit-or-u8 h2-flag-end-headers h2-flag-end-stream
-                    _ <- h2-frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) h2-frame-headers hflags sid hlen
+                    let hflags = bit-or-u8 flag-end-headers flag-end-stream
+                    _ <- frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) frame-headers hflags sid hlen
                     _ <- close-local-stream st slot sid
-                    H2WriteResult h2-err-no-error p2 sid 0
+                    conn/WriteResult err-no-error p2 sid 0
 
 -- | Server: emit a Trailers-Only single `HEADERS` (`END_HEADERS | END_STREAM`)
 -- frame containing `:status: 200`, `content-type: application/grpc`,
@@ -1736,41 +1747,41 @@ grpc-send-trailers conn sid grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
 -- zero-body error responses (`Unimplemented`, `DeadlineExceeded`,
 -- `InvalidArgument`, etc.).
 #[no-alloc]
-grpc-send-trailers-only: H2Conn -> U32 -> U8
+send-trailers-only: Conn -> U32 -> U8
   -> I64 -> U32
   -> I64 -> U32 -> U32
-  -> [MVar] H2WriteResult
-grpc-send-trailers-only conn sid grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then H2WriteResult h2-err-internal-error tx-pos sid 0
+  -> [MVar] conn/WriteResult
+send-trailers-only conn sid grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then conn/WriteResult err-internal-error tx-pos sid 0
   else do
-    st <- h2-conn-streams conn
-    slot <- h2-stream-lookup st sid
-    if eq-u32 slot h2-slot-none then H2WriteResult h2-err-stream-closed tx-pos sid 0
+    st <- streams conn
+    slot <- stream-lookup st sid
+    if eq-u32 slot slot-none then conn/WriteResult err-stream-closed tx-pos sid 0
       else do
-        cur-st <- h2-stream-slot-state st slot
-        if both (ne-u8 cur-st h2-st-open) (ne-u8 cur-st h2-st-half-closed-remote) then
-            H2WriteResult h2-err-stream-closed tx-pos sid 0
+        cur-st <- stream-slot-state st slot
+        if both (ne-u8 cur-st st-open) (ne-u8 cur-st st-half-closed-remote) then
+            conn/WriteResult err-stream-closed tx-pos sid 0
           else if lt-u32 (saturating-sub-u32 tx-cap tx-pos) 48 then
-            H2WriteResult h2-err-internal-error tx-pos sid 0
+            conn/WriteResult err-internal-error tx-pos sid 0
           else do
-            let hdr-start = wrapping-add-u32 tx-pos h2-frame-header-len
-            enc <- h2-conn-hpack-encoder conn
-            r-sz <- hpack-encoder-flush-size-updates enc tx-addr hdr-start tx-cap
-            if ne-u32 r-sz.hw-status hpack-ok then H2WriteResult h2-err-internal-error tx-pos sid 0
+            let hdr-start = wrapping-add-u32 tx-pos header-len
+            enc <- hpack-encoder conn
+            r-sz <- encoder-flush-size-updates enc tx-addr hdr-start tx-cap
+            if ne-u32 r-sz.hw-status ok then conn/WriteResult err-internal-error tx-pos sid 0
               else do
-                r-st <- hpack-encode-indexed tx-addr r-sz.hw-next-pos tx-cap 8 -- `:status: 200`
-                if ne-u32 r-st.hw-status hpack-ok then H2WriteResult h2-err-internal-error tx-pos sid 0
+                r-st <- encode-indexed tx-addr r-sz.hw-next-pos tx-cap 8 -- `:status: 200`
+                if ne-u32 r-st.hw-status ok then conn/WriteResult err-internal-error tx-pos sid 0
                   else do
                     p1 <- hpack-put-ct-grpc tx-addr r-st.hw-next-pos tx-cap
                     p2 <- if ne-u32 p1 0 then hpack-put-grpc-status tx-addr p1 tx-cap grpc-status else 0
                     p3 <- if ne-u32 p2 0 then hpack-put-grpc-message tx-addr p2 tx-cap msg-addr msg-len else 0
-                    if eq-u32 p3 0 then H2WriteResult h2-err-internal-error tx-pos sid 0
+                    if eq-u32 p3 0 then conn/WriteResult err-internal-error tx-pos sid 0
                       else do
                         let hlen = wrapping-sub-u32 p3 hdr-start
-                        let hflags = bit-or-u8 h2-flag-end-headers h2-flag-end-stream
-                        _ <- h2-frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) h2-frame-headers hflags sid hlen
+                        let hflags = bit-or-u8 flag-end-headers flag-end-stream
+                        _ <- frame-write-headroom-raw (wrapping-add-i64 tx-addr (u32-to-i64 hdr-start)) frame-headers hflags sid hlen
                         _ <- close-local-stream st slot sid
-                        H2WriteResult h2-err-no-error p3 sid 0
+                        conn/WriteResult err-no-error p3 sid 0
 
 -- =========================================================================
 -- 8. Client-Side HTTP/2 Frame Feed over `H2Conn` (`#[no-alloc]`)
@@ -1778,62 +1789,62 @@ grpc-send-trailers-only conn sid grpc-status msg-addr msg-len tx-addr tx-pos tx-
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-ok: U32
-grpc-cf-ok = 0
+cf-ok: U32
+cf-ok = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-need-more: U32
-grpc-cf-need-more = 1
+cf-need-more: U32
+cf-need-more = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-response-headers: U32
-grpc-cf-response-headers = 2
+cf-response-headers: U32
+cf-response-headers = 2
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-data: U32
-grpc-cf-data = 3
+cf-data: U32
+cf-data = 3
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-trailers: U32
-grpc-cf-trailers = 4
+cf-trailers: U32
+cf-trailers = 4
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-trailers-only: U32
-grpc-cf-trailers-only = 5
+cf-trailers-only: U32
+cf-trailers-only = 5
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-stream-reset: U32
-grpc-cf-stream-reset = 6
+cf-stream-reset: U32
+cf-stream-reset = 6
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-goaway: U32
-grpc-cf-goaway = 7
+cf-goaway: U32
+cf-goaway = 7
 
 #[inline(always)]
 #[no-alloc]
-grpc-cf-error: U32
-grpc-cf-error = 8
+cf-error: U32
+cf-error = 8
 
 -- | 32-byte POD result returned by `grpc-client-feed`.
 #[repr(C, value)]
-data GrpcClientFeedResult = {
-  gcfr-kind: U32,
-  gcfr-consumed: U32,
-  gcfr-tx-pos: U32,
-  gcfr-stream-id: U32,
-  gcfr-error: U32,
-  gcfr-data-off: U32,
-  gcfr-data-len: U32,
-  gcfr-hdr-count: U16,
-  gcfr-end-stream: U8,
-  gcfr-pad: U8,
+data ClientFeedResult = {
+  kind: U32,
+  consumed: U32,
+  tx-pos: U32,
+  stream-id: U32,
+  error: U32,
+  data-off: U32,
+  data-len: U32,
+  hdr-count: U16,
+  end-stream: U8,
+  pad: U8,
 
 }
 -- | Client-side HTTP/2 frame dispatcher over `H2Conn` (`h2-role-client`).
@@ -1843,305 +1854,305 @@ data GrpcClientFeedResult = {
 -- stream `WINDOW_UPDATE`) on client-initiated odd streams using `conn`'s
 -- `H2StreamTable` and `HpackDecoder` (`#[no-alloc]`).
 #[no-alloc]
-grpc-client-feed: H2Conn
+client-feed: Conn
   -> I64 -> U32 -> U32
   -> I64 -> U32 -> U32
-  -> [MVar] GrpcClientFeedResult
-grpc-client-feed conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap =
-  if not-bool (h2-conn-valid conn) then
-    GrpcClientFeedResult grpc-cf-error 0 tx-pos 0 h2-err-internal-error 0 0 0 0 0
+  -> [MVar] ClientFeedResult
+client-feed conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap =
+  if not-bool (valid conn) then
+    ClientFeedResult cf-error 0 tx-pos 0 err-internal-error 0 0 0 0 0
   else
     let avail = saturating-sub-u32 rx-len rx-off in
-    if lt-u32 avail h2-frame-header-len then
-      GrpcClientFeedResult grpc-cf-need-more 0 tx-pos 0 h2-err-no-error 0 0 0 0 0
+    if lt-u32 avail header-len then
+      ClientFeedResult cf-need-more 0 tx-pos 0 err-no-error 0 0 0 0 0
     else do
-      hdr <- h2-frame-read-header-dma rx-addr rx-off
-      let verr = h2-frame-validate-header hdr h2-default-max-frame-size
-      if ne-u32 verr h2-err-no-error then
-          GrpcClientFeedResult grpc-cf-error 0 tx-pos hdr.fh-stream-id verr 0 0 0 0 0
+      hdr <- frame-read-header-dma rx-addr rx-off
+      let verr = frame-validate-header hdr default-max-frame-size
+      if ne-u32 verr err-no-error then
+          ClientFeedResult cf-error 0 tx-pos hdr.fh-stream-id verr 0 0 0 0 0
         else
-          let total = wrapping-add-u32 h2-frame-header-len hdr.fh-length in
+          let total = wrapping-add-u32 header-len hdr.fh-length in
           if lt-u32 avail total then
-            GrpcClientFeedResult grpc-cf-need-more 0 tx-pos 0 h2-err-no-error 0 0 0 0 0
+            ClientFeedResult cf-need-more 0 tx-pos 0 err-no-error 0 0 0 0 0
           else
             let ftype = hdr.fh-type in
             let flags = hdr.fh-flags in
             let sid = hdr.fh-stream-id in
             let plen = hdr.fh-length in
-            let payload-off = wrapping-add-u32 rx-off h2-frame-header-len in
+            let payload-off = wrapping-add-u32 rx-off header-len in
             -- Connection-level control frames -> delegate straight to `h2-conn-feed`!
-            if either (eq-u8 ftype h2-frame-settings)
-                      (either (eq-u8 ftype h2-frame-ping)
-                              (either (eq-u8 ftype h2-frame-goaway)
-                                      (both (eq-u8 ftype h2-frame-window-update) (eq-u32 sid 0)))) then do
-              fr <- h2-conn-feed conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap
+            if either (eq-u8 ftype frame-settings)
+                      (either (eq-u8 ftype frame-ping)
+                              (either (eq-u8 ftype frame-goaway)
+                                      (both (eq-u8 ftype frame-window-update) (eq-u32 sid 0)))) then do
+              fr <- feed conn rx-addr rx-off rx-len tx-addr tx-pos tx-cap
               let kind = (
-                if eq-u32 fr.fr-status h2-feed-goaway then grpc-cf-goaway
-                else if eq-u32 fr.fr-status h2-feed-error then grpc-cf-error
-                else grpc-cf-ok)
-              GrpcClientFeedResult kind fr.fr-consumed fr.fr-tx-pos fr.fr-stream-id fr.fr-error 0 0 0 0 0
+                if eq-u32 fr.fr-status feed-goaway then cf-goaway
+                else if eq-u32 fr.fr-status feed-error then cf-error
+                else cf-ok)
+              ClientFeedResult kind fr.fr-consumed fr.fr-tx-pos fr.fr-stream-id fr.fr-error 0 0 0 0 0
             -- Stream WINDOW_UPDATE (sid > 0)
-            else if eq-u8 ftype h2-frame-window-update then do
-              inc <- bit-and-u32 (h2-read-be32 (wrapping-add-i64 rx-addr (u32-to-i64 payload-off))) h2-max-window-size
+            else if eq-u8 ftype frame-window-update then do
+              inc <- bit-and-u32 (read-be32 (wrapping-add-i64 rx-addr (u32-to-i64 payload-off))) max-window-size
               if eq-u32 inc 0 then
-                  GrpcClientFeedResult grpc-cf-error total tx-pos sid h2-err-protocol-error 0 0 0 0 0
+                  ClientFeedResult cf-error total tx-pos sid err-protocol-error 0 0 0 0 0
                 else do
-                  st <- h2-conn-streams conn
-                  slot <- h2-stream-lookup st sid
-                  if eq-u32 slot h2-slot-none then
-                      GrpcClientFeedResult grpc-cf-ok total tx-pos sid h2-err-no-error 0 0 0 0 0
+                  st <- streams conn
+                  slot <- stream-lookup st sid
+                  if eq-u32 slot slot-none then
+                      ClientFeedResult cf-ok total tx-pos sid err-no-error 0 0 0 0 0
                     else do
-                      werr <- h2-stream-add-send-window st slot inc
-                      if ne-u32 werr h2-err-no-error then
-                          GrpcClientFeedResult grpc-cf-error total tx-pos sid werr 0 0 0 0 0
+                      werr <- stream-add-send-window st slot inc
+                      if ne-u32 werr err-no-error then
+                          ClientFeedResult cf-error total tx-pos sid werr 0 0 0 0 0
                         else
-                          GrpcClientFeedResult grpc-cf-ok total tx-pos sid h2-err-no-error 0 0 0 0 0
+                          ClientFeedResult cf-ok total tx-pos sid err-no-error 0 0 0 0 0
             -- RST_STREAM (sid > 0)
-            else if eq-u8 ftype h2-frame-rst-stream then do
-              rst-err <- h2-read-be32 (wrapping-add-i64 rx-addr (u32-to-i64 payload-off))
-              st <- h2-conn-streams conn
-              _ <- h2-stream-close st sid
-              GrpcClientFeedResult grpc-cf-stream-reset total tx-pos sid rst-err 0 0 0 1 0
+            else if eq-u8 ftype frame-rst-stream then do
+              rst-err <- read-be32 (wrapping-add-i64 rx-addr (u32-to-i64 payload-off))
+              st <- streams conn
+              _ <- stream-close st sid
+              ClientFeedResult cf-stream-reset total tx-pos sid rst-err 0 0 0 1 0
             -- HEADERS (response headers, trailers, or Trailers-Only)
-            else if eq-u8 ftype h2-frame-headers then do
-              st <- h2-conn-streams conn
-              slot <- h2-stream-lookup st sid
-              if eq-u32 slot h2-slot-none then
-                  GrpcClientFeedResult grpc-cf-error total tx-pos sid h2-err-stream-closed 0 0 0 0 0
+            else if eq-u8 ftype frame-headers then do
+              st <- streams conn
+              slot <- stream-lookup st sid
+              if eq-u32 slot slot-none then
+                  ClientFeedResult cf-error total tx-pos sid err-stream-closed 0 0 0 0 0
                 else do
-                  pb <- h2-frame-strip-padding-dma rx-addr payload-off plen flags
-                  if ne-u32 pb.pb-err h2-err-no-error then
-                      GrpcClientFeedResult grpc-cf-error total tx-pos sid pb.pb-err 0 0 0 0 0
+                  pb <- frame-strip-padding-dma rx-addr payload-off plen flags
+                  if ne-u32 pb.pb-err err-no-error then
+                      ClientFeedResult cf-error total tx-pos sid pb.pb-err 0 0 0 0 0
                     else
-                      let has-prio = ne-u8 (bit-and-u8 flags h2-flag-priority) 0 in
+                      let has-prio = ne-u8 (bit-and-u8 flags flag-priority) 0 in
                       if both has-prio (lt-u32 pb.pb-data-len 5) then
-                        GrpcClientFeedResult grpc-cf-error total tx-pos sid h2-err-frame-size-error 0 0 0 0 0
+                        ClientFeedResult cf-error total tx-pos sid err-frame-size-error 0 0 0 0 0
                       else do
                         let frag-off = if has-prio then wrapping-add-u32 pb.pb-data-off 5 else pb.pb-data-off
                         let frag-len = if has-prio then wrapping-sub-u32 pb.pb-data-len 5 else pb.pb-data-len
-                        dec <- h2-conn-hpack-decoder conn
-                        let hdrs-addr = h2-conn-decoded-hdrs-addr conn
-                        let text-addr = h2-conn-decoded-text-addr conn
-                        dr <- hpack-decode-block dec (wrapping-add-i64 rx-addr (u32-to-i64 frag-off)) frag-len hdrs-addr 128 text-addr 8192
-                        if ne-u32 dr.hd-status hpack-ok then
-                            GrpcClientFeedResult grpc-cf-error total tx-pos sid h2-err-compression-error 0 0 0 0 0
+                        dec <- hpack-decoder conn
+                        let hdrs-addr = decoded-hdrs-addr conn
+                        let text-addr = decoded-text-addr conn
+                        dr <- decode-block dec (wrapping-add-i64 rx-addr (u32-to-i64 frag-off)) frag-len hdrs-addr 128 text-addr 8192
+                        if ne-u32 dr.hd-status ok then
+                            ClientFeedResult cf-error total tx-pos sid err-compression-error 0 0 0 0 0
                           else do
-                            let es = if ne-u8 (bit-and-u8 flags h2-flag-end-stream) 0 then (1: U8) else (0: U8)
-                            old-fl <- h2-stream-slot-flags st slot
-                            let had-hdrs = ne-u8 (bit-and-u8 old-fl h2-sflag-headers-recv) 0
-                            let new-fl = bit-or-u8 (bit-or-u8 old-fl h2-sflag-headers-recv) (if ne-u8 es 0 then h2-sflag-end-stream-recv else 0)
-                            _ <- h2-stream-slot-set-flags st slot new-fl
+                            let es = if ne-u8 (bit-and-u8 flags flag-end-stream) 0 then (1: U8) else (0: U8)
+                            old-fl <- stream-slot-flags st slot
+                            let had-hdrs = ne-u8 (bit-and-u8 old-fl sflag-headers-recv) 0
+                            let new-fl = bit-or-u8 (bit-or-u8 old-fl sflag-headers-recv) (if ne-u8 es 0 then sflag-end-stream-recv else 0)
+                            _ <- stream-slot-set-flags st slot new-fl
                             _ <- (
                               if ne-u8 es 0 then do
-                                cur-st <- h2-stream-slot-state st slot
-                                let nxt-st = h2-stream-transition cur-st h2-sev-recv-end-stream
-                                _ <- h2-stream-slot-set-state st slot nxt-st
-                                if eq-u8 nxt-st h2-st-closed then do
-                                    _ <- h2-stream-close st sid
+                                cur-st <- stream-slot-state st slot
+                                let nxt-st = stream-transition cur-st sev-recv-end-stream
+                                _ <- stream-slot-set-state st slot nxt-st
+                                if eq-u8 nxt-st st-closed then do
+                                    _ <- stream-close st sid
                                     ()
                                   else ()
                               else ())
                             let kind = (
                               if had-hdrs then
-                                if ne-u8 es 0 then grpc-cf-trailers else grpc-cf-error
+                                if ne-u8 es 0 then cf-trailers else cf-error
                               else
-                                if ne-u8 es 0 then grpc-cf-trailers-only else grpc-cf-response-headers)
-                            let err = if eq-u32 kind grpc-cf-error then h2-err-protocol-error else h2-err-no-error
-                            GrpcClientFeedResult kind total tx-pos sid err 0 0 (wrapping-u32-to-u16 dr.hd-header-count) es 0
+                                if ne-u8 es 0 then cf-trailers-only else cf-response-headers)
+                            let err = if eq-u32 kind cf-error then err-protocol-error else err-no-error
+                            ClientFeedResult kind total tx-pos sid err 0 0 (wrapping-u32-to-u16 dr.hd-header-count) es 0
             -- DATA (server response payload)
-            else if eq-u8 ftype h2-frame-data then do
-              st <- h2-conn-streams conn
-              slot <- h2-stream-lookup st sid
-              if eq-u32 slot h2-slot-none then
-                  GrpcClientFeedResult grpc-cf-error total tx-pos sid h2-err-stream-closed 0 0 0 0 0
+            else if eq-u8 ftype frame-data then do
+              st <- streams conn
+              slot <- stream-lookup st sid
+              if eq-u32 slot slot-none then
+                  ClientFeedResult cf-error total tx-pos sid err-stream-closed 0 0 0 0 0
                 else do
-                  cur-st <- h2-stream-slot-state st slot
-                  if both (ne-u8 cur-st h2-st-open) (ne-u8 cur-st h2-st-half-closed-local) then
-                      GrpcClientFeedResult grpc-cf-error total tx-pos sid h2-err-stream-closed 0 0 0 0 0
+                  cur-st <- stream-slot-state st slot
+                  if both (ne-u8 cur-st st-open) (ne-u8 cur-st st-half-closed-local) then
+                      ClientFeedResult cf-error total tx-pos sid err-stream-closed 0 0 0 0 0
                     else do
-                      serr <- h2-stream-consume-recv-window st slot plen
-                      if ne-u32 serr h2-err-no-error then
-                          GrpcClientFeedResult grpc-cf-error total tx-pos sid serr 0 0 0 0 0
+                      serr <- stream-consume-recv-window st slot plen
+                      if ne-u32 serr err-no-error then
+                          ClientFeedResult cf-error total tx-pos sid serr 0 0 0 0 0
                         else do
-                          pb <- h2-frame-strip-padding-dma rx-addr payload-off plen flags
-                          if ne-u32 pb.pb-err h2-err-no-error then
-                              GrpcClientFeedResult grpc-cf-error total tx-pos sid pb.pb-err 0 0 0 0 0
+                          pb <- frame-strip-padding-dma rx-addr payload-off plen flags
+                          if ne-u32 pb.pb-err err-no-error then
+                              ClientFeedResult cf-error total tx-pos sid pb.pb-err 0 0 0 0 0
                             else do
-                              let es = if ne-u8 (bit-and-u8 flags h2-flag-end-stream) 0 then (1: U8) else (0: U8)
+                              let es = if ne-u8 (bit-and-u8 flags flag-end-stream) 0 then (1: U8) else (0: U8)
                               out-tx <- (
                                 if ne-u8 es 0 then tx-pos
                                 else do
-                                  scons <- h2-stream-slot-recv-consumed st slot
+                                  scons <- stream-slot-recv-consumed st slot
                                   if ge-u32 scons 32767 then do
-                                      wt1 <- h2-write-window-update-dma tx-addr tx-pos tx-cap 0 scons
+                                      wt1 <- write-window-update-dma tx-addr tx-pos tx-cap 0 scons
                                       let tx1 = if ne-u32 wt1 0 then wt1 else tx-pos
-                                      wt2 <- h2-write-window-update-dma tx-addr tx1 tx-cap sid scons
+                                      wt2 <- write-window-update-dma tx-addr tx1 tx-cap sid scons
                                       if ne-u32 wt2 0 then do
-                                          _ <- h2-stream-credit-recv-window st slot scons
+                                          _ <- stream-credit-recv-window st slot scons
                                           wt2
                                         else tx1
                                     else tx-pos)
                               _ <- (
                                 if ne-u8 es 0 then do
-                                  let nxt-st = h2-stream-transition cur-st h2-sev-recv-end-stream
-                                  _ <- h2-stream-slot-set-state st slot nxt-st
-                                  if eq-u8 nxt-st h2-st-closed then do
-                                      _ <- h2-stream-close st sid
+                                  let nxt-st = stream-transition cur-st sev-recv-end-stream
+                                  _ <- stream-slot-set-state st slot nxt-st
+                                  if eq-u8 nxt-st st-closed then do
+                                      _ <- stream-close st sid
                                       ()
                                     else ()
                                 else ())
-                              GrpcClientFeedResult grpc-cf-data total out-tx sid h2-err-no-error pb.pb-data-off pb.pb-data-len 0 es 0
+                              ClientFeedResult cf-data total out-tx sid err-no-error pb.pb-data-off pb.pb-data-len 0 es 0
             else
-              GrpcClientFeedResult grpc-cf-ok total tx-pos sid h2-err-no-error 0 0 0 0 0
+              ClientFeedResult cf-ok total tx-pos sid err-no-error 0 0 0 0 0
 
 -- =========================================================================
 -- 9. All 4 RPC Streaming Modes & Full Client+Server `GrpcCallState` Machine
 -- =========================================================================
 
 -- | All 4 gRPC RPC streaming modes (auto-niched single-word Raw enum).
-data GrpcRpcMode
-  | GrpcUnary: GrpcRpcMode
-  | GrpcServerStreaming: GrpcRpcMode
-  | GrpcClientStreaming: GrpcRpcMode
-  | GrpcBidiStreaming: GrpcRpcMode
+data RpcMode
+  | Unary: RpcMode
+  | ServerStreaming: RpcMode
+  | ClientStreaming: RpcMode
+  | BidiStreaming: RpcMode
 
 #[inline(always)]
 #[no-alloc]
-grpc-mode-unary: U8
-grpc-mode-unary = 0
+mode-unary: U8
+mode-unary = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-mode-server-streaming: U8
-grpc-mode-server-streaming = 1
+mode-server-streaming: U8
+mode-server-streaming = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-mode-client-streaming: U8
-grpc-mode-client-streaming = 2
+mode-client-streaming: U8
+mode-client-streaming = 2
 
 #[inline(always)]
 #[no-alloc]
-grpc-mode-bidi-streaming: U8
-grpc-mode-bidi-streaming = 3
+mode-bidi-streaming: U8
+mode-bidi-streaming = 3
 
 #[no-alloc]
-grpc-rpc-mode-to-u8: GrpcRpcMode -> U8
-grpc-rpc-mode-to-u8 m = case m of
-  GrpcUnary -> 0
-  GrpcServerStreaming -> 1
-  GrpcClientStreaming -> 2
-  GrpcBidiStreaming -> 3
+rpc-mode-to-u8: RpcMode -> U8
+rpc-mode-to-u8 m = case m of
+  Unary -> 0
+  ServerStreaming -> 1
+  ClientStreaming -> 2
+  BidiStreaming -> 3
 
-grpc-rpc-mode-from-u8: U8 -> GrpcRpcMode
-grpc-rpc-mode-from-u8 c =
-  if eq-u8 c 0 then GrpcUnary
-  else if eq-u8 c 1 then GrpcServerStreaming
-  else if eq-u8 c 2 then GrpcClientStreaming
-  else GrpcBidiStreaming
+rpc-mode-from-u8: U8 -> RpcMode
+rpc-mode-from-u8 c =
+  if eq-u8 c 0 then Unary
+  else if eq-u8 c 1 then ServerStreaming
+  else if eq-u8 c 2 then ClientStreaming
+  else BidiStreaming
 
 #[inline(always)]
 #[no-alloc]
-grpc-rpc-mode-eq: GrpcRpcMode -> GrpcRpcMode -> Bool
-grpc-rpc-mode-eq a b = eq-u8 (grpc-rpc-mode-to-u8 a) (grpc-rpc-mode-to-u8 b)
+rpc-mode-eq: RpcMode -> RpcMode -> Bool
+rpc-mode-eq a b = eq-u8 (rpc-mode-to-u8 a) (rpc-mode-to-u8 b)
 
 #[inline(always)]
 #[no-alloc]
-grpc-role-server: U8
-grpc-role-server = 0
+role-server: U8
+role-server = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-role-client: U8
-grpc-role-client = 1
+role-client: U8
+role-client = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-phase-idle: U8
-grpc-phase-idle = 0
+phase-idle: U8
+phase-idle = 0
 
 #[inline(always)]
 #[no-alloc]
-grpc-phase-active: U8
-grpc-phase-active = 1
+phase-active: U8
+phase-active = 1
 
 #[inline(always)]
 #[no-alloc]
-grpc-phase-half-closed-req: U8
-grpc-phase-half-closed-req = 2
+phase-half-closed-req: U8
+phase-half-closed-req = 2
 
 #[inline(always)]
 #[no-alloc]
-grpc-phase-closed: U8
-grpc-phase-closed = 3
+phase-closed: U8
+phase-closed = 3
 
 #[inline(always)]
 #[no-alloc]
-grpc-phase-failed: U8
-grpc-phase-failed = 4
+phase-failed: U8
+phase-failed = 4
 
 -- | 40-byte POD call state machine for both server and client gRPC calls
 -- across all 4 streaming modes (`GrpcUnary`, `GrpcServerStreaming`,
 -- `GrpcClientStreaming`, `GrpcBidiStreaming`).
 #[repr(C, value)]
-data GrpcCallState = {
-  gcs-stream-id: U32,
-  gcs-mode: U8,
-  gcs-role: U8,
-  gcs-phase: U8,
-  gcs-status: U8,
-  gcs-resp-headers-done: U8,
-  gcs-trailers-only: U8,
-  gcs-pad: U16,
-  gcs-req-count: U32,
-  gcs-resp-count: U32,
-  gcs-max-msg-size: U32,
-  gcs-deadline-ns: U64,
-  gcs-last-tx-pos: U32,
-  gcs-last-err: U32,
+data CallState = {
+  stream-id: U32,
+  mode: U8,
+  role: U8,
+  phase: U8,
+  status: U8,
+  resp-headers-done: U8,
+  trailers-only: U8,
+  pad: U16,
+  req-count: U32,
+  resp-count: U32,
+  max-msg-size: U32,
+  deadline-ns: U64,
+  last-tx-pos: U32,
+  last-err: U32,
 
 }
 #[inline(always)]
 #[no-alloc]
 mode-allows-multi-req: U8 -> Bool
 mode-allows-multi-req mode =
-  either (eq-u8 mode grpc-mode-client-streaming) (eq-u8 mode grpc-mode-bidi-streaming)
+  either (eq-u8 mode mode-client-streaming) (eq-u8 mode mode-bidi-streaming)
 
 #[inline(always)]
 #[no-alloc]
 mode-allows-multi-resp: U8 -> Bool
 mode-allows-multi-resp mode =
-  either (eq-u8 mode grpc-mode-server-streaming) (eq-u8 mode grpc-mode-bidi-streaming)
+  either (eq-u8 mode mode-server-streaming) (eq-u8 mode mode-bidi-streaming)
 
 #[inline(always)]
 #[no-alloc]
-grpc-call-new-server: U32 -> U8 -> U32 -> U64 -> GrpcCallState
-grpc-call-new-server sid mode max-msg-size deadline-ns =
-  GrpcCallState sid mode grpc-role-server grpc-phase-active grpc-code-ok 0 0 0 0 0 max-msg-size deadline-ns 0 h2-err-no-error
+call-new-server: U32 -> U8 -> U32 -> U64 -> CallState
+call-new-server sid mode max-msg-size deadline-ns =
+  CallState sid mode role-server phase-active code-ok 0 0 0 0 0 max-msg-size deadline-ns 0 err-no-error
 
 #[inline(always)]
 #[no-alloc]
-grpc-call-new-client: U32 -> U8 -> U32 -> U64 -> GrpcCallState
-grpc-call-new-client sid mode max-msg-size deadline-ns =
-  GrpcCallState sid mode grpc-role-client grpc-phase-idle grpc-code-ok 0 0 0 0 0 max-msg-size deadline-ns 0 h2-err-no-error
+call-new-client: U32 -> U8 -> U32 -> U64 -> CallState
+call-new-client sid mode max-msg-size deadline-ns =
+  CallState sid mode role-client phase-idle code-ok 0 0 0 0 0 max-msg-size deadline-ns 0 err-no-error
 
 #[inline(always)]
 #[no-alloc]
-call-fail: GrpcCallState -> U8 -> U32 -> U32 -> GrpcCallState
+call-fail: CallState -> U8 -> U32 -> U32 -> CallState
 call-fail st grpc-err h2-err tx-pos =
-  GrpcCallState
-    st.gcs-stream-id
-    st.gcs-mode
-    st.gcs-role
-    grpc-phase-failed
+  CallState
+    st.stream-id
+    st.mode
+    st.role
+    phase-failed
     grpc-err
-    st.gcs-resp-headers-done
-    st.gcs-trailers-only
+    st.resp-headers-done
+    st.trailers-only
     0
-    st.gcs-req-count
-    st.gcs-resp-count
-    st.gcs-max-msg-size
-    st.gcs-deadline-ns
+    st.req-count
+    st.resp-count
+    st.max-msg-size
+    st.deadline-ns
     tx-pos
     h2-err
 
@@ -2149,249 +2160,249 @@ call-fail st grpc-err h2-err tx-pos =
 -- a `GrpcCallState` in `grpc-phase-active` (or `grpc-phase-failed` with exact
 -- gRPC error status on invalid request headers).
 #[no-alloc]
-grpc-server-accept-call: H2Conn -> U32 -> U8 -> U32 -> [MVar] GrpcCallState
-grpc-server-accept-call conn sid mode max-msg-size = do
-  let hdrs = h2-conn-decoded-hdrs-addr conn
-  let text = h2-conn-decoded-text-addr conn
-  cnt <- h2-conn-decoded-hdr-count conn
-  req-meta <- grpc-validate-request-headers hdrs text cnt
-  if eq-u8 req-meta.grm-valid 0 then
-      GrpcCallState sid mode grpc-role-server grpc-phase-failed req-meta.grm-err-status 0 0 0 0 0 max-msg-size 0 0 h2-err-protocol-error
+server-accept-call: Conn -> U32 -> U8 -> U32 -> [MVar] CallState
+server-accept-call conn sid mode max-msg-size = do
+  let hdrs = decoded-hdrs-addr conn
+  let text = decoded-text-addr conn
+  cnt <- decoded-hdr-count conn
+  req-meta <- validate-request-headers hdrs text cnt
+  if eq-u8 req-meta.valid 0 then
+      CallState sid mode role-server phase-failed req-meta.err-status 0 0 0 0 0 max-msg-size 0 0 err-protocol-error
     else
-      GrpcCallState sid mode grpc-role-server grpc-phase-active grpc-code-ok 0 0 0 0 0 max-msg-size req-meta.grm-timeout-ns 0 h2-err-no-error
+      CallState sid mode role-server phase-active code-ok 0 0 0 0 0 max-msg-size req-meta.timeout-ns 0 err-no-error
 
 -- | Server: record one received request message, enforcing Unary / Server-Streaming
 -- single-request cardinality (`req-count <= 1`).
 #[no-alloc]
-grpc-server-on-req-message: GrpcCallState -> GrpcCallState
-grpc-server-on-req-message st =
-  if ne-u8 st.gcs-phase grpc-phase-active then
-    call-fail st grpc-code-internal h2-err-protocol-error st.gcs-last-tx-pos
-  else if both (not-bool (mode-allows-multi-req st.gcs-mode)) (ge-u32 st.gcs-req-count 1) then
-    call-fail st grpc-code-internal h2-err-protocol-error st.gcs-last-tx-pos
+server-on-req-message: CallState -> CallState
+server-on-req-message st =
+  if ne-u8 st.phase phase-active then
+    call-fail st code-internal err-protocol-error st.last-tx-pos
+  else if both (not-bool (mode-allows-multi-req st.mode)) (ge-u32 st.req-count 1) then
+    call-fail st code-internal err-protocol-error st.last-tx-pos
   else
-    GrpcCallState
-      st.gcs-stream-id st.gcs-mode st.gcs-role st.gcs-phase st.gcs-status
-      st.gcs-resp-headers-done st.gcs-trailers-only 0
-      (wrapping-add-u32 st.gcs-req-count 1) st.gcs-resp-count
-      st.gcs-max-msg-size st.gcs-deadline-ns st.gcs-last-tx-pos h2-err-no-error
+    CallState
+      st.stream-id st.mode st.role st.phase st.status
+      st.resp-headers-done st.trailers-only 0
+      (wrapping-add-u32 st.req-count 1) st.resp-count
+      st.max-msg-size st.deadline-ns st.last-tx-pos err-no-error
 
 -- | Server: record client `END_STREAM` (half-closing the request side).
 #[no-alloc]
-grpc-server-on-req-end: GrpcCallState -> GrpcCallState
-grpc-server-on-req-end st =
-  if eq-u8 st.gcs-phase grpc-phase-active then
-    GrpcCallState
-      st.gcs-stream-id st.gcs-mode st.gcs-role grpc-phase-half-closed-req st.gcs-status
-      st.gcs-resp-headers-done st.gcs-trailers-only 0
-      st.gcs-req-count st.gcs-resp-count
-      st.gcs-max-msg-size st.gcs-deadline-ns st.gcs-last-tx-pos h2-err-no-error
+server-on-req-end: CallState -> CallState
+server-on-req-end st =
+  if eq-u8 st.phase phase-active then
+    CallState
+      st.stream-id st.mode st.role phase-half-closed-req st.status
+      st.resp-headers-done st.trailers-only 0
+      st.req-count st.resp-count
+      st.max-msg-size st.deadline-ns st.last-tx-pos err-no-error
   else st
 
 -- | Server: emit initial gRPC response `HEADERS` (`:status: 200`,
 -- `content-type: application/grpc`) on `conn`.
 #[no-alloc]
-grpc-server-send-headers: H2Conn -> GrpcCallState -> I64 -> U32 -> U32 -> [MVar] GrpcCallState
-grpc-server-send-headers conn st tx-addr tx-pos tx-cap =
-  if both (ne-u8 st.gcs-phase grpc-phase-active) (ne-u8 st.gcs-phase grpc-phase-half-closed-req) then
-    call-fail st grpc-code-internal h2-err-stream-closed tx-pos
-  else if ne-u8 st.gcs-resp-headers-done 0 then
-    call-fail st grpc-code-internal h2-err-protocol-error tx-pos
+server-send-headers: Conn -> CallState -> I64 -> U32 -> U32 -> [MVar] CallState
+server-send-headers conn st tx-addr tx-pos tx-cap =
+  if both (ne-u8 st.phase phase-active) (ne-u8 st.phase phase-half-closed-req) then
+    call-fail st code-internal err-stream-closed tx-pos
+  else if ne-u8 st.resp-headers-done 0 then
+    call-fail st code-internal err-protocol-error tx-pos
   else do
-    wr <- grpc-send-response-headers conn st.gcs-stream-id tx-addr tx-pos tx-cap
-    if ne-u32 wr.wr-error h2-err-no-error then
-        call-fail st grpc-code-internal wr.wr-error wr.wr-tx-pos
+    wr <- send-response-headers conn st.stream-id tx-addr tx-pos tx-cap
+    if ne-u32 wr.error err-no-error then
+        call-fail st code-internal wr.error wr.tx-pos
       else
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role st.gcs-phase st.gcs-status
-          1 st.gcs-trailers-only 0
-          st.gcs-req-count st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns wr.wr-tx-pos h2-err-no-error
+        CallState
+          st.stream-id st.mode st.role st.phase st.status
+          1 st.trailers-only 0
+          st.req-count st.resp-count
+          st.max-msg-size st.deadline-ns wr.tx-pos err-no-error
 
 -- | Server: emit one gRPC response message (`DATA`, NO `END_STREAM`).
 -- Auto-emits initial response `HEADERS` if not yet sent, and enforces
 -- Unary / Client-Streaming single-response cardinality (`resp-count <= 1`).
 #[no-alloc]
-grpc-server-send-message: H2Conn -> GrpcCallState -> U8
+server-send-message: Conn -> CallState -> U8
   -> I64 -> U32
   -> I64 -> U32 -> U32
-  -> [MVar] GrpcCallState
-grpc-server-send-message conn st compressed msg-addr msg-len tx-addr tx-pos tx-cap =
-  if both (ne-u8 st.gcs-phase grpc-phase-active) (ne-u8 st.gcs-phase grpc-phase-half-closed-req) then
-    call-fail st grpc-code-internal h2-err-stream-closed tx-pos
-  else if both (not-bool (mode-allows-multi-resp st.gcs-mode)) (ge-u32 st.gcs-resp-count 1) then
-    call-fail st grpc-code-internal h2-err-protocol-error tx-pos
-  else if gt-u32 msg-len st.gcs-max-msg-size then
-    call-fail st grpc-code-resource-exhausted h2-err-no-error tx-pos
+  -> [MVar] CallState
+server-send-message conn st compressed msg-addr msg-len tx-addr tx-pos tx-cap =
+  if both (ne-u8 st.phase phase-active) (ne-u8 st.phase phase-half-closed-req) then
+    call-fail st code-internal err-stream-closed tx-pos
+  else if both (not-bool (mode-allows-multi-resp st.mode)) (ge-u32 st.resp-count 1) then
+    call-fail st code-internal err-protocol-error tx-pos
+  else if gt-u32 msg-len st.max-msg-size then
+    call-fail st code-resource-exhausted err-no-error tx-pos
   else do
     st1 <- (
-      if eq-u8 st.gcs-resp-headers-done 0 then
-        grpc-server-send-headers conn st tx-addr tx-pos tx-cap
+      if eq-u8 st.resp-headers-done 0 then
+        server-send-headers conn st tx-addr tx-pos tx-cap
       else
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role st.gcs-phase st.gcs-status
-          st.gcs-resp-headers-done st.gcs-trailers-only 0
-          st.gcs-req-count st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns tx-pos h2-err-no-error)
-    if eq-u8 st1.gcs-phase grpc-phase-failed then st1
+        CallState
+          st.stream-id st.mode st.role st.phase st.status
+          st.resp-headers-done st.trailers-only 0
+          st.req-count st.resp-count
+          st.max-msg-size st.deadline-ns tx-pos err-no-error)
+    if eq-u8 st1.phase phase-failed then st1
       else do
-        wr <- grpc-send-message conn st1.gcs-stream-id compressed msg-addr msg-len 0 tx-addr st1.gcs-last-tx-pos tx-cap
-        if ne-u32 wr.wr-error h2-err-no-error then
-            call-fail st1 grpc-code-internal wr.wr-error wr.wr-tx-pos
+        wr <- send-message conn st1.stream-id compressed msg-addr msg-len 0 tx-addr st1.last-tx-pos tx-cap
+        if ne-u32 wr.error err-no-error then
+            call-fail st1 code-internal wr.error wr.tx-pos
           else
-            GrpcCallState
-              st1.gcs-stream-id st1.gcs-mode st1.gcs-role st1.gcs-phase st1.gcs-status
-              1 st1.gcs-trailers-only 0
-              st1.gcs-req-count (wrapping-add-u32 st1.gcs-resp-count 1)
-              st1.gcs-max-msg-size st1.gcs-deadline-ns wr.wr-tx-pos h2-err-no-error
+            CallState
+              st1.stream-id st1.mode st1.role st1.phase st1.status
+              1 st1.trailers-only 0
+              st1.req-count (wrapping-add-u32 st1.resp-count 1)
+              st1.max-msg-size st1.deadline-ns wr.tx-pos err-no-error
 
 -- | Server: conclude an RPC call with `grpc-status` and optional `grpc-message`.
 -- Automatically selects **Trailers-Only** (`grpc-send-trailers-only`) when no
 -- response headers or messages have been sent yet, or normal **Trailers**
 -- (`grpc-send-trailers`) otherwise.
 #[no-alloc]
-grpc-server-finish: H2Conn -> GrpcCallState -> U8
+server-finish: Conn -> CallState -> U8
   -> I64 -> U32
   -> I64 -> U32 -> U32
-  -> [MVar] GrpcCallState
-grpc-server-finish conn st grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
-  if both (ne-u8 st.gcs-phase grpc-phase-active) (ne-u8 st.gcs-phase grpc-phase-half-closed-req) then
-    call-fail st grpc-code-internal h2-err-stream-closed tx-pos
-  else if both (eq-u8 st.gcs-resp-headers-done 0) (eq-u32 st.gcs-resp-count 0) then do
-    wr <- grpc-send-trailers-only conn st.gcs-stream-id grpc-status msg-addr msg-len tx-addr tx-pos tx-cap
-    if ne-u32 wr.wr-error h2-err-no-error then
-        call-fail st grpc-code-internal wr.wr-error wr.wr-tx-pos
+  -> [MVar] CallState
+server-finish conn st grpc-status msg-addr msg-len tx-addr tx-pos tx-cap =
+  if both (ne-u8 st.phase phase-active) (ne-u8 st.phase phase-half-closed-req) then
+    call-fail st code-internal err-stream-closed tx-pos
+  else if both (eq-u8 st.resp-headers-done 0) (eq-u32 st.resp-count 0) then do
+    wr <- send-trailers-only conn st.stream-id grpc-status msg-addr msg-len tx-addr tx-pos tx-cap
+    if ne-u32 wr.error err-no-error then
+        call-fail st code-internal wr.error wr.tx-pos
       else
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role grpc-phase-closed grpc-status
+        CallState
+          st.stream-id st.mode st.role phase-closed grpc-status
           1 1 0
-          st.gcs-req-count st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns wr.wr-tx-pos h2-err-no-error
+          st.req-count st.resp-count
+          st.max-msg-size st.deadline-ns wr.tx-pos err-no-error
   else do
-    wr <- grpc-send-trailers conn st.gcs-stream-id grpc-status msg-addr msg-len tx-addr tx-pos tx-cap
-    if ne-u32 wr.wr-error h2-err-no-error then
-        call-fail st grpc-code-internal wr.wr-error wr.wr-tx-pos
+    wr <- send-trailers conn st.stream-id grpc-status msg-addr msg-len tx-addr tx-pos tx-cap
+    if ne-u32 wr.error err-no-error then
+        call-fail st code-internal wr.error wr.tx-pos
       else
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role grpc-phase-closed grpc-status
+        CallState
+          st.stream-id st.mode st.role phase-closed grpc-status
           1 0 0
-          st.gcs-req-count st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns wr.wr-tx-pos h2-err-no-error
+          st.req-count st.resp-count
+          st.max-msg-size st.deadline-ns wr.tx-pos err-no-error
 
 -- | Client: start an RPC call on `conn` stream `sid`, emitting gRPC request
 -- `HEADERS` and returning `GrpcCallState` in `grpc-phase-active`.
 #[no-alloc]
-grpc-client-start-call: H2Conn -> U32 -> U8 -> U32
+client-start-call: Conn -> U32 -> U8 -> U32
   -> I64 -> U32 -> I64 -> U32 -> U64
   -> I64 -> U32 -> U32
-  -> [MVar] GrpcCallState
-grpc-client-start-call conn sid mode max-msg-size path-addr path-len auth-addr auth-len timeout-ns tx-addr tx-pos tx-cap = do
-  wr <- grpc-send-request-headers conn sid path-addr path-len auth-addr auth-len timeout-ns tx-addr tx-pos tx-cap
-  if ne-u32 wr.wr-error h2-err-no-error then
-      GrpcCallState sid mode grpc-role-client grpc-phase-failed grpc-code-internal 0 0 0 0 0 max-msg-size timeout-ns wr.wr-tx-pos wr.wr-error
+  -> [MVar] CallState
+client-start-call conn sid mode max-msg-size path-addr path-len auth-addr auth-len timeout-ns tx-addr tx-pos tx-cap = do
+  wr <- send-request-headers conn sid path-addr path-len auth-addr auth-len timeout-ns tx-addr tx-pos tx-cap
+  if ne-u32 wr.error err-no-error then
+      CallState sid mode role-client phase-failed code-internal 0 0 0 0 0 max-msg-size timeout-ns wr.tx-pos wr.error
     else
-      GrpcCallState sid mode grpc-role-client grpc-phase-active grpc-code-ok 0 0 0 0 0 max-msg-size timeout-ns wr.wr-tx-pos h2-err-no-error
+      CallState sid mode role-client phase-active code-ok 0 0 0 0 0 max-msg-size timeout-ns wr.tx-pos err-no-error
 
 -- | Client: send one gRPC request message on `conn`, enforcing Unary /
 -- Server-Streaming single-request cardinality (`req-count <= 1`).
 #[no-alloc]
-grpc-client-send-message: H2Conn -> GrpcCallState -> U8
+client-send-message: Conn -> CallState -> U8
   -> I64 -> U32 -> U8
   -> I64 -> U32 -> U32
-  -> [MVar] GrpcCallState
-grpc-client-send-message conn st compressed msg-addr msg-len end-stream tx-addr tx-pos tx-cap =
-  if ne-u8 st.gcs-phase grpc-phase-active then
-    call-fail st grpc-code-internal h2-err-stream-closed tx-pos
-  else if both (not-bool (mode-allows-multi-req st.gcs-mode)) (ge-u32 st.gcs-req-count 1) then
-    call-fail st grpc-code-internal h2-err-protocol-error tx-pos
-  else if gt-u32 msg-len st.gcs-max-msg-size then
-    call-fail st grpc-code-resource-exhausted h2-err-no-error tx-pos
+  -> [MVar] CallState
+client-send-message conn st compressed msg-addr msg-len end-stream tx-addr tx-pos tx-cap =
+  if ne-u8 st.phase phase-active then
+    call-fail st code-internal err-stream-closed tx-pos
+  else if both (not-bool (mode-allows-multi-req st.mode)) (ge-u32 st.req-count 1) then
+    call-fail st code-internal err-protocol-error tx-pos
+  else if gt-u32 msg-len st.max-msg-size then
+    call-fail st code-resource-exhausted err-no-error tx-pos
   else do
-    wr <- grpc-send-message conn st.gcs-stream-id compressed msg-addr msg-len end-stream tx-addr tx-pos tx-cap
-    if ne-u32 wr.wr-error h2-err-no-error then
-        call-fail st grpc-code-internal wr.wr-error wr.wr-tx-pos
+    wr <- send-message conn st.stream-id compressed msg-addr msg-len end-stream tx-addr tx-pos tx-cap
+    if ne-u32 wr.error err-no-error then
+        call-fail st code-internal wr.error wr.tx-pos
       else
-        let next-phase = if ne-u8 end-stream 0 then grpc-phase-half-closed-req else grpc-phase-active in
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role next-phase st.gcs-status
-          st.gcs-resp-headers-done st.gcs-trailers-only 0
-          (wrapping-add-u32 st.gcs-req-count 1) st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns wr.wr-tx-pos h2-err-no-error
+        let next-phase = if ne-u8 end-stream 0 then phase-half-closed-req else phase-active in
+        CallState
+          st.stream-id st.mode st.role next-phase st.status
+          st.resp-headers-done st.trailers-only 0
+          (wrapping-add-u32 st.req-count 1) st.resp-count
+          st.max-msg-size st.deadline-ns wr.tx-pos err-no-error
 
 -- | Client: half-close the request stream (emits empty `DATA(END_STREAM)`).
 #[no-alloc]
-grpc-client-half-close: H2Conn -> GrpcCallState -> I64 -> U32 -> U32 -> [MVar] GrpcCallState
-grpc-client-half-close conn st tx-addr tx-pos tx-cap =
-  if ne-u8 st.gcs-phase grpc-phase-active then
-    call-fail st grpc-code-internal h2-err-stream-closed tx-pos
+client-half-close: Conn -> CallState -> I64 -> U32 -> U32 -> [MVar] CallState
+client-half-close conn st tx-addr tx-pos tx-cap =
+  if ne-u8 st.phase phase-active then
+    call-fail st code-internal err-stream-closed tx-pos
   else do
-    wr <- grpc-send-end-stream conn st.gcs-stream-id tx-addr tx-pos tx-cap
-    if ne-u32 wr.wr-error h2-err-no-error then
-        call-fail st grpc-code-internal wr.wr-error wr.wr-tx-pos
+    wr <- send-end-stream conn st.stream-id tx-addr tx-pos tx-cap
+    if ne-u32 wr.error err-no-error then
+        call-fail st code-internal wr.error wr.tx-pos
       else
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role grpc-phase-half-closed-req st.gcs-status
-          st.gcs-resp-headers-done st.gcs-trailers-only 0
-          st.gcs-req-count st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns wr.wr-tx-pos h2-err-no-error
+        CallState
+          st.stream-id st.mode st.role phase-half-closed-req st.status
+          st.resp-headers-done st.trailers-only 0
+          st.req-count st.resp-count
+          st.max-msg-size st.deadline-ns wr.tx-pos err-no-error
 
 -- | Client: record one decoded server response message, enforcing Unary /
 -- Client-Streaming single-response cardinality (`resp-count <= 1`).
 #[no-alloc]
-grpc-client-on-resp-message: GrpcCallState -> GrpcCallState
-grpc-client-on-resp-message st =
-  if both (ne-u8 st.gcs-phase grpc-phase-active) (ne-u8 st.gcs-phase grpc-phase-half-closed-req) then
-    call-fail st grpc-code-internal h2-err-protocol-error st.gcs-last-tx-pos
-  else if both (not-bool (mode-allows-multi-resp st.gcs-mode)) (ge-u32 st.gcs-resp-count 1) then
-    call-fail st grpc-code-internal h2-err-protocol-error st.gcs-last-tx-pos
+client-on-resp-message: CallState -> CallState
+client-on-resp-message st =
+  if both (ne-u8 st.phase phase-active) (ne-u8 st.phase phase-half-closed-req) then
+    call-fail st code-internal err-protocol-error st.last-tx-pos
+  else if both (not-bool (mode-allows-multi-resp st.mode)) (ge-u32 st.resp-count 1) then
+    call-fail st code-internal err-protocol-error st.last-tx-pos
   else
-    GrpcCallState
-      st.gcs-stream-id st.gcs-mode st.gcs-role st.gcs-phase st.gcs-status
-      st.gcs-resp-headers-done st.gcs-trailers-only 0
-      st.gcs-req-count (wrapping-add-u32 st.gcs-resp-count 1)
-      st.gcs-max-msg-size st.gcs-deadline-ns st.gcs-last-tx-pos h2-err-no-error
+    CallState
+      st.stream-id st.mode st.role st.phase st.status
+      st.resp-headers-done st.trailers-only 0
+      st.req-count (wrapping-add-u32 st.resp-count 1)
+      st.max-msg-size st.deadline-ns st.last-tx-pos err-no-error
 
 -- | Client: apply a `GrpcClientFeedResult` event from `grpc-client-feed` to
 -- `GrpcCallState`, parsing `:status`, `content-type`, and `grpc-status` from
 -- `conn`'s decoded header arrays.
 #[no-alloc]
-grpc-client-apply-feed: H2Conn -> GrpcCallState -> GrpcClientFeedResult -> [MVar] GrpcCallState
-grpc-client-apply-feed conn st fr =
-  if ne-u32 fr.gcfr-stream-id st.gcs-stream-id then st
-  else if eq-u32 fr.gcfr-kind grpc-cf-response-headers then do
-    req-meta <- grpc-parse-response-headers (h2-conn-decoded-hdrs-addr conn) (h2-conn-decoded-text-addr conn) (u16-to-u32 fr.gcfr-hdr-count)
+client-apply-feed: Conn -> CallState -> ClientFeedResult -> [MVar] CallState
+client-apply-feed conn st fr =
+  if ne-u32 fr.stream-id st.stream-id then st
+  else if eq-u32 fr.kind cf-response-headers then do
+    req-meta <- parse-response-headers (decoded-hdrs-addr conn) (decoded-text-addr conn) (u16-to-u32 fr.hdr-count)
     if both (ne-u8 req-meta.gres-has-http-status 0) (ne-u16 req-meta.gres-http-status 200) then
-        call-fail st (grpc-status-code-from-http req-meta.gres-http-status) h2-err-no-error fr.gcfr-tx-pos
-      else if eq-u8 req-meta.gres-content-type grpc-ct-invalid then
-        call-fail st grpc-code-unknown h2-err-protocol-error fr.gcfr-tx-pos
+        call-fail st (to-grpc-status-code req-meta.gres-http-status) err-no-error fr.tx-pos
+      else if eq-u8 req-meta.gres-content-type ct-invalid then
+        call-fail st code-unknown err-protocol-error fr.tx-pos
       else
-        GrpcCallState
-          st.gcs-stream-id st.gcs-mode st.gcs-role st.gcs-phase st.gcs-status
+        CallState
+          st.stream-id st.mode st.role st.phase st.status
           1 0 0
-          st.gcs-req-count st.gcs-resp-count
-          st.gcs-max-msg-size st.gcs-deadline-ns fr.gcfr-tx-pos h2-err-no-error
-  else if eq-u32 fr.gcfr-kind grpc-cf-trailers-only then do
-    req-meta <- grpc-parse-response-headers (h2-conn-decoded-hdrs-addr conn) (h2-conn-decoded-text-addr conn) (u16-to-u32 fr.gcfr-hdr-count)
+          st.req-count st.resp-count
+          st.max-msg-size st.deadline-ns fr.tx-pos err-no-error
+  else if eq-u32 fr.kind cf-trailers-only then do
+    req-meta <- parse-response-headers (decoded-hdrs-addr conn) (decoded-text-addr conn) (u16-to-u32 fr.hdr-count)
     let final-st = (
       if ne-u8 req-meta.gres-has-grpc-status 0 then req-meta.gres-grpc-status
-      else if ne-u8 req-meta.gres-has-http-status 0 then grpc-status-code-from-http req-meta.gres-http-status
-      else grpc-code-unknown)
-    GrpcCallState
-        st.gcs-stream-id st.gcs-mode st.gcs-role grpc-phase-closed final-st
+      else if ne-u8 req-meta.gres-has-http-status 0 then to-grpc-status-code req-meta.gres-http-status
+      else code-unknown)
+    CallState
+        st.stream-id st.mode st.role phase-closed final-st
         1 1 0
-        st.gcs-req-count st.gcs-resp-count
-        st.gcs-max-msg-size st.gcs-deadline-ns fr.gcfr-tx-pos h2-err-no-error
-  else if eq-u32 fr.gcfr-kind grpc-cf-trailers then do
-    req-meta <- grpc-parse-response-headers (h2-conn-decoded-hdrs-addr conn) (h2-conn-decoded-text-addr conn) (u16-to-u32 fr.gcfr-hdr-count)
-    let final-st = if ne-u8 req-meta.gres-has-grpc-status 0 then req-meta.gres-grpc-status else grpc-code-unknown
-    GrpcCallState
-        st.gcs-stream-id st.gcs-mode st.gcs-role grpc-phase-closed final-st
+        st.req-count st.resp-count
+        st.max-msg-size st.deadline-ns fr.tx-pos err-no-error
+  else if eq-u32 fr.kind cf-trailers then do
+    req-meta <- parse-response-headers (decoded-hdrs-addr conn) (decoded-text-addr conn) (u16-to-u32 fr.hdr-count)
+    let final-st = if ne-u8 req-meta.gres-has-grpc-status 0 then req-meta.gres-grpc-status else code-unknown
+    CallState
+        st.stream-id st.mode st.role phase-closed final-st
         1 0 0
-        st.gcs-req-count st.gcs-resp-count
-        st.gcs-max-msg-size st.gcs-deadline-ns fr.gcfr-tx-pos h2-err-no-error
-  else if eq-u32 fr.gcfr-kind grpc-cf-stream-reset then
-    let gst = grpc-status-from-rst-error fr.gcfr-error in
-    call-fail st gst fr.gcfr-error fr.gcfr-tx-pos
-  else if eq-u32 fr.gcfr-kind grpc-cf-error then
-    call-fail st grpc-code-internal fr.gcfr-error fr.gcfr-tx-pos
+        st.req-count st.resp-count
+        st.max-msg-size st.deadline-ns fr.tx-pos err-no-error
+  else if eq-u32 fr.kind cf-stream-reset then
+    let gst = status-from-rst-error fr.error in
+    call-fail st gst fr.error fr.tx-pos
+  else if eq-u32 fr.kind cf-error then
+    call-fail st code-internal fr.error fr.tx-pos
   else st

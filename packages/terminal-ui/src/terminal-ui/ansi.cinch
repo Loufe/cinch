@@ -2,6 +2,7 @@
 -- ANSI-aware string measurement, stripping, truncation, padding, and wrapping
 -- (Charm `x/ansi` + `termenv` + `crossterm` escape vocabulary).
 
+import text/builder as builder
 import data/bytes as bytes
 import data/string as string
 import algebra/arithmetic
@@ -11,11 +12,11 @@ import data/char hiding (code)
 import data/list
 import data/nat
 import data/option hiding (from-list, map)
-import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (Builder, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
-import text/base64 (base64-encode)
-import text/builder
+import text/base64 (encode)
+import text/builder (Builder, add-string, run)
 import text/show
 import terminal-ui/width
 
@@ -25,7 +26,7 @@ export UnderlineStyle, UnderlineNone, UnderlineSingle, UnderlineDouble, Underlin
 export underline-style-eq, underline-style-sgr
 export cursor-home, cursor-to, cursor-up, cursor-down, cursor-forward, cursor-back
 export cursor-save, cursor-restore, cursor-hide, cursor-show
-export CursorShape, CursorBlock, CursorBlockBlink, CursorUnderline, CursorUnderlineBlink, CursorBar, CursorBarBlink
+export CursorShape, Block, BlockBlink, Underline, UnderlineBlink, Bar, BarBlink
 export cursor-shape
 export clear-screen, clear-screen-below, clear-screen-above, clear-line, clear-line-right, clear-line-left
 export alt-screen-enter, alt-screen-exit
@@ -36,10 +37,10 @@ export focus-reporting-enable, focus-reporting-disable
 export kitty-keyboard-push, kitty-keyboard-pop
 export set-window-title, hyperlink, osc8-open, osc8-close, osc52-clipboard, osc52-copy
 export tmux-passthrough, screen-passthrough
-export strip-ansi, visible-width, max-line-width
+export strip, visible-width, max-line-width
 export split-lines, join-lines
-export ansi-truncate, ansi-pad-right, ansi-pad-left, ansi-pad-center
-export ansi-hard-wrap, ansi-word-wrap, ansi-slice-cols
+export truncate, pad-right, pad-left, pad-center
+export hard-wrap, word-wrap, slice-cols
 
 -- ------------------------------------------------------------------
 -- Control introducers
@@ -136,21 +137,21 @@ cursor-show: String
 cursor-show = "\u{1b}[?25h"
 
 data CursorShape
-  | CursorBlock: CursorShape
-  | CursorBlockBlink: CursorShape
-  | CursorUnderline: CursorShape
-  | CursorUnderlineBlink: CursorShape
-  | CursorBar: CursorShape
-  | CursorBarBlink: CursorShape
+  | Block: CursorShape
+  | BlockBlink: CursorShape
+  | Underline: CursorShape
+  | UnderlineBlink: CursorShape
+  | Bar: CursorShape
+  | BarBlink: CursorShape
 
 cursor-shape: CursorShape -> String
 cursor-shape shape = case shape of
-  CursorBlockBlink -> "\u{1b}[1 q"
-  CursorBlock -> "\u{1b}[2 q"
-  CursorUnderlineBlink -> "\u{1b}[3 q"
-  CursorUnderline -> "\u{1b}[4 q"
-  CursorBarBlink -> "\u{1b}[5 q"
-  CursorBar -> "\u{1b}[6 q"
+  BlockBlink -> "\u{1b}[1 q"
+  Block -> "\u{1b}[2 q"
+  UnderlineBlink -> "\u{1b}[3 q"
+  Underline -> "\u{1b}[4 q"
+  BarBlink -> "\u{1b}[5 q"
+  Bar -> "\u{1b}[6 q"
 
 clear-screen: String
 clear-screen = "\u{1b}[2J"
@@ -233,19 +234,19 @@ osc52-clipboard b64 = concat-all [osc, "52;c;", b64, bel]
 
 -- | OSC 52 clipboard write encoding plain UTF-8 `text` via SIMD Base64.
 osc52-copy: String -> String
-osc52-copy text = osc52-clipboard (base64-encode (to-bytes text))
+osc52-copy text = osc52-clipboard (encode (to-bytes text))
 
 -- Double every ESC (0x1b) byte for `tmux` DCS passthrough.
 double-esc-loop: Bytes -> Nat -> Nat -> Nat -> Builder -> Builder
 double-esc-loop bs seg i len acc =
   if i >= len then
-    if seg < len then builder-add-string (bytes-slice-str bs seg len) acc else acc
+    if seg < len then add-string (bytes-slice-str bs seg len) acc else acc
   else case byte-at bs i of
     None -> acc
     Some b ->
       if b == 27 then
-        let acc1 = if seg < i then builder-add-string (bytes-slice-str bs seg i) acc else acc in
-        double-esc-loop bs (i + 1) (i + 1) len (builder-add-string "\u{1b}\u{1b}" acc1)
+        let acc1 = if seg < i then add-string (bytes-slice-str bs seg i) acc else acc in
+        double-esc-loop bs (i + 1) (i + 1) len (add-string "\u{1b}\u{1b}" acc1)
       else double-esc-loop bs seg (i + 1) len acc
 
 -- | Wrap an escape sequence (OSC 11/52, Kitty APC, Sixel DCS) in a `tmux`
@@ -253,7 +254,7 @@ double-esc-loop bs seg i len acc =
 tmux-passthrough: String -> String
 tmux-passthrough seq =
   let bs = to-bytes seq in
-  let escaped = builder-run (double-esc-loop bs 0 0 (bytes/len bs) builder-new) in
+  let escaped = run (double-esc-loop bs 0 0 (bytes/len bs) builder/new) in
   concat-all ["\u{1b}Ptmux;", escaped, st]
 
 -- | Wrap an escape sequence in a GNU `screen` DCS passthrough envelope.
@@ -351,13 +352,13 @@ strip-ansi-loop bs i len acc =
         None -> acc
         Some (c, w) ->
           let step = if w == 0 then 1 else w in
-          strip-ansi-loop bs (i + step) len (builder-add-string (char-string c) acc)
+          strip-ansi-loop bs (i + step) len (add-string (char-string c) acc)
 
 -- | Remove all ANSI CSI/OSC/ESC sequences from `s`.
-strip-ansi: String -> String
-strip-ansi s =
+strip: String -> String
+strip s =
   let bs = to-bytes s in
-  builder-run (strip-ansi-loop bs 0 (bytes/len bs) builder-new)
+  run (strip-ansi-loop bs 0 (bytes/len bs) builder/new)
 
 #[decreases(len - i)]
 visible-width-loop: Bytes -> Nat -> Nat -> Nat -> Nat
@@ -441,87 +442,87 @@ trunc-loop bs i len cols limit had-ansi acc =
         let end = skip-escape-at bs i in
         if end <= i then (acc, had-ansi) else
         let seq = bytes-slice-str bs i end in
-        trunc-loop bs end len cols limit True (builder-add-string seq acc)
+        trunc-loop bs end len cols limit True (add-string seq acc)
       else case next-grapheme-span bs i len of
         None -> (acc, had-ansi)
         Some (next-i, cw) ->
           if next-i <= i then (acc, had-ansi)
           else if cols + cw > limit then (acc, had-ansi)
-          else trunc-loop bs next-i len (cols + cw) limit had-ansi (builder-add-string (grapheme-slice bs i next-i) acc)
+          else trunc-loop bs next-i len (cols + cw) limit had-ansi (add-string (grapheme-slice bs i next-i) acc)
 
 -- | Truncate a string to at most `max-cols` visible columns, appending `tail`
 -- (e.g. `"…"`) if truncation occurred and closing any open ANSI style.
-ansi-truncate: Nat -> String -> String -> String
-ansi-truncate max-cols tail-str s =
+truncate: Nat -> String -> String -> String
+truncate max-cols tail-str s =
   let w = visible-width s in
   if w <= max-cols then s
   else
     let tw = visible-width tail-str in
     if max-cols <= tw then
       let tbs = to-bytes tail-str in
-      case trunc-loop tbs 0 (bytes/len tbs) 0 max-cols False builder-new of
-        (b, _) -> builder-run b
+      case trunc-loop tbs 0 (bytes/len tbs) 0 max-cols False builder/new of
+        (b, _) -> run b
     else
       let keep = max-cols - tw in
       let bs = to-bytes s in
-      case trunc-loop bs 0 (bytes/len bs) 0 keep False builder-new of
+      case trunc-loop bs 0 (bytes/len bs) 0 keep False builder/new of
         (b, had-ansi) ->
-          let with-tail = builder-add-string tail-str b in
-          let closed = if had-ansi then builder-add-string sgr-reset with-tail else with-tail in
-          builder-run closed
+          let with-tail = add-string tail-str b in
+          let closed = if had-ansi then add-string sgr-reset with-tail else with-tail in
+          run closed
 
 -- | Slice visible columns `[start-col, start-col + width-cols)` while preserving
 -- leading ANSI state and appending a reset when ANSI sequences were seen.
-ansi-slice-cols: Nat -> Nat -> String -> String
-ansi-slice-cols start-col width-cols s =
+slice-cols: Nat -> Nat -> String -> String
+slice-cols start-col width-cols s =
   let bs = to-bytes s in
-  slice-cols-loop bs 0 (bytes/len bs) 0 start-col (start-col + width-cols) False builder-new
+  slice-cols-loop bs 0 (bytes/len bs) 0 start-col (start-col + width-cols) False builder/new
 
 #[decreases(len - i)]
 slice-cols-loop: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> Builder -> String
 slice-cols-loop bs i len col start-c end-c had-ansi acc =
   if i >= len then
-    builder-run (if had-ansi then builder-add-string sgr-reset acc else acc)
+    run (if had-ansi then add-string sgr-reset acc else acc)
   else case byte-at bs i of
-    None -> builder-run (if had-ansi then builder-add-string sgr-reset acc else acc)
+    None -> run (if had-ansi then add-string sgr-reset acc else acc)
     Some b0 ->
       if b0 == 27 then
         let end = skip-escape-at bs i in
-        if end <= i then builder-run (if had-ansi then builder-add-string sgr-reset acc else acc) else
+        if end <= i then run (if had-ansi then add-string sgr-reset acc else acc) else
         let seq = bytes-slice-str bs i end in
         if col < end-c then
-          slice-cols-loop bs end len col start-c end-c True (builder-add-string seq acc)
+          slice-cols-loop bs end len col start-c end-c True (add-string seq acc)
         else
           slice-cols-loop bs end len col start-c end-c had-ansi acc
       else case next-grapheme-span bs i len of
-        None -> builder-run (if had-ansi then builder-add-string sgr-reset acc else acc)
+        None -> run (if had-ansi then add-string sgr-reset acc else acc)
         Some (next-i, cw) ->
           if next-i <= i then
-            builder-run (if had-ansi then builder-add-string sgr-reset acc else acc)
+            run (if had-ansi then add-string sgr-reset acc else acc)
           else if col >= end-c then
-            builder-run (if had-ansi then builder-add-string sgr-reset acc else acc)
+            run (if had-ansi then add-string sgr-reset acc else acc)
           else if col + cw <= start-c then
             slice-cols-loop bs next-i len (col + cw) start-c end-c had-ansi acc
           else if col >= start-c && col + cw <= end-c then
-            slice-cols-loop bs next-i len (col + cw) start-c end-c had-ansi (builder-add-string (grapheme-slice bs i next-i) acc)
+            slice-cols-loop bs next-i len (col + cw) start-c end-c had-ansi (add-string (grapheme-slice bs i next-i) acc)
           else
             -- Wide grapheme straddling boundary: replace with space
-            slice-cols-loop bs next-i len (col + cw) start-c end-c had-ansi (builder-add-string " " acc)
+            slice-cols-loop bs next-i len (col + cw) start-c end-c had-ansi (add-string " " acc)
 
-ansi-pad-right: Nat -> String -> String
-ansi-pad-right target-w s =
+pad-right: Nat -> String -> String
+pad-right target-w s =
   let w = visible-width s in
   if w >= target-w then s
   else string/concat s (repeat (target-w - w) " ")
 
-ansi-pad-left: Nat -> String -> String
-ansi-pad-left target-w s =
+pad-left: Nat -> String -> String
+pad-left target-w s =
   let w = visible-width s in
   if w >= target-w then s
   else string/concat (repeat (target-w - w) " ") s
 
-ansi-pad-center: Nat -> String -> String
-ansi-pad-center target-w s =
+pad-center: Nat -> String -> String
+pad-center target-w s =
   let w = visible-width s in
   if w >= target-w then s
   else
@@ -537,30 +538,30 @@ ansi-hard-wrap-line max-cols line =
   else if visible-width line <= max-cols then [line]
   else
     let bs = to-bytes line in
-    hard-wrap-loop bs 0 (bytes/len bs) 0 max-cols builder-new Nil
+    hard-wrap-loop bs 0 (bytes/len bs) 0 max-cols builder/new Nil
 
 #[decreases(len - i)]
 hard-wrap-loop: Bytes -> Nat -> Nat -> Nat -> Nat -> Builder -> List String -> List String
 hard-wrap-loop bs i len col max-cols cur lines =
-  if i >= len then reverse (Cons (builder-run cur) lines)
+  if i >= len then reverse (Cons (run cur) lines)
   else case byte-at bs i of
-    None -> reverse (Cons (builder-run cur) lines)
+    None -> reverse (Cons (run cur) lines)
     Some b0 ->
       if b0 == 27 then
         let end = skip-escape-at bs i in
-        if end <= i then reverse (Cons (builder-run cur) lines) else
+        if end <= i then reverse (Cons (run cur) lines) else
         let seq = bytes-slice-str bs i end in
-        hard-wrap-loop bs end len col max-cols (builder-add-string seq cur) lines
+        hard-wrap-loop bs end len col max-cols (add-string seq cur) lines
       else case next-grapheme-span bs i len of
-        None -> reverse (Cons (builder-run cur) lines)
+        None -> reverse (Cons (run cur) lines)
         Some (next-i, cw) ->
-          if next-i <= i then reverse (Cons (builder-run cur) lines)
+          if next-i <= i then reverse (Cons (run cur) lines)
           else
             let g = grapheme-slice bs i next-i in
             if col > 0 && col + cw > max-cols then
-              hard-wrap-loop bs next-i len cw max-cols (builder-add-string g builder-new) (Cons (builder-run cur) lines)
+              hard-wrap-loop bs next-i len cw max-cols (add-string g builder/new) (Cons (run cur) lines)
             else
-              hard-wrap-loop bs next-i len (col + cw) max-cols (builder-add-string g cur) lines
+              hard-wrap-loop bs next-i len (col + cw) max-cols (add-string g cur) lines
 
 concat-map-lines: (String -> List String) -> List String -> List String
 concat-map-lines f xs = case xs of
@@ -573,8 +574,8 @@ append-all a b = case a of
   Cons x xs -> Cons x (append-all xs b)
 
 -- | Hard-wrap multi-line text to `max-cols` visible columns.
-ansi-hard-wrap: Nat -> String -> String
-ansi-hard-wrap max-cols text =
+hard-wrap: Nat -> String -> String
+hard-wrap max-cols text =
   join-lines (concat-map-lines (ansi-hard-wrap-line max-cols) (split-lines text))
 
 -- | Split a single line on ASCII spaces into words (preserving non-space runs with ANSI).
@@ -635,6 +636,6 @@ ansi-word-wrap-line max-cols line =
 
 -- | Word-wrap multi-line text to `max-cols` visible columns, falling back to
 -- hard-wrap for words wider than `max-cols`.
-ansi-word-wrap: Nat -> String -> String
-ansi-word-wrap max-cols text =
+word-wrap: Nat -> String -> String
+word-wrap max-cols text =
   join-lines (concat-map-lines (ansi-word-wrap-line max-cols) (split-lines text))

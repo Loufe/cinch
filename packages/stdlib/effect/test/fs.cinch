@@ -3,6 +3,7 @@
 -- lexical directory listings, shell-pattern globbing, subtree projection,
 -- stream opening, and full structural conformance checks.
 
+import text/path as path
 import data/bytes as bytes
 import data/string as string
 import data/map as map
@@ -15,22 +16,22 @@ import data/map hiding (filter, map, is-empty, lookup, size, keys)
 import data/nat
 import data/option hiding (from-list, to-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
 import effect/stream
-import text/path
+import text/path (base, Pattern, pattern-match)
 
-export fs-mode-dir, fs-valid-path
+export mode-dir, valid-path
 export MapFile (..), map-file, map-dir, map-file-data, map-file-mode, map-file-mod-time, map-file-is-dir
 export MapFileInfo (..), file-info-name, file-info-size, file-info-mode, file-info-mod-time, file-info-is-dir
 export MapDirEntry (..), dir-entry-name, dir-entry-is-dir, dir-entry-type, dir-entry-info
-export MapFsError, FsInvalidPath, FsNotFound, FsIsDirectory, FsNotDirectory, FsBadPattern, map-fs-error-message
+export MapFsError, InvalidPath, NotFound, IsDirectory, NotDirectory, BadPattern, map-fs-error-message
 export MapFs (..), map-fs-empty, map-fs-from-list, map-fs-insert
 export map-fs-read-file, map-fs-stat, map-fs-read-dir, map-fs-glob, map-fs-sub, map-fs-open-reader
-export test-fs
+export fs
 
 -- | Mode bit marking a directory entry (bit 31, matching POSIX/virtual filesystem directory flag).
-fs-mode-dir: U32
-fs-mode-dir = 2147483648
+mode-dir: U32
+mode-dir = 2147483648
 
 -- | Default mode for synthesized directories (directory bit plus 0555 permissions).
 synthesized-dir-mode: U32
@@ -47,7 +48,7 @@ map-file content = MapFile (copy-bytes content) 0 0 False
 
 -- | Construct an explicit empty directory MapFile with the given permission bits and timestamp.
 map-dir: U32 -> I64 -> MapFile
-map-dir mode mod-time = MapFile (new 0) (bit-or-u32 mode fs-mode-dir) mod-time True
+map-dir mode mod-time = MapFile (new 0) (bit-or-u32 mode mode-dir) mod-time True
 
 -- | Read a fresh copy of the payload bytes stored in a MapFile.
 map-file-data: MapFile -> Bytes
@@ -64,7 +65,7 @@ map-file-mod-time f = case f of MapFile _ _ t _ -> t
 -- | Report whether a MapFile represents a directory via its flag or directory mode bit.
 map-file-is-dir: MapFile -> Bool
 map-file-is-dir f = case f of
-  MapFile _ m _ flag -> flag || ne-u32 (bit-and-u32 m fs-mode-dir) 0
+  MapFile _ m _ flag -> flag || ne-u32 (bit-and-u32 m mode-dir) 0
 
 -- | Metadata describing a file or directory within a MapFs.
 data MapFileInfo
@@ -115,24 +116,24 @@ dir-entry-info entry = case entry of MapDirEntry _ _ _ info -> info
 -- | Named errors returned by MapFs operations.
 data MapFsError
   -- | The supplied path violated relative slash-separated path rules.
-  | FsInvalidPath: String -> MapFsError
+  | InvalidPath: String -> MapFsError
   -- | No file or synthesized directory existed at the given path.
-  | FsNotFound: String -> MapFsError
+  | NotFound: String -> MapFsError
   -- | A file-only operation was invoked on a directory.
-  | FsIsDirectory: String -> MapFsError
+  | IsDirectory: String -> MapFsError
   -- | A directory-only operation was invoked on a regular file.
-  | FsNotDirectory: String -> MapFsError
+  | NotDirectory: String -> MapFsError
   -- | A glob pattern had invalid shell-pattern syntax.
-  | FsBadPattern: String -> MapFsError
+  | BadPattern: String -> MapFsError
 
 -- | Render a human-readable diagnostic for a MapFsError.
 map-fs-error-message: MapFsError -> String
 map-fs-error-message err = case err of
-  FsInvalidPath p -> "invalid path: " <> p
-  FsNotFound p -> "file does not exist: " <> p
-  FsIsDirectory p -> "is a directory: " <> p
-  FsNotDirectory p -> "not a directory: " <> p
-  FsBadPattern pat -> "syntax error in pattern: " <> pat
+  InvalidPath p -> "invalid path: " <> p
+  NotFound p -> "file does not exist: " <> p
+  IsDirectory p -> "is a directory: " <> p
+  NotDirectory p -> "not a directory: " <> p
+  BadPattern pat -> "syntax error in pattern: " <> pat
 
 -- | An immutable in-memory filesystem keyed by slash-separated relative paths.
 data MapFs
@@ -151,8 +152,8 @@ copy-bytes input =
 snapshot-file: MapFile -> MapFile
 snapshot-file f = case f of
   MapFile d m t flag ->
-    let dir-flag = flag || ne-u32 (bit-and-u32 m fs-mode-dir) 0 in
-    let eff-mode = if dir-flag then bit-or-u32 m fs-mode-dir else m in
+    let dir-flag = flag || ne-u32 (bit-and-u32 m mode-dir) 0 in
+    let eff-mode = if dir-flag then bit-or-u32 m mode-dir else m in
     MapFile (copy-bytes d) eff-mode t dir-flag
 
 -- | Create an empty in-memory filesystem containing only the synthesized root directory ".".
@@ -225,8 +226,8 @@ bytes-prefix-eq a b i count =
 -- | Validate a relative slash-separated filesystem path.
 -- "." is valid for the root directory; empty paths, leading or trailing slashes,
 -- empty segments ("//"), and "." or ".." components are rejected.
-fs-valid-path: String -> Bool
-fs-valid-path name =
+valid-path: String -> Bool
+valid-path name =
   if name == "." then True
   else
     let raw = to-bytes name in
@@ -251,7 +252,7 @@ valid-path-from raw pos len =
 entry-base-name: String -> String
 entry-base-name path =
   if path == "." then "."
-  else path-base path
+  else base path
 
 -- | Build MapFileInfo from an explicit stored MapFile and its path.
 info-from-file: String -> MapFile -> MapFileInfo
@@ -268,7 +269,7 @@ synthesized-dir-info name = MapFileInfo name 0 synthesized-dir-mode 0 True
 dir-entry-from-info: MapFileInfo -> MapDirEntry
 dir-entry-from-info info =
   let is-dir = file-info-is-dir info in
-  let type-bits = if is-dir then fs-mode-dir else 0 in
+  let type-bits = if is-dir then mode-dir else 0 in
   MapDirEntry (file-info-name info) is-dir type-bits info
 
 -- | Check whether any stored key lies strictly beneath prefix (which ends with "/").
@@ -284,7 +285,7 @@ has-child-with-prefix pairs prefix = case pairs of
 -- | Inspect metadata for a file or directory, synthesizing parent directories automatically.
 map-fs-stat: MapFs -> String -> Result MapFsError MapFileInfo
 map-fs-stat fs path =
-  if not (fs-valid-path path) then Err (FsInvalidPath path)
+  if not (valid-path path) then Err (InvalidPath path)
   else case fs of
     MapFs m -> case map/lookup path m of
       Some f -> Ok (info-from-file path f)
@@ -294,23 +295,23 @@ map-fs-stat fs path =
           let prefix = to-bytes (path <> "/") in
           if has-child-with-prefix (to-list m) prefix then
             Ok (synthesized-dir-info (entry-base-name path))
-          else Err (FsNotFound path)
+          else Err (NotFound path)
 
 -- | Read the complete byte contents of a regular file.
 map-fs-read-file: MapFs -> String -> Result MapFsError Bytes
 map-fs-read-file fs path =
-  if not (fs-valid-path path) then Err (FsInvalidPath path)
+  if not (valid-path path) then Err (InvalidPath path)
   else case fs of
     MapFs m -> case map/lookup path m of
       Some f ->
-        if map-file-is-dir f then Err (FsIsDirectory path)
+        if map-file-is-dir f then Err (IsDirectory path)
         else Ok (map-file-data f)
       None ->
-        if path == "." then Err (FsIsDirectory ".")
+        if path == "." then Err (IsDirectory ".")
         else
           let prefix = to-bytes (path <> "/") in
-          if has-child-with-prefix (to-list m) prefix then Err (FsIsDirectory path)
-          else Err (FsNotFound path)
+          if has-child-with-prefix (to-list m) prefix then Err (IsDirectory path)
+          else Err (NotFound path)
 
 -- | Open a regular file in a MapFs as an Effect.Stream ByteReader.
 map-fs-open-reader: MapFs -> String -> Result MapFsError ByteReader
@@ -321,11 +322,11 @@ map-fs-open-reader fs path = case map-fs-read-file fs path of
 -- | List direct children of a directory in ascending lexical order, deduplicating synthesized subdirectories.
 map-fs-read-dir: MapFs -> String -> Result MapFsError (List MapDirEntry)
 map-fs-read-dir fs dir =
-  if not (fs-valid-path dir) then Err (FsInvalidPath dir)
+  if not (valid-path dir) then Err (InvalidPath dir)
   else case map-fs-stat fs dir of
     Err e -> Err e
     Ok info ->
-      if not (file-info-is-dir info) then Err (FsNotDirectory dir)
+      if not (file-info-is-dir info) then Err (NotDirectory dir)
       else case fs of
         MapFs m ->
           let prefix = if dir == "." then string/empty else dir <> "/" in
@@ -362,12 +363,12 @@ collect-dir-entries pairs prefix acc = case pairs of
 -- | Project a subdirectory of a MapFs into a new MapFs rooted at that directory.
 map-fs-sub: MapFs -> String -> Result MapFsError MapFs
 map-fs-sub fs dir =
-  if not (fs-valid-path dir) then Err (FsInvalidPath dir)
+  if not (valid-path dir) then Err (InvalidPath dir)
   else if dir == "." then Ok fs
   else case map-fs-stat fs dir of
     Err e -> Err e
     Ok info ->
-      if not (file-info-is-dir info) then Err (FsNotDirectory dir)
+      if not (file-info-is-dir info) then Err (NotDirectory dir)
       else case fs of
         MapFs m ->
           let prefix = to-bytes (dir <> "/") in
@@ -419,8 +420,8 @@ split-glob-pattern pattern =
 #[diverges]
 map-fs-glob: MapFs -> String -> Result MapFsError (List String)
 map-fs-glob fs pattern =
-  case path-pattern pattern of
-    Err _ -> Err (FsBadPattern pattern)
+  case path/pattern pattern of
+    Err _ -> Err (BadPattern pattern)
     Ok _ ->
       if not (has-glob-meta pattern) then
         case map-fs-stat fs pattern of
@@ -439,20 +440,20 @@ map-fs-glob fs pattern =
 -- | Match a compiled single-segment pattern against direct children of dir.
 glob-in-dir: MapFs -> String -> String -> Result MapFsError (List String)
 glob-in-dir fs dir file-pat =
-  case path-pattern file-pat of
-    Err _ -> Err (FsBadPattern file-pat)
+  case path/pattern file-pat of
+    Err _ -> Err (BadPattern file-pat)
     Ok compiled ->
       case map-fs-read-dir fs dir of
         Err _ -> Ok Nil
         Ok entries -> Ok (filter-dir-matches dir compiled entries Nil)
 
 -- | Filter directory entries matching a compiled segment pattern and prepend dir when not ".".
-filter-dir-matches: String -> PathPattern -> List MapDirEntry -> List String -> List String
+filter-dir-matches: String -> Pattern -> List MapDirEntry -> List String -> List String
 filter-dir-matches dir compiled entries acc = case entries of
   Nil -> reverse acc
   Cons entry rest ->
     let name = dir-entry-name entry in
-    if path-pattern-match compiled name then
+    if pattern-match compiled name then
       let full = if dir == "." then name else dir <> "/" <> name in
       filter-dir-matches dir compiled rest (Cons full acc)
     else filter-dir-matches dir compiled rest acc
@@ -470,8 +471,8 @@ glob-in-dirs fs dirs file-pat acc = case dirs of
 -- If expected is empty, the filesystem must contain no entries beneath root ".".
 -- Otherwise, every listed path must exist and pass metadata, listing, read, glob,
 -- subtree, and invalid-path rejection checks.
-test-fs: MapFs -> List String -> Result (List String) Unit
-test-fs fs expected =
+fs: MapFs -> List String -> Result (List String) Unit
+fs fs expected =
   let errs0 = check-raw-keys fs Nil in
   let errs1 = check-invalid-paths fs errs0 in
   let errs2 = check-root-and-walk fs expected errs1 in
@@ -489,7 +490,7 @@ check-raw-key-list: List String -> List String -> List String
 check-raw-key-list keys errs = case keys of
   Nil -> errs
   Cons k rest ->
-    let next = if fs-valid-path k then errs else errs <> Cons ("invalid stored path: " <> k) Nil in
+    let next = if valid-path k then errs else errs <> Cons ("invalid stored path: " <> k) Nil in
     check-raw-key-list rest next
 
 -- | Canonical invalid path cases that every filesystem operation must reject.
@@ -516,16 +517,16 @@ check-invalid-list fs paths errs = case paths of
   Nil -> errs
   Cons p rest ->
     let e1 = case map-fs-stat fs p of
-          Err (FsInvalidPath _) -> errs
+          Err (InvalidPath _) -> errs
           _ -> errs <> Cons ("stat accepted invalid path: " <> p) Nil in
     let e2 = case map-fs-read-file fs p of
-          Err (FsInvalidPath _) -> e1
+          Err (InvalidPath _) -> e1
           _ -> e1 <> Cons ("read-file accepted invalid path: " <> p) Nil in
     let e3 = case map-fs-read-dir fs p of
-          Err (FsInvalidPath _) -> e2
+          Err (InvalidPath _) -> e2
           _ -> e2 <> Cons ("read-dir accepted invalid path: " <> p) Nil in
     let e4 = case map-fs-sub fs p of
-          Err (FsInvalidPath _) -> e3
+          Err (InvalidPath _) -> e3
           _ -> e3 <> Cons ("sub accepted invalid path: " <> p) Nil in
     check-invalid-list fs rest e4
 
@@ -538,7 +539,7 @@ check-root-and-walk fs expected errs =
       let e1 = if file-info-is-dir root-info then errs else errs <> Cons "root . is not a directory" Nil in
       let e2 = if file-info-name root-info == "." then e1 else e1 <> Cons "root . info name mismatch" Nil in
       let e3 = case map-fs-read-file fs "." of
-            Err (FsIsDirectory _) -> e2
+            Err (IsDirectory _) -> e2
             _ -> e2 <> Cons "read-file on root . did not report directory error" Nil in
       case walk-dir fs "." empty e3 of
         (found, e4) -> check-expected-files fs expected found e4
@@ -619,11 +620,11 @@ check-entry-consistency fs full entry errs =
                else e0 <> Cons ("stat differs from dir-entry: " <> full) Nil in
       if dir-entry-is-dir entry then
         case map-fs-read-file fs full of
-          Err (FsIsDirectory _) -> e1
+          Err (IsDirectory _) -> e1
           _ -> e1 <> Cons ("read-file on directory succeeded: " <> full) Nil
       else
         let e2 = case map-fs-read-dir fs full of
-              Err (FsNotDirectory _) -> e1
+              Err (NotDirectory _) -> e1
               _ -> e1 <> Cons ("read-dir on file succeeded: " <> full) Nil in
         let e3 = case map-fs-read-file fs full of
               Err e -> e2 <> Cons ("read-file " <> full <> " failed: " <> map-fs-error-message e) Nil

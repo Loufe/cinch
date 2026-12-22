@@ -1,12 +1,14 @@
 -- | Independent JSON unsigned decimal SWAR and binary line-break SIMD validation.
-import text/json/codec
+import text/json/codec (
+  bytes-type, uint64-type, policies, loose-base64-padding, ReadOptions, read-options, unmarshal,
+  unmarshal-with)
 import data/bool
 import data/bytes
 import data/list
 import data/machine
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
 -- | Model eight ASCII decimal digits independently with scalar arithmetic.
 scalar-decimal: Bytes -> Nat -> Nat -> Nat -> Nat
@@ -19,7 +21,7 @@ scalar-decimal input at end total = if at < end && at < len input then
 decimal-case: Bytes -> Bool
 decimal-case input =
   let expected = scalar-decimal input 8 16 0 in
-  case json-unmarshal json-uint64-type input of
+  case unmarshal uint64-type input of
     Ok got -> expected < 100000000 && eq-u64 got (wrapping-i64-to-u64 (to-i64 (12345678000000000 + expected * 10 + 1)))
     Err err -> expected == 100000000
 
@@ -39,8 +41,8 @@ decimal-outer input lane = if lane < 8 then
   else True
 
 -- | Strict JSON read options that forbid CR/LF inside Base64 binary strings.
-strict-binary-options: JsonReadOptions
-strict-binary-options = json-read-options False False (json-policies [json-loose-base64-padding False])
+strict-binary-options: ReadOptions
+strict-binary-options = read-options False False (policies [loose-base64-padding False])
 
 -- | Build a JSON string of 20 Base64 'A' bytes with an optional escaped CR/LF at position pos.
 base64-json: Nat -> String -> Bytes
@@ -54,16 +56,16 @@ linebreak-lanes: Nat -> Bool
 linebreak-lanes pos = if pos <= 20 then
   let with-cr = base64-json pos "\\r" in
   let with-lf = base64-json pos "\\n" in
-  let strict-cr = case json-unmarshal-with json-bytes-type strict-binary-options with-cr of Err err -> True; Ok out -> False in
-  let strict-lf = case json-unmarshal-with json-bytes-type strict-binary-options with-lf of Err err -> True; Ok out -> False in
-  let loose-cr = case json-unmarshal json-bytes-type with-cr of Ok out -> len out == 15; Err err -> False in
-  let loose-lf = case json-unmarshal json-bytes-type with-lf of Ok out -> len out == 15; Err err -> False in
+  let strict-cr = case unmarshal-with bytes-type strict-binary-options with-cr of Err err -> True; Ok out -> False in
+  let strict-lf = case unmarshal-with bytes-type strict-binary-options with-lf of Err err -> True; Ok out -> False in
+  let loose-cr = case unmarshal bytes-type with-cr of Ok out -> len out == 15; Err err -> False in
+  let loose-lf = case unmarshal bytes-type with-lf of Ok out -> len out == 15; Err err -> False in
   strict-cr && strict-lf && loose-cr && loose-lf && linebreak-lanes (pos + 1)
   else True
 
 -- | Verify a clean 20-byte Base64 string passes strict mode and exercises the 16-byte SIMD block.
 clean-binary: Bool
-clean-binary = case json-unmarshal-with json-bytes-type strict-binary-options (base64-json 20 "") of
+clean-binary = case unmarshal-with bytes-type strict-binary-options (base64-json 20 "") of
   Ok out -> len out == 15
   Err err -> False
 

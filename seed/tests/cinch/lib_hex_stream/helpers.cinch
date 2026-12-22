@@ -1,8 +1,12 @@
+import effect/hex as effect-hex
+import effect/stream as stream
 import data/bytes as bytes
 import data/list as list
 import data/nat as nat
-import effect/hex
-import effect/stream
+import effect/hex (writer-sink, encoding-writer, dumper, dump-write, dump-finish, dumper-sink)
+import effect/stream (
+  ByteReader, ByteWriter, StreamError, UnexpectedEnd, EncodingError, Closed, read, reader-from-bytes,
+  reader-concat, writer-buffer, writer-discard, writer-bytes, copy)
 import text/hex
 
 -- | Compare arbitrary bytes without a text interpretation.
@@ -27,16 +31,16 @@ all values = case values of list/Nil -> True; list/Cons valid rest -> valid && a
 
 -- | Observe one encoding through the explicit advanced writer interface.
 encoded-case: forall r. Bytes -> Bytes -> [IO r] Bool
-encoded-case input expected = case hex-write (hex-writer writer-buffer) input of
-  (Ok count, next) -> count == bytes/len input && (case writer-bytes (hex-writer-sink next) of Some out -> equal out expected; None -> False)
+encoded-case input expected = case effect-hex/write (effect-hex/writer writer-buffer) input of
+  (Ok count, next) -> count == bytes/len input && (case writer-bytes (writer-sink next) of Some out -> equal out expected; None -> False)
   _ -> False
 
 -- | Finish two dump writes, including empty prefixes and a partial last row.
 dump-at: forall r. Bytes -> Bytes -> Nat -> [IO r] Bool
-dump-at input expected split = case hex-dump-write (hex-dumper writer-buffer) (part input 0 split) of
-  (Ok first, one) -> case hex-dump-write one (part input split (bytes/len input)) of
-    (Ok last, two) -> case hex-dump-finish two of
-      (Ok unit, done) -> first == split && last == saturating-sub (bytes/len input) split && (case writer-bytes (hex-dumper-sink done) of Some out -> equal out expected; None -> False)
+dump-at input expected split = case dump-write (dumper writer-buffer) (part input 0 split) of
+  (Ok first, one) -> case dump-write one (part input split (bytes/len input)) of
+    (Ok last, two) -> case dump-finish two of
+      (Ok unit, done) -> first == split && last == saturating-sub (bytes/len input) split && (case writer-bytes (dumper-sink done) of Some out -> equal out expected; None -> False)
       _ -> False
     _ -> False
   _ -> False
@@ -49,13 +53,13 @@ dump-splits input expected split = if split <= bytes/len input then dump-at inpu
 failure-is: Option StreamError -> Nat -> U64 -> Bool
 failure-is error kind offset = case error of
   None -> kind == 0
-  Some (StreamUnexpectedEnd required received) -> kind == 1 && required == 2 && received == 1
-  Some (StreamEncodingError name position message) -> kind == 2 && name == "hex" && position == offset
+  Some (UnexpectedEnd required received) -> kind == 1 && required == 2 && received == 1
+  Some (EncodingError name position message) -> kind == 2 && name == "hex" && position == offset
   _ -> False
 
 -- | Read completed chunks before EOF or failure and retain the terminal reader for a retry.
 observe: forall r. ByteReader -> U64 -> Bytes -> [IO r] (Bytes, Option StreamError, ByteReader)
-observe source size acc = case stream-read source size of
+observe source size acc = case read source size of
   (Err error, next) -> (acc, Some error, next)
   (Ok chunk, next) -> if bytes/len chunk == 0 then (acc, None, next) else observe next size (join acc chunk)
 
@@ -63,9 +67,9 @@ observe source size acc = case stream-read source size of
 decode-at: forall r. Bytes -> Bytes -> Nat -> U64 -> Nat -> U64 -> [IO r] Bool
 decode-at input expected kind offset split size =
   let source = reader-concat [reader-from-bytes (part input 0 split), reader-from-bytes (part input split (bytes/len input))] in
-  case observe (hex-reader source) size (bytes/new 0) of
+  case observe (effect-hex/reader source) size (bytes/new 0) of
     (out, failure, next) -> equal out expected && failure-is failure kind offset &&
-      (case stream-read next 1 of
+      (case read next 1 of
         (Err error, again) -> kind /= 0 && failure-is (Some error) kind offset
         (Ok empty, again) -> kind == 0 && bytes/len empty == 0)
 
@@ -77,46 +81,46 @@ decode-splits input expected kind offset split = if split <= bytes/len input the
 
 -- | Accept an odd encoded prefix once, then become an ordinary inspectable memory sink.
 short-first: Nat -> ByteWriter
-short-first maximum = stream-writer (\input -> stream-write writer-buffer (part input 0 (if maximum < bytes/len input then maximum else bytes/len input)))
+short-first maximum = stream/writer (\input -> stream/write writer-buffer (part input 0 (if maximum < bytes/len input then maximum else bytes/len input)))
 
 -- | Return a sentinel failure while exposing the already advanced underlying memory sink.
 failed-after: ByteWriter -> ByteWriter
-failed-after sink = stream-writer (\input -> (Err (StreamEncodingError "sink" 0 "sentinel"), sink))
+failed-after sink = stream/writer (\input -> (Err (EncodingError "sink" 0 "sentinel"), sink))
 
 -- | Accept three output bytes before the next write fails.
 short-then-fail: ByteWriter
-short-then-fail = stream-writer (\input -> case stream-write writer-buffer (part input 0 (if 3 < bytes/len input then 3 else bytes/len input)) of
+short-then-fail = stream/writer (\input -> case stream/write writer-buffer (part input 0 (if 3 < bytes/len input then 3 else bytes/len input)) of
   (result, next) -> (result, failed-after next))
 
 -- | Verify retrying an odd short write never duplicates an encoded nibble.
 short-writes: forall r. [IO r] Bool
-short-writes = case hex-write (hex-writer (short-first 3)) (from-u8s [0,1,2,3]) of
-  (Ok count, next) -> count == 4 && (case writer-bytes (hex-writer-sink next) of Some out -> equal out (from-u8s [48,48,48,49,48,50,48,51]); None -> False)
+short-writes = case effect-hex/write (effect-hex/writer (short-first 3)) (from-u8s [0,1,2,3]) of
+  (Ok count, next) -> count == 4 && (case writer-bytes (writer-sink next) of Some out -> equal out (from-u8s [48,48,48,49,48,50,48,51]); None -> False)
   _ -> False
 
 -- | Preserve accepted encoded output on failure and never touch that sink on a retry.
 writer-failure: forall r. [IO r] Bool
-writer-failure = case hex-write (hex-writer short-then-fail) (from-u8s [0,1,2,3]) of
-  (Err error, failed) -> case hex-write failed (from-u8s [255]) of
-    (Err again, final) -> case writer-bytes (hex-writer-sink final) of Some out -> equal out (from-u8s [48,48,48]); None -> False
+writer-failure = case effect-hex/write (effect-hex/writer short-then-fail) (from-u8s [0,1,2,3]) of
+  (Err error, failed) -> case effect-hex/write failed (from-u8s [255]) of
+    (Err again, final) -> case writer-bytes (writer-sink final) of Some out -> equal out (from-u8s [48,48,48]); None -> False
     _ -> False
   _ -> False
 
 -- | A dump output failure remains sticky through writes and finalization.
 dump-failure: forall r. [IO r] Bool
-dump-failure = case hex-dump-write (hex-dumper short-then-fail) (bytes/new 16) of
-  (Err error, failed) -> case hex-dump-finish failed of
-    (Err again, final) -> case writer-bytes (hex-dumper-sink final) of Some out -> equal out (from-u8s [48,48,48]); None -> False
+dump-failure = case dump-write (dumper short-then-fail) (bytes/new 16) of
+  (Err error, failed) -> case dump-finish failed of
+    (Err again, final) -> case writer-bytes (dumper-sink final) of Some out -> equal out (from-u8s [48,48,48]); None -> False
     _ -> False
   _ -> False
 
 -- | Finish is idempotent, and even an empty write after finish reports a named closed adapter.
 finish-state: forall r. [IO r] Bool
-finish-state = case hex-dump-write (hex-dumper writer-buffer) (from-u8s [65]) of
-  (Ok count, next) -> case hex-dump-finish next of
-    (Ok, done) -> case hex-dump-finish done of
-      (Ok again, still) -> case hex-dump-write still (bytes/new 0) of
-        (Err (StreamClosed name), final) -> name == "hex-dump" && (case writer-bytes (hex-dumper-sink final) of Some out -> equal out (hex-dump-bytes 0 (from-u8s [65])); None -> False)
+finish-state = case dump-write (dumper writer-buffer) (from-u8s [65]) of
+  (Ok count, next) -> case dump-finish next of
+    (Ok, done) -> case dump-finish done of
+      (Ok again, still) -> case dump-write still (bytes/new 0) of
+        (Err (Closed name), final) -> name == "hex-dump" && (case writer-bytes (dumper-sink final) of Some out -> equal out (dump-bytes 0 (from-u8s [65])); None -> False)
         _ -> False
       _ -> False
     _ -> False
@@ -124,51 +128,51 @@ finish-state = case hex-dump-write (hex-dumper writer-buffer) (from-u8s [65]) of
 
 -- | Record an underlying read and then fail, with an EOF continuation that must never be replayed.
 counted-failure: Bytes -> ByteReader
-counted-failure counter = stream-reader (\n ->
+counted-failure counter = stream/reader (\n ->
   let counted = if 0 < bytes/len counter then let old = get counter 0 in bytes/set counter 0 (if old < 255 then old + 1 else old) else () in
-  (Err (StreamEncodingError "source" 0 "sentinel"), reader-from-bytes (bytes/new 0)))
+  (Err (EncodingError "source" 0 "sentinel"), reader-from-bytes (bytes/new 0)))
 
 -- | Zero reads avoid the source; later failures remain sticky rather than turning into EOF.
 zero-and-source-failure: forall r. [IO r] Bool
 zero-and-source-failure = let counter = bytes/new 1 in
-  case stream-read (hex-reader (counted-failure counter)) 0 of
+  case read (effect-hex/reader (counted-failure counter)) 0 of
     (Ok empty, next) -> bytes/len empty == 0 && get counter 0 == 0 &&
-      (case stream-read next 1 of
-        (Err error, failed) -> get counter 0 == 1 && (case stream-read failed 1 of (Err again, final) -> get counter 0 == 1; _ -> False)
+      (case read next 1 of
+        (Err error, failed) -> get counter 0 == 1 && (case read failed 1 of (Err again, final) -> get counter 0 == 1; _ -> False)
         _ -> False)
     _ -> False
 
 -- | Reuse one mutable source byte for two successive digits.
 reused-source: Bytes -> Nat -> ByteReader
-reused-source buffer phase = stream-reader (\n -> if phase < 2 then
+reused-source buffer phase = stream/reader (\n -> if phase < 2 then
   let stored = if 0 < bytes/len buffer then bytes/set buffer 0 (if phase == 0 then 52 else 49) else () in
   (Ok buffer, reused-source buffer (phase + 1))
   else (Ok (bytes/new 0), reader-from-bytes (bytes/new 0)))
 
 -- | The decoder must snapshot its unfinished digit before fetching a reused source buffer.
 mutable-tail: forall r. [IO r] Bool
-mutable-tail = case stream-read (hex-reader (reused-source (bytes/new 1) 0)) 1 of
+mutable-tail = case read (effect-hex/reader (reused-source (bytes/new 1) 0)) 1 of
   (Ok out, next) -> equal out (from-u8s [65])
   _ -> False
 
 -- | Mutating a returned byte cannot change the next byte retained by the decoder.
 isolated-output: forall r. [IO r] Bool
-isolated-output = case stream-read (hex-reader (reader-from-bytes (from-u8s [48,48,48,49,48,50,48,51]))) 1 of
+isolated-output = case read (effect-hex/reader (reader-from-bytes (from-u8s [48,48,48,49,48,50,48,51]))) 1 of
   (Ok out, next) -> let changed = if 0 < bytes/len out then bytes/set out 0 255 else () in
-    case stream-read next 1 of (Ok last, final) -> equal last (from-u8s [1]); _ -> False
+    case read next 1 of (Ok last, final) -> equal last (from-u8s [1]); _ -> False
   _ -> False
 
 -- | Pending dump bytes are snapshots rather than aliases of the caller's input.
 isolated-dump-tail: forall r. [IO r] Bool
 isolated-dump-tail = let input = from-u8s [65] in
-  case hex-dump-write (hex-dumper writer-buffer) input of
+  case dump-write (dumper writer-buffer) input of
     (Ok count, next) -> let changed = if 0 < bytes/len input then bytes/set input 0 90 else () in
-      case hex-dump-finish next of (Ok, done) -> (case writer-bytes (hex-dumper-sink done) of Some out -> equal out (hex-dump-bytes 0 (from-u8s [65])); None -> False); _ -> False
+      case dump-finish next of (Ok, done) -> (case writer-bytes (dumper-sink done) of Some out -> equal out (dump-bytes 0 (from-u8s [65])); None -> False); _ -> False
     _ -> False
 
 -- | A generic encoding sink composes with bulk stream-copy and counts input bytes.
 generic-copy: forall r. [IO r] Bool
-generic-copy = case stream-copy 3 (reader-from-bytes (bytes/new 17)) (hex-encoding-writer writer-discard) of (Ok count, pair) -> count == 17; _ -> False
+generic-copy = case copy 3 (reader-from-bytes (bytes/new 17)) (encoding-writer writer-discard) of (Ok count, pair) -> count == 17; _ -> False
 
 -- | Prepare changing byte values before the small-read lifetime test.
 fill: Bytes -> Nat -> Unit
@@ -176,7 +180,7 @@ fill input i = if i < bytes/len input then let stored = bytes/set input i (nat/r
 
 -- | Check one-byte results directly, avoiding a quadratic test-side concatenation.
 check-small: forall r. ByteReader -> Bytes -> Nat -> [IO r] Bool
-check-small source expected i = case stream-read source 1 of
+check-small source expected i = case read source 1 of
   (Err error, next) -> False
   (Ok out, next) -> if bytes/len out == 0 then i == bytes/len expected
     else if i < bytes/len expected && 0 < bytes/len out then get out 0 == get expected i && check-small next expected (i + 1)
@@ -185,4 +189,4 @@ check-small source expected i = case stream-read source 1 of
 -- | Exercise many decoder cursors under a heap bound with independently retained expected bytes.
 large-small-reads: forall r. [IO r] Bool
 large-small-reads = let input = bytes/new 65536 in
-  let filled = fill input 0 in check-small (hex-reader (reader-from-bytes (hex-encode-bytes input))) input 0
+  let filled = fill input 0 in check-small (effect-hex/reader (reader-from-bytes (encode-bytes input))) input 0

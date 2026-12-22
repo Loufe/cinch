@@ -13,9 +13,10 @@
 -- calls (e.g. `==`, `string-compare`, `hash-map-lookup`, `list-length`) infer
 -- borrowed workers (`#b`) instead of being poisoned by opaque external calls.
 
+import data/hash-map as hash-map
 import cinch/nominal (GlobalSymbol)
 import data/list
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/option (from)
 import function/combinators (identity)
 import cinch/type/syntax (KEffect, KProp, KRegion, KRow, Kind, URigid, UType)
@@ -52,7 +53,7 @@ same-bool-list left right = case (left, right) of
   other -> False
 
 same-borrow-modes-for: CoreDefinition -> HashMap String (List Bool) -> HashMap String (List Bool) -> Bool
-same-borrow-modes-for d left right = case (hash-map-lookup (d.name) left, hash-map-lookup (d.name) right) of
+same-borrow-modes-for d left right = case (hash-map/lookup (d.name) left, hash-map/lookup (d.name) right) of
   (None, None) -> True
   (Some a, Some b) -> same-bool-list a b
   other -> False
@@ -77,17 +78,17 @@ count-tail-groups: List CoreDefinition -> HashMap String (Nat, Nat) -> HashMap S
 count-tail-groups defs tail-groups counts = case defs of
   [] -> counts
   d : rest ->
-    let next = case hash-map-lookup (d.name) tail-groups of
+    let next = case hash-map/lookup (d.name) tail-groups of
           Some (gid, width) ->
             let key = nat-to-string gid in
-            let cur = case hash-map-lookup key counts of Some n -> n; None -> 0 in
-            hash-map-insert key (cur + 1) counts
+            let cur = case hash-map/lookup key counts of Some n -> n; None -> 0 in
+            hash-map/insert key (cur + 1) counts
           None -> counts in
     count-tail-groups rest tail-groups next
 
 in-multi-tail-group: String -> HashMap String (Nat, Nat) -> HashMap String Nat -> Bool
-in-multi-tail-group name tail-groups counts = case hash-map-lookup name tail-groups of
-  Some (gid, width) -> (case hash-map-lookup (nat-to-string gid) counts of
+in-multi-tail-group name tail-groups counts = case hash-map/lookup name tail-groups of
+  Some (gid, width) -> (case hash-map/lookup (nat-to-string gid) counts of
     Some n -> n > 1
     None -> False)
   None -> False
@@ -124,7 +125,7 @@ init-borrow-modes defs tail-groups group-counts modes = case defs of
     (eligible, acc) -> case borrow-eligible-definition d tail-groups group-counts of
       Some arity ->
         let init-mask = clear-mask-indices (replicate-bool arity True) (reuse-scrutinee-params d) in
-        ((d, arity) : eligible, hash-map-insert (d.name) init-mask acc)
+        ((d, arity) : eligible, hash-map/insert (d.name) init-mask acc)
       None -> (eligible, acc)
 
 -- Unwrap call spine: head and flat argument list.
@@ -288,7 +289,7 @@ check-self-tail-args args mask borrowed-vars idx owned = case (args, mask) of
   other -> owned
 
 lookup-local-mask: String -> Nat -> HashMap String (List Bool) -> Option (List Bool)
-lookup-local-mask key n-args table = case hash-map-lookup key table of
+lookup-local-mask key n-args table = case hash-map/lookup key table of
   Some mask | length-nat mask == n-args -> Some mask
   other -> None
 
@@ -449,13 +450,13 @@ index-eligible-defs: List (CoreDefinition, Nat) -> HashMap String (CoreDefinitio
 index-eligible-defs eligible table = case eligible of
   [] -> table
   pair : rest -> case pair of
-    (d, arity) -> index-eligible-defs rest (hash-map-insert (d.name) pair table)
+    (d, arity) -> index-eligible-defs rest (hash-map/insert (d.name) pair table)
 
 #[diverges]
 collect-local-callees-term: String -> HashMap String (CoreDefinition, Nat) -> CoreTerm -> List String -> List String
 collect-local-callees-term self def-table term acc = case term of
   CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") && not (name == self) ->
-    (case hash-map-lookup name def-table of
+    (case hash-map/lookup name def-table of
       Some _ -> if elem name acc then acc else name : acc
       None -> acc)
   CApply sp ty f x ->
@@ -482,8 +483,8 @@ add-reverse-edges: String -> List String -> HashMap String (List String) -> Hash
 add-reverse-edges caller callees rev = case callees of
   [] -> rev
   callee : rest ->
-    let existing = (case hash-map-lookup callee rev of Some cs -> cs; None -> []) in
-    add-reverse-edges caller rest (hash-map-insert callee (caller : existing) rev)
+    let existing = (case hash-map/lookup callee rev of Some cs -> cs; None -> []) in
+    add-reverse-edges caller rest (hash-map/insert callee (caller : existing) rev)
 
 build-reverse-callers: List (CoreDefinition, Nat) -> HashMap String (CoreDefinition, Nat) -> HashMap String (List String) -> HashMap String (List String)
 build-reverse-callers eligible def-table rev = case eligible of
@@ -494,29 +495,29 @@ build-reverse-callers eligible def-table rev = case eligible of
 
 seed-worklist: List (CoreDefinition, Nat) -> (List String, HashMap String Bool)
 seed-worklist eligible = case eligible of
-  [] -> ([], hash-map-empty)
+  [] -> ([], empty)
   (d, arity) : rest -> case seed-worklist rest of
-    (q, in-q) -> ((d.name) : q, hash-map-insert (d.name) True in-q)
+    (q, in-q) -> ((d.name) : q, hash-map/insert (d.name) True in-q)
 
 enqueue-names: List String -> List String -> HashMap String Bool -> (List String, HashMap String Bool)
 enqueue-names names queue in-q = case names of
   [] -> (queue, in-q)
   name : rest ->
-    let already = (case hash-map-lookup name in-q of Some True -> True; other -> False) in
+    let already = (case hash-map/lookup name in-q of Some True -> True; other -> False) in
     if already then enqueue-names rest queue in-q
-    else enqueue-names rest (name : queue) (hash-map-insert name True in-q)
+    else enqueue-names rest (name : queue) (hash-map/insert name True in-q)
 
 borrow-worklist: Nat -> List String -> HashMap String Bool -> HashMap String (CoreDefinition, Nat) -> HashMap String (List String) -> ImportedBorrows -> HashMap String (List Bool) -> HashMap String (List Bool)
 borrow-worklist fuel queue in-q def-table rev-callers imported modes =
-  if fuel == 0 then hash-map-empty
+  if fuel == 0 then empty
   else case queue of
     [] -> modes
     name : rest ->
-      let in-q1 = hash-map-insert name False in-q in
-      case hash-map-lookup name def-table of
+      let in-q1 = hash-map/insert name False in-q in
+      case hash-map/lookup name def-table of
         None -> borrow-worklist (fuel - 1) rest in-q1 def-table rev-callers imported modes
         Some (d, arity) ->
-          let cur-mask = (case hash-map-lookup name modes of Some m -> m; None -> []) in
+          let cur-mask = (case hash-map/lookup name modes of Some m -> m; None -> []) in
           if not (any-borrowed cur-mask) then
             borrow-worklist (fuel - 1) rest in-q1 def-table rev-callers imported modes
           else
@@ -525,8 +526,8 @@ borrow-worklist fuel queue in-q def-table rev-callers imported modes =
             in if same-bool-list cur-mask next-mask then
               borrow-worklist (fuel - 1) rest in-q1 def-table rev-callers imported modes
             else
-              let next-modes = hash-map-insert name next-mask modes in
-              let callers = (case hash-map-lookup name rev-callers of Some cs -> cs; None -> []) in
+              let next-modes = hash-map/insert name next-mask modes in
+              let callers = (case hash-map/lookup name rev-callers of Some cs -> cs; None -> []) in
               let to-wake = if any-borrowed next-mask then name : callers else callers in
               case enqueue-names to-wake rest in-q1 of
                 (next-q, next-in-q) ->
@@ -538,8 +539,8 @@ prune-borrow-modes eligible modes out = case eligible of
   [] -> out
   (d, arity) : rest ->
     let name = d.name in
-    let next = case hash-map-lookup name modes of
-          Some m | any-borrowed m -> hash-map-insert name m out
+    let next = case hash-map/lookup name modes of
+          Some m | any-borrowed m -> hash-map/insert name m out
           other -> out in
     prune-borrow-modes rest modes next
 
@@ -547,13 +548,13 @@ prune-borrow-modes eligible modes out = case eligible of
 -- definitions in a checked program, incorporating cross-object `lent` modes.
 compute-borrow-modes: List CoreDefinition -> HashMap String (Nat, Nat) -> ImportedBorrows -> HashMap String (List Bool)
 compute-borrow-modes definitions tail-groups imported =
-  let group-counts = count-tail-groups definitions tail-groups hash-map-empty in
-  case init-borrow-modes definitions tail-groups group-counts hash-map-empty of
+  let group-counts = count-tail-groups definitions tail-groups empty in
+  case init-borrow-modes definitions tail-groups group-counts empty of
     (eligible, initial) ->
-      let def-table = index-eligible-defs eligible hash-map-empty
-          rev-callers = build-reverse-callers eligible def-table hash-map-empty
+      let def-table = index-eligible-defs eligible empty
+          rev-callers = build-reverse-callers eligible def-table empty
           max-steps = length-nat eligible * 64 + 4096
       in case seed-worklist eligible of
         (init-q, init-in-q) ->
           let settled = borrow-worklist max-steps init-q init-in-q def-table rev-callers imported initial in
-          prune-borrow-modes eligible settled hash-map-empty
+          prune-borrow-modes eligible settled empty

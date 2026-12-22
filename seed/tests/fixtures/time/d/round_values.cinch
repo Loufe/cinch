@@ -6,6 +6,9 @@
 -- sides of the epoch, with increments up to a whole day), the defaults
 -- and every refusal. Expected values are from the Jiff 1.0
 -- announcement and the TC39 Temporal reference polyfill.
+import data/time/span as span
+import data/time/arithmetic as arithmetic
+import data/time/timestamp as timestamp
 import data/machine
 import data/wide
 import data/option
@@ -13,11 +16,18 @@ import data/result hiding (from, map)
 import data/ordering
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/timestamp
-import data/time/span
-import data/time/arithmetic
+import data/time/unit (
+  TimeUnit, Year, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond,
+  RoundMode, Ceil, Floor, Expand, Trunc, HalfFloor, HalfExpand, HalfTrunc, HalfEven, with-largest,
+  with-smallest, with-increment, with-mode)
+import data/time/duration as duration
+import data/time/timestamp (Timestamp, epoch, from-unix-seconds-and-nanos)
+import data/time/span (
+  Span, Class, Clock, Calendar, Error, SignConflict, UnitLimit, NeedsAnchor, BadUnits, BadIncrement,
+  OutOfRange, from-units, clock-from-units, years, months, weeks, days, hours, minutes, seconds,
+  milliseconds, microseconds, nanoseconds, to-calendar)
+import data/time/arithmetic (
+  Difference, difference-default, Round, round-default, round-to, datetime-round, timestamp-round)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
@@ -29,11 +39,11 @@ import data/time/date-time as DT
 -- below expects.
 ymd: I64 -> I64 -> I64 -> Date
 ymd y m d = case D/date y m d of
-  None -> D/min-date
+  None -> D/min
   Some x -> x
 
 tod: I64 -> I64 -> I64 -> I64 -> TimeOfDay
-tod h m s ns = case T/time-of-day-checked h m s ns of
+tod h m s ns = case T/checked h m s ns of
   None -> T/midnight
   Some t -> t
 
@@ -41,68 +51,68 @@ at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s ns = DT/datetime (ymd y mo d) (tod h mi s ns)
 
 ts: I64 -> I64 -> Timestamp
-ts secs nanos = case timestamp-from-unix-seconds-and-nanos secs nanos of
-  None -> timestamp-epoch
+ts secs nanos = case from-unix-seconds-and-nanos secs nanos of
+  None -> epoch
   Some t -> t
 
 -- A span from its ten signed units (years down to nanoseconds), and
 -- a clock span from its six.
 sp: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Calendar
-sp y mo w d h mi s ms us ns = case span-from-units y mo w d h mi s ms us ns of
-  Err _ -> span-to-calendar span-zero
+sp y mo w d h mi s ms us ns = case from-units y mo w d h mi s ms us ns of
+  Err _ -> to-calendar span/zero
   Ok x -> x
 
 ck: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Clock
-ck h mi s ms us ns = case span-clock-from-units h mi s ms us ns of
-  Err _ -> span-zero
+ck h mi s ms us ns = case clock-from-units h mi s ms us ns of
+  Err _ -> span/zero
   Ok x -> x
 
-fields: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+fields: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 fields x y mo w d h mi s ms us ns =
-  span-years x == y && span-months x == mo && span-weeks x == w && span-days x == d
-  && span-hours x == h && span-minutes x == mi && span-seconds x == s
-  && span-milliseconds x == ms && span-microseconds x == us && span-nanoseconds x == ns
+  years x == y && months x == mo && weeks x == w && days x == d
+  && hours x == h && minutes x == mi && seconds x == s
+  && milliseconds x == ms && microseconds x == us && nanoseconds x == ns
 
 -- The six clock fields, the calendar fields being zero.
-clock: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+clock: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 clock x h mi s ms us ns = fields x 0 0 0 0 h mi s ms us ns
 
-sp-is: forall (c: SpanClass). Result SpanError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+sp-is: forall (c: Class). Result Error (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 sp-is r y mo w d h mi s ms us ns = case r of
   Err _ -> False
   Ok x -> fields x y mo w d h mi s ms us ns
 
-ck-is: forall (c: SpanClass). Result SpanError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+ck-is: forall (c: Class). Result Error (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 ck-is r h mi s ms us ns = sp-is r 0 0 0 0 h mi s ms us ns
 
-some-is: forall (c: SpanClass). Option (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+some-is: forall (c: Class). Option (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 some-is o y mo w d h mi s ms us ns = case o of
   None -> False
   Some x -> fields x y mo w d h mi s ms us ns
 
-no-span: forall (c: SpanClass). Option (Span c) -> Bool
+no-span: forall (c: Class). Option (Span c) -> Bool
 no-span o = case o of
   None -> True
   Some _ -> False
 
 -- The refusals by number: 1 sign conflict, 2 unit limit, 3 needs
 -- anchor, 4 bad units, 5 bad increment, 6 out of range.
-code: SpanError -> I64
+code: Error -> I64
 code e = case e of
-  SpanSignConflict -> 1
-  SpanUnitLimit -> 2
-  SpanNeedsAnchor -> 3
-  SpanBadUnits -> 4
-  SpanBadIncrement -> 5
-  SpanOutOfRange -> 6
+  SignConflict -> 1
+  UnitLimit -> 2
+  NeedsAnchor -> 3
+  BadUnits -> 4
+  BadIncrement -> 5
+  OutOfRange -> 6
 
-err-is: forall a. Result SpanError a -> I64 -> Bool
+err-is: forall a. Result Error a -> I64 -> Bool
 err-is r want = case r of
   Err e -> code e == want
   Ok _ -> False
 
 -- Refused, whatever the reason.
-sp-err: forall (c: SpanClass). Result SpanError (Span c) -> Bool
+sp-err: forall (c: Class). Result Error (Span c) -> Bool
 sp-err r = case r of
   Err _ -> True
   Ok _ -> False
@@ -127,30 +137,30 @@ no-datetime o = case o of
   None -> True
   Some _ -> False
 
-dtr-is: Result SpanError DateTime -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+dtr-is: Result Error DateTime -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 dtr-is o y mo d h mi s ns = case o of
   Err _ -> False
   Ok x -> x == at y mo d h mi s ns
 
-tr-is: Result SpanError TimeOfDay -> I64 -> I64 -> I64 -> I64 -> Bool
+tr-is: Result Error TimeOfDay -> I64 -> I64 -> I64 -> I64 -> Bool
 tr-is o h mi s ns = case o of
   Err _ -> False
   Ok x -> x == tod h mi s ns
 
-tsr-is: Result SpanError Timestamp -> I64 -> I64 -> Bool
+tsr-is: Result Error Timestamp -> I64 -> I64 -> Bool
 tsr-is o secs nanos = case o of
   Err _ -> False
   Ok x -> x == ts secs nanos
 
 -- An exact total: the reduced numerator and denominator.
-ratio-is: Result SpanError (I128, I128) -> I64 -> I64 -> Bool
+ratio-is: Result Error (I128, I128) -> I64 -> I64 -> Bool
 ratio-is r n d = case r of
   Err _ -> False
   Ok pair -> case pair of
     (a, b) -> eq-i128 a (i64-to-i128 n) && eq-i128 b (i64-to-i128 d)
 
 -- A total within one millionth of the reference's float.
-tot-is: Result SpanError (I128, I128) -> I64 -> Bool
+tot-is: Result Error (I128, I128) -> I64 -> Bool
 tot-is r want = case r of
   Err _ -> False
   Ok pair -> case pair of
@@ -160,7 +170,7 @@ tot-is r want = case r of
         let diff = wrapping-sub-i128 q (i64-to-i128 want) in
         le-i128 diff 1 && ge-i128 diff (-1)
 
-ord-is: Result SpanError Ordering -> I64 -> Bool
+ord-is: Result Error Ordering -> I64 -> Bool
 ord-is r want = case r of
   Err _ -> False
   Ok o -> order-is o want
@@ -174,8 +184,8 @@ order-is o want = case o of
 df: TimeUnit -> TimeUnit -> I64 -> RoundMode -> Difference
 df l s i m = with-largest l (with-smallest s (with-increment i (with-mode m difference-default)))
 
-sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> SpanRound
-sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span-round-default)))
+sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> span/Round
+sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span/round-default)))
 
 rd: TimeUnit -> I64 -> RoundMode -> Round
 rd s i m = with-smallest s (with-increment i (with-mode m round-default))
@@ -207,22 +217,22 @@ check-datetime =
 check-time: Int
 check-time =
   let t = tod 13 45 30 0 in
-  if tr-is (time-round (round-to Minute) (tod 23 59 40 0)) 0 0 0 0
-     && tr-is (time-round (round-to Hour) t) 14 0 0 0
-     && tr-is (time-round (rd Hour 1 Trunc) t) 13 0 0 0
-     && tr-is (time-round (rd Second 1 HalfEven) (tod 13 45 30 500000000)) 13 45 30 0
-     && tr-is (time-round (rd Second 1 HalfEven) (tod 13 45 31 500000000)) 13 45 32 0
-     && tr-is (time-round (rd Minute 20 Ceil) t) 14 0 0 0
-     && tr-is (time-round (rd Minute 20 Floor) t) 13 40 0 0
-     && tr-is (time-round (rd Minute 15 HalfExpand) (tod 13 52 30 0)) 14 0 0 0
-     && tr-is (time-round (rd Minute 15 HalfTrunc) (tod 13 52 30 0)) 13 45 0 0
-     && tr-is (time-round (rd Hour 12 HalfExpand) (tod 18 0 0 0)) 0 0 0 0
-     && tr-is (time-round (rd Hour 12 HalfFloor) (tod 18 0 0 0)) 12 0 0 0
-     && tr-is (time-round (rd Nanosecond 500 HalfExpand) (tod 0 0 0 250)) 0 0 0 500
-     && tr-is (time-round (rd Millisecond 250 Expand) (tod 23 59 59 750000001)) 0 0 0 0
-     && tr-is (time-round (rd Hour 8 Ceil) T/max-time) 0 0 0 0
-     && tr-is (time-round (rd Hour 8 Floor) T/max-time) 16 0 0 0
-     && tr-is (time-round (round-to Hour) T/midnight) 0 0 0 0
+  if tr-is (arithmetic/round (round-to Minute) (tod 23 59 40 0)) 0 0 0 0
+     && tr-is (arithmetic/round (round-to Hour) t) 14 0 0 0
+     && tr-is (arithmetic/round (rd Hour 1 Trunc) t) 13 0 0 0
+     && tr-is (arithmetic/round (rd Second 1 HalfEven) (tod 13 45 30 500000000)) 13 45 30 0
+     && tr-is (arithmetic/round (rd Second 1 HalfEven) (tod 13 45 31 500000000)) 13 45 32 0
+     && tr-is (arithmetic/round (rd Minute 20 Ceil) t) 14 0 0 0
+     && tr-is (arithmetic/round (rd Minute 20 Floor) t) 13 40 0 0
+     && tr-is (arithmetic/round (rd Minute 15 HalfExpand) (tod 13 52 30 0)) 14 0 0 0
+     && tr-is (arithmetic/round (rd Minute 15 HalfTrunc) (tod 13 52 30 0)) 13 45 0 0
+     && tr-is (arithmetic/round (rd Hour 12 HalfExpand) (tod 18 0 0 0)) 0 0 0 0
+     && tr-is (arithmetic/round (rd Hour 12 HalfFloor) (tod 18 0 0 0)) 12 0 0 0
+     && tr-is (arithmetic/round (rd Nanosecond 500 HalfExpand) (tod 0 0 0 250)) 0 0 0 500
+     && tr-is (arithmetic/round (rd Millisecond 250 Expand) (tod 23 59 59 750000001)) 0 0 0 0
+     && tr-is (arithmetic/round (rd Hour 8 Ceil) T/max-time) 0 0 0 0
+     && tr-is (arithmetic/round (rd Hour 8 Floor) T/max-time) 16 0 0 0
+     && tr-is (arithmetic/round (round-to Hour) T/midnight) 0 0 0 0
   then 0 else 2
 
 -- 4: the carry into the date, and its refusal at the end of the
@@ -265,8 +275,8 @@ check-timestamp =
      && tsr-is (timestamp-round (rd Nanosecond 1000000000 Ceil) (ts 5 1)) 6 0
      && tsr-is (timestamp-round (round-to Hour) (ts 5400 0)) 7200 0
      && tsr-is (timestamp-round (round-to Nanosecond) x) 1710074096 789000000
-     && err-is (timestamp-round (rd Hour 1 Ceil) max-timestamp) 6
-     && err-is (timestamp-round (rd Hour 1 Floor) min-timestamp) 6
+     && err-is (timestamp-round (rd Hour 1 Ceil) timestamp/max) 6
+     && err-is (timestamp-round (rd Hour 1 Floor) timestamp/min) 6
   then 0 else 8
 
 -- 16: the refusals: a unit the value cannot be rounded to, and an
@@ -277,14 +287,14 @@ check-refusals =
   let t = tod 13 45 30 0 in
   let x = at 2024 11 2 17 46 20 123456789 in
   let i = ts 1710074096 789000000 in
-  if err-is (time-round (round-to Day) t) 4
-     && err-is (time-round (round-to Week) t) 4
-     && err-is (time-round (rd Minute 7 HalfExpand) t) 5
-     && err-is (time-round (rd Minute 60 HalfExpand) t) 5
-     && err-is (time-round (rd Hour 24 HalfExpand) t) 5
-     && err-is (time-round (rd Hour 0 HalfExpand) t) 5
-     && err-is (time-round (rd Nanosecond 1000 HalfExpand) t) 5
-     && err-is (time-round (rd Second (-1) HalfExpand) t) 5
+  if err-is (arithmetic/round (round-to Day) t) 4
+     && err-is (arithmetic/round (round-to Week) t) 4
+     && err-is (arithmetic/round (rd Minute 7 HalfExpand) t) 5
+     && err-is (arithmetic/round (rd Minute 60 HalfExpand) t) 5
+     && err-is (arithmetic/round (rd Hour 24 HalfExpand) t) 5
+     && err-is (arithmetic/round (rd Hour 0 HalfExpand) t) 5
+     && err-is (arithmetic/round (rd Nanosecond 1000 HalfExpand) t) 5
+     && err-is (arithmetic/round (rd Second (-1) HalfExpand) t) 5
      && err-is (datetime-round (rd Day 2 HalfExpand) x) 5
      && err-is (datetime-round (rd Day 0 HalfExpand) x) 5
      && err-is (datetime-round (round-to Week) x) 4
@@ -308,14 +318,14 @@ check-defaults =
   let t = tod 13 45 30 123456789 in
   let x = at 2024 11 2 17 46 20 123456789 in
   let i = ts (-1710074096) 789000001 in
-  if tr-is (time-round round-default t) 13 45 30 123456789
+  if tr-is (arithmetic/round round-default t) 13 45 30 123456789
      && dtr-is (datetime-round round-default x) 2024 11 2 17 46 20 123456789
      && tsr-is (timestamp-round round-default i) (-1710074096) 789000001
-     && tr-is (time-round (with-smallest Second round-default) t) 13 45 30 0
-     && tr-is (time-round (with-mode Ceil (with-smallest Second round-default)) t) 13 45 31 0
-     && tr-is (time-round (with-increment 10 (with-smallest Second round-default)) t) 13 45 30 0
-     && tr-is (time-round (round-to Second) t) 13 45 30 0
-     && tr-is (time-round (with-mode Ceil (round-to Minute)) t) 13 46 0 0
+     && tr-is (arithmetic/round (with-smallest Second round-default) t) 13 45 30 0
+     && tr-is (arithmetic/round (with-mode Ceil (with-smallest Second round-default)) t) 13 45 31 0
+     && tr-is (arithmetic/round (with-increment 10 (with-smallest Second round-default)) t) 13 45 30 0
+     && tr-is (arithmetic/round (round-to Second) t) 13 45 30 0
+     && tr-is (arithmetic/round (with-mode Ceil (round-to Minute)) t) 13 46 0 0
   then 0 else 32
 
 main: Int

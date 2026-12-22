@@ -153,19 +153,27 @@
 --     the rule is for is kept: an anchor that is the second occurrence
 --     of a repeated reading is not resolved again to the first.
 
+import data/time/span as span
+import data/time/zone as zone
+import data/time/timestamp as timestamp
+import data/time/unit as unit
 import data/bool as bool
 import data/machine
 import data/wide
 import data/option
 import data/result hiding (from, map)
 import data/ordering
-import data/string hiding (len)
+import data/string hiding (sb-len)
 import algebra/arithmetic
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/timestamp
+import data/time/unit (
+  TimeUnit, Year, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond, rank,
+  larger-of, is-calendar, next-larger, RoundMode, Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor,
+  HalfExpand, HalfTrunc, HalfEven, round-mode-negate, round-i128, span-increment-ok,
+  round-increment-ok, LargestOption, RoundingOptions, with-increment, with-mode)
+import data/time/duration (Duration)
+import data/time/timestamp (Timestamp, from-unix-seconds, from-unix-nanos-i128, to-unix-seconds, to-unix-nanos)
 import data/time/weekday (Weekday)
 import data/time/date (Date)
 import data/time/date as D
@@ -173,54 +181,57 @@ import data/time/time-of-day (TimeOfDay)
 import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
-import data/time/zone
-import data/time/zoned
-import data/time/span
-import data/time/arithmetic
+import data/time/offset (Offset, datetime-to-timestamp)
+import data/time/zone hiding (OutOfRange, utc)
+import data/time/zoned (Zoned, from-timestamp, timestamp, time-zone, offset, datetime, date, time-of-day)
+import data/time/span (
+  Span, Class, Clock, Calendar, SignConflict, NeedsAnchor, from-units, years, weeks, milliseconds,
+  microseconds, nanoseconds, fieldwise-eq, largest-unit, is-clock, to-calendar, time-nanos,
+  round-largest, round-smallest, round-increment, round-mode, difference-civil, difference-nanos)
+import data/time/arithmetic (round-to, datetime-round)
 
-export ZonedError, ZonedOutOfRange, ZonedRejectedGap, ZonedRejectedFold
-export ZonedZonesDiffer, ZonedBadUnits, ZonedBadIncrement, ZonedUnitLimit
-export ZonedArithmetic, zoned-arithmetic-default, with-disambiguation
-export zoned-arithmetic-disambiguation
-export zoned-add-span, zoned-sub-span, zoned-add-span-with, zoned-sub-span-with
-export zoned-add-duration, zoned-sub-duration
-export zoned-tomorrow, zoned-yesterday
-export zoned-start-of-next-day, zoned-day-length
-export zoned-first-of-month, zoned-last-of-month
-export zoned-first-of-year, zoned-last-of-year
-export zoned-nth-weekday, zoned-nth-weekday-of-month
-export ZonedDifference, zoned-difference-default, zoned-difference-largest
-export zoned-until, zoned-since, zoned-until-with, zoned-since-with
-export ZonedRound, zoned-round-default, zoned-round-to
-export zoned-round, zoned-round-with
-export zoned-with-date, zoned-with-time, zoned-with-datetime
-export zoned-with-date-resolving, zoned-with-time-resolving
-export zoned-with-datetime-resolving
+export Error, OutOfRange, RejectedGap, RejectedFold
+export ZonesDiffer, BadUnits, BadIncrement, UnitLimit
+export Arithmetic, arithmetic-default, with-disambiguation
+export disambiguation
+export add-span, sub-span, add-span-with, sub-span-with
+export add-duration, sub-duration
+export tomorrow, yesterday
+export start-of-next-day, day-length
+export first-of-month, last-of-month
+export first-of-year, last-of-year
+export nth-weekday, nth-weekday-of-month
+export Difference, difference-default, difference-largest
+export until, since, until-with, since-with
+export Round, round-default, zoned-round-to
+export round, zoned-round-with
+export with-date, with-time, with-datetime
+export with-date-resolving, with-time-resolving
+export with-datetime-resolving
 export span-round-zoned, span-balance-zoned
 export span-total-zoned, span-compare-zoned
 export span-checked-add-zoned, span-checked-sub-zoned
 
 
 -- The refusals of this module.
-data ZonedError
+data Error
   -- A date, a civil reading or an instant left the supported range.
-  | ZonedOutOfRange: ZonedError
+  | OutOfRange: Error
   -- `Reject` met a reading that does not exist (offsets before and
   -- after the jump).
-  | ZonedRejectedGap: Offset -> Offset -> ZonedError
+  | RejectedGap: Offset -> Offset -> Error
   -- `Reject` met a reading that occurs twice (the two offsets).
-  | ZonedRejectedFold: Offset -> Offset -> ZonedError
+  | RejectedFold: Offset -> Offset -> Error
   -- A difference in days or larger between values in different
   -- zones.
-  | ZonedZonesDiffer: ZonedError
+  | ZonesDiffer: Error
   -- `largest` is smaller than `smallest`, or a unit the operation
   -- does not accept.
-  | ZonedBadUnits: ZonedError
+  | BadUnits: Error
   -- The rounding increment is not valid for the smallest unit.
-  | ZonedBadIncrement: ZonedError
+  | BadIncrement: Error
   -- A unit of the resulting span passes its limit.
-  | ZonedUnitLimit: ZonedError
+  | UnitLimit: Error
 
 -- -----------------------------------------------------------------
 -- Private plumbing. The header gives the bounds that keep each
@@ -273,50 +284,50 @@ abs128: I128 -> I128
 abs128 n = if lt-i128 n 0 then wrapping-neg-i128 n else n
 
 nanos: Timestamp -> I128
-nanos t = timestamp-to-unix-nanos t
+nanos t = to-unix-nanos t
 
-of-span-error: SpanError -> ZonedError
+of-span-error: span/Error -> Error
 of-span-error e = case e of
-  SpanSignConflict -> ZonedUnitLimit
-  SpanUnitLimit -> ZonedUnitLimit
-  SpanNeedsAnchor -> ZonedBadUnits
-  SpanBadUnits -> ZonedBadUnits
-  SpanBadIncrement -> ZonedBadIncrement
-  SpanOutOfRange -> ZonedOutOfRange
+  SignConflict -> UnitLimit
+  span/UnitLimit -> UnitLimit
+  NeedsAnchor -> BadUnits
+  span/BadUnits -> BadUnits
+  span/BadIncrement -> BadIncrement
+  span/OutOfRange -> OutOfRange
 
-of-ambiguity: AmbiguityError -> ZonedError
+of-ambiguity: AmbiguityError -> Error
 of-ambiguity e = case e of
-  RejectedGap b a -> ZonedRejectedGap b a
-  RejectedFold b a -> ZonedRejectedFold b a
-  AmbiguityOutOfRange -> ZonedOutOfRange
+  zone/RejectedGap b a -> RejectedGap b a
+  zone/RejectedFold b a -> RejectedFold b a
+  zone/OutOfRange -> OutOfRange
 
 -- The instant of a civil date and time of day in the zone, by the
 -- strategy.
-resolve: Disambiguation -> TimeZone -> Date -> TimeOfDay -> Result ZonedError Timestamp
-resolve s z d t = case zone-to-timestamp s z (DT/datetime d t) of
+resolve: Disambiguation -> Zone -> Date -> TimeOfDay -> Result Error Timestamp
+resolve s z d t = case to-timestamp s z (DT/datetime d t) of
   Err e -> Err (of-ambiguity e)
   Ok ts -> Ok ts
 
 -- The same, `Compatible`, as a nanosecond count (Temporal's
 -- GetEpochNanosecondsFor(.., compatible)).
-epoch: TimeZone -> Date -> TimeOfDay -> Result ZonedError I128
+epoch: Zone -> Date -> TimeOfDay -> Result Error I128
 epoch z d t = case resolve Compatible z d t of
   Err e -> Err e
   Ok ts -> Ok (nanos ts)
 
 -- An instant moved by a nanosecond count (AddInstant).
-instant-plus: Timestamp -> I128 -> Result ZonedError Timestamp
-instant-plus ts n = case timestamp-from-unix-nanos-i128 (add128 (nanos ts) n) of
-  None -> Err ZonedOutOfRange
+instant-plus: Timestamp -> I128 -> Result Error Timestamp
+instant-plus ts n = case from-unix-nanos-i128 (add128 (nanos ts) n) of
+  None -> Err OutOfRange
   Some r -> Ok r
 
 same-zone: Zoned -> Zoned -> Bool
-same-zone a b = zone-name (zoned-time-zone a) == zone-name (zoned-time-zone b)
+same-zone a b = name (time-zone a) == name (time-zone b)
 
-in-zone: TimeZone -> Result ZonedError Timestamp -> Result ZonedError Zoned
+in-zone: Zone -> Result Error Timestamp -> Result Error Zoned
 in-zone z r = case r of
   Err e -> Err e
-  Ok ts -> Ok (zoned-from-timestamp z ts)
+  Ok ts -> Ok (from-timestamp z ts)
 
 -- -----------------------------------------------------------------
 -- The internal duration (Temporal's Internal Duration Record): the
@@ -333,8 +344,8 @@ zero-parts = MkParts 0 0 0 0 0
 date-only: I64 -> I64 -> I64 -> I64 -> Parts
 date-only y mo w d = MkParts y mo w d 0
 
-parts-of: forall (c: SpanClass). Span c -> Parts
-parts-of s = MkParts (span-years s) (span-months s) (span-weeks s) (span-days s) (span-time-nanos s)
+parts-of: forall (c: Class). Span c -> Parts
+parts-of s = MkParts (years s) (span/months s) (weeks s) (span/days s) (time-nanos s)
 
 -- Whether the date part is zero (DateDurationSign = 0).
 no-date: Parts -> Bool
@@ -365,20 +376,20 @@ add-date y mo w d x =
     None -> None
     Some m -> if days == 0 then Some m else D/add-days days m
 
-add-date-parts: Parts -> Date -> Result ZonedError Date
+add-date-parts: Parts -> Date -> Result Error Date
 add-date-parts p x = case p of
   MkParts y mo w d _ -> case add-date y mo w d x of
-    None -> Err ZonedOutOfRange
+    None -> Err OutOfRange
     Some r -> Ok r
 
 -- TemporalDurationFromInternal(.., hour) for a zoned result: the
 -- clock nanoseconds are spelled in hours and smaller and are not
 -- folded into the days (header, DIFFERENCE).
-spell: Parts -> Result ZonedError (Span Calendar)
+spell: Parts -> Result Error (Span Calendar)
 spell p = case p of
-  MkParts y mo w d t -> case span-difference-nanos Hour Nanosecond 1 Trunc t of
+  MkParts y mo w d t -> case difference-nanos Hour Nanosecond 1 Trunc t of
     Err e -> Err (of-span-error e)
-    Ok c -> case span-from-units y mo w d (span-hours c) (span-minutes c) (span-seconds c) (span-milliseconds c) (span-microseconds c) (span-nanoseconds c) of
+    Ok c -> case from-units y mo w d (span/hours c) (span/minutes c) (span/seconds c) (milliseconds c) (microseconds c) (nanoseconds c) of
       Err e -> Err (of-span-error e)
       Ok s -> Ok s
 
@@ -386,33 +397,33 @@ spell p = case p of
 -- Addition (AddZonedDateTime).
 -- -----------------------------------------------------------------
 
-add-core: Disambiguation -> TimeZone -> Timestamp -> Parts -> Result ZonedError Timestamp
+add-core: Disambiguation -> Zone -> Timestamp -> Parts -> Result Error Timestamp
 add-core s z ts p = case p of
   MkParts _ _ _ _ t ->
     if no-date p then instant-plus ts t
     else
-      let civil = zone-to-datetime z ts in
+      let civil = to-datetime z ts in
       case add-date-parts p (DT/date-part civil) of
         Err e -> Err e
-        Ok nd -> case resolve s z nd (DT/time-part civil) of
+        Ok nd -> case resolve s z nd (DT/part civil) of
           Err e -> Err e
           Ok mid -> instant-plus mid t
 
 -- The options of zoned addition (T7): how a civil reading that the
 -- calendar units land on is resolved when it does not exist or
 -- occurs twice.
-data ZonedArithmetic
-  | MkZonedArithmetic: Disambiguation -> ZonedArithmetic
+data Arithmetic
+  | MkZonedArithmetic: Disambiguation -> Arithmetic
 
 -- `Compatible`.
-zoned-arithmetic-default: ZonedArithmetic
-zoned-arithmetic-default = MkZonedArithmetic Compatible
+arithmetic-default: Arithmetic
+arithmetic-default = MkZonedArithmetic Compatible
 
-with-disambiguation: Disambiguation -> ZonedArithmetic -> ZonedArithmetic
+with-disambiguation: Disambiguation -> Arithmetic -> Arithmetic
 with-disambiguation s o = MkZonedArithmetic s
 
-zoned-arithmetic-disambiguation: ZonedArithmetic -> Disambiguation
-zoned-arithmetic-disambiguation o = case o of
+disambiguation: Arithmetic -> Disambiguation
+disambiguation o = case o of
   MkZonedArithmetic s -> s
 
 -- Add a span (the header's ADD law) under the options.
@@ -420,34 +431,34 @@ zoned-arithmetic-disambiguation o = case o of
 --   Err ZonedRejectedGap,
 --       ZonedRejectedFold  the options say `Reject` and the calendar
 --                          units land on such a reading
-zoned-add-span-with: forall (c: SpanClass). ZonedArithmetic -> Span c -> Zoned -> Result ZonedError Zoned
-zoned-add-span-with o s x = case o of
+add-span-with: forall (c: Class). Arithmetic -> Span c -> Zoned -> Result Error Zoned
+add-span-with o s x = case o of
   MkZonedArithmetic dis ->
-    let z = zoned-time-zone x in
-    in-zone z (add-core dis z (zoned-timestamp x) (parts-of s))
+    let z = time-zone x in
+    in-zone z (add-core dis z (timestamp x) (parts-of s))
 
-zoned-sub-span-with: forall (c: SpanClass). ZonedArithmetic -> Span c -> Zoned -> Result ZonedError Zoned
-zoned-sub-span-with o s x = zoned-add-span-with o (span-negate s) x
+sub-span-with: forall (c: Class). Arithmetic -> Span c -> Zoned -> Result Error Zoned
+sub-span-with o s x = add-span-with o (span/negate s) x
 
 -- The same, `Compatible`: 2024-05-31T13:45 in New York plus one
 -- month is 2024-06-30T13:45 there.
-zoned-add-span: forall (c: SpanClass). Span c -> Zoned -> Result ZonedError Zoned
-zoned-add-span s x = zoned-add-span-with zoned-arithmetic-default s x
+add-span: forall (c: Class). Span c -> Zoned -> Result Error Zoned
+add-span s x = add-span-with arithmetic-default s x
 
-zoned-sub-span: forall (c: SpanClass). Span c -> Zoned -> Result ZonedError Zoned
-zoned-sub-span s x = zoned-add-span-with zoned-arithmetic-default (span-negate s) x
+sub-span: forall (c: Class). Span c -> Zoned -> Result Error Zoned
+sub-span s x = add-span-with arithmetic-default (span/negate s) x
 
 -- Exact elapsed time, on the instant. `None` when the instant leaves
 -- the range.
-zoned-add-duration: Duration -> Zoned -> Option Zoned
-zoned-add-duration d x = case timestamp-checked-add (zoned-timestamp x) d of
+add-duration: Duration -> Zoned -> Option Zoned
+add-duration d x = case timestamp/checked-add (timestamp x) d of
   None -> None
-  Some t -> Some (zoned-from-timestamp (zoned-time-zone x) t)
+  Some t -> Some (from-timestamp (time-zone x) t)
 
-zoned-sub-duration: Duration -> Zoned -> Option Zoned
-zoned-sub-duration d x = case timestamp-checked-sub (zoned-timestamp x) d of
+sub-duration: Duration -> Zoned -> Option Zoned
+sub-duration d x = case timestamp/checked-sub (timestamp x) d of
   None -> None
-  Some t -> Some (zoned-from-timestamp (zoned-time-zone x) t)
+  Some t -> Some (from-timestamp (time-zone x) t)
 
 -- -----------------------------------------------------------------
 -- Days: the start of a civil day, the next day, a day's length, and
@@ -460,80 +471,80 @@ zoned-sub-duration d x = case timestamp-checked-sub (zoned-timestamp x) d of
 -- occurrence when it occurs twice, and when it was skipped the
 -- transition that skipped it, which is the next transition after
 -- midnight read with the offset that follows the gap.
-start-of-date: TimeZone -> Date -> Option Timestamp
+start-of-date: Zone -> Date -> Option Timestamp
 start-of-date z d =
   let midnight = DT/from-date d in
-  case zone-to-ambiguous z midnight of
-    Unambiguous o -> offset-datetime-to-timestamp o midnight
-    Fold before _ -> offset-datetime-to-timestamp before midnight
-    Gap before after -> case offset-datetime-to-timestamp after midnight of
-      None -> offset-datetime-to-timestamp before midnight
-      Some early -> case zone-next-transition-unix-seconds z (timestamp-to-unix-seconds early) of
-        None -> offset-datetime-to-timestamp before midnight
-        Some s -> timestamp-from-unix-seconds s
+  case to-ambiguous z midnight of
+    Unambiguous o -> datetime-to-timestamp o midnight
+    Fold before _ -> datetime-to-timestamp before midnight
+    Gap before after -> case datetime-to-timestamp after midnight of
+      None -> datetime-to-timestamp before midnight
+      Some early -> case next-transition-unix-seconds z (to-unix-seconds early) of
+        None -> datetime-to-timestamp before midnight
+        Some s -> from-unix-seconds s
 
 -- The first instant of the civil day after `x`'s. `None` at the end
 -- of the range. (When a zone skipped a whole civil day, as
 -- Pacific/Apia skipped 2011-12-30, this is the start of the day
 -- after the skipped one, as in Temporal.)
-zoned-start-of-next-day: Zoned -> Option Zoned
-zoned-start-of-next-day x = case D/tomorrow (zoned-date x) of
+start-of-next-day: Zoned -> Option Zoned
+start-of-next-day x = case D/tomorrow (date x) of
   None -> None
-  Some d -> case start-of-date (zoned-time-zone x) d of
+  Some d -> case start-of-date (time-zone x) d of
     None -> None
-    Some t -> Some (zoned-from-timestamp (zoned-time-zone x) t)
+    Some t -> Some (from-timestamp (time-zone x) t)
 
 -- The length of `x`'s civil day in its zone (Temporal's hoursInDay,
 -- exact): from the start of the day to the start of the next.
 -- 23 hours on 2024-03-10 in New York, 25 on 2024-11-03. `None` at
 -- the two ends of the range.
-zoned-day-length: Zoned -> Option Duration
-zoned-day-length x = case start-of-date (zoned-time-zone x) (zoned-date x) of
+day-length: Zoned -> Option Duration
+day-length x = case start-of-date (time-zone x) (date x) of
   None -> None
-  Some a -> case zoned-start-of-next-day x of
+  Some a -> case start-of-next-day x of
     None -> None
-    Some b -> Some (timestamp-until a (zoned-timestamp b))
+    Some b -> Some (timestamp/until a (timestamp b))
 
 -- The same time of day on another civil date, `Compatible`.
-on-date: Zoned -> Option Date -> Result ZonedError Zoned
+on-date: Zoned -> Option Date -> Result Error Zoned
 on-date x od = case od of
-  None -> Err ZonedOutOfRange
+  None -> Err OutOfRange
   Some d ->
-    let z = zoned-time-zone x in
-    in-zone z (resolve Compatible z d (zoned-time-of-day x))
+    let z = time-zone x in
+    in-zone z (resolve Compatible z d (time-of-day x))
 
 -- The same civil time on the next civil day, `Compatible`: tomorrow
 -- of 2024-11-02T17:25 in New York is 2024-11-03T17:25, 25 hours
 -- later; of 2024-03-09T02:30 it is 2024-03-10T03:30 (02:30 does not
 -- exist). For another strategy add `span-of-days 1` with options.
 --   Err ZonedOutOfRange  the end of the range
-zoned-tomorrow: Zoned -> Result ZonedError Zoned
-zoned-tomorrow x = on-date x (D/tomorrow (zoned-date x))
+tomorrow: Zoned -> Result Error Zoned
+tomorrow x = on-date x (D/tomorrow (date x))
 
-zoned-yesterday: Zoned -> Result ZonedError Zoned
-zoned-yesterday x = on-date x (D/yesterday (zoned-date x))
+yesterday: Zoned -> Result Error Zoned
+yesterday x = on-date x (D/yesterday (date x))
 
 -- Lane B's civil operation on the date, the time of day kept,
 -- resolved `Compatible`.
-zoned-first-of-month: Zoned -> Result ZonedError Zoned
-zoned-first-of-month x = on-date x (Some (D/first-of-month (zoned-date x)))
+first-of-month: Zoned -> Result Error Zoned
+first-of-month x = on-date x (Some (D/first-of-month (date x)))
 
-zoned-last-of-month: Zoned -> Result ZonedError Zoned
-zoned-last-of-month x = on-date x (Some (D/last-of-month (zoned-date x)))
+last-of-month: Zoned -> Result Error Zoned
+last-of-month x = on-date x (Some (D/last-of-month (date x)))
 
-zoned-first-of-year: Zoned -> Result ZonedError Zoned
-zoned-first-of-year x = on-date x (Some (D/first-of-year (zoned-date x)))
+first-of-year: Zoned -> Result Error Zoned
+first-of-year x = on-date x (Some (D/first-of-year (date x)))
 
-zoned-last-of-year: Zoned -> Result ZonedError Zoned
-zoned-last-of-year x = on-date x (Some (D/last-of-year (zoned-date x)))
+last-of-year: Zoned -> Result Error Zoned
+last-of-year x = on-date x (Some (D/last-of-year (date x)))
 
 -- `Err ZonedOutOfRange` also when the civil operation refuses (`n`
 -- of zero, a weekday the month does not have that many of).
-zoned-nth-weekday: I64 -> Weekday -> Zoned -> Result ZonedError Zoned
-zoned-nth-weekday n wd x = on-date x (D/nth-weekday n wd (zoned-date x))
+nth-weekday: I64 -> Weekday -> Zoned -> Result Error Zoned
+nth-weekday n wd x = on-date x (D/nth-weekday n wd (date x))
 
-zoned-nth-weekday-of-month: I64 -> Weekday -> Zoned -> Result ZonedError Zoned
-zoned-nth-weekday-of-month n wd x = on-date x (D/nth-weekday-of-month n wd (zoned-date x))
+nth-weekday-of-month: I64 -> Weekday -> Zoned -> Result Error Zoned
+nth-weekday-of-month n wd x = on-date x (D/nth-weekday-of-month n wd (date x))
 
 -- -----------------------------------------------------------------
 -- Difference (DifferenceZonedDateTime), largest unit `Day` or
@@ -553,31 +564,31 @@ zoned-nth-weekday-of-month n wd x = on-date x (D/nth-weekday-of-month n wd (zone
 -- and may move one day more, or two going forward (a reading pushed
 -- forward out of a gap can pass `b` a second time: noon on
 -- 2011-12-28 until 06:00 on the 31st in Pacific/Apia).
-diff-zoned: TimeZone -> Timestamp -> Timestamp -> TimeUnit -> Result ZonedError Parts
+diff-zoned: Zone -> Timestamp -> Timestamp -> TimeUnit -> Result Error Parts
 diff-zoned z a b largest =
   let n1 = nanos a in
   let n2 = nanos b in
   if eq-i128 n1 n2 then Ok zero-parts
   else
-    let s = zone-to-datetime z a in
-    let e = zone-to-datetime z b in
+    let s = to-datetime z a in
+    let e = to-datetime z b in
     if DT/date-part s == DT/date-part e then Ok (MkParts 0 0 0 0 (sub128 n2 n1))
     else
       let back = choose (lt-i128 n2 n1) 1 (-1) in
       let limit = choose (back == 1) 1 2 in
-      let lead = sgn (T/diff-nanos (DT/time-part s) (DT/time-part e)) in
+      let lead = sgn (T/diff-nanos (DT/part s) (DT/part e)) in
       let first = choose (lead == back) 1 0 in
       correct z s (DT/date-part e) n2 back first limit largest
 
 -- The day-correction loop. Running past `limit` cannot happen (the
 -- specification asserts it); it reads as out of range.
 #[diverges]
-correct: TimeZone -> DateTime -> Date -> I128 -> I64 -> I64 -> I64 -> TimeUnit -> Result ZonedError Parts
+correct: Zone -> DateTime -> Date -> I128 -> I64 -> I64 -> I64 -> TimeUnit -> Result Error Parts
 correct z s edate n2 back c limit largest =
-  if c > limit then Err ZonedOutOfRange
+  if c > limit then Err OutOfRange
   else case D/add-days (times c back) edate of
-    None -> Err ZonedOutOfRange
-    Some mid -> case epoch z mid (DT/time-part s) of
+    None -> Err OutOfRange
+    Some mid -> case epoch z mid (DT/part s) of
       Err e -> Err e
       Ok m ->
         let t = sub128 n2 m in
@@ -586,11 +597,11 @@ correct z s edate n2 back c limit largest =
 
 -- CalendarDateUntil between the two dates (lane D's engine on two
 -- midnights, exact), with the elapsed time attached.
-between: Date -> Date -> I128 -> TimeUnit -> Result ZonedError Parts
+between: Date -> Date -> I128 -> TimeUnit -> Result Error Parts
 between sdate mid t largest =
-  case span-difference-civil (unit-larger-of largest Day) Nanosecond 1 Trunc (DT/from-date sdate) (DT/from-date mid) of
+  case difference-civil (larger-of largest Day) Nanosecond 1 Trunc (DT/from-date sdate) (DT/from-date mid) of
     Err e -> Err (of-span-error e)
-    Ok sp -> Ok (MkParts (span-years sp) (span-months sp) (span-weeks sp) (span-days sp) t)
+    Ok sp -> Ok (MkParts (years sp) (span/months sp) (weeks sp) (span/days sp) t)
 
 -- -----------------------------------------------------------------
 -- Rounding relative to a zoned anchor (RoundRelativeDuration with a
@@ -610,20 +621,20 @@ trunc-to inc v = times (quot v inc) inc
 -- The instant of the anchor's civil reading moved by a date
 -- duration; the anchor's own instant when the duration is zero
 -- (header, last refusal).
-landing: TimeZone -> I128 -> DateTime -> Parts -> Result ZonedError I128
+landing: Zone -> I128 -> DateTime -> Parts -> Result Error I128
 landing z origin-ns origin p =
   if no-date p then Ok origin-ns
   else case add-date-parts p (DT/date-part origin) of
     Err e -> Err e
-    Ok d -> epoch z d (DT/time-part origin)
+    Ok d -> epoch z d (DT/part origin)
 
-window-at: TimeZone -> I128 -> DateTime -> I64 -> Parts -> Parts -> Result ZonedError Window
+window-at: Zone -> I128 -> DateTime -> I64 -> Parts -> Parts -> Result Error Window
 window-at z origin-ns origin r1 sp ep = case landing z origin-ns origin sp of
   Err e -> Err e
   Ok sn -> case landing z origin-ns origin ep of
     Err e -> Err e
     Ok en ->
-      if eq-i128 sn en then Err ZonedOutOfRange
+      if eq-i128 sn en then Err OutOfRange
       else Ok (MkWindow r1 sp ep sn en)
 
 -- ComputeNudgeWindow. `shift` (the specification's additionalShift)
@@ -631,7 +642,7 @@ window-at z origin-ns origin r1 sp ep = case landing z origin-ns origin sp of
 -- ignore it. (For a week: a week is seven days on every date, so the
 -- whole weeks in the duration's days are the days divided by seven,
 -- truncated.)
-window: TimeZone -> I128 -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> Bool -> Result ZonedError Window
+window: Zone -> I128 -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> Bool -> Result Error Window
 window z origin-ns origin sign p inc unit shift = case p of
   MkParts y mo w d _ ->
     let step = times inc sign in
@@ -649,12 +660,12 @@ window z origin-ns origin sign p inc unit shift = case p of
       Day ->
         let r1 = trunc-to inc d in
         window-at z origin-ns origin r1 (date-only y mo w r1) (date-only y mo w (plus r1 step))
-      Hour -> Err ZonedBadUnits
-      Minute -> Err ZonedBadUnits
-      Second -> Err ZonedBadUnits
-      Millisecond -> Err ZonedBadUnits
-      Microsecond -> Err ZonedBadUnits
-      Nanosecond -> Err ZonedBadUnits
+      Hour -> Err BadUnits
+      Minute -> Err BadUnits
+      Second -> Err BadUnits
+      Millisecond -> Err BadUnits
+      Microsecond -> Err BadUnits
+      Nanosecond -> Err BadUnits
 
 -- Whether the destination lies in the window (either end included),
 -- in the direction of travel.
@@ -670,7 +681,7 @@ inside dest win = case win of
 -- window after the year ends at 2025-02-28T12:00 (the day
 -- constrained), before the destination; the window one month on
 -- holds it.
-settled: TimeZone -> I128 -> I128 -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> Result ZonedError (Window, Bool)
+settled: Zone -> I128 -> I128 -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> Result Error (Window, Bool)
 settled z origin-ns dest origin sign p inc unit = case window z origin-ns origin sign p inc unit False of
   Err e -> Err e
   Ok win ->
@@ -718,7 +729,7 @@ even-count r1 inc = case checked-rem-i64 (quot r1 inc) 2 of
 -- doubling `num` is exact). A shifted window counts as an expansion
 -- whichever candidate is chosen. The time of the duration is
 -- dropped: the result is a whole number of the unit.
-nudge-calendar: TimeZone -> I128 -> I128 -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> RoundMode -> Result ZonedError Nudge
+nudge-calendar: Zone -> I128 -> I128 -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> RoundMode -> Result Error Nudge
 nudge-calendar z origin-ns dest origin sign p inc unit mode = case settled z origin-ns dest origin sign p inc unit of
   Err e -> Err e
   Ok pair -> case pair of
@@ -739,29 +750,29 @@ nudge-calendar z origin-ns dest origin sign p inc unit mode = case settled z ori
 -- Overflow: the quantum is at most 3600e9 * 1e9 < 2^72 and the time
 -- below 2^72, so the kernel cannot refuse; its `None` arm is mapped
 -- to a refusal anyway.
-nudge-zoned-time: TimeZone -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> RoundMode -> Result ZonedError Nudge
+nudge-zoned-time: Zone -> DateTime -> I64 -> Parts -> I64 -> TimeUnit -> RoundMode -> Result Error Nudge
 nudge-zoned-time z origin sign p inc unit mode = case p of
-  MkParts y mo w d t -> case unit-nanos unit of
-    None -> Err ZonedBadUnits
+  MkParts y mo w d t -> case unit/nanos unit of
+    None -> Err BadUnits
     Some len -> case add-date y mo w d (DT/date-part origin) of
-      None -> Err ZonedOutOfRange
+      None -> Err OutOfRange
       Some start -> case D/add-days sign start of
-        None -> Err ZonedOutOfRange
-        Some after -> case epoch z start (DT/time-part origin) of
+        None -> Err OutOfRange
+        Some after -> case epoch z start (DT/part origin) of
           Err e -> Err e
-          Ok sn -> case epoch z after (DT/time-part origin) of
+          Ok sn -> case epoch z after (DT/part origin) of
             Err e -> Err e
             Ok en -> nudge-in-day sign p (mul128 len (wide inc)) mode sn en
 
-nudge-in-day: I64 -> Parts -> I128 -> RoundMode -> I128 -> I128 -> Result ZonedError Nudge
+nudge-in-day: I64 -> Parts -> I128 -> RoundMode -> I128 -> I128 -> Result Error Nudge
 nudge-in-day sign p quantum mode sn en = case p of
   MkParts y mo w d t -> case round-i128 mode quantum t of
-    None -> Err ZonedUnitLimit
+    None -> Err UnitLimit
     Some rounded ->
       let beyond = sub128 rounded (sub128 en sn) in
       if sgn128 beyond /= minus 0 sign then
         case round-i128 mode quantum beyond of
-          None -> Err ZonedUnitLimit
+          None -> Err UnitLimit
           Some again -> Ok (MkNudge (MkParts y mo w (plus d sign) again) (add128 en again) True)
       else Ok (MkNudge (MkParts y mo w d rounded) (add128 sn rounded) False)
 
@@ -770,8 +781,8 @@ nudge-in-day sign p quantum mode sn en = case p of
 bubble-end: I64 -> Parts -> TimeUnit -> Parts
 bubble-end sign p u = case p of
   MkParts y mo w _ _ ->
-    if unit-eq u Year then date-only (plus y sign) 0 0 0
-    else if unit-eq u Month then date-only y (plus mo sign) 0 0
+    if unit/eq u Year then date-only (plus y sign) 0 0 0
+    else if unit/eq u Month then date-only y (plus mo sign) 0 0
     else date-only y mo (plus w sign) 0
 
 -- BubbleRelativeDuration: after a nudge that expanded, carry into
@@ -779,13 +790,13 @@ bubble-end sign p u = case p of
 -- it. Weeks are tried only when `largest` is `Week`. `unit` is the
 -- unit already settled.
 #[diverges]
-bubble: TimeZone -> I128 -> DateTime -> I64 -> Parts -> I128 -> TimeUnit -> TimeUnit -> Result ZonedError Parts
+bubble: Zone -> I128 -> DateTime -> I64 -> Parts -> I128 -> TimeUnit -> TimeUnit -> Result Error Parts
 bubble z origin-ns origin sign p nudged largest unit =
-  if unit-rank unit >= unit-rank largest then Ok p
-  else case unit-next-larger unit of
+  if rank unit >= rank largest then Ok p
+  else case next-larger unit of
     None -> Ok p
     Some u ->
-      if unit-eq u Week && bool/not (unit-eq largest Week) then bubble z origin-ns origin sign p nudged largest u
+      if unit/eq u Week && bool/not (unit/eq largest Week) then bubble z origin-ns origin sign p nudged largest u
       else
         let ep = bubble-end sign p u in
         case landing z origin-ns origin ep of
@@ -798,35 +809,35 @@ bubble z origin-ns origin sign p nudged largest unit =
 -- calendar nudge (a zoned day has no fixed length), smaller units
 -- through the zoned-time nudge; an expansion is carried upward,
 -- except from weeks.
-round-relative: TimeZone -> Timestamp -> Timestamp -> Parts -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result ZonedError Parts
+round-relative: Zone -> Timestamp -> Timestamp -> Parts -> TimeUnit -> I64 -> TimeUnit -> RoundMode -> Result Error Parts
 round-relative z a b p largest inc smallest mode =
   let sign = direction p in
-  let origin = zone-to-datetime z a in
+  let origin = to-datetime z a in
   let origin-ns = nanos a in
-  let n = if unit-is-calendar smallest then nudge-calendar z origin-ns (nanos b) origin sign p inc smallest mode
+  let n = if is-calendar smallest then nudge-calendar z origin-ns (nanos b) origin sign p inc smallest mode
           else nudge-zoned-time z origin sign p inc smallest mode in
   case n of
     Err e -> Err e
     Ok r -> case r of
       MkNudge q nudged expanded ->
-        if expanded && bool/not (unit-eq smallest Week) then bubble z origin-ns origin sign q nudged largest (unit-larger-of smallest Day)
+        if expanded && bool/not (unit/eq smallest Week) then bubble z origin-ns origin sign q nudged largest (larger-of smallest Day)
         else Ok q
 
 -- DifferenceZonedDateTimeWithRounding and the spelling. The caller
 -- has checked the order of the units; the increment is checked
 -- here.
-diff-rounded: TimeZone -> Timestamp -> Timestamp -> TimeUnit -> TimeUnit -> I64 -> RoundMode -> Result ZonedError (Span Calendar)
+diff-rounded: Zone -> Timestamp -> Timestamp -> TimeUnit -> TimeUnit -> I64 -> RoundMode -> Result Error (Span Calendar)
 diff-rounded z a b largest smallest inc mode =
-  if bool/not (unit-is-calendar largest) then
-    case span-difference-nanos largest smallest inc mode (sub128 (nanos b) (nanos a)) of
+  if bool/not (is-calendar largest) then
+    case difference-nanos largest smallest inc mode (sub128 (nanos b) (nanos a)) of
       Err e -> Err (of-span-error e)
-      Ok s -> Ok (span-to-calendar s)
-  else if unit-rank largest < unit-rank smallest then Err ZonedBadUnits
-  else if bool/not (unit-span-increment-ok smallest inc) then Err ZonedBadIncrement
+      Ok s -> Ok (to-calendar s)
+  else if rank largest < rank smallest then Err BadUnits
+  else if bool/not (span-increment-ok smallest inc) then Err BadIncrement
   else case diff-zoned z a b largest of
     Err e -> Err e
     Ok p ->
-      if unit-eq smallest Nanosecond && inc == 1 then spell p
+      if unit/eq smallest Nanosecond && inc == 1 then spell p
       else case round-relative z a b p largest inc smallest mode of
         Err e -> Err e
         Ok q -> spell q
@@ -838,22 +849,22 @@ diff-rounded z a b largest smallest inc mode =
 -- The options of a zoned difference (T7): largest unit (unset: the
 -- larger of `Hour` and the smallest unit), smallest unit (unset:
 -- `Nanosecond`), increment, mode.
-data ZonedDifference
-  | MkZonedDifference: Option TimeUnit -> Option TimeUnit -> I64 -> RoundMode -> ZonedDifference
+data Difference
+  | MkZonedDifference: Option TimeUnit -> Option TimeUnit -> I64 -> RoundMode -> Difference
 
 -- Both units unset, increment 1, `Trunc`.
-zoned-difference-default: ZonedDifference
-zoned-difference-default = MkZonedDifference None None 1 Trunc
+difference-default: Difference
+difference-default = MkZonedDifference None None 1 Trunc
 
 -- The common case: the default with a largest unit.
-zoned-difference-largest: TimeUnit -> ZonedDifference
-zoned-difference-largest u = MkZonedDifference (Some u) None 1 Trunc
+difference-largest: TimeUnit -> Difference
+difference-largest u = MkZonedDifference (Some u) None 1 Trunc
 
-instance LargestOption_ZonedDifference: LargestOption ZonedDifference
+instance LargestOption_ZonedDifference: LargestOption Difference
   with-largest u o = case o of
     MkZonedDifference _ s i m -> MkZonedDifference (Some u) s i m
 
-instance RoundingOptions_ZonedDifference: RoundingOptions ZonedDifference
+instance RoundingOptions_ZonedDifference: RoundingOptions Difference
   with-smallest u o = case o of
     MkZonedDifference l _ i m -> MkZonedDifference l (Some u) i m
   with-increment n o = case o of
@@ -861,15 +872,15 @@ instance RoundingOptions_ZonedDifference: RoundingOptions ZonedDifference
   with-mode md o = case o of
     MkZonedDifference l s i _ -> MkZonedDifference l s i md
 
-negated: Result ZonedError (Span Calendar) -> Result ZonedError (Span Calendar)
+negated: Result Error (Span Calendar) -> Result Error (Span Calendar)
 negated r = case r of
   Err e -> Err e
-  Ok s -> Ok (span-negate s)
+  Ok s -> Ok (span/negate s)
 
 -- GetDifferenceSettings and DifferenceTemporalZonedDateTime, from
 -- `a` to `b`. `negate` is set for `since` (the mode is negated here
 -- and the result by the caller).
-difference: Bool -> ZonedDifference -> Zoned -> Zoned -> Result ZonedError (Span Calendar)
+difference: Bool -> Difference -> Zoned -> Zoned -> Result Error (Span Calendar)
 difference negate o a b = case o of
   MkZonedDifference l s inc mode ->
     let smallest = case s of
@@ -877,26 +888,26 @@ difference negate o a b = case o of
                      None -> Nanosecond in
     let largest = case l of
                     Some u -> u
-                    None -> unit-larger-of Hour smallest in
-    if unit-rank largest < unit-rank smallest then Err ZonedBadUnits
-    else if bool/not (unit-span-increment-ok smallest inc) then Err ZonedBadIncrement
-    else if unit-is-calendar largest && bool/not (same-zone a b) then Err ZonedZonesDiffer
-    else diff-rounded (zoned-time-zone a) (zoned-timestamp a) (zoned-timestamp b) largest smallest inc (if negate then round-mode-negate mode else mode)
+                    None -> larger-of Hour smallest in
+    if rank largest < rank smallest then Err BadUnits
+    else if bool/not (span-increment-ok smallest inc) then Err BadIncrement
+    else if is-calendar largest && bool/not (same-zone a b) then Err ZonesDiffer
+    else diff-rounded (time-zone a) (timestamp a) (timestamp b) largest smallest inc (if negate then round-mode-negate mode else mode)
 
 -- The elapsed time from `a` to `b` in hours and smaller, exact; the
 -- zones may differ. 2024-11-02T17:25 until 2024-11-03T17:25 in New
 -- York is 25 hours. Total: the whole timestamp range is inside the
 -- hour limit, so the `Err` arm is unreachable.
-zoned-until: Zoned -> Zoned -> Span Clock
-zoned-until a b =
-  case span-difference-nanos Hour Nanosecond 1 Trunc (sub128 (nanos (zoned-timestamp b)) (nanos (zoned-timestamp a))) of
+until: Zoned -> Zoned -> Span Clock
+until a b =
+  case difference-nanos Hour Nanosecond 1 Trunc (sub128 (nanos (timestamp b)) (nanos (timestamp a))) of
     Ok s -> s
-    Err _ -> span-zero
+    Err _ -> span/zero
 
 -- The elapsed time since `b`, to `a`: the negation of
 -- `zoned-until a b`.
-zoned-since: Zoned -> Zoned -> Span Clock
-zoned-since a b = span-negate (zoned-until a b)
+since: Zoned -> Zoned -> Span Clock
+since a b = span/negate (until a b)
 
 -- The span from `a` to `b` under the options (the header's
 -- DIFFERENCE law): 2024-05-31T00:00 until 2024-09-30T00:00 in New
@@ -909,11 +920,11 @@ zoned-since a b = span-negate (zoned-until a b)
 --   Err ZonedOutOfRange    an intermediate reading or a rounding
 --                          candidate leaves the range
 --   Err ZonedUnitLimit     a unit of the result passes its limit
-zoned-until-with: ZonedDifference -> Zoned -> Zoned -> Result ZonedError (Span Calendar)
-zoned-until-with o a b = difference False o a b
+until-with: Difference -> Zoned -> Zoned -> Result Error (Span Calendar)
+until-with o a b = difference False o a b
 
-zoned-since-with: ZonedDifference -> Zoned -> Zoned -> Result ZonedError (Span Calendar)
-zoned-since-with o a b = negated (difference True o a b)
+since-with: Difference -> Zoned -> Zoned -> Result Error (Span Calendar)
+since-with o a b = negated (difference True o a b)
 
 -- -----------------------------------------------------------------
 -- Re-resolving a civil reading for a value that has an offset.
@@ -921,15 +932,15 @@ zoned-since-with o a b = negated (difference True o a b)
 
 -- InterpretISODateTimeOffset with "prefer": the offset `o` when the
 -- reading can have it, otherwise the strategy.
-prefer: Disambiguation -> TimeZone -> Offset -> DateTime -> Result ZonedError Timestamp
+prefer: Disambiguation -> Zone -> Offset -> DateTime -> Result Error Timestamp
 prefer s z o d =
-  let a = zone-to-ambiguous z d in
+  let a = to-ambiguous z d in
   let keep = case a of
                Unambiguous _ -> False
                Gap _ _ -> False
                Fold before after -> o == before || o == after in
-  if keep then (case offset-datetime-to-timestamp o d of
-                  None -> Err ZonedOutOfRange
+  if keep then (case datetime-to-timestamp o d of
+                  None -> Err OutOfRange
                   Some t -> Ok t)
   else case ambiguous-resolve s d a of
     Err e -> Err (of-ambiguity e)
@@ -942,26 +953,26 @@ prefer s z o d =
 --   Err ZonedRejectedGap, ZonedRejectedFold  the strategy is
 --                        `Reject` and the offset could not be kept
 --   Err ZonedOutOfRange  the instant leaves the range
-zoned-with-datetime-resolving: Disambiguation -> DateTime -> Zoned -> Result ZonedError Zoned
-zoned-with-datetime-resolving s d x =
-  let z = zoned-time-zone x in
-  in-zone z (prefer s z (zoned-offset x) d)
+with-datetime-resolving: Disambiguation -> DateTime -> Zoned -> Result Error Zoned
+with-datetime-resolving s d x =
+  let z = time-zone x in
+  in-zone z (prefer s z (offset x) d)
 
-zoned-with-date-resolving: Disambiguation -> Date -> Zoned -> Result ZonedError Zoned
-zoned-with-date-resolving s d x = zoned-with-datetime-resolving s (DT/datetime d (zoned-time-of-day x)) x
+with-date-resolving: Disambiguation -> Date -> Zoned -> Result Error Zoned
+with-date-resolving s d x = with-datetime-resolving s (DT/datetime d (time-of-day x)) x
 
-zoned-with-time-resolving: Disambiguation -> TimeOfDay -> Zoned -> Result ZonedError Zoned
-zoned-with-time-resolving s t x = zoned-with-datetime-resolving s (DT/datetime (zoned-date x) t) x
+with-time-resolving: Disambiguation -> TimeOfDay -> Zoned -> Result Error Zoned
+with-time-resolving s t x = with-datetime-resolving s (DT/datetime (date x) t) x
 
 -- The same, `Compatible`.
-zoned-with-datetime: DateTime -> Zoned -> Result ZonedError Zoned
-zoned-with-datetime d x = zoned-with-datetime-resolving Compatible d x
+with-datetime: DateTime -> Zoned -> Result Error Zoned
+with-datetime d x = with-datetime-resolving Compatible d x
 
-zoned-with-date: Date -> Zoned -> Result ZonedError Zoned
-zoned-with-date d x = zoned-with-date-resolving Compatible d x
+with-date: Date -> Zoned -> Result Error Zoned
+with-date d x = with-date-resolving Compatible d x
 
-zoned-with-time: TimeOfDay -> Zoned -> Result ZonedError Zoned
-zoned-with-time t x = zoned-with-time-resolving Compatible t x
+with-time: TimeOfDay -> Zoned -> Result Error Zoned
+with-time t x = with-time-resolving Compatible t x
 
 -- -----------------------------------------------------------------
 -- Rounding a value.
@@ -969,18 +980,18 @@ zoned-with-time t x = zoned-with-time-resolving Compatible t x
 
 -- The options of `zoned-round-with` (T7): smallest unit, increment,
 -- mode.
-data ZonedRound
-  | MkZonedRound: TimeUnit -> I64 -> RoundMode -> ZonedRound
+data Round
+  | MkZonedRound: TimeUnit -> I64 -> RoundMode -> Round
 
 -- `Nanosecond`, 1, `HalfExpand`: rounds nothing until a unit is set.
-zoned-round-default: ZonedRound
-zoned-round-default = MkZonedRound Nanosecond 1 HalfExpand
+round-default: Round
+round-default = MkZonedRound Nanosecond 1 HalfExpand
 
 -- The common case: the default with a smallest unit.
-zoned-round-to: TimeUnit -> ZonedRound
+zoned-round-to: TimeUnit -> Round
 zoned-round-to u = MkZonedRound u 1 HalfExpand
 
-instance RoundingOptions_ZonedRound: RoundingOptions ZonedRound
+instance RoundingOptions_ZonedRound: RoundingOptions Round
   with-smallest u o = case o of
     MkZonedRound _ i m -> MkZonedRound u i m
   with-increment n o = case o of
@@ -993,18 +1004,18 @@ instance RoundingOptions_ZonedRound: RoundingOptions ZonedRound
 -- result is the start of this day or of the next. (The time is
 -- within one day and the quantum is the day, so the kernel cannot
 -- refuse.)
-round-day: RoundMode -> Zoned -> Result ZonedError Zoned
+round-day: RoundMode -> Zoned -> Result Error Zoned
 round-day mode x =
-  let z = zoned-time-zone x in
-  case start-of-date z (zoned-date x) of
-    None -> Err ZonedOutOfRange
-    Some a -> case zoned-start-of-next-day x of
-      None -> Err ZonedOutOfRange
+  let z = time-zone x in
+  case start-of-date z (date x) of
+    None -> Err OutOfRange
+    Some a -> case start-of-next-day x of
+      None -> Err OutOfRange
       Some nx ->
         let sn = nanos a in
-        let len = sub128 (nanos (zoned-timestamp nx)) sn in
-        case round-i128 mode len (sub128 (nanos (zoned-timestamp x)) sn) of
-          None -> Err ZonedOutOfRange
+        let len = sub128 (nanos (timestamp nx)) sn in
+        case round-i128 mode len (sub128 (nanos (timestamp x)) sn) of
+          None -> Err OutOfRange
           Some r -> in-zone z (instant-plus a r)
 
 -- Round a value (the header's ROUND law): 17:46:20.123456789 on
@@ -1016,28 +1027,28 @@ round-day mode x =
 --                          larger unit, or equals it; for `Day`,
 --                          anything but 1
 --   Err ZonedOutOfRange    the result leaves the range
-zoned-round-with: ZonedRound -> Zoned -> Result ZonedError Zoned
+zoned-round-with: Round -> Zoned -> Result Error Zoned
 zoned-round-with o x = case o of
   MkZonedRound unit inc mode ->
-    if unit-rank unit > 6 then Err ZonedBadUnits
-    else if bool/not (unit-round-increment-ok unit inc) then Err ZonedBadIncrement
-    else if unit-eq unit Nanosecond && inc == 1 then Ok x
-    else if unit-eq unit Day then round-day mode x
-    else case datetime-round (with-mode mode (with-increment inc (round-to unit))) (zoned-datetime x) of
+    if rank unit > 6 then Err BadUnits
+    else if bool/not (round-increment-ok unit inc) then Err BadIncrement
+    else if unit/eq unit Nanosecond && inc == 1 then Ok x
+    else if unit/eq unit Day then round-day mode x
+    else case datetime-round (with-mode mode (with-increment inc (round-to unit))) (datetime x) of
       Err e -> Err (of-span-error e)
-      Ok d -> zoned-with-datetime d x
+      Ok d -> with-datetime d x
 
 -- Round to a unit, increment 1, `HalfExpand`.
-zoned-round: TimeUnit -> Zoned -> Result ZonedError Zoned
-zoned-round u x = zoned-round-with (zoned-round-to u) x
+round: TimeUnit -> Zoned -> Result Error Zoned
+round u x = zoned-round-with (zoned-round-to u) x
 
 -- -----------------------------------------------------------------
 -- Spans relative to a zoned anchor.
 -- -----------------------------------------------------------------
 
 -- Where the anchor plus the span lands (`Compatible`).
-goal: forall (c: SpanClass). Zoned -> Span c -> Result ZonedError Timestamp
-goal x s = add-core Compatible (zoned-time-zone x) (zoned-timestamp x) (parts-of s)
+goal: forall (c: Class). Zoned -> Span c -> Result Error Timestamp
+goal x s = add-core Compatible (time-zone x) (timestamp x) (parts-of s)
 
 -- Round any span, measured from the anchor (Temporal's
 -- Duration.prototype.round with a zoned relativeTo), with the same
@@ -1047,21 +1058,21 @@ goal x s = add-core Compatible (zoned-time-zone x) (zoned-timestamp x) (parts-of
 --                        reading or a rounding candidate leaves the
 --                        range
 --   Err ZonedUnitLimit   a unit of the result passes its limit
-span-round-zoned: forall (c: SpanClass). SpanRound -> Zoned -> Span c -> Result ZonedError (Span Calendar)
-span-round-zoned o x s = case span-round-largest o s of
+span-round-zoned: forall (c: Class). span/Round -> Zoned -> Span c -> Result Error (Span Calendar)
+span-round-zoned o x s = case round-largest o s of
   Err e -> Err (of-span-error e)
   Ok largest -> case goal x s of
     Err e -> Err e
-    Ok g -> diff-rounded (zoned-time-zone x) (zoned-timestamp x) g largest (span-round-smallest o) (span-round-increment o) (span-round-mode o)
+    Ok g -> diff-rounded (time-zone x) (timestamp x) g largest (round-smallest o) (round-increment o) (round-mode o)
 
 -- Respell any span with units up to `largest`, measured from the
 -- anchor (T8: not rounding). 2756 hours from 2020-01-01T00:00 in
 -- Europe/Amsterdam to `Year` is 3 months 23 days 21 hours; 1 day
 -- from 2024-11-03T00:00 in New York to `Hour` is 25 hours.
-span-balance-zoned: forall (c: SpanClass). TimeUnit -> Zoned -> Span c -> Result ZonedError (Span Calendar)
+span-balance-zoned: forall (c: Class). TimeUnit -> Zoned -> Span c -> Result Error (Span Calendar)
 span-balance-zoned largest x s = case goal x s of
   Err e -> Err e
-  Ok g -> diff-rounded (zoned-time-zone x) (zoned-timestamp x) g largest Nanosecond 1 Trunc
+  Ok g -> diff-rounded (time-zone x) (timestamp x) g largest Nanosecond 1 Trunc
 
 #[diverges]
 gcd128: I128 -> I128 -> I128
@@ -1089,13 +1100,13 @@ reduce n d =
 -- New York is 1/25 of a day).
 --   Err ZonedOutOfRange  the anchor plus the span, or the end of
 --                        the unit being measured, leaves the range
-span-total-zoned: forall (c: SpanClass). TimeUnit -> Zoned -> Span c -> Result ZonedError (I128, I128)
+span-total-zoned: forall (c: Class). TimeUnit -> Zoned -> Span c -> Result Error (I128, I128)
 span-total-zoned unit x s = case goal x s of
   Err e -> Err e
   Ok g ->
-    let z = zoned-time-zone x in
-    let a = zoned-timestamp x in
-    case unit-nanos unit of
+    let z = time-zone x in
+    let a = timestamp x in
+    case unit/nanos unit of
       Some len -> Ok (reduce (sub128 (nanos g) (nanos a)) len)
       None ->
         if a == g then Ok (0, 1)
@@ -1103,7 +1114,7 @@ span-total-zoned unit x s = case goal x s of
           Err e -> Err e
           Ok p ->
             let sign = direction p in
-            case settled z (nanos a) (nanos g) (zoned-datetime x) sign p 1 unit of
+            case settled z (nanos a) (nanos g) (datetime x) sign p 1 unit of
               Err e -> Err e
               Ok pair -> case pair of
                 (win, _) -> case win of
@@ -1117,15 +1128,15 @@ span-total-zoned unit x s = case goal x s of
 -- `EQ` from most instants and differ from 2024-11-03T00:00 in New
 -- York. Spans with no calendar units compare by elapsed time.
 --   Err ZonedOutOfRange  the anchor plus a span leaves the range
-span-compare-zoned: forall (a: SpanClass) (b: SpanClass). Zoned -> Span a -> Span b -> Result ZonedError Ordering
+span-compare-zoned: forall (a: Class) (b: Class). Zoned -> Span a -> Span b -> Result Error Ordering
 span-compare-zoned x a b =
-  if span-fieldwise-eq a b then Ok EQ
-  else if span-is-clock a && span-is-clock b then Ok (cmp128 (span-time-nanos a) (span-time-nanos b))
+  if fieldwise-eq a b then Ok EQ
+  else if is-clock a && is-clock b then Ok (cmp128 (time-nanos a) (time-nanos b))
   else case goal x a of
     Err e -> Err e
     Ok ga -> case goal x b of
       Err e -> Err e
-      Ok gb -> Ok (timestamp-cmp ga gb)
+      Ok gb -> Ok (timestamp/cmp ga gb)
 
 cmp128: I128 -> I128 -> Ordering
 cmp128 a b = if lt-i128 a b then LT else if gt-i128 a b then GT else EQ
@@ -1137,15 +1148,15 @@ cmp128 a b = if lt-i128 a b then LT else if gt-i128 a b then GT else EQ
 -- largest units.
 --   Err ZonedOutOfRange  a step leaves the range
 --   Err ZonedUnitLimit   a unit of the result passes its limit
-span-checked-add-zoned: forall (a: SpanClass) (b: SpanClass). Zoned -> Span a -> Span b -> Result ZonedError (Span Calendar)
+span-checked-add-zoned: forall (a: Class) (b: Class). Zoned -> Span a -> Span b -> Result Error (Span Calendar)
 span-checked-add-zoned x a b =
-  let z = zoned-time-zone x in
-  let largest = unit-larger-of (span-largest-unit a) (span-largest-unit b) in
+  let z = time-zone x in
+  let largest = larger-of (largest-unit a) (largest-unit b) in
   case goal x a of
     Err e -> Err e
     Ok mid -> case add-core Compatible z mid (parts-of b) of
       Err e -> Err e
-      Ok fin -> diff-rounded z (zoned-timestamp x) fin largest Nanosecond 1 Trunc
+      Ok fin -> diff-rounded z (timestamp x) fin largest Nanosecond 1 Trunc
 
-span-checked-sub-zoned: forall (a: SpanClass) (b: SpanClass). Zoned -> Span a -> Span b -> Result ZonedError (Span Calendar)
-span-checked-sub-zoned x a b = span-checked-add-zoned x a (span-negate b)
+span-checked-sub-zoned: forall (a: Class) (b: Class). Zoned -> Span a -> Span b -> Result Error (Span Calendar)
+span-checked-sub-zoned x a b = span-checked-add-zoned x a (span/negate b)

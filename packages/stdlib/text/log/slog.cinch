@@ -4,6 +4,7 @@
 -- timestamp rendering, logfmt (`slog-format-text`), JSON Lines (`slog-format-json`),
 -- and classic `log.Logger` flag formatting (`log-format-line`).
 
+import text/builder as builder
 import data/string as string
 import data/bool
 import data/bytes hiding (len)
@@ -11,67 +12,67 @@ import data/char hiding (code)
 import data/list
 import data/machine
 import data/option hiding (from-list, map)
-import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import data/string hiding (Builder, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import relation/eq
-import text/builder
+import text/builder (Builder, add-string, add-bytes, run)
 
-export SlogLevel (..), slog-level, slog-level-int, slog-level-debug, slog-level-info, slog-level-warn, slog-level-error
-export slog-level-add, slog-level-ge, slog-level-string, slog-level-parse
-export SlogValue, SlogString, SlogInt64, SlogUint64, SlogFloat64, SlogBool, SlogDuration, SlogTime, SlogGroup
-export SlogAttr (..), slog-attr, slog-string, slog-int, slog-int64, slog-uint64, slog-float64, slog-bool, slog-duration, slog-time, slog-group
-export slog-attr-key, slog-attr-value, slog-attr-is-empty
-export SlogRecord (..), slog-record, slog-record-time, slog-record-level, slog-record-message, slog-record-attrs, slog-record-add-attrs
-export SlogOptions (..), slog-default-options, slog-options-level, slog-options-with-level, slog-options-with-replace
-export slog-format-rfc3339-ns, slog-format-duration-ns, slog-format-text, slog-format-json
-export log-flag-date, log-flag-time, log-flag-microseconds, log-flag-utc, log-flag-msgprefix, log-flag-std
-export log-format-line
+export Level (..), level, level-int, level-debug, level-info, level-warn, level-error
+export level-add, level-ge, level-string, level-parse
+export Value, SlogString, SlogInt64, SlogUint64, SlogFloat64, SlogBool, SlogDuration, SlogTime, SlogGroup
+export Attr (..), attr, string, int, int64, uint64, float64, bool, duration, time, group
+export attr-key, attr-value, attr-is-empty
+export Record (..), slog-record, record-time, record-level, record-message, record-attrs, record-add-attrs
+export Options (..), default-options, options-level, options-with-level, options-with-replace
+export format-rfc3339-ns, format-duration-ns, format-text, format-json
+export flag-date, flag-time, flag-microseconds, flag-utc, flag-msgprefix, flag-std
+export format-line
 
 -- | Signed severity level (`Debug = -4`, `Info = 0`, `Warn = 4`, `Error = 8`).
-data SlogLevel
+data Level
   -- | Wrap an arbitrary signed level value.
-  | SlogLevel: I64 -> SlogLevel
+  | Level: I64 -> Level
 
 -- | Construct a `SlogLevel` from a signed 64-bit integer.
-slog-level: I64 -> SlogLevel
-slog-level n = SlogLevel n
+level: I64 -> Level
+level n = Level n
 
 -- | Extract the numeric severity value.
-slog-level-int: SlogLevel -> I64
-slog-level-int l = case l of SlogLevel n -> n
+level-int: Level -> I64
+level-int l = case l of Level n -> n
 
 -- | Standard debug level (`-4`).
-slog-level-debug: SlogLevel
-slog-level-debug = SlogLevel -4
+level-debug: Level
+level-debug = Level -4
 
 -- | Standard info level (`0`).
-slog-level-info: SlogLevel
-slog-level-info = SlogLevel 0
+level-info: Level
+level-info = Level 0
 
 -- | Standard warning level (`4`).
-slog-level-warn: SlogLevel
-slog-level-warn = SlogLevel 4
+level-warn: Level
+level-warn = Level 4
 
 -- | Standard error level (`8`).
-slog-level-error: SlogLevel
-slog-level-error = SlogLevel 8
+level-error: Level
+level-error = Level 8
 
 -- | Offset a level by `delta` (e.g. `slog-level-add slog-level-info 2` -> `INFO+2`).
-slog-level-add: SlogLevel -> I64 -> SlogLevel
-slog-level-add l delta = SlogLevel (wrapping-add-i64 (slog-level-int l) delta)
+level-add: Level -> I64 -> Level
+level-add l delta = Level (wrapping-add-i64 (level-int l) delta)
 
 -- | Whether level `a` is at least as severe as `b`.
-slog-level-ge: SlogLevel -> SlogLevel -> Bool
-slog-level-ge a b = ge-i64 (slog-level-int a) (slog-level-int b)
+level-ge: Level -> Level -> Bool
+level-ge a b = ge-i64 (level-int a) (level-int b)
 
 -- | Eq instance for `SlogLevel`.
-instance Eq_SlogLevel: Eq SlogLevel
-  (==) a b = eq-i64 (slog-level-int a) (slog-level-int b)
+instance Eq_SlogLevel: Eq Level
+  (==) a b = eq-i64 (level-int a) (level-int b)
   (/=) a b = not (a == b)
 
 -- | Render a level (`DEBUG`, `INFO`, `WARN`, `ERROR`, with optional `+N`/`-N`).
-slog-level-string: SlogLevel -> String
-slog-level-string l =
-  let n = slog-level-int l in
+level-string: Level -> String
+level-string l =
+  let n = level-int l in
   if lt-i64 n 0 then format-level-offset "DEBUG" (wrapping-add-i64 n 4)
   else if lt-i64 n 4 then format-level-offset "INFO" n
   else if lt-i64 n 8 then format-level-offset "WARN" (wrapping-sub-i64 n 4)
@@ -85,8 +86,8 @@ format-level-offset base diff =
   else string/concat base (from-i64 diff)
 
 -- | Parse a case-insensitive level string such as `"info"`, `"WARN+2"`, or `"DEBUG-1"`.
-slog-level-parse: String -> Option SlogLevel
-slog-level-parse text =
+level-parse: String -> Option Level
+level-parse text =
   let upper = ascii-upper text in
   case split-level-offset upper of
     (base, off-opt) ->
@@ -94,7 +95,7 @@ slog-level-parse text =
         None -> None
         Some b -> case off-opt of
           None -> Some b
-          Some delta -> Some (slog-level-add b delta)
+          Some delta -> Some (level-add b delta)
 
 -- | Uppercase ASCII letters in a string.
 ascii-upper: String -> String
@@ -145,12 +146,12 @@ parse-u64-chars cs acc seen = case cs of
     else None
 
 -- | Look up a canonical uppercase base level name.
-base-level-of: String -> Option SlogLevel
+base-level-of: String -> Option Level
 base-level-of name =
-  if name == "DEBUG" then Some slog-level-debug
-  else if name == "INFO" then Some slog-level-info
-  else if name == "WARN" then Some slog-level-warn
-  else if name == "ERROR" then Some slog-level-error
+  if name == "DEBUG" then Some level-debug
+  else if name == "INFO" then Some level-info
+  else if name == "WARN" then Some level-warn
+  else if name == "ERROR" then Some level-error
   else None
 
 -- | Direct recursive spine for group attributes (satisfies strict positivity).
@@ -158,96 +159,96 @@ data SlogAttrChain
   -- | Empty group attribute chain.
   | SlogAttrEnd: SlogAttrChain
   -- | One attribute followed by the remaining attributes in the group.
-  | SlogAttrCons: SlogAttr -> SlogAttrChain -> SlogAttrChain
+  | SlogAttrCons: Attr -> SlogAttrChain -> SlogAttrChain
 
 -- | Typed attribute value in a structured log record.
-data SlogValue
+data Value
   -- | UTF-8 text value.
-  | SlogString: String -> SlogValue
+  | SlogString: String -> Value
   -- | Signed 64-bit integer value.
-  | SlogInt64: I64 -> SlogValue
+  | SlogInt64: I64 -> Value
   -- | Unsigned 64-bit integer value.
-  | SlogUint64: U64 -> SlogValue
+  | SlogUint64: U64 -> Value
   -- | 64-bit floating-point value.
-  | SlogFloat64: F64 -> SlogValue
+  | SlogFloat64: F64 -> Value
   -- | Boolean value.
-  | SlogBool: Bool -> SlogValue
+  | SlogBool: Bool -> Value
   -- | Duration in nanoseconds.
-  | SlogDuration: I64 -> SlogValue
+  | SlogDuration: I64 -> Value
   -- | UTC timestamp in Unix nanoseconds.
-  | SlogTime: I64 -> SlogValue
+  | SlogTime: I64 -> Value
   -- | Nested group of attributes.
-  | SlogGroup: SlogAttrChain -> SlogValue
+  | SlogGroup: SlogAttrChain -> Value
 
 -- | Key-value structured log attribute.
-data SlogAttr
+data Attr
   -- | Attribute key and value.
-  | SlogAttr: String -> SlogValue -> SlogAttr
+  | Attr: String -> Value -> Attr
 
 -- | Convert a `List SlogAttr` into a direct `SlogAttrChain`.
-slog-chain-from-list: List SlogAttr -> SlogAttrChain
+slog-chain-from-list: List Attr -> SlogAttrChain
 slog-chain-from-list xs = case xs of
   Nil -> SlogAttrEnd
   Cons a rest -> SlogAttrCons a (slog-chain-from-list rest)
 
 -- | Convert a `SlogAttrChain` back into a `List SlogAttr`.
-slog-chain-to-list: SlogAttrChain -> List SlogAttr
+slog-chain-to-list: SlogAttrChain -> List Attr
 slog-chain-to-list xs = case xs of
   SlogAttrEnd -> Nil
   SlogAttrCons a rest -> Cons a (slog-chain-to-list rest)
 
 -- | Construct a `SlogAttr`.
-slog-attr: String -> SlogValue -> SlogAttr
-slog-attr k v = SlogAttr k v
+attr: String -> Value -> Attr
+attr k v = Attr k v
 
 -- | String attribute helper.
-slog-string: String -> String -> SlogAttr
-slog-string k v = SlogAttr k (SlogString v)
+string: String -> String -> Attr
+string k v = Attr k (SlogString v)
 
 -- | Signed 64-bit integer attribute helper.
-slog-int: String -> I64 -> SlogAttr
-slog-int k v = SlogAttr k (SlogInt64 v)
+int: String -> I64 -> Attr
+int k v = Attr k (SlogInt64 v)
 
 -- | Signed 64-bit integer attribute helper.
-slog-int64: String -> I64 -> SlogAttr
-slog-int64 k v = SlogAttr k (SlogInt64 v)
+int64: String -> I64 -> Attr
+int64 k v = Attr k (SlogInt64 v)
 
 -- | Unsigned 64-bit integer attribute helper.
-slog-uint64: String -> U64 -> SlogAttr
-slog-uint64 k v = SlogAttr k (SlogUint64 v)
+uint64: String -> U64 -> Attr
+uint64 k v = Attr k (SlogUint64 v)
 
 -- | Floating-point attribute helper.
-slog-float64: String -> F64 -> SlogAttr
-slog-float64 k v = SlogAttr k (SlogFloat64 v)
+float64: String -> F64 -> Attr
+float64 k v = Attr k (SlogFloat64 v)
 
 -- | Boolean attribute helper.
-slog-bool: String -> Bool -> SlogAttr
-slog-bool k v = SlogAttr k (SlogBool v)
+bool: String -> Bool -> Attr
+bool k v = Attr k (SlogBool v)
 
 -- | Nanosecond duration attribute helper.
-slog-duration: String -> I64 -> SlogAttr
-slog-duration k ns = SlogAttr k (SlogDuration ns)
+duration: String -> I64 -> Attr
+duration k ns = Attr k (SlogDuration ns)
 
 -- | Unix nanosecond timestamp attribute helper.
-slog-time: String -> I64 -> SlogAttr
-slog-time k unix-ns = SlogAttr k (SlogTime unix-ns)
+time: String -> I64 -> Attr
+time k unix-ns = Attr k (SlogTime unix-ns)
 
 -- | Nested group attribute helper.
-slog-group: String -> List SlogAttr -> SlogAttr
-slog-group k attrs = SlogAttr k (SlogGroup (slog-chain-from-list attrs))
+group: String -> List Attr -> Attr
+group k attrs = Attr k (SlogGroup (slog-chain-from-list attrs))
 
 -- | Attribute key.
-slog-attr-key: SlogAttr -> String
-slog-attr-key a = case a of SlogAttr k _ -> k
+attr-key: Attr -> String
+attr-key a = case a of Attr k _ -> k
 
 -- | Attribute value.
-slog-attr-value: SlogAttr -> SlogValue
-slog-attr-value a = case a of SlogAttr _ v -> v
+attr-value: Attr -> Value
+attr-value a = case a of Attr _ v -> v
 
 -- | Whether an attribute is considered empty (empty key and empty value or empty group).
-slog-attr-is-empty: SlogAttr -> Bool
-slog-attr-is-empty a = case a of
-  SlogAttr k v -> case v of
+attr-is-empty: Attr -> Bool
+attr-is-empty a = case a of
+  Attr k v -> case v of
     SlogGroup xs -> all-empty-chain xs
     SlogString s -> k == "" && s == ""
     other -> k == ""
@@ -256,78 +257,78 @@ slog-attr-is-empty a = case a of
 all-empty-chain: SlogAttrChain -> Bool
 all-empty-chain xs = case xs of
   SlogAttrEnd -> True
-  SlogAttrCons a rest -> slog-attr-is-empty a && all-empty-chain rest
+  SlogAttrCons a rest -> attr-is-empty a && all-empty-chain rest
 
 -- | One structured log event: optional Unix nanosecond timestamp, level, message, and attributes.
-data SlogRecord
+data Record
   -- | Timestamp (0 omits `time`), severity level, message, and attributes.
-  | SlogRecord: I64 -> SlogLevel -> String -> List SlogAttr -> SlogRecord
+  | Record: I64 -> Level -> String -> List Attr -> Record
 
 -- | Construct a `SlogRecord`.
-slog-record: I64 -> SlogLevel -> String -> List SlogAttr -> SlogRecord
-slog-record time-ns level msg attrs = SlogRecord time-ns level msg attrs
+slog-record: I64 -> Level -> String -> List Attr -> Record
+slog-record time-ns level msg attrs = Record time-ns level msg attrs
 
 -- | Timestamp in Unix nanoseconds (`0` means unset).
-slog-record-time: SlogRecord -> I64
-slog-record-time rec = case rec of SlogRecord t _ _ _ -> t
+record-time: Record -> I64
+record-time rec = case rec of Record t _ _ _ -> t
 
 -- | Severity level.
-slog-record-level: SlogRecord -> SlogLevel
-slog-record-level rec = case rec of SlogRecord _ l _ _ -> l
+record-level: Record -> Level
+record-level rec = case rec of Record _ l _ _ -> l
 
 -- | Log message text.
-slog-record-message: SlogRecord -> String
-slog-record-message rec = case rec of SlogRecord _ _ m _ -> m
+record-message: Record -> String
+record-message rec = case rec of Record _ _ m _ -> m
 
 -- | Attributes attached to the record.
-slog-record-attrs: SlogRecord -> List SlogAttr
-slog-record-attrs rec = case rec of SlogRecord _ _ _ xs -> xs
+record-attrs: Record -> List Attr
+record-attrs rec = case rec of Record _ _ _ xs -> xs
 
 -- | Append additional attributes to a record.
-slog-record-add-attrs: SlogRecord -> List SlogAttr -> SlogRecord
-slog-record-add-attrs rec extra = case rec of
-  SlogRecord t l m xs -> SlogRecord t l m (append-attrs xs extra)
+record-add-attrs: Record -> List Attr -> Record
+record-add-attrs rec extra = case rec of
+  Record t l m xs -> Record t l m (append-attrs xs extra)
 
 -- | Concatenate two attribute lists.
-append-attrs: List SlogAttr -> List SlogAttr -> List SlogAttr
+append-attrs: List Attr -> List Attr -> List Attr
 append-attrs a b = case a of
   Nil -> b
   Cons x rest -> Cons x (append-attrs rest b)
 
 -- | Handler formatting options: minimum level and optional attribute replacement hook.
-data SlogOptions
+data Options
   -- | Minimum enabled level and optional `replace-attr(groups, attr) -> attr` transformer.
-  | SlogOptions: SlogLevel -> Option (List String -> SlogAttr -> SlogAttr) -> SlogOptions
+  | Options: Level -> Option (List String -> Attr -> Attr) -> Options
 
 -- | Default options (`INFO` minimum level, no replacement hook).
-slog-default-options: SlogOptions
-slog-default-options = SlogOptions slog-level-info None
+default-options: Options
+default-options = Options level-info None
 
 -- | Configured minimum level.
-slog-options-level: SlogOptions -> SlogLevel
-slog-options-level opts = case opts of SlogOptions l _ -> l
+options-level: Options -> Level
+options-level opts = case opts of Options l _ -> l
 
 -- | Set minimum level on `SlogOptions`.
-slog-options-with-level: SlogOptions -> SlogLevel -> SlogOptions
-slog-options-with-level opts lvl = case opts of SlogOptions _ rep -> SlogOptions lvl rep
+options-with-level: Options -> Level -> Options
+options-with-level opts lvl = case opts of Options _ rep -> Options lvl rep
 
 -- | Attach a `ReplaceAttr` hook `(groups -> attr -> attr)` to `SlogOptions`.
-slog-options-with-replace: SlogOptions -> (List String -> SlogAttr -> SlogAttr) -> SlogOptions
-slog-options-with-replace opts f = case opts of SlogOptions lvl _ -> SlogOptions lvl (Some f)
+options-with-replace: Options -> (List String -> Attr -> Attr) -> Options
+options-with-replace opts f = case opts of Options lvl _ -> Options lvl (Some f)
 
 -- | Apply the optional `ReplaceAttr` hook.
-apply-replace: SlogOptions -> List String -> SlogAttr -> SlogAttr
+apply-replace: Options -> List String -> Attr -> Attr
 apply-replace opts groups a = case opts of
-  SlogOptions _ None -> a
-  SlogOptions _ (Some f) -> f groups a
+  Options _ None -> a
+  Options _ (Some f) -> f groups a
 
 -- ---------------------------------------------------------------------
 -- Timestamps and durations.
 -- ---------------------------------------------------------------------
 
 -- | Format Unix nanoseconds as UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`, trimming trailing fractional zeros).
-slog-format-rfc3339-ns: I64 -> String
-slog-format-rfc3339-ns unix-ns =
+format-rfc3339-ns: I64 -> String
+format-rfc3339-ns unix-ns =
   let (secs, frac) = floor-div-rem-i64 unix-ns 1000000000 in
   let (days, sod) = floor-div-rem-i64 secs 86400 in
   let hh = div-u64 sod 3600 in
@@ -414,8 +415,8 @@ drop-zeros cs = case cs of
   Cons c rest -> if eq c '0' then drop-zeros rest else Cons c rest
 
 -- | Format a duration in nanoseconds (human-readable duration units).
-slog-format-duration-ns: I64 -> String
-slog-format-duration-ns ns =
+format-duration-ns: I64 -> String
+format-duration-ns ns =
   if eq-i64 ns 0 then "0s"
   else if lt-i64 ns 0 then string/concat "-" (format-pos-duration (wrapping-sub-u64 0 (wrapping-i64-to-u64 ns)))
   else format-pos-duration (wrapping-i64-to-u64 ns)
@@ -481,21 +482,21 @@ needs-quoting-loop bs i n =
 quote-string: String -> String
 quote-string s =
   let bs = to-bytes s in
-  let b = builder-add-string "\"" builder-new in
+  let b = add-string "\"" builder/new in
   let b2 = escape-bytes b bs 0 (len-i64 bs) in
-  let b3 = builder-add-string "\"" b2 in
-  builder-run b3
+  let b3 = add-string "\"" b2 in
+  run b3
 
 -- | Append one escaped byte to a `Builder`.
 escape-byte: Builder -> U8 -> Builder
 escape-byte b c =
-  if eq-u8 c 34 then builder-add-string "\\\"" b
-  else if eq-u8 c 92 then builder-add-string "\\\\" b
-  else if eq-u8 c 10 then builder-add-string "\\n" b
-  else if eq-u8 c 13 then builder-add-string "\\r" b
-  else if eq-u8 c 9 then builder-add-string "\\t" b
-  else if lt-u8 c 32 then builder-add-string (unicode-escape-u4 c) b
-  else builder-add-bytes (from-u8s [c]) b
+  if eq-u8 c 34 then add-string "\\\"" b
+  else if eq-u8 c 92 then add-string "\\\\" b
+  else if eq-u8 c 10 then add-string "\\n" b
+  else if eq-u8 c 13 then add-string "\\r" b
+  else if eq-u8 c 9 then add-string "\\t" b
+  else if lt-u8 c 32 then add-string (unicode-escape-u4 c) b
+  else add-bytes (from-u8s [c]) b
 
 -- | Append escaped bytes to a `Builder`.
 escape-bytes: Builder -> Bytes -> I64 -> I64 -> Builder
@@ -524,23 +525,23 @@ logfmt-token s = if needs-quoting s then quote-string s else s
 
 -- | Append a space separator when `has-prev` is true.
 add-space: Builder -> Bool -> Builder
-add-space b has-prev = if has-prev then builder-add-string " " b else b
+add-space b has-prev = if has-prev then add-string " " b else b
 
 -- | Format a `SlogRecord` with `SlogOptions` as a single newline-terminated logfmt line (logfmt text format).
-slog-format-text: SlogOptions -> SlogRecord -> String
-slog-format-text opts rec = case rec of
-  SlogRecord time-ns level msg attrs ->
-    let b0 = builder-new in
-    let (b1, p1) = if eq-i64 time-ns 0 then (b0, False) else append-text-attr opts Nil b0 False (slog-time "time" time-ns) in
-    let (b2, p2) = append-text-attr opts Nil b1 p1 (slog-string "level" (slog-level-string level)) in
-    let (b3, p3) = append-text-attr opts Nil b2 p2 (slog-string "msg" msg) in
+format-text: Options -> Record -> String
+format-text opts rec = case rec of
+  Record time-ns level msg attrs ->
+    let b0 = builder/new in
+    let (b1, p1) = if eq-i64 time-ns 0 then (b0, False) else append-text-attr opts Nil b0 False (time "time" time-ns) in
+    let (b2, p2) = append-text-attr opts Nil b1 p1 (string "level" (level-string level)) in
+    let (b3, p3) = append-text-attr opts Nil b2 p2 (string "msg" msg) in
     let (b4, p4) = append-text-attrs opts Nil b3 p3 attrs in
-    let b5 = builder-add-string "\n" b4 in
-    builder-run b5
+    let b5 = add-string "\n" b4 in
+    run b5
 
 -- | Format a list of attributes in logfmt.
 #[diverges]
-append-text-attrs: SlogOptions -> List String -> Builder -> Bool -> List SlogAttr -> (Builder, Bool)
+append-text-attrs: Options -> List String -> Builder -> Bool -> List Attr -> (Builder, Bool)
 append-text-attrs opts groups b has-prev xs = case xs of
   Nil -> (b, has-prev)
   Cons a rest ->
@@ -549,12 +550,12 @@ append-text-attrs opts groups b has-prev xs = case xs of
 
 -- | Format one attribute (flattening groups with dotted key prefixes) in logfmt.
 #[diverges]
-append-text-attr: SlogOptions -> List String -> Builder -> Bool -> SlogAttr -> (Builder, Bool)
+append-text-attr: Options -> List String -> Builder -> Bool -> Attr -> (Builder, Bool)
 append-text-attr opts groups b has-prev raw =
   let a = apply-replace opts groups raw in
-  if slog-attr-is-empty a then (b, has-prev)
+  if attr-is-empty a then (b, has-prev)
   else case a of
-    SlogAttr k v -> case v of
+    Attr k v -> case v of
       SlogGroup children ->
         let next-groups = if k == "" then groups else append-str groups k in
         append-text-attrs opts next-groups b has-prev (slog-chain-to-list children)
@@ -562,21 +563,21 @@ append-text-attr opts groups b has-prev raw =
         let full-key = join-group-key groups k in
         let rendered-val = format-text-value v in
         let b1 = add-space b has-prev in
-        let b2 = builder-add-string (logfmt-token full-key) b1 in
-        let b3 = builder-add-string "=" b2 in
-        let b4 = builder-add-string rendered-val b3 in
+        let b2 = add-string (logfmt-token full-key) b1 in
+        let b3 = add-string "=" b2 in
+        let b4 = add-string rendered-val b3 in
         (b4, True)
 
 -- | Render a scalar `SlogValue` for logfmt.
-format-text-value: SlogValue -> String
+format-text-value: Value -> String
 format-text-value v = case v of
   SlogString s -> logfmt-token s
   SlogInt64 n -> from-i64 n
   SlogUint64 n -> from-u64 n
   SlogFloat64 f -> f64-to-string f
   SlogBool flag -> if flag then "true" else "false"
-  SlogDuration ns -> logfmt-token (slog-format-duration-ns ns)
-  SlogTime ns -> slog-format-rfc3339-ns ns
+  SlogDuration ns -> logfmt-token (format-duration-ns ns)
+  SlogTime ns -> format-rfc3339-ns ns
   SlogGroup _ -> ""
 
 -- | Append a string to the end of a list.
@@ -596,20 +597,20 @@ join-group-key groups k = case groups of
 -- ---------------------------------------------------------------------
 
 -- | Format a `SlogRecord` with `SlogOptions` as a single newline-terminated JSON object (JSON Lines format).
-slog-format-json: SlogOptions -> SlogRecord -> String
-slog-format-json opts rec = case rec of
-  SlogRecord time-ns level msg attrs ->
-    let b0 = builder-add-string "{" builder-new in
-    let (b1, p1) = if eq-i64 time-ns 0 then (b0, False) else append-json-attr opts Nil b0 False (slog-time "time" time-ns) in
-    let (b2, p2) = append-json-attr opts Nil b1 p1 (slog-string "level" (slog-level-string level)) in
-    let (b3, p3) = append-json-attr opts Nil b2 p2 (slog-string "msg" msg) in
+format-json: Options -> Record -> String
+format-json opts rec = case rec of
+  Record time-ns level msg attrs ->
+    let b0 = add-string "{" builder/new in
+    let (b1, p1) = if eq-i64 time-ns 0 then (b0, False) else append-json-attr opts Nil b0 False (time "time" time-ns) in
+    let (b2, p2) = append-json-attr opts Nil b1 p1 (string "level" (level-string level)) in
+    let (b3, p3) = append-json-attr opts Nil b2 p2 (string "msg" msg) in
     let (b4, p4) = append-json-attrs opts Nil b3 p3 attrs in
-    let b5 = builder-add-string "}\n" b4 in
-    builder-run b5
+    let b5 = add-string "}\n" b4 in
+    run b5
 
 -- | Format a list of attributes as JSON object fields.
 #[diverges]
-append-json-attrs: SlogOptions -> List String -> Builder -> Bool -> List SlogAttr -> (Builder, Bool)
+append-json-attrs: Options -> List String -> Builder -> Bool -> List Attr -> (Builder, Bool)
 append-json-attrs opts groups b has-prev xs = case xs of
   Nil -> (b, has-prev)
   Cons a rest ->
@@ -618,31 +619,31 @@ append-json-attrs opts groups b has-prev xs = case xs of
 
 -- | Format one attribute as a JSON key/value field (nested object for named groups, inlined for empty-key groups).
 #[diverges]
-append-json-attr: SlogOptions -> List String -> Builder -> Bool -> SlogAttr -> (Builder, Bool)
+append-json-attr: Options -> List String -> Builder -> Bool -> Attr -> (Builder, Bool)
 append-json-attr opts groups b has-prev raw =
   let a = apply-replace opts groups raw in
-  if slog-attr-is-empty a then (b, has-prev)
+  if attr-is-empty a then (b, has-prev)
   else case a of
-    SlogAttr k v -> case v of
+    Attr k v -> case v of
       SlogGroup children ->
         let child-list = slog-chain-to-list children in
         if k == "" then append-json-attrs opts groups b has-prev child-list
         else
-          let b1 = if has-prev then builder-add-string "," b else b in
-          let b2 = builder-add-string (quote-string k) b1 in
-          let b3 = builder-add-string ":{" b2 in
+          let b1 = if has-prev then add-string "," b else b in
+          let b2 = add-string (quote-string k) b1 in
+          let b3 = add-string ":{" b2 in
           let (b4, _) = append-json-attrs opts (append-str groups k) b3 False child-list in
-          let b5 = builder-add-string "}" b4 in
+          let b5 = add-string "}" b4 in
           (b5, True)
       other ->
-        let b1 = if has-prev then builder-add-string "," b else b in
-        let b2 = builder-add-string (quote-string k) b1 in
-        let b3 = builder-add-string ":" b2 in
-        let b4 = builder-add-string (format-json-value v) b3 in
+        let b1 = if has-prev then add-string "," b else b in
+        let b2 = add-string (quote-string k) b1 in
+        let b3 = add-string ":" b2 in
+        let b4 = add-string (format-json-value v) b3 in
         (b4, True)
 
 -- | Render a scalar `SlogValue` as a JSON value token.
-format-json-value: SlogValue -> String
+format-json-value: Value -> String
 format-json-value v = case v of
   SlogString s -> quote-string s
   SlogInt64 n -> from-i64 n
@@ -650,7 +651,7 @@ format-json-value v = case v of
   SlogFloat64 f -> f64-to-string f
   SlogBool flag -> if flag then "true" else "false"
   SlogDuration ns -> from-i64 ns
-  SlogTime ns -> quote-string (slog-format-rfc3339-ns ns)
+  SlogTime ns -> quote-string (format-rfc3339-ns ns)
   SlogGroup _ -> "{}"
 
 -- ---------------------------------------------------------------------
@@ -658,28 +659,28 @@ format-json-value v = case v of
 -- ---------------------------------------------------------------------
 
 -- | Bit flag: include date `YYYY/MM/DD` (`log.Ldate = 1`).
-log-flag-date: U32
-log-flag-date = 1
+flag-date: U32
+flag-date = 1
 
 -- | Bit flag: include time `HH:MM:SS` (`log.Ltime = 2`).
-log-flag-time: U32
-log-flag-time = 2
+flag-time: U32
+flag-time = 2
 
 -- | Bit flag: include `.uuuuuu` microseconds (`log.Lmicroseconds = 4`).
-log-flag-microseconds: U32
-log-flag-microseconds = 4
+flag-microseconds: U32
+flag-microseconds = 4
 
 -- | Bit flag: UTC timestamp (`log.LUTC = 32`).
-log-flag-utc: U32
-log-flag-utc = 32
+flag-utc: U32
+flag-utc = 32
 
 -- | Bit flag: place prefix immediately before message rather than at start of line (`log.Lmsgprefix = 64`).
-log-flag-msgprefix: U32
-log-flag-msgprefix = 64
+flag-msgprefix: U32
+flag-msgprefix = 64
 
 -- | Standard line-logger flags (`date | time = 3`).
-log-flag-std: U32
-log-flag-std = 3
+flag-std: U32
+flag-std = 3
 
 -- | Test whether bit `bit` is set in `flags`.
 has-flag: U32 -> U32 -> Bool
@@ -701,22 +702,22 @@ log-time-prefix sod frac want-micro =
   string/concat with-us " "
 
 -- | Format a classic line-logger entry with prefix, bit flags, UTC nanosecond timestamp, and message.
-log-format-line: String -> U32 -> I64 -> String -> String
-log-format-line prefix flags unix-ns msg =
-  let msg-prefix = has-flag flags log-flag-msgprefix in
-  let want-date = has-flag flags log-flag-date in
-  let want-time = has-flag flags log-flag-time || has-flag flags log-flag-microseconds in
-  let want-micro = has-flag flags log-flag-microseconds in
+format-line: String -> U32 -> I64 -> String -> String
+format-line prefix flags unix-ns msg =
+  let msg-prefix = has-flag flags flag-msgprefix in
+  let want-date = has-flag flags flag-date in
+  let want-time = has-flag flags flag-time || has-flag flags flag-microseconds in
+  let want-micro = has-flag flags flag-microseconds in
   let (secs, frac) = floor-div-rem-i64 unix-ns 1000000000 in
   let (days, sod) = floor-div-rem-i64 secs 86400 in
-  let b0 = builder-new in
-  let b1 = if not msg-prefix then builder-add-string prefix b0 else b0 in
-  let b2 = if want-date then builder-add-string (log-date-prefix days) b1 else b1 in
-  let b3 = if want-time then builder-add-string (log-time-prefix sod frac want-micro) b2 else b2 in
-  let b4 = if msg-prefix then builder-add-string prefix b3 else b3 in
-  let b5 = builder-add-string msg b4 in
-  let b6 = if ends-with-nl msg then b5 else builder-add-string "\n" b5 in
-  builder-run b6
+  let b0 = builder/new in
+  let b1 = if not msg-prefix then add-string prefix b0 else b0 in
+  let b2 = if want-date then add-string (log-date-prefix days) b1 else b1 in
+  let b3 = if want-time then add-string (log-time-prefix sod frac want-micro) b2 else b2 in
+  let b4 = if msg-prefix then add-string prefix b3 else b3 in
+  let b5 = add-string msg b4 in
+  let b6 = if ends-with-nl msg then b5 else add-string "\n" b5 in
+  run b6
 
 -- | Whether a string already ends with a newline (`\n`).
 ends-with-nl: String -> Bool

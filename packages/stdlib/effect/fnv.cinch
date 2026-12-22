@@ -3,14 +3,15 @@
 -- Stream copying returns the advanced source and hash even on source failure.
 -- No adapter retains input buffers or closes borrowed readers.
 
-import effect/stream
-import text/fnv/state
+import effect/stream as stream
+import effect/stream (ByteReader, ByteWriter, StreamError, InvalidCount, InvalidChunkSize, read)
+import text/fnv/state (State, update)
 import data/bytes
 import data/machine (checked-add-u64, eq-u64, max-bound-u64, wrapping-i64-to-u64)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
 
-export FnvWriter, fnv-writer, fnv-writer-state, fnv-write, fnv-hashing-writer, fnv-copy
+export Writer, writer, writer-state, write, hashing-writer, copy
 
 -- | Byte buffer length as an unsigned 64-bit word.
 bytes-len-u64: Bytes -> U64
@@ -18,53 +19,53 @@ bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | An immutable scalar hash sink with no borrowed runtime resources.
 -- Generic ByteWriter adapters carry their own runtime identity.
-data FnvWriter
+data Writer
   -- | Private immutable scalar state; no input buffers are retained.
-  | FnvSink: FnvState -> FnvWriter
+  | FnvSink: State -> Writer
 
 -- | Begin a sink from any initial or restored FNV state.
-fnv-writer: FnvState -> FnvWriter
-fnv-writer state = FnvSink state
+writer: State -> Writer
+writer state = FnvSink state
 
 -- | Inspect the current hash without advancing the sink or changing earlier handles.
-fnv-writer-state: FnvWriter -> FnvState
-fnv-writer-state writer = case writer of FnvSink state -> state
+writer-state: Writer -> State
+writer-state writer = case writer of FnvSink state -> state
 
 -- | Hash every input byte and return its accepted count and advanced sink.
 -- Empty input succeeds without changing the digest; resource exhaustion follows runtime policy.
-fnv-write: FnvWriter -> Bytes -> [IO] (U64, FnvWriter)
-fnv-write writer input = case writer of
-  FnvSink state -> (bytes-len-u64 input, FnvSink (fnv-state-update state input))
+write: Writer -> Bytes -> [IO] (U64, Writer)
+write writer input = case writer of
+  FnvSink state -> (bytes-len-u64 input, FnvSink (update state input))
 
 -- | Expose a hash-only sink through the generic writer protocol for composition.
 -- Use FnvWriter or fnv-copy when the advanced hash must remain directly inspectable.
-fnv-hashing-writer: FnvState -> ByteWriter
-fnv-hashing-writer state = writer-adapter (fnv-writer state)
+hashing-writer: State -> ByteWriter
+hashing-writer state = writer-adapter (writer state)
 
 -- | Carry the advanced scalar hash through successive generic writer callbacks.
 #[diverges]
-writer-adapter: FnvWriter -> ByteWriter
-writer-adapter writer = stream-writer (\input -> case fnv-write writer input of
+writer-adapter: Writer -> ByteWriter
+writer-adapter writer = stream/writer (\input -> case write writer input of
   (count, next) -> (Ok count, writer-adapter next))
 
 -- | Hash a reader through EOF, returning the accepted count and both advanced handles.
 -- A zero chunk size is rejected without reading. Source errors retain the hash of
 -- every earlier successful chunk and the advanced source returned with the failure.
-fnv-copy: U64 -> ByteReader -> FnvWriter -> [IO] (Result StreamError U64, (ByteReader, FnvWriter))
-fnv-copy chunk source writer =
-  if eq-u64 chunk 0 then (Err StreamInvalidChunkSize, (source, writer))
-  else case copy-from chunk source (fnv-writer-state writer) 0 of
+copy: U64 -> ByteReader -> Writer -> [IO] (Result StreamError U64, (ByteReader, Writer))
+copy chunk source writer =
+  if eq-u64 chunk 0 then (Err InvalidChunkSize, (source, writer))
+  else case copy-from chunk source (writer-state writer) 0 of
     (result, (next, state)) -> (result, (next, FnvSink state))
 
 -- | Advance bounded reader chunks with only the scalar state in the recursive worker.
 -- The public sink wrapper is built once on return, avoiding one allocation per chunk.
 #[diverges]
-copy-from: U64 -> ByteReader -> FnvState -> U64 -> [IO] (Result StreamError U64, (ByteReader, FnvState))
-copy-from chunk source state count = case stream-read source chunk of
+copy-from: U64 -> ByteReader -> State -> U64 -> [IO] (Result StreamError U64, (ByteReader, State))
+copy-from chunk source state count = case read source chunk of
   (Err error, next) -> (Err error, (next, state))
   (Ok input, next) ->
     let n = bytes-len-u64 input in
     if eq-u64 n 0 then (Ok count, (next, state))
     else case checked-add-u64 count n of
-      None -> (Err (StreamInvalidCount max-bound-u64 count), (next, state))
-      Some next-count -> copy-from chunk next (fnv-state-update state input) next-count
+      None -> (Err (InvalidCount max-bound-u64 count), (next, state))
+      Some next-count -> copy-from chunk next (update state input) next-count

@@ -2,6 +2,10 @@
 -- `Parser` with JSONPath tracking, `ToJSON`/`FromJSON`/`ToJSONKey`/`FromJSONKey`
 -- type classes, RFC 8259 parser/printer, and all standard manual instances.
 
+import data/scientific as scientific
+import data/bytes-builder as bytes-builder
+import data/set as set
+import data/hash-map as hash-map
 import data/string as string
 import data/bytes as bytes
 import algebra/monoid
@@ -13,12 +17,12 @@ import category/monad
 import data/array as DArr
 import data/bool
 import data/bytes hiding (len)
-import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-u8, bb-push-u16-be, bb-push-u32-le, bb-push-bytes, bb-push-i64-dec, bb-push-u64-dec, bb-finish)
+import data/bytes-builder (BytesBuilder, with-capacity, push-u8, push-u16-be, push-u32-le, push-i64-dec, push-u64-dec, finish)
 import data/char
-import data/const
+import data/const (Const)
 import data/hash
-import data/hash-map
-import data/identity
+import data/hash-map (HashMap)
+import data/identity (Identity)
 import data/int hiding (cmp)
 import data/json
 import data/list hiding (map)
@@ -29,28 +33,31 @@ import data/non-empty
 import data/option hiding (from-list, to-list, map)
 import data/ordering
 import data/result hiding (from, map)
-import data/scientific
-import data/set (Set, set-to-list, set-from-list)
-import data/string hiding (join, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty, slice)
+import data/scientific (
+  Scientific, from-i8, from-i16, from-i32, from-i128, from-isize, from-u8, from-u16, from-u128,
+  from-usize, from-f32, from-f64, to-nat, to-i8, to-i16, to-i32, to-i128, to-isize, to-u8, to-u16,
+  to-u64, to-u128, to-usize, to-f32, to-f64, from-string, to-string)
+import data/set (Set)
+import data/string hiding (join, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty, slice)
 import data/symbol
 import data/wide
 import relation/eq
 import relation/ord
-import text/base64/encoding
+import text/base64/encoding (standard-encoding, input-error-message, encode-text, decode-text)
 import text/show
 
 -- Key
 export Key (..), key-from-string, key-to-string
 -- Value, Object (KeyMap), JsonArray
 export Value, VObject, VArray, VString, VNumber, VBool, VNull
-export Object, ObjTip, ObjBin
+export Object, Tip, Bin
 export JsonArray, ArrNil, ArrCons
 export object-empty, object-singleton, object-null, object-size, object-member, object-lookup
 export object-insert, object-delete, object-from-list, object-to-list, object-keys, object-elems
 export object-union, object-map, object-filter, object-foldr-with-key
 export array-empty, array-null, array-length, array-from-list, array-to-list, array-index, array-map
 export Pair (..), object, array, string-value, number-value, bool-value, null-value
-export value-to-json, value-from-json
+export from-value, to-value
 -- Encoding & Series
 export Encoding (..), Series, SeriesNil, SeriesCons
 export encoding-to-bytes, encoding-to-string
@@ -60,7 +67,7 @@ export value-encoding, empty-array-encoding, empty-object-encoding
 export pair-encoding, pairs, list-encoding, dict-encoding
 -- JSONPath, JsonResult, Parser
 export JSONPathElement, KeyPath, IndexPath, format-path, format-error
-export JsonResult, JsonError, JsonSuccess
+export JsonResult, Error, Success
 export Parser, MkParser, run-parser
 export parser-pure, parser-bind, parser-map, parser-ap, parser-alt, parser-fail
 export parser-in-path, modify-failure, prepend-failure, prepend-context
@@ -128,8 +135,8 @@ data Value
   | VNull: Value
 
 data Object
-  | ObjTip: Object
-  | ObjBin: Nat -> String -> Value -> Object -> Object -> Object
+  | Tip: Object
+  | Bin: Nat -> String -> Value -> Object -> Object -> Object
 
 data JsonArray
   | ArrNil: JsonArray
@@ -140,23 +147,23 @@ data JsonArray
 -- ---------------------------------------------------------------------------
 
 object-empty: Object
-object-empty = ObjTip
+object-empty = Tip
 
 object-size: Object -> Nat
 object-size o = case o of
-  ObjTip -> 0
-  ObjBin n _ _ _ _ -> n
+  Tip -> 0
+  Bin n _ _ _ _ -> n
 
 object-null: Object -> Bool
 object-null o = case o of
-  ObjTip -> True
-  ObjBin _ _ _ _ _ -> False
+  Tip -> True
+  Bin _ _ _ _ _ -> False
 
 object-singleton: String -> Value -> Object
-object-singleton k v = ObjBin 1 k v ObjTip ObjTip
+object-singleton k v = Bin 1 k v Tip Tip
 
 obj-bin: String -> Value -> Object -> Object -> Object
-obj-bin k v l r = ObjBin (1 + object-size l + object-size r) k v l r
+obj-bin k v l r = Bin (1 + object-size l + object-size r) k v l r
 
 obj-balance-l: String -> Value -> Object -> Object -> Object
 obj-balance-l k v l r =
@@ -165,13 +172,13 @@ obj-balance-l k v l r =
   if sl + sr <= 1 then obj-bin k v l r
   else if sl > 3 * sr then
     case l of
-      ObjTip -> obj-bin k v l r
-      ObjBin _ lk lv ll lr ->
+      Tip -> obj-bin k v l r
+      Bin _ lk lv ll lr ->
         if object-size ll >= object-size lr then
           obj-bin lk lv ll (obj-bin k v lr r)
         else case lr of
-          ObjTip -> obj-bin lk lv ll (obj-bin k v lr r)
-          ObjBin _ lrk lrv lrl lrr ->
+          Tip -> obj-bin lk lv ll (obj-bin k v lr r)
+          Bin _ lrk lrv lrl lrr ->
             obj-bin lrk lrv (obj-bin lk lv ll lrl) (obj-bin k v lrr r)
   else obj-bin k v l r
 
@@ -182,29 +189,29 @@ obj-balance-r k v l r =
   if sl + sr <= 1 then obj-bin k v l r
   else if sr > 3 * sl then
     case r of
-      ObjTip -> obj-bin k v l r
-      ObjBin _ rk rv rl rr ->
+      Tip -> obj-bin k v l r
+      Bin _ rk rv rl rr ->
         if object-size rr >= object-size rl then
           obj-bin rk rv (obj-bin k v l rl) rr
         else case rl of
-          ObjTip -> obj-bin rk rv (obj-bin k v l rl) rr
-          ObjBin _ rlk rlv rll rlr ->
+          Tip -> obj-bin rk rv (obj-bin k v l rl) rr
+          Bin _ rlk rlv rll rlr ->
             obj-bin rlk rlv (obj-bin k v l rll) (obj-bin rk rv rlr rr)
   else obj-bin k v l r
 
 object-insert: String -> Value -> Object -> Object
 object-insert k v o = case o of
-  ObjTip -> object-singleton k v
-  ObjBin n ok ov l r ->
+  Tip -> object-singleton k v
+  Bin n ok ov l r ->
     let cmp = string/compare k ok in
     if lt-i64 cmp 0 then obj-balance-l ok ov (object-insert k v l) r
     else if gt-i64 cmp 0 then obj-balance-r ok ov l (object-insert k v r)
-    else ObjBin n k v l r
+    else Bin n k v l r
 
 object-lookup: String -> Object -> Option Value
 object-lookup k o = case o of
-  ObjTip -> None
-  ObjBin _ ok ov l r ->
+  Tip -> None
+  Bin _ ok ov l r ->
     let cmp = string/compare k ok in
     if lt-i64 cmp 0 then object-lookup k l
     else if gt-i64 cmp 0 then object-lookup k r
@@ -217,29 +224,29 @@ object-member k o = case object-lookup k o of
 
 obj-delete-min: Object -> Option (String, Value, Object)
 obj-delete-min o = case o of
-  ObjTip -> None
-  ObjBin _ k v ObjTip r -> Some (k, v, r)
-  ObjBin _ k v l r -> case obj-delete-min l of
+  Tip -> None
+  Bin _ k v Tip r -> Some (k, v, r)
+  Bin _ k v l r -> case obj-delete-min l of
     None -> Some (k, v, r)
     Some (mk, mv, l') -> Some (mk, mv, obj-balance-r k v l' r)
 
 object-delete: String -> Object -> Object
 object-delete k o = case o of
-  ObjTip -> ObjTip
-  ObjBin _ ok ov l r ->
+  Tip -> Tip
+  Bin _ ok ov l r ->
     let cmp = string/compare k ok in
     if lt-i64 cmp 0 then obj-balance-r ok ov (object-delete k l) r
     else if gt-i64 cmp 0 then obj-balance-l ok ov l (object-delete k r)
     else case l of
-      ObjTip -> r
+      Tip -> r
       _ -> case obj-delete-min r of
         None -> l
         Some (mk, mv, r') -> obj-balance-l mk mv l r'
 
 object-to-list-acc: Object -> List (String, Value) -> List (String, Value)
 object-to-list-acc o acc = case o of
-  ObjTip -> acc
-  ObjBin _ k v l r -> object-to-list-acc l (Cons (k, v) (object-to-list-acc r acc))
+  Tip -> acc
+  Bin _ k v l r -> object-to-list-acc l (Cons (k, v) (object-to-list-acc r acc))
 
 object-to-list: Object -> List (String, Value)
 object-to-list o = object-to-list-acc o Nil
@@ -250,7 +257,7 @@ object-from-list-acc xs acc = case xs of
   Cons (k, v) rest -> object-from-list-acc rest (object-insert k v acc)
 
 object-from-list: List (String, Value) -> Object
-object-from-list xs = object-from-list-acc xs ObjTip
+object-from-list xs = object-from-list-acc xs Tip
 
 object-keys: Object -> List String
 object-keys o = object-keys-go (object-to-list o)
@@ -279,11 +286,11 @@ object-union-list xs acc = case xs of
 
 object-map: (Value -> Value) -> Object -> Object
 object-map f o = case o of
-  ObjTip -> ObjTip
-  ObjBin n k v l r -> ObjBin n k (f v) (object-map f l) (object-map f r)
+  Tip -> Tip
+  Bin n k v l r -> Bin n k (f v) (object-map f l) (object-map f r)
 
 object-filter: (Value -> Bool) -> Object -> Object
-object-filter p o = object-filter-list p (object-to-list o) ObjTip
+object-filter p o = object-filter-list p (object-to-list o) Tip
 
 object-filter-list: (Value -> Bool) -> List (String, Value) -> Object -> Object
 object-filter-list p xs acc = case xs of
@@ -294,8 +301,8 @@ object-filter-list p xs acc = case xs of
 
 object-foldr-with-key: forall b. (String -> Value -> b -> b) -> b -> Object -> b
 object-foldr-with-key f z o = case o of
-  ObjTip -> z
-  ObjBin _ k v l r -> object-foldr-with-key f (f k v (object-foldr-with-key f z r)) l
+  Tip -> z
+  Bin _ k v l r -> object-foldr-with-key f (f k v (object-foldr-with-key f z r)) l
 
 -- ---------------------------------------------------------------------------
 -- JsonArray helpers
@@ -415,7 +422,7 @@ object-from-pairs-acc ps acc = case ps of
 
 -- | Build a JSON object `Value` from a list of `Pair`s (`object ["a" := 1, "b" := "hi"]`).
 object: List Pair -> Value
-object ps = VObject (object-from-pairs-acc ps ObjTip)
+object ps = VObject (object-from-pairs-acc ps Tip)
 
 -- | Build a JSON array `Value` from a `List Value`.
 array: List Value -> Value
@@ -438,14 +445,14 @@ null-value = VNull
 -- ---------------------------------------------------------------------------
 
 #[diverges]
-value-to-json: Value -> Json
-value-to-json v = case v of
+from-value: Value -> Json
+from-value v = case v of
   VNull -> JNull
   VBool b -> JBool b
   VString s -> JStr s
-  VNumber sc -> case scientific-to-int sc of
+  VNumber sc -> case scientific/to-int sc of
     Some n -> JNum n
-    None -> JFloat (scientific-to-f64 sc)
+    None -> JFloat (to-f64 sc)
   VArray a -> array-to-jarr a
   VObject o -> obj-list-to-jobj (object-to-list o)
 
@@ -453,40 +460,40 @@ value-to-json v = case v of
 array-to-jarr: JsonArray -> Json
 array-to-jarr a = case a of
   ArrNil -> JArrEnd
-  ArrCons x rest -> JArr (value-to-json x) (array-to-jarr rest)
+  ArrCons x rest -> JArr (from-value x) (array-to-jarr rest)
 
 obj-list-to-jobj: List (String, Value) -> Json
 obj-list-to-jobj xs = case xs of
   Nil -> JObjEnd
-  Cons (k, v) rest -> JObj k (value-to-json v) (obj-list-to-jobj rest)
+  Cons (k, v) rest -> JObj k (from-value v) (obj-list-to-jobj rest)
 
-value-from-json: Json -> Value
-value-from-json j = case j of
+to-value: Json -> Value
+to-value j = case j of
   JNull -> VNull
   JBool b -> VBool b
-  JNum n -> VNumber (scientific-from-int n)
-  JFloat f -> case scientific-from-f64 f of
+  JNum n -> VNumber (scientific/from-int n)
+  JFloat f -> case from-f64 f of
     Some sc -> VNumber sc
     None -> VNull
   JStr s -> VString s
   JArrEnd -> VArray ArrNil
   JArr _ _ -> VArray (jarr-to-array j)
-  JObjEnd -> VObject ObjTip
-  JObj _ _ _ -> VObject (jobj-to-object j ObjTip)
+  JObjEnd -> VObject Tip
+  JObj _ _ _ -> VObject (jobj-to-object j Tip)
 
 #[diverges]
 jarr-to-array: Json -> JsonArray
 jarr-to-array j = case j of
   JArrEnd -> ArrNil
-  JArr h t -> ArrCons (value-from-json h) (jarr-to-array t)
-  other -> ArrCons (value-from-json other) ArrNil
+  JArr h t -> ArrCons (to-value h) (jarr-to-array t)
+  other -> ArrCons (to-value other) ArrNil
 
 #[diverges]
 jobj-to-object: Json -> Object -> Object
 jobj-to-object j acc = case j of
   JObjEnd -> acc
-  JObj k v t -> jobj-to-object t (object-insert k (value-from-json v) acc)
-  other -> object-insert "" (value-from-json other) acc
+  JObj k v t -> jobj-to-object t (object-insert k (to-value v) acc)
+  other -> object-insert "" (to-value other) acc
 
 -- ---------------------------------------------------------------------------
 -- Fast `%1`-linear JSON encoder (compact and pretty) + `Encoding` & `Series`
@@ -526,25 +533,25 @@ instance Eq_Encoding: Eq Encoding
 push-json-string: String -> BytesBuilder %1 -> BytesBuilder
 push-json-string s b =
   let raw = to-bytes s in
-  bb-push-u8 (push-json-string-loop raw 0 (bb-push-u8 b 34)) 34
+  push-u8 (push-json-string-loop raw 0 (push-u8 b 34)) 34
 
 push-json-string-loop: Bytes -> Nat -> BytesBuilder %1 -> BytesBuilder
 push-json-string-loop raw i b =
   if i < bytes/len raw then
     let x = get-u8 raw i in
-    if eq-u8 x 34 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c22)
-    else if eq-u8 x 92 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c5c)
-    else if eq-u8 x 8 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c62)
-    else if eq-u8 x 12 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c66)
-    else if eq-u8 x 10 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c6e)
-    else if eq-u8 x 13 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c72)
-    else if eq-u8 x 9 then push-json-string-loop raw (i + 1) (bb-push-u16-be b 0x5c74)
+    if eq-u8 x 34 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c22)
+    else if eq-u8 x 92 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c5c)
+    else if eq-u8 x 8 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c62)
+    else if eq-u8 x 12 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c66)
+    else if eq-u8 x 10 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c6e)
+    else if eq-u8 x 13 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c72)
+    else if eq-u8 x 9 then push-json-string-loop raw (i + 1) (push-u16-be b 0x5c74)
     else if lt-u8 x 32 then
       let hi = hex-nib (wrapping-shr-u8 x 4) in
       let lo = hex-nib (bit-and-u8 x 15) in
       push-json-string-loop raw (i + 1)
-        (bb-push-u16-be (bb-push-u32-le b 0x3030755c) (bit-or-u16 (wrapping-shl-u16 hi 8) lo))
-    else push-json-string-loop raw (i + 1) (bb-push-u8 b x)
+        (push-u16-be (push-u32-le b 0x3030755c) (bit-or-u16 (wrapping-shl-u16 hi 8) lo))
+    else push-json-string-loop raw (i + 1) (push-u8 b x)
   else b
 
 hex-nib: U8 -> U16
@@ -553,50 +560,50 @@ hex-nib d = u8-to-u16 (wrapping-add-u8 d (if lt-u8 d 10 then 48 else 87))
 #[diverges]
 push-value: Value -> BytesBuilder %1 -> BytesBuilder
 push-value v b = case v of
-  VNull -> bb-push-u32-le b 0x6c6c756e
+  VNull -> push-u32-le b 0x6c6c756e
   VBool flag ->
-    if flag then bb-push-u32-le b 0x65757274
-    else bb-push-u8 (bb-push-u32-le b 0x736c6166) 101
-  VNumber sc -> scientific-push-bytes sc b
+    if flag then push-u32-le b 0x65757274
+    else push-u8 (push-u32-le b 0x736c6166) 101
+  VNumber sc -> scientific/push-bytes sc b
   VString s -> push-json-string s b
-  VArray a -> push-array a (bb-push-u8 b 91)
-  VObject o -> push-obj-entries (object-to-list o) (bb-push-u8 b 123)
+  VArray a -> push-array a (push-u8 b 91)
+  VObject o -> push-obj-entries (object-to-list o) (push-u8 b 123)
 
 #[diverges]
 push-array: JsonArray -> BytesBuilder %1 -> BytesBuilder
 push-array a b = case a of
-  ArrNil -> bb-push-u8 b 93
+  ArrNil -> push-u8 b 93
   ArrCons h t -> push-array-rest t (push-value h b)
 
 push-array-rest: JsonArray -> BytesBuilder %1 -> BytesBuilder
 push-array-rest a b = case a of
-  ArrNil -> bb-push-u8 b 93
-  ArrCons h t -> push-array-rest t (push-value h (bb-push-u8 b 44))
+  ArrNil -> push-u8 b 93
+  ArrCons h t -> push-array-rest t (push-value h (push-u8 b 44))
 
 push-obj-entries: List (String, Value) -> BytesBuilder %1 -> BytesBuilder
 push-obj-entries es b = case es of
-  Nil -> bb-push-u8 b 125
-  Cons (k, v) Nil -> bb-push-u8 (push-value v (bb-push-u8 (push-json-string k b) 58)) 125
-  Cons (k, v) rest -> push-obj-entries rest (bb-push-u8 (push-value v (bb-push-u8 (push-json-string k b) 58)) 44)
+  Nil -> push-u8 b 125
+  Cons (k, v) Nil -> push-u8 (push-value v (push-u8 (push-json-string k b) 58)) 125
+  Cons (k, v) rest -> push-obj-entries rest (push-u8 (push-value v (push-u8 (push-json-string k b) 58)) 44)
 
 encode-value: Value -> Bytes
-encode-value v = bb-finish (push-value v (bb-with-capacity 128))
+encode-value v = finish (push-value v (with-capacity 128))
 
 push-indent: Nat -> BytesBuilder %1 -> BytesBuilder
 push-indent n b =
   if n == 0 then b
-  else push-indent (n - 1) (bb-push-u16-be b 0x2020)
+  else push-indent (n - 1) (push-u16-be b 0x2020)
 
 push-pretty-value: Nat -> Value -> BytesBuilder %1 -> BytesBuilder
 push-pretty-value depth v b = case v of
-  VArray ArrNil -> bb-push-u16-be b 0x5b5d
+  VArray ArrNil -> push-u16-be b 0x5b5d
   VArray a ->
     let next = depth + 1 in
-    bb-push-u8 (push-indent depth (bb-push-u8 (push-pretty-array next a (bb-push-u8 (bb-push-u8 b 91) 10)) 10)) 93
-  VObject ObjTip -> bb-push-u16-be b 0x7b7d
+    push-u8 (push-indent depth (push-u8 (push-pretty-array next a (push-u8 (push-u8 b 91) 10)) 10)) 93
+  VObject Tip -> push-u16-be b 0x7b7d
   VObject o ->
     let next = depth + 1 in
-    bb-push-u8 (push-indent depth (bb-push-u8 (push-pretty-obj next (object-to-list o) (bb-push-u8 (bb-push-u8 b 123) 10)) 10)) 125
+    push-u8 (push-indent depth (push-u8 (push-pretty-obj next (object-to-list o) (push-u8 (push-u8 b 123) 10)) 10)) 125
   other -> push-value other b
 
 push-pretty-array: Nat -> JsonArray -> BytesBuilder %1 -> BytesBuilder
@@ -604,20 +611,20 @@ push-pretty-array depth a b = case a of
   ArrNil -> b
   ArrCons h ArrNil -> push-pretty-value depth h (push-indent depth b)
   ArrCons h t ->
-    push-pretty-array depth t (bb-push-u8 (bb-push-u8 (push-pretty-value depth h (push-indent depth b)) 44) 10)
+    push-pretty-array depth t (push-u8 (push-u8 (push-pretty-value depth h (push-indent depth b)) 44) 10)
 
 #[diverges]
 push-pretty-obj: Nat -> List (String, Value) -> BytesBuilder %1 -> BytesBuilder
 push-pretty-obj depth es b = case es of
   Nil -> b
   Cons (k, v) Nil ->
-    push-pretty-value depth v (bb-push-u16-be (push-json-string k (push-indent depth b)) 0x3a20)
+    push-pretty-value depth v (push-u16-be (push-json-string k (push-indent depth b)) 0x3a20)
   Cons (k, v) rest ->
     push-pretty-obj depth rest
-      (bb-push-u8 (bb-push-u8 (push-pretty-value depth v (bb-push-u16-be (push-json-string k (push-indent depth b)) 0x3a20)) 44) 10)
+      (push-u8 (push-u8 (push-pretty-value depth v (push-u16-be (push-json-string k (push-indent depth b)) 0x3a20)) 44) 10)
 
 encode-pretty-value: Value -> Bytes
-encode-pretty-value v = bb-finish (push-pretty-value 0 v (bb-with-capacity 256))
+encode-pretty-value v = finish (push-pretty-value 0 v (with-capacity 256))
 
 null-encoding: Encoding
 null-encoding = Encoding (to-bytes "null")
@@ -626,10 +633,10 @@ bool-encoding: Bool -> Encoding
 bool-encoding flag = Encoding (to-bytes (if flag then "true" else "false"))
 
 string-encoding: String -> Encoding
-string-encoding s = Encoding (bb-finish (push-json-string s (bb-with-capacity 32)))
+string-encoding s = Encoding (finish (push-json-string s (with-capacity 32)))
 
 scientific-encoding: Scientific -> Encoding
-scientific-encoding sc = Encoding (bb-finish (scientific-push-bytes sc (bb-with-capacity 32)))
+scientific-encoding sc = Encoding (finish (scientific/push-bytes sc (with-capacity 32)))
 
 int-encoding: Int -> Encoding
 int-encoding n = case checked-to-i64 n of
@@ -640,13 +647,13 @@ nat-encoding: Nat -> Encoding
 nat-encoding n = Encoding (to-bytes (nat-to-string n))
 
 i64-encoding: I64 -> Encoding
-i64-encoding n = Encoding (bb-finish (bb-push-i64-dec (bb-with-capacity 24) n))
+i64-encoding n = Encoding (finish (push-i64-dec (with-capacity 24) n))
 
 u64-encoding: U64 -> Encoding
-u64-encoding n = Encoding (bb-finish (bb-push-u64-dec (bb-with-capacity 24) n))
+u64-encoding n = Encoding (finish (push-u64-dec (with-capacity 24) n))
 
 f64-encoding: F64 -> Encoding
-f64-encoding f = case scientific-from-f64 f of
+f64-encoding f = case from-f64 f of
   Some sc -> scientific-encoding sc
   None -> null-encoding
 
@@ -664,36 +671,36 @@ pair-encoding k e = SeriesCons k e SeriesNil
 
 push-series: Series -> BytesBuilder %1 -> BytesBuilder
 push-series s b = case s of
-  SeriesNil -> bb-push-u8 b 125
+  SeriesNil -> push-u8 b 125
   SeriesCons k e SeriesNil ->
-    bb-push-u8 (bb-push-bytes (bb-push-u8 (push-json-string k b) 58) (encoding-to-bytes e)) 125
+    push-u8 (bytes-builder/push-bytes (push-u8 (push-json-string k b) 58) (encoding-to-bytes e)) 125
   SeriesCons k e rest ->
-    push-series rest (bb-push-u8 (bb-push-bytes (bb-push-u8 (push-json-string k b) 58) (encoding-to-bytes e)) 44)
+    push-series rest (push-u8 (bytes-builder/push-bytes (push-u8 (push-json-string k b) 58) (encoding-to-bytes e)) 44)
 
 -- | Render a `Series` of key-value encodings as a JSON object `Encoding`.
 pairs: Series -> Encoding
-pairs s = Encoding (bb-finish (push-series s (bb-push-u8 (bb-with-capacity 128) 123)))
+pairs s = Encoding (finish (push-series s (push-u8 (with-capacity 128) 123)))
 
 push-enc-list: forall a. (a -> Encoding) -> List a -> BytesBuilder %1 -> BytesBuilder
 push-enc-list f xs b = case xs of
-  Nil -> bb-push-u8 b 93
-  Cons x Nil -> bb-push-u8 (bb-push-bytes b (encoding-to-bytes (f x))) 93
-  Cons x rest -> push-enc-list f rest (bb-push-u8 (bb-push-bytes b (encoding-to-bytes (f x))) 44)
+  Nil -> push-u8 b 93
+  Cons x Nil -> push-u8 (bytes-builder/push-bytes b (encoding-to-bytes (f x))) 93
+  Cons x rest -> push-enc-list f rest (push-u8 (bytes-builder/push-bytes b (encoding-to-bytes (f x))) 44)
 
 list-encoding: forall a. (a -> Encoding) -> List a -> Encoding
-list-encoding f xs = Encoding (bb-finish (push-enc-list f xs (bb-push-u8 (bb-with-capacity 128) 91)))
+list-encoding f xs = Encoding (finish (push-enc-list f xs (push-u8 (with-capacity 128) 91)))
 
 dict-encoding: forall k v. (k -> Encoding) -> (v -> Encoding) -> List (k, v) -> Encoding
-dict-encoding fk fv xs = Encoding (bb-finish (push-dict-list fk fv xs (bb-push-u8 (bb-with-capacity 128) 123)))
+dict-encoding fk fv xs = Encoding (finish (push-dict-list fk fv xs (push-u8 (with-capacity 128) 123)))
 
 push-dict-list: forall k v. (k -> Encoding) -> (v -> Encoding) -> List (k, v) -> BytesBuilder %1 -> BytesBuilder
 push-dict-list fk fv xs b = case xs of
-  Nil -> bb-push-u8 b 125
+  Nil -> push-u8 b 125
   Cons (k, v) Nil ->
-    bb-push-u8 (bb-push-bytes (bb-push-u8 (bb-push-bytes b (encoding-to-bytes (fk k))) 58) (encoding-to-bytes (fv v))) 125
+    push-u8 (bytes-builder/push-bytes (push-u8 (bytes-builder/push-bytes b (encoding-to-bytes (fk k))) 58) (encoding-to-bytes (fv v))) 125
   Cons (k, v) rest ->
     push-dict-list fk fv rest
-      (bb-push-u8 (bb-push-bytes (bb-push-u8 (bb-push-bytes b (encoding-to-bytes (fk k))) 58) (encoding-to-bytes (fv v))) 44)
+      (push-u8 (bytes-builder/push-bytes (push-u8 (bytes-builder/push-bytes b (encoding-to-bytes (fk k))) 58) (encoding-to-bytes (fv v))) 44)
 
 -- ---------------------------------------------------------------------------
 -- Direct RFC 8259 byte parser into `Value` (preserving exact `Scientific`)
@@ -758,7 +765,7 @@ scan-num src start =
   let end = scan-num-end src start in
   if end > start && end <= bytes/len src then
     let slice = bytes-copy-slice src start end in
-    case scientific-from-bytes slice of
+    case scientific/from-bytes slice of
       Some sc -> Ok (VNumber sc, end)
       None -> Err "invalid JSON number"
   else Err "invalid JSON number"
@@ -784,8 +791,8 @@ bytes-copy-slice src start end =
 scan-obj: Bytes -> Nat -> Result String (Value, Nat)
 scan-obj src i =
   if i < bytes/len src then
-    if get src i == 125 then Ok (VObject ObjTip, i + 1)
-    else scan-obj-entries src i ObjTip
+    if get src i == 125 then Ok (VObject Tip, i + 1)
+    else scan-obj-entries src i Tip
   else Err "unterminated JSON object"
 
 #[diverges]
@@ -953,19 +960,19 @@ format-error path msg =
 
 -- | Result of decoding a JSON `Value` (mirrors `Data.Aeson.Types.Result`).
 data JsonResult a
-  | JsonError: String -> JsonResult a
-  | JsonSuccess: a -> JsonResult a
+  | Error: String -> JsonResult a
+  | Success: a -> JsonResult a
 
 instance Eq_JsonResult a: (e: Eq a) => Eq (JsonResult a)
   (==) a b = case a of
-    JsonError m1 -> case b of JsonError m2 -> string/compare m1 m2 == 0; _ -> False
-    JsonSuccess x -> case b of JsonSuccess y -> x == y; _ -> False
+    Error m1 -> case b of Error m2 -> string/compare m1 m2 == 0; _ -> False
+    Success x -> case b of Success y -> x == y; _ -> False
   (/=) a b = not (a == b)
 
 instance Show_JsonResult a: (s: Show a) => Show (JsonResult a)
   show r = case r of
-    JsonError msg -> string/concat "JsonError " (show msg)
-    JsonSuccess x -> string/concat "JsonSuccess " (show x)
+    Error msg -> string/concat "JsonError " (show msg)
+    Success x -> string/concat "JsonSuccess " (show x)
 
 -- | Backtracking JSON value parser carrying the reversed current `JSONPath`.
 data Parser a
@@ -1037,8 +1044,8 @@ instance Alternative_Parser: Alternative Parser
 -- | Run a parser and return `JsonResult`.
 parse: forall a b. (a -> Parser b) -> a -> JsonResult b
 parse p x = case run-parser (p x) Nil of
-  Ok y -> JsonSuccess y
-  Err (path, msg) -> JsonError (format-error path msg)
+  Ok y -> Success y
+  Err (path, msg) -> Error (format-error path msg)
 
 -- | Run a parser and return `Result String b` (mirrors `Data.Aeson.Types.parseEither`).
 parse-either: forall a b. (a -> Parser b) -> a -> Result String b
@@ -1280,10 +1287,10 @@ instance FromJSON_Key: FromJSON Key
   parse-json v = with-text "Key" (\s -> parser-pure (Key s)) v
 
 instance ToJSON_LegacyJson: ToJSON Json
-  to-json j = value-from-json j
+  to-json j = to-value j
 
 instance FromJSON_LegacyJson: FromJSON Json
-  parse-json v = parser-pure (value-to-json v)
+  parse-json v = parser-pure (from-value v)
 
 instance ToJSON_Unit: ToJSON Unit
   to-json _ = VArray ArrNil
@@ -1342,7 +1349,7 @@ instance FromJSON_Ordering: FromJSON Ordering
 
 -- | `Bytes` encodes as standard RFC 4648 base64 JSON string.
 bytes-to-base64-str: Bytes -> String
-bytes-to-base64-str bs = case base64-encode-text base64-standard-encoding bs of
+bytes-to-base64-str bs = case encode-text standard-encoding bs of
   Some s -> s
   None -> ""
 
@@ -1351,9 +1358,9 @@ instance ToJSON_Bytes: ToJSON Bytes
   to-encoding bs = string-encoding (bytes-to-base64-str bs)
 
 instance FromJSON_Bytes: FromJSON Bytes
-  parse-json v = with-text "Bytes" (\s -> case base64-decode-text base64-standard-encoding s of
+  parse-json v = with-text "Bytes" (\s -> case decode-text standard-encoding s of
     (bs, None) -> parser-pure bs
-    (_, Some e) -> parser-fail (base64-input-error-message e)) v
+    (_, Some e) -> parser-fail (input-error-message e)) v
 
 -- ---------------------------------------------------------------------------
 -- Manual ToJSON / FromJSON Instances: ALL Numeric Types
@@ -1363,7 +1370,7 @@ parse-sci-checked: forall a. String -> (Scientific -> Option a) -> Value -> Pars
 parse-sci-checked label convert v = with-scientific label (\sc ->
   case convert sc of
     Some x -> parser-pure x
-    None -> parser-fail (string/concat "parsing " (string/concat label (string/concat " failed, value is either floating or will cause over or underflow " (scientific-to-string sc))))) v
+    None -> parser-fail (string/concat "parsing " (string/concat label (string/concat " failed, value is either floating or will cause over or underflow " (to-string sc))))) v
 
 instance ToJSON_Scientific: ToJSON Scientific
   to-json sc = VNumber sc
@@ -1373,102 +1380,102 @@ instance FromJSON_Scientific: FromJSON Scientific
   parse-json v = with-scientific "Scientific" parser-pure v
 
 instance ToJSON_Int: ToJSON Int
-  to-json n = VNumber (scientific-from-int n)
+  to-json n = VNumber (scientific/from-int n)
   to-encoding n = int-encoding n
 
 instance FromJSON_Int: FromJSON Int
-  parse-json v = parse-sci-checked "Int" scientific-to-int v
+  parse-json v = parse-sci-checked "Int" scientific/to-int v
 
 instance ToJSON_Nat: ToJSON Nat
-  to-json n = VNumber (scientific-from-nat n)
+  to-json n = VNumber (scientific/from-nat n)
   to-encoding n = nat-encoding n
 
 instance FromJSON_Nat: FromJSON Nat
-  parse-json v = parse-sci-checked "Nat" scientific-to-nat v
+  parse-json v = parse-sci-checked "Nat" to-nat v
 
 instance ToJSON_I8: ToJSON I8
-  to-json n = VNumber (scientific-from-i8 n)
+  to-json n = VNumber (from-i8 n)
   to-encoding n = i64-encoding (i8-to-i64 n)
 
 instance FromJSON_I8: FromJSON I8
-  parse-json v = parse-sci-checked "I8" scientific-to-i8 v
+  parse-json v = parse-sci-checked "I8" to-i8 v
 
 instance ToJSON_I16: ToJSON I16
-  to-json n = VNumber (scientific-from-i16 n)
+  to-json n = VNumber (from-i16 n)
   to-encoding n = i64-encoding (i16-to-i64 n)
 
 instance FromJSON_I16: FromJSON I16
-  parse-json v = parse-sci-checked "I16" scientific-to-i16 v
+  parse-json v = parse-sci-checked "I16" to-i16 v
 
 instance ToJSON_I32: ToJSON I32
-  to-json n = VNumber (scientific-from-i32 n)
+  to-json n = VNumber (from-i32 n)
   to-encoding n = i64-encoding (i32-to-i64 n)
 
 instance FromJSON_I32: FromJSON I32
-  parse-json v = parse-sci-checked "I32" scientific-to-i32 v
+  parse-json v = parse-sci-checked "I32" to-i32 v
 
 instance ToJSON_I64: ToJSON I64
-  to-json n = VNumber (scientific-from-i64 n)
+  to-json n = VNumber (scientific/from-i64 n)
   to-encoding n = i64-encoding n
 
 instance FromJSON_I64: FromJSON I64
-  parse-json v = parse-sci-checked "I64" scientific-to-i64 v
+  parse-json v = parse-sci-checked "I64" scientific/to-i64 v
 
 instance ToJSON_I128: ToJSON I128
-  to-json n = VNumber (scientific-from-i128 n)
+  to-json n = VNumber (from-i128 n)
   to-encoding n = int-encoding (int-from-i128 n)
 
 instance FromJSON_I128: FromJSON I128
-  parse-json v = parse-sci-checked "I128" scientific-to-i128 v
+  parse-json v = parse-sci-checked "I128" to-i128 v
 
 instance ToJSON_Isize: ToJSON Isize
-  to-json n = VNumber (scientific-from-isize n)
+  to-json n = VNumber (from-isize n)
   to-encoding n = i64-encoding (isize-to-i64 n)
 
 instance FromJSON_Isize: FromJSON Isize
-  parse-json v = parse-sci-checked "Isize" scientific-to-isize v
+  parse-json v = parse-sci-checked "Isize" to-isize v
 
 instance ToJSON_U8: ToJSON U8
-  to-json n = VNumber (scientific-from-u8 n)
+  to-json n = VNumber (from-u8 n)
   to-encoding n = u64-encoding (u8-to-u64 n)
 
 instance FromJSON_U8: FromJSON U8
-  parse-json v = parse-sci-checked "U8" scientific-to-u8 v
+  parse-json v = parse-sci-checked "U8" to-u8 v
 
 instance ToJSON_U16: ToJSON U16
-  to-json n = VNumber (scientific-from-u16 n)
+  to-json n = VNumber (from-u16 n)
   to-encoding n = u64-encoding (u16-to-u64 n)
 
 instance FromJSON_U16: FromJSON U16
-  parse-json v = parse-sci-checked "U16" scientific-to-u16 v
+  parse-json v = parse-sci-checked "U16" to-u16 v
 
 instance ToJSON_U32: ToJSON U32
-  to-json n = VNumber (scientific-from-u32 n)
+  to-json n = VNumber (scientific/from-u32 n)
   to-encoding n = u64-encoding (u32-to-u64 n)
 
 instance FromJSON_U32: FromJSON U32
-  parse-json v = parse-sci-checked "U32" scientific-to-u32 v
+  parse-json v = parse-sci-checked "U32" scientific/to-u32 v
 
 instance ToJSON_U64: ToJSON U64
-  to-json n = VNumber (scientific-from-u64 n)
+  to-json n = VNumber (scientific/from-u64 n)
   to-encoding n = u64-encoding n
 
 instance FromJSON_U64: FromJSON U64
-  parse-json v = parse-sci-checked "U64" scientific-to-u64 v
+  parse-json v = parse-sci-checked "U64" to-u64 v
 
 instance ToJSON_U128: ToJSON U128
-  to-json n = VNumber (scientific-from-u128 n)
+  to-json n = VNumber (from-u128 n)
   to-encoding n = int-encoding (int-from-u128 n)
 
 instance FromJSON_U128: FromJSON U128
-  parse-json v = parse-sci-checked "U128" scientific-to-u128 v
+  parse-json v = parse-sci-checked "U128" to-u128 v
 
 instance ToJSON_Usize: ToJSON Usize
-  to-json n = VNumber (scientific-from-usize n)
+  to-json n = VNumber (from-usize n)
   to-encoding n = u64-encoding (usize-to-u64 n)
 
 instance FromJSON_Usize: FromJSON Usize
-  parse-json v = parse-sci-checked "Usize" scientific-to-usize v
+  parse-json v = parse-sci-checked "Usize" to-usize v
 
 -- | IEEE `F64` / `F32` follow aeson semantics: non-finite values encode as `null`,
 -- and `null` decodes back to quiet NaN (`0.0 / 0.0`).
@@ -1479,28 +1486,28 @@ f32-qnan: F32
 f32-qnan = f32-from-bits 2143289344
 
 instance ToJSON_F64: ToJSON F64
-  to-json f = case scientific-from-f64 f of
+  to-json f = case from-f64 f of
     Some sc -> VNumber sc
     None -> VNull
   to-encoding f = f64-encoding f
 
 instance FromJSON_F64: FromJSON F64
   parse-json v = case v of
-    VNumber sc -> parser-pure (scientific-to-f64 sc)
+    VNumber sc -> parser-pure (to-f64 sc)
     VNull -> parser-pure f64-qnan
     other -> prepend-context "F64" (type-mismatch "Number or Null" other)
 
 instance ToJSON_F32: ToJSON F32
-  to-json f = case scientific-from-f32 f of
+  to-json f = case from-f32 f of
     Some sc -> VNumber sc
     None -> VNull
   to-encoding f =
-    if is-nf32 f || is-infinite-f32 f then null-encoding
+    if is-na-nf32 f || is-infinite-f32 f then null-encoding
     else f64-encoding (f32-to-f64 f)
 
 instance FromJSON_F32: FromJSON F32
   parse-json v = case v of
-    VNumber sc -> parser-pure (scientific-to-f32 sc)
+    VNumber sc -> parser-pure (to-f32 sc)
     VNull -> parser-pure f32-qnan
     other -> prepend-context "F32" (type-mismatch "Number or Null" other)
 
@@ -1509,7 +1516,7 @@ instance FromJSON_F32: FromJSON F32
 -- ---------------------------------------------------------------------------
 
 parse-key-num: forall a. String -> (Scientific -> Option a) -> String -> Parser a
-parse-key-num label convert s = case scientific-from-string s of
+parse-key-num label convert s = case from-string s of
   None -> parser-fail (string/concat "could not parse " (string/concat label (string/concat " key: " s)))
   Some sc -> case convert sc of
     Some x -> parser-pure x
@@ -1554,85 +1561,85 @@ instance ToJSONKey_Int: ToJSONKey Int
   to-json-key = ToJSONKeyText int-to-string
 
 instance FromJSONKey_Int: FromJSONKey Int
-  from-json-key = FromJSONKeyTextParser (parse-key-num "Int" scientific-to-int)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "Int" scientific/to-int)
 
 instance ToJSONKey_Nat: ToJSONKey Nat
   to-json-key = ToJSONKeyText nat-to-string
 
 instance FromJSONKey_Nat: FromJSONKey Nat
-  from-json-key = FromJSONKeyTextParser (parse-key-num "Nat" scientific-to-nat)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "Nat" to-nat)
 
 instance ToJSONKey_I8: ToJSONKey I8
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (i8-to-i64 n)))
 
 instance FromJSONKey_I8: FromJSONKey I8
-  from-json-key = FromJSONKeyTextParser (parse-key-num "I8" scientific-to-i8)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "I8" to-i8)
 
 instance ToJSONKey_I16: ToJSONKey I16
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (i16-to-i64 n)))
 
 instance FromJSONKey_I16: FromJSONKey I16
-  from-json-key = FromJSONKeyTextParser (parse-key-num "I16" scientific-to-i16)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "I16" to-i16)
 
 instance ToJSONKey_I32: ToJSONKey I32
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (i32-to-i64 n)))
 
 instance FromJSONKey_I32: FromJSONKey I32
-  from-json-key = FromJSONKeyTextParser (parse-key-num "I32" scientific-to-i32)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "I32" to-i32)
 
 instance ToJSONKey_I64: ToJSONKey I64
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 n))
 
 instance FromJSONKey_I64: FromJSONKey I64
-  from-json-key = FromJSONKeyTextParser (parse-key-num "I64" scientific-to-i64)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "I64" scientific/to-i64)
 
 instance ToJSONKey_I128: ToJSONKey I128
   to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-i128 n))
 
 instance FromJSONKey_I128: FromJSONKey I128
-  from-json-key = FromJSONKeyTextParser (parse-key-num "I128" scientific-to-i128)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "I128" to-i128)
 
 instance ToJSONKey_Isize: ToJSONKey Isize
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (isize-to-i64 n)))
 
 instance FromJSONKey_Isize: FromJSONKey Isize
-  from-json-key = FromJSONKeyTextParser (parse-key-num "Isize" scientific-to-isize)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "Isize" to-isize)
 
 instance ToJSONKey_U8: ToJSONKey U8
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (u8-to-i64 n)))
 
 instance FromJSONKey_U8: FromJSONKey U8
-  from-json-key = FromJSONKeyTextParser (parse-key-num "U8" scientific-to-u8)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "U8" to-u8)
 
 instance ToJSONKey_U16: ToJSONKey U16
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (u16-to-i64 n)))
 
 instance FromJSONKey_U16: FromJSONKey U16
-  from-json-key = FromJSONKeyTextParser (parse-key-num "U16" scientific-to-u16)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "U16" to-u16)
 
 instance ToJSONKey_U32: ToJSONKey U32
   to-json-key = ToJSONKeyText (\n -> int-to-string (from-i64 (u32-to-i64 n)))
 
 instance FromJSONKey_U32: FromJSONKey U32
-  from-json-key = FromJSONKeyTextParser (parse-key-num "U32" scientific-to-u32)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "U32" scientific/to-u32)
 
 instance ToJSONKey_U64: ToJSONKey U64
   to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-u128 (u64-to-u128 n)))
 
 instance FromJSONKey_U64: FromJSONKey U64
-  from-json-key = FromJSONKeyTextParser (parse-key-num "U64" scientific-to-u64)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "U64" to-u64)
 
 instance ToJSONKey_U128: ToJSONKey U128
   to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-u128 n))
 
 instance FromJSONKey_U128: FromJSONKey U128
-  from-json-key = FromJSONKeyTextParser (parse-key-num "U128" scientific-to-u128)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "U128" to-u128)
 
 instance ToJSONKey_Usize: ToJSONKey Usize
   to-json-key = ToJSONKeyText (\n -> int-to-string (int-from-u128 (u64-to-u128 (usize-to-u64 n))))
 
 instance FromJSONKey_Usize: FromJSONKey Usize
-  from-json-key = FromJSONKeyTextParser (parse-key-num "Usize" scientific-to-usize)
+  from-json-key = FromJSONKeyTextParser (parse-key-num "Usize" to-usize)
 
 -- ---------------------------------------------------------------------------
 -- Manual ToJSON / FromJSON Instances: Containers, Wrappers, and Tuples
@@ -1692,17 +1699,17 @@ instance ToJSON_Array a: (t: ToJSON a) => ToJSON (Array a)
   to-encoding a = list-encoding to-encoding (array-to-list-data a)
 
 array-to-list-data: forall a. Array a -> List a
-array-to-list-data a = DArr/array-to-list a
+array-to-list-data a = DArr/to-list a
 
 instance FromJSON_Array a: (f: FromJSON a) => FromJSON (Array a)
-  parse-json v = parser-map DArr/array-from-list (list-parser parse-json v)
+  parse-json v = parser-map DArr/from-list (list-parser parse-json v)
 
 instance ToJSON_Set a: (t: ToJSON a) => ToJSON (Set a)
-  to-json s = list-value to-json (set-to-list s)
-  to-encoding s = list-encoding to-encoding (set-to-list s)
+  to-json s = list-value to-json (set/to-list s)
+  to-encoding s = list-encoding to-encoding (set/to-list s)
 
 instance FromJSON_Set a: (o: Ord a, f: FromJSON a) => FromJSON (Set a)
-  parse-json v = parser-map set-from-list (list-parser parse-json v)
+  parse-json v = parser-map set/from-list (list-parser parse-json v)
 
 encode-kv-insert: forall k v. (tv: ToJSON v) => (k -> String) -> List (k, v) -> Object -> Object
 encode-kv-insert render kvs acc = case kvs of
@@ -1712,7 +1719,7 @@ encode-kv-insert render kvs acc = case kvs of
 -- | Map encoding/decoding via `ToJSONKey` / `FromJSONKey` (exact aeson behavior).
 encode-kv-value: forall k v. (tk: ToJSONKey k, tv: ToJSON v) => List (k, v) -> Value
 encode-kv-value kvs = case to-json-key of
-  ToJSONKeyText render -> VObject (encode-kv-insert render kvs ObjTip)
+  ToJSONKeyText render -> VObject (encode-kv-insert render kvs Tip)
   ToJSONKeyValue kf _ ->
     list-value (\entry -> case entry of (k, v) -> array [kf k, to-json v]) kvs
 
@@ -1722,7 +1729,7 @@ encode-kv-encoding kvs = case to-json-key of
     dict-encoding (\k -> string-encoding (render k)) to-encoding kvs
   ToJSONKeyValue _ ke ->
     list-encoding (\entry -> case entry of
-      (k, v) -> Encoding (bb-finish (bb-push-u8 (bb-push-bytes (bb-push-u8 (bb-push-bytes (bb-push-u8 (bb-with-capacity 64) 91) (encoding-to-bytes (ke k))) 44) (encoding-to-bytes (to-encoding v))) 93))) kvs
+      (k, v) -> Encoding (finish (push-u8 (bytes-builder/push-bytes (push-u8 (bytes-builder/push-bytes (push-u8 (with-capacity 64) 91) (encoding-to-bytes (ke k))) 44) (encoding-to-bytes (to-encoding v))) 93))) kvs
 
 parse-kv-text: forall k v. (fv: FromJSON v) => (String -> Parser k) -> Value -> Parser (List (k, v))
 parse-kv-text pk v = with-object "Map" (\o -> parse-kv-obj-entries pk (object-to-list o) Nil) v
@@ -1755,16 +1762,16 @@ instance FromJSON_Map k v: (ok: Ord k, fk: FromJSONKey k, fv: FromJSON v) => Fro
   parse-json v = parser-map from-pairs (parse-kv-pairs v)
 
 instance ToJSON_HashMap k v: (tk: ToJSONKey k, tv: ToJSON v) => ToJSON (HashMap k v)
-  to-json m = encode-kv-value (hash-map-to-list m)
-  to-encoding m = encode-kv-encoding (hash-map-to-list m)
+  to-json m = encode-kv-value (hash-map/to-list m)
+  to-encoding m = encode-kv-encoding (hash-map/to-list m)
 
 hm-from-pairs-go: forall k v. (hk: Hash k, ek: Eq k) => List (k, v) -> HashMap k v -> HashMap k v
 hm-from-pairs-go ps acc = case ps of
   Nil -> acc
-  Cons (k, v) rest -> hm-from-pairs-go rest (hash-map-insert k v acc)
+  Cons (k, v) rest -> hm-from-pairs-go rest (hash-map/insert k v acc)
 
 hm-from-pairs: forall k v. (hk: Hash k, ek: Eq k) => List (k, v) -> HashMap k v
-hm-from-pairs ps = hm-from-pairs-go ps hash-map-empty
+hm-from-pairs ps = hm-from-pairs-go ps hash-map/empty
 
 instance FromJSON_HashMap k v: (hk: Hash k, ek: Eq k, fk: FromJSONKey k, fv: FromJSON v) => FromJSON (HashMap k v)
   parse-json v = parser-map hm-from-pairs (parse-kv-pairs v)

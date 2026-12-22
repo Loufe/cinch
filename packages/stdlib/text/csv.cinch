@@ -76,8 +76,10 @@
 -- still total (it prints the terminator alone, which reads back as one
 -- empty field).
 
-import text/lex (Span, span-start, line, span-col)
-import text/parse (ParseError, EFail, Bundle, render-bundle)
+import text/parse as parse
+import text/lex as lex
+import text/lex (Span, span-start, span-col)
+import text/parse (EFail, Bundle, render-bundle)
 import text/show (int-to-string)
 import data/bool
 import data/char (code, eq)
@@ -88,10 +90,10 @@ import data/option (Option, None, Some)
 import data/result (Result, Ok, Err)
 import data/string (String, empty, pack, concat, concat-all, to-bytes, unpack, utf8-encode-width)
 
-export CsvError, CsvUnterminatedQuote, CsvStrayQuote, CsvTextAfterQuote
-export CsvBareCarriageReturn, CsvRowArity
-export csv-error-span, csv-error-message, csv-error-to-parse-error, render-csv-error
-export csv-parse, csv-parse-with-headers, csv-print
+export Error, UnterminatedQuote, StrayQuote, TextAfterQuote
+export BareCarriageReturn, RowArity
+export error-span, error-message, error-to-parse-error, render-error
+export parse, parse-with-headers, print
 
 
 -- ---------------------------------------------------------------------------
@@ -100,31 +102,31 @@ export csv-parse, csv-parse-with-headers, csv-print
 -- vocabulary so `render-bundle` renders it (the `Text.Json` shape).
 -- ---------------------------------------------------------------------------
 
-data CsvError
-  | CsvUnterminatedQuote: Span -> CsvError
-  | CsvStrayQuote: Span -> CsvError
-  | CsvTextAfterQuote: Span -> CsvError
-  | CsvBareCarriageReturn: Span -> CsvError
-  | CsvRowArity: Span -> Int -> Int -> CsvError
+data Error
+  | UnterminatedQuote: Span -> Error
+  | StrayQuote: Span -> Error
+  | TextAfterQuote: Span -> Error
+  | BareCarriageReturn: Span -> Error
+  | RowArity: Span -> Int -> Int -> Error
 
-csv-error-span: CsvError -> Span
-csv-error-span e = case e of
-  CsvUnterminatedQuote s -> s
-  CsvStrayQuote s -> s
-  CsvTextAfterQuote s -> s
-  CsvBareCarriageReturn s -> s
-  CsvRowArity s expected actual -> s
+error-span: Error -> Span
+error-span e = case e of
+  UnterminatedQuote s -> s
+  StrayQuote s -> s
+  TextAfterQuote s -> s
+  BareCarriageReturn s -> s
+  RowArity s expected actual -> s
 
 -- The diagnostic line for a variant: what was refused, and (for the
 -- arity case) both counts, since the row alone does not say which
 -- side moved.
-csv-error-message: CsvError -> String
-csv-error-message e = case e of
-  CsvUnterminatedQuote s -> "unterminated quoted field"
-  CsvStrayQuote s -> "a quotation mark inside an unquoted field must open the field"
-  CsvTextAfterQuote s -> "only a comma, a row terminator or the end of input may follow a closing quotation mark"
-  CsvBareCarriageReturn s -> "a carriage return must be followed by a line feed"
-  CsvRowArity s expected actual ->
+error-message: Error -> String
+error-message e = case e of
+  UnterminatedQuote s -> "unterminated quoted field"
+  StrayQuote s -> "a quotation mark inside an unquoted field must open the field"
+  TextAfterQuote s -> "only a comma, a row terminator or the end of input may follow a closing quotation mark"
+  BareCarriageReturn s -> "a carriage return must be followed by a line feed"
+  RowArity s expected actual ->
     concat "the header has "
       (concat (int-to-string expected)
         (concat " fields; this row has " (concat (int-to-string actual) " fields")))
@@ -132,15 +134,15 @@ csv-error-message e = case e of
 -- Every variant is a fancy error at its own span (nothing is an
 -- `EUnexpected`: the scanner's refusals are statements about the
 -- dialect, not a missing token).
-csv-error-to-parse-error: CsvError -> ParseError
-csv-error-to-parse-error e = EFail (csv-error-span e) (csv-error-message e)
+error-to-parse-error: Error -> parse/Error
+error-to-parse-error e = EFail (error-span e) (error-message e)
 
 -- The megaparsec-style rendering: the error against the source it
 -- came from (`Text.Parse.render-bundle`), the shape a grammar failure
 -- renders in.
-render-csv-error: String -> String -> CsvError -> String
-render-csv-error name src e =
-  render-bundle (Bundle name (to-bytes src) (Cons (csv-error-to-parse-error e) Nil))
+render-error: String -> String -> Error -> String
+render-error name src e =
+  render-bundle (Bundle name (to-bytes src) (Cons (error-to-parse-error e) Nil))
 
 
 -- ---------------------------------------------------------------------------
@@ -222,16 +224,16 @@ row-span: CsvRow -> Span
 row-span r = case r of
   MkRow s fs -> s
 
-csv-parse: String -> Result CsvError (List (List String))
-csv-parse text = case scan-rows (scan-start text) of
+parse: String -> Result Error (List (List String))
+parse text = case scan-rows (scan-start text) of
   Err e -> Err e
   Ok rows -> Ok (map row-fields rows)
 
 -- The header is the first row; every later row is keyed by it as
 -- (name, field) pairs in header order. A document with no rows has no
 -- header and no keyed rows.
-csv-parse-with-headers: String -> Result CsvError (List String, List (List (String, String)))
-csv-parse-with-headers text = case scan-rows (scan-start text) of
+parse-with-headers: String -> Result Error (List String, List (List (String, String)))
+parse-with-headers text = case scan-rows (scan-start text) of
   Err e -> Err e
   Ok rows -> case rows of
     Nil -> Ok (Nil: List String, Nil: List (List (String, String)))
@@ -240,7 +242,7 @@ csv-parse-with-headers text = case scan-rows (scan-start text) of
       Ok keyed -> Ok (row-fields first, keyed)
 
 #[diverges]
-scan-rows: Scan -> Result CsvError (List CsvRow)
+scan-rows: Scan -> Result Error (List CsvRow)
 scan-rows s = case scan-char s of
   None -> Ok Nil
   Some ch -> case scan-row s of
@@ -254,7 +256,7 @@ scan-rows s = case scan-char s of
 
 -- One row and the cursor after its terminator. The terminator belongs
 -- to the row it ends, and the row's span starts where the row does.
-scan-row: Scan -> Result CsvError (CsvRow, Scan)
+scan-row: Scan -> Result Error (CsvRow, Scan)
 scan-row s0 =
   let start = scan-span s0 in
   case scan-field s0 of
@@ -263,7 +265,7 @@ scan-row s0 =
       (first, stop, s1) -> scan-row-rest start stop s1 (Cons first Nil)
 
 #[diverges]
-scan-row-rest: Span -> FieldStop -> Scan -> List String -> Result CsvError (CsvRow, Scan)
+scan-row-rest: Span -> FieldStop -> Scan -> List String -> Result Error (CsvRow, Scan)
 scan-row-rest start stop s acc = case stop of
   StopComma -> case scan-field (scan-take s) of
     Err e -> Err e
@@ -277,24 +279,24 @@ scan-row-rest start stop s acc = case stop of
 
 -- The LF after a CR: the CRLF terminator, refused when the LF is
 -- absent (the terminator is LF or CRLF, never a bare CR).
-scan-crlf: Scan -> Result CsvError Scan
+scan-crlf: Scan -> Result Error Scan
 scan-crlf s = case scan-char (scan-take s) of
-  None -> Err (CsvBareCarriageReturn (scan-span s))
+  None -> Err (BareCarriageReturn (scan-span s))
   Some ch -> if eq ch '\n' then Ok (scan-take (scan-take s))
-    else Err (CsvBareCarriageReturn (scan-span s))
+    else Err (BareCarriageReturn (scan-span s))
 
 -- The row's span: from the row's start position to the cursor after
 -- its terminator.
 row-ended: Span -> Scan -> Span
-row-ended start end = Span (span-start start) (csv-nat-to-u64 (scan-offset end)) (line start) (span-col start)
+row-ended start end = Span (span-start start) (csv-nat-to-u64 (scan-offset end)) (lex/span-line start) (span-col start)
 
 -- Key one row against the header; `None` when the counts differ (the
 -- caller reports the arity at the row's span).
-key-rows: List String -> List CsvRow -> List (List (String, String)) -> Result CsvError (List (List (String, String)))
+key-rows: List String -> List CsvRow -> List (List (String, String)) -> Result Error (List (List (String, String)))
 key-rows headers rows acc = case rows of
   Nil -> Ok (reverse acc)
   Cons r rest -> case key-row headers (row-fields r) of
-    None -> Err (CsvRowArity (row-span r) (length headers) (length (row-fields r)))
+    None -> Err (RowArity (row-span r) (length headers) (length (row-fields r)))
     Some keyed -> key-rows headers rest (Cons keyed acc)
 
 key-row: List String -> List String -> Option (List (String, String))
@@ -317,7 +319,7 @@ key-row headers fields = case headers of
 -- The quoted/bare split is on the first scalar: a quotation mark opens
 -- a quoted field, anything else (the end of input, hence an empty
 -- field, included) is a bare one.
-scan-field: Scan -> Result CsvError (String, FieldStop, Scan)
+scan-field: Scan -> Result Error (String, FieldStop, Scan)
 scan-field s0 = case scan-char s0 of
   None -> Ok (empty, StopEof, s0)
   Some ch -> if eq ch '"' then scan-quoted s0 (scan-take s0) Nil
@@ -328,9 +330,9 @@ scan-field s0 = case scan-char s0 of
 -- mark. The opening mark's span is where an unterminated field is
 -- reported.
 #[diverges]
-scan-quoted: Scan -> Scan -> List Char -> Result CsvError (String, FieldStop, Scan)
+scan-quoted: Scan -> Scan -> List Char -> Result Error (String, FieldStop, Scan)
 scan-quoted origin s acc = case scan-char s of
-  None -> Err (CsvUnterminatedQuote (scan-span origin))
+  None -> Err (UnterminatedQuote (scan-span origin))
   Some ch -> if eq ch '"' then
       case scan-char (scan-take s) of
         Some ch2 -> if eq ch2 '"' then scan-quoted origin (scan-take (scan-take s)) (Cons '"' acc)
@@ -340,27 +342,27 @@ scan-quoted origin s acc = case scan-char s of
 
 -- After the closing quotation mark: the delimiter, a terminator or the
 -- end of input, and nothing else.
-close-quoted: Scan -> List Char -> Result CsvError (String, FieldStop, Scan)
+close-quoted: Scan -> List Char -> Result Error (String, FieldStop, Scan)
 close-quoted after acc = case scan-char after of
   None -> Ok (finish-field acc, StopEof, after)
   Some ch ->
     if eq ch ',' then Ok (finish-field acc, StopComma, after)
     else if eq ch '\n' then Ok (finish-field acc, StopLf, after)
     else if eq ch '\r' then Ok (finish-field acc, StopCr, after)
-    else Err (CsvTextAfterQuote (scan-span after))
+    else Err (TextAfterQuote (scan-span after))
 
 -- A bare field: scalars up to the delimiter, a terminator or the end
 -- of input; a quotation mark here is refused rather than taken as
 -- text (Ruby's default refusal).
 #[diverges]
-scan-bare: Scan -> List Char -> Result CsvError (String, FieldStop, Scan)
+scan-bare: Scan -> List Char -> Result Error (String, FieldStop, Scan)
 scan-bare s acc = case scan-char s of
   None -> Ok (finish-field acc, StopEof, s)
   Some ch ->
     if eq ch ',' then Ok (finish-field acc, StopComma, s)
     else if eq ch '\n' then Ok (finish-field acc, StopLf, s)
     else if eq ch '\r' then Ok (finish-field acc, StopCr, s)
-    else if eq ch '"' then Err (CsvStrayQuote (scan-span s))
+    else if eq ch '"' then Err (StrayQuote (scan-span s))
     else scan-bare (scan-take s) (Cons ch acc)
 
 finish-field: List Char -> String
@@ -375,8 +377,8 @@ finish-field acc = pack (reverse acc)
 -- The document's pieces are collected and flattened once: nesting
 -- `string-concat` would re-copy the rest of the document at every row
 -- and field.
-csv-print: List (List String) -> String
-csv-print rows = concat-all (row-pieces rows)
+print: List (List String) -> String
+print rows = concat-all (row-pieces rows)
 
 row-pieces: List (List String) -> List String
 row-pieces rows = case rows of

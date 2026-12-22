@@ -5,14 +5,15 @@
 -- `packages/<pkg>/src/<module>.cinch` -> `<module>`,
 -- `compiler/cinch/...` -> `cinch/...`, other files keep their relative stem.
 
+import data/path as path
 import cinch/library/syntax (parse-module, exported-symbols)
 import cinch/library/types
 import data/list (List, Nil, Cons, reverse, map, append, any, partition)
 import data/option (Option, None, Some)
-import data/path (Path, path-from-string, path-to-string, path-join, path-basename)
+import data/path (Path, from-string, to-string, basename)
 import data/result (Result, Ok, Err)
 import data/string (from-bytes, to-bytes, char-at, length, slice, concat, empty)
-import effect/fs (FsError, FileKind, FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read)
+import effect/fs (Error, FileKind, IsDirectory, IsFile, file-meta-kind, list, metadata, read)
 import text/scan (string-ends-with, string-split-on, string-starts-with, string-drop)
 import cinch/soa/index (nat-to-u64-clamped)
 
@@ -27,8 +28,8 @@ skip-dir name =
 join-rel: String -> String -> String
 join-rel base name = if base == "" then name else concat base (concat "/" name)
 
-entry-kind: Path -> [IO r] Result FsError FileKind
-entry-kind p = case fs-metadata p of
+entry-kind: Path -> [IO r] Result Error FileKind
+entry-kind p = case metadata p of
   Err e -> Err e
   Ok info -> Ok (file-meta-kind info)
 
@@ -37,7 +38,7 @@ entry-kind p = case fs-metadata p of
 #[diverges]
 walk-files: Path -> String -> String -> List (String, String) -> [IO r] List (String, String)
 walk-files root rel-base full-base acc =
-  case fs-list (if rel-base == "" then root else path-join root (path-from-string rel-base)) of
+  case list (if rel-base == "" then root else path/join root (from-string rel-base)) of
     Err _ -> acc
     Ok names -> walk-entries root rel-base full-base names acc
 
@@ -48,14 +49,14 @@ walk-entries root rel-base full-base names acc = case names of
   name : rest ->
     let rel = join-rel rel-base name
         full = join-rel full-base name
-        full-path = path-from-string full
+        full-path = from-string full
     in case entry-kind full-path of
       Err _ -> walk-entries root rel-base full-base rest acc
       Ok kind -> case kind of
-        FileIsDirectory ->
+        IsDirectory ->
           if skip-dir name then walk-entries root rel-base full-base rest acc
           else walk-entries root rel-base full-base rest (walk-files root rel full acc)
-        FileIsFile ->
+        IsFile ->
           if string-ends-with ".cinch" name || name == "package.toml" then
             walk-entries root rel-base full-base rest ((rel, full) : acc)
           else walk-entries root rel-base full-base rest acc
@@ -67,7 +68,7 @@ tail-of xs = reverse xs
 read-workspace-files: List (String, String) -> List WorkspaceModule -> [IO r] Result LibraryError (List WorkspaceModule)
 read-workspace-files files acc = case files of
   [] -> Ok (reverse acc)
-  (rel, full) : rest -> case fs-read (path-from-string full) of
+  (rel, full) : rest -> case read (from-string full) of
     Err _ -> Err (WorkspaceReadFailed full)
     Ok bytes -> case from-bytes bytes of
       None -> Err (WorkspaceInvalidUtf8 full)
@@ -97,7 +98,7 @@ filter-manifests files acc = case files of
 read-manifest-texts: List (String, String) -> List (String, String) -> [IO r] Result LibraryError (List (String, String))
 read-manifest-texts manifests acc = case manifests of
   [] -> Ok (reverse acc)
-  (rel, full) : rest -> case fs-read (path-from-string full) of
+  (rel, full) : rest -> case read (from-string full) of
     Err _ -> Err (WorkspaceReadFailed full)
     Ok bytes -> case from-bytes bytes of
       None -> Err (WorkspaceInvalidUtf8 full)
@@ -105,7 +106,7 @@ read-manifest-texts manifests acc = case manifests of
 
 load-workspace: String -> [IO r] Result LibraryError Workspace
 load-workspace root-text = do
-  let root = path-from-string root-text
+  let root = from-string root-text
   raw <- walk-files root "" root-text []
   let files = tail-of raw
   let modules = filter-modules files []
@@ -139,7 +140,7 @@ compiler-module-name rel = strip-ext (string-drop 9 rel)
 
 stem-of: String -> String
 stem-of rel =
-  let base = path-basename (path-from-string rel)
+  let base = basename (from-string rel)
   in if string-ends-with ".cinch" base then
     case decide ((6: Nat) <= length base) of
       Yes w -> slice base 0 (length base - 6)
@@ -240,15 +241,15 @@ walk-texts globs rel-base full-base names acc = case names of
   name : rest ->
     let rel = join-rel rel-base name
         full = join-rel full-base name
-    in case entry-kind (path-from-string full) of
-      Ok FileIsDirectory ->
+    in case entry-kind (from-string full) of
+      Ok IsDirectory ->
         if skip-dir name then walk-texts globs rel-base full-base rest acc
-        else (case fs-list (path-from-string full) of
+        else (case list (from-string full) of
           Ok inner -> walk-texts globs rel-base full-base rest (walk-texts globs rel full inner acc)
           Err _ -> walk-texts globs rel-base full-base rest acc)
-      Ok FileIsFile ->
+      Ok IsFile ->
         if string-ends-with ".cinch" name || not (glob-matches? globs rel) then walk-texts globs rel-base full-base rest acc
-        else (case fs-read (path-from-string full) of
+        else (case read (from-string full) of
           Ok content -> (case from-bytes content of
             Some text -> walk-texts globs rel-base full-base rest ((full, text) : acc)
             None -> walk-texts globs rel-base full-base rest acc)
@@ -259,6 +260,6 @@ walk-texts globs rel-base full-base names acc = case names of
 matching-texts: String -> List String -> [IO r] List (String, String)
 matching-texts root globs = case globs of
   [] -> []
-  _ -> case fs-list (path-from-string root) of
+  _ -> case list (from-string root) of
     Ok names -> walk-texts globs "" root names []
     Err _ -> []

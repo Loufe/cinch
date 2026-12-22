@@ -1,20 +1,26 @@
 -- | Reference ML-DSA vector consumers.
 import data/bool as bool
-import crypto/ml-dsa
+import crypto/ml-dsa (
+  Parameters, MlDsa44, MlDsa65, MlDsa87, mldsa-seed-size, mldsa-public-key-size,
+  mldsa-private-key-size, mldsa-signature-size, InvalidSeedSize, InvalidPublicKey, InvalidPrivateKey,
+  InvalidSignature, InvalidRandomnessSize, ContextTooLong, SigningFailed, mldsa-error-message,
+  mldsa-key-from-seed, mldsa-private-key, mldsa-private-key-bytes, mldsa-private-key-parameters,
+  mldsa-public-key-of, mldsa-public-key, mldsa-public-key-bytes, mldsa-public-key-parameters,
+  mldsa-sign-deterministic, mldsa-sign-with, mldsa-verify)
 import data/bytes
 import data/list
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import text/hex
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import text/hex (encode, decode)
 import text/sha3
 
 -- | Decode bytes from hex.
 b: String -> Bytes
-b text = case hex-decode text of Ok v -> v; Err e -> new 0
+b text = case decode text of Ok v -> v; Err e -> new 0
 
 -- | Map a security level to its parameter set.
-params: Nat -> MlDsaParameters
+params: Nat -> Parameters
 params lvl = if lvl == 44 then MlDsa44 else if lvl == 65 then MlDsa65 else MlDsa87
 
 -- | Flip the high bit of byte idx in a fresh copy of src.
@@ -52,11 +58,11 @@ vec lvl xi-hex msg-hex ctx-hex rnd-hex pk-hash sk-hash sig-hash =
       let pkb = mldsa-public-key-bytes pk in
       let skb = mldsa-private-key-bytes sk in
       let sizes-ok = len pkb == mldsa-public-key-size p && len skb == mldsa-private-key-size p in
-      let hashes-ok = hex-encode (sha3-sum256 pkb) == pk-hash && hex-encode (sha3-sum256 skb) == sk-hash in
+      let hashes-ok = encode (sum256 pkb) == pk-hash && encode (sum256 skb) == sk-hash in
       let reload-ok = (
         case mldsa-private-key p skb of
           Err e -> False
-          Ok sk2 -> hex-encode (sha3-sum256 (mldsa-public-key-bytes (mldsa-public-key-of sk2))) == pk-hash
+          Ok sk2 -> encode (sum256 (mldsa-public-key-bytes (mldsa-public-key-of sk2))) == pk-hash
       ) in
       let sign-ok = (
         case mldsa-public-key p pkb of
@@ -67,7 +73,7 @@ vec lvl xi-hex msg-hex ctx-hex rnd-hex pk-hash sk-hash sig-hash =
               Err e -> False
               Ok sig ->
                 len sig == mldsa-signature-size p
-                  && hex-encode (sha3-sum256 sig) == sig-hash
+                  && encode (sum256 sig) == sig-hash
                   && mldsa-verify pk2 msg ctx sig
                   && bool/not (mldsa-verify pk2 (if len msg == 0 then new 1 else flip-byte msg 0) ctx sig)
                   && bool/not (mldsa-verify pk2 msg (if len ctx == 0 then new 1 else flip-byte ctx 0) sig)
@@ -84,31 +90,31 @@ errors unit =
     && mldsa-public-key-size MlDsa44 == 1312 && mldsa-private-key-size MlDsa44 == 2560 && mldsa-signature-size MlDsa44 == 2420
     && mldsa-public-key-size MlDsa65 == 1952 && mldsa-private-key-size MlDsa65 == 4032 && mldsa-signature-size MlDsa65 == 3309
     && mldsa-public-key-size MlDsa87 == 2592 && mldsa-private-key-size MlDsa87 == 4896 && mldsa-signature-size MlDsa87 == 4627
-    && (case mldsa-key-from-seed MlDsa44 (new 31) of Err (MlDsaInvalidSeedSize 31) -> True; other -> False)
-    && (case mldsa-public-key MlDsa44 (new 1311) of Err MlDsaInvalidPublicKey -> True; other -> False)
-    && (case mldsa-private-key MlDsa44 (new 2559) of Err MlDsaInvalidPrivateKey -> True; other -> False)
+    && (case mldsa-key-from-seed MlDsa44 (new 31) of Err (InvalidSeedSize 31) -> True; other -> False)
+    && (case mldsa-public-key MlDsa44 (new 1311) of Err InvalidPublicKey -> True; other -> False)
+    && (case mldsa-private-key MlDsa44 (new 2559) of Err InvalidPrivateKey -> True; other -> False)
     && (case mldsa-key-from-seed MlDsa44 (new 32) of
       Err e -> False
       Ok sk ->
         let pk = mldsa-public-key-of sk in
         let skb = mldsa-private-key-bytes sk in
-        (case mldsa-sign-with sk (new 1) (new 0) (new 31) of Err (MlDsaInvalidRandomnessSize 31) -> True; other -> False)
-          && (case mldsa-sign-deterministic sk (new 1) (new 256) of Err (MlDsaContextTooLong 256) -> True; other -> False)
+        (case mldsa-sign-with sk (new 1) (new 0) (new 31) of Err (InvalidRandomnessSize 31) -> True; other -> False)
+          && (case mldsa-sign-deterministic sk (new 1) (new 256) of Err (ContextTooLong 256) -> True; other -> False)
           && bool/not (mldsa-verify pk (new 1) (new 256) (new 2420))
           && bool/not (mldsa-verify pk (new 1) (new 0) (new 2419))
-          && (case mldsa-private-key MlDsa44 (flip-byte skb 70) of Err MlDsaInvalidPrivateKey -> True; other -> False)
-          && (case mldsa-private-key MlDsa44 (set-byte skb 128 255) of Err MlDsaInvalidPrivateKey -> True; other -> False)
-          && (case mldsa-private-key MlDsa44 (flip-byte skb 2500) of Err MlDsaInvalidPrivateKey -> True; other -> False)
+          && (case mldsa-private-key MlDsa44 (flip-byte skb 70) of Err InvalidPrivateKey -> True; other -> False)
+          && (case mldsa-private-key MlDsa44 (set-byte skb 128 255) of Err InvalidPrivateKey -> True; other -> False)
+          && (case mldsa-private-key MlDsa44 (flip-byte skb 2500) of Err InvalidPrivateKey -> True; other -> False)
           && (case mldsa-sign-deterministic sk (new 4) (new 0) of
             Err e -> False
             Ok sig ->
               bool/not (mldsa-verify pk (new 4) (new 0) (set-byte sig 2415 1)))
           && (case mldsa-private-key-parameters sk of MlDsa44 -> True; other -> False)
           && (case mldsa-public-key-parameters pk of MlDsa44 -> True; other -> False))
-    && mldsa-error-message MlDsaInvalidPublicKey == "mldsa: invalid public key"
-    && mldsa-error-message MlDsaInvalidPrivateKey == "mldsa: invalid private key"
-    && mldsa-error-message MlDsaInvalidSignature == "mldsa: invalid signature"
-    && mldsa-error-message MlDsaSigningFailed == "mldsa: signing failed"
+    && mldsa-error-message InvalidPublicKey == "mldsa: invalid public key"
+    && mldsa-error-message InvalidPrivateKey == "mldsa: invalid private key"
+    && mldsa-error-message InvalidSignature == "mldsa: invalid signature"
+    && mldsa-error-message SigningFailed == "mldsa: signing failed"
 
 -- | Index of the first failing row, or 200 when all pass.
 first: List Bool -> Int -> Int

@@ -1,14 +1,18 @@
 -- | In-memory Effect.HttpTest helpers, pipelining, and HTTP cookie helpers.
+import text/cookie as cookie
 import data/bool as bool
 import data/bytes
 import data/list
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
-import effect/http/server
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import effect/http/server (server-config-default, handler-pure, serve-bytes)
 import effect/http-test
-import text/cookie
-import text/http
+import text/cookie (name, value)
+import text/http (
+  status-ok, status-accepted, req-path, req-body, req-path-value, req-add-cookie, req-cookie,
+  response-text, resp-status, resp-header, resp-body, resp-cookies, resp-add-cookie, parse-response,
+  mux-empty, mux-handle)
 
 -- | Decode bytes to UTF-8 text.
 text: Bytes -> String
@@ -17,21 +21,21 @@ text b = case from-bytes b of Some s -> s; None -> ""
 -- | Test httptest-record-mux with path values, 405, and Set-Cookie/Cookie helpers.
 check-record-mux: forall r. [IO r] Int
 check-record-mux =
-  let h = http-handler-pure (\req ->
+  let h = handler-pure (\req ->
     let id = case req-path-value req "id" of Some v -> v; None -> "" in
-    let sid = case req-cookie req "sid" of Some c -> cookie-value c; None -> "" in
-    let out-cookie = cookie-new "seen" (concat-all [id, ":", sid]) in
-    resp-add-cookie (http-response-text status-ok (concat-all [id, "|", sid])) out-cookie) in
+    let sid = case req-cookie req "sid" of Some c -> value c; None -> "" in
+    let out-cookie = cookie/new "seen" (concat-all [id, ":", sid]) in
+    resp-add-cookie (response-text status-ok (concat-all [id, "|", sid])) out-cookie) in
   case mux-handle "GET /users/{id}" h mux-empty of
     Err _ -> 1
     Ok mux ->
       let req0 = httptest-new-request "GET" "/users/alice" (new 0) in
-      let req1 = req-add-cookie req0 (cookie-new "sid" "tok42") in
+      let req1 = req-add-cookie req0 (cookie/new "sid" "tok42") in
       let rec = httptest-record-mux mux req1 in
       let res = recorder-result rec in
       let ok1 = resp-status res == 200 && recorder-body-string rec == "alice|tok42" in
       let ok2 = (case resp-cookies res of
-        Cons c Nil -> cookie-name c == "seen" && cookie-value c == "alice:tok42"
+        Cons c Nil -> name c == "seen" && value c == "alice:tok42"
         _ -> False) in
       let rec405 = httptest-record-mux mux (httptest-new-request "DELETE" "/users/alice" (new 0)) in
       let res405 = recorder-result rec405 in
@@ -57,18 +61,18 @@ check-record-writer =
 -- | Test pipelined multi-request http-serve-bytes with keep-alive and Connection: close.
 check-pipelined-bytes: forall r. [IO r] Int
 check-pipelined-bytes =
-  let h = http-handler-pure (\req -> http-response-text status-ok (req-path req)) in
+  let h = handler-pure (\req -> response-text status-ok (req-path req)) in
   let wire = to-bytes "GET /one HTTP/1.1\r\nHost: x\r\n\r\nGET /two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n" in
-  case http-serve-bytes http-server-config-default wire h of
+  case serve-bytes server-config-default wire h of
     Err _ -> 4
     Ok (out, count) ->
       if bool/not (count == 2) then 5
-      else case http-parse-response out of
+      else case parse-response out of
         Err _ -> 6
         Ok (r1, used1) ->
           let rem = new (if used1 <= len out then len out - used1 else 0) in
           let cp = if used1 + len rem <= len out then copy-range rem out 0 used1 (len rem) else () in
-          case http-parse-response rem of
+          case parse-response rem of
             Err _ -> 7
             Ok (r2, _) ->
               if text (resp-body r1) == "/one" && text (resp-body r2) == "/two" then 0 else 8

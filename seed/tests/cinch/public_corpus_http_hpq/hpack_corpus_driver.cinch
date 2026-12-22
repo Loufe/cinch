@@ -1,4 +1,5 @@
 
+import net/http/hpack/codec as codec
 import data/list as list
 import data/bool
 import data/bytes hiding (len)
@@ -8,13 +9,16 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/process
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/process as process
 import engine/types
-import net/http/types
+import net/http/types as http-types
 import net/http/hpack/static-table
 import net/http/hpack/huffman
-import net/http/hpack/codec
+import net/http/hpack/codec (
+  mode-auto, str-auto, WriteResult, Decoder, Encoder, header-read-at, encoder-new-with-huff,
+  encoder-destroy, encoder-set-max-table-size, encode-header-with-mode, decoder-new-with-huff,
+  decoder-destroy, decoder-set-protocol-max-size, decode-block)
 import prim/atomic
 import prim/sys hiding (IoError)
 
@@ -107,15 +111,15 @@ out-bytes base pos src len = do
   wrapping-add-u32 pos len
 
 -- Re-encode decoded headers using live HpackEncoder (auto mode)
-reencode-loop: HpackEncoder -> I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] HpackWriteResult
+reencode-loop: Encoder -> I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] WriteResult
 reencode-loop enc hdrs txt i count wire-out pos cap =
-  if ge-u32 i count then HpackWriteResult hpack-ok pos
+  if ge-u32 i count then WriteResult codec/ok pos
   else do
-    h <- hpack-header-read-at hdrs i
-    let nptr = wrapping-add-i64 txt (u32-to-i64 h.hh-name-off)
-    let vptr = wrapping-add-i64 txt (u32-to-i64 h.hh-val-off)
-    wr <- hpack-encode-header-with-mode enc hpack-mode-auto nptr h.hh-name-len vptr h.hh-val-len wire-out pos cap
-    if ne-u32 wr.hw-status hpack-ok then wr
+    h <- header-read-at hdrs i
+    let nptr = wrapping-add-i64 txt (u32-to-i64 h.name-off)
+    let vptr = wrapping-add-i64 txt (u32-to-i64 h.val-off)
+    wr <- encode-header-with-mode enc mode-auto nptr h.name-len vptr h.val-len wire-out pos cap
+    if ne-u32 wr.hw-status codec/ok then wr
       else reencode-loop enc hdrs txt (wrapping-add-u32 i 1) count wire-out wr.hw-next-pos cap
 
 -- Verify round-trip decoded headers match original decoded headers byte-for-byte
@@ -123,12 +127,12 @@ hdrs-match-loop: I64 -> I64 -> I64 -> I64 -> U32 -> U32 -> [MVar] Bool
 hdrs-match-loop h1 t1 h2 t2 i count =
   if ge-u32 i count then True
   else do
-    a <- hpack-header-read-at h1 i
-    b <- hpack-header-read-at h2 i
-    if ne-u32 a.hh-name-len b.hh-name-len || ne-u32 a.hh-val-len b.hh-val-len then False
+    a <- header-read-at h1 i
+    b <- header-read-at h2 i
+    if ne-u32 a.name-len b.name-len || ne-u32 a.val-len b.val-len then False
       else do
-        n-ok <- mem-eq (wrapping-add-i64 t1 (u32-to-i64 a.hh-name-off)) (wrapping-add-i64 t2 (u32-to-i64 b.hh-name-off)) a.hh-name-len
-        v-ok <- mem-eq (wrapping-add-i64 t1 (u32-to-i64 a.hh-val-off)) (wrapping-add-i64 t2 (u32-to-i64 b.hh-val-off)) a.hh-val-len
+        n-ok <- mem-eq (wrapping-add-i64 t1 (u32-to-i64 a.name-off)) (wrapping-add-i64 t2 (u32-to-i64 b.name-off)) a.name-len
+        v-ok <- mem-eq (wrapping-add-i64 t1 (u32-to-i64 a.val-off)) (wrapping-add-i64 t2 (u32-to-i64 b.val-off)) a.val-len
         if n-ok && v-ok then hdrs-match-loop h1 t1 h2 t2 (wrapping-add-u32 i 1) count
           else False
 
@@ -137,15 +141,15 @@ emit-hdrs: I64 -> I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
 emit-hdrs hdrs txt i count out-dma out-pos =
   if ge-u32 i count then out-pos
   else do
-    h <- hpack-header-read-at hdrs i
-    p1 <- out-u32 out-dma out-pos h.hh-name-len
-    p2 <- out-bytes out-dma p1 (wrapping-add-i64 txt (u32-to-i64 h.hh-name-off)) h.hh-name-len
-    p3 <- out-u32 out-dma p2 h.hh-val-len
-    p4 <- out-bytes out-dma p3 (wrapping-add-i64 txt (u32-to-i64 h.hh-val-off)) h.hh-val-len
+    h <- header-read-at hdrs i
+    p1 <- out-u32 out-dma out-pos h.name-len
+    p2 <- out-bytes out-dma p1 (wrapping-add-i64 txt (u32-to-i64 h.name-off)) h.name-len
+    p3 <- out-u32 out-dma p2 h.val-len
+    p4 <- out-bytes out-dma p3 (wrapping-add-i64 txt (u32-to-i64 h.val-off)) h.val-len
     emit-hdrs hdrs txt (wrapping-add-u32 i 1) count out-dma p4
 
 -- Process all cases of one story, returning packed (in-pos << 32 | out-pos)
-run-cases: HpackDecoder -> HpackEncoder -> HpackDecoder
+run-cases: Decoder -> Encoder -> Decoder
   -> I64 -> U32 -> U32 -> U32
   -> I64 -> I64 -> U32
   -> [MVar] U64
@@ -160,9 +164,9 @@ run-cases dec rt-enc rt-dec in-ptr in-pos ci ccount scratch out-dma out-pos =
     let next-in = wrapping-add-u32 woff wlen
     _ts <- case ne-u8 has-ts 0 of
       True -> do
-        _1 <- hpack-decoder-set-protocol-max-size dec new-ts
-        _2 <- hpack-encoder-set-max-table-size rt-enc new-ts
-        _3 <- hpack-decoder-set-protocol-max-size rt-dec new-ts
+        _1 <- decoder-set-protocol-max-size dec new-ts
+        _2 <- encoder-set-max-table-size rt-enc new-ts
+        _3 <- decoder-set-protocol-max-size rt-dec new-ts
         ()
       False -> ()
     -- Scratch layout (128 KiB):
@@ -176,47 +180,47 @@ run-cases dec rt-enc rt-dec in-ptr in-pos ci ccount scratch out-dma out-pos =
     let rt-wire = wrapping-add-i64 scratch 40960
     let rt-hdrs = wrapping-add-i64 scratch 73728
     let rt-text = wrapping-add-i64 scratch 81920
-    dr <- hpack-decode-block dec (wrapping-add-i64 in-ptr (u32-to-i64 woff)) wlen hdrs 256 text 32768
-    rt-ok <- case ne-u32 dr.hd-status hpack-ok of
+    dr <- decode-block dec (wrapping-add-i64 in-ptr (u32-to-i64 woff)) wlen hdrs 256 text 32768
+    rt-ok <- case ne-u32 dr.hd-status codec/ok of
       True -> (0: U8)
       False -> do
         re <- reencode-loop rt-enc hdrs text 0 dr.hd-header-count rt-wire 0 32768
-        if ne-u32 re.hw-status hpack-ok then 0
+        if ne-u32 re.hw-status codec/ok then 0
           else do
-            rd <- hpack-decode-block rt-dec rt-wire re.hw-next-pos rt-hdrs 256 rt-text 32768
-            if ne-u32 rd.hd-status hpack-ok || ne-u32 rd.hd-header-count dr.hd-header-count then 0
+            rd <- decode-block rt-dec rt-wire re.hw-next-pos rt-hdrs 256 rt-text 32768
+            if ne-u32 rd.hd-status codec/ok || ne-u32 rd.hd-header-count dr.hd-header-count then 0
               else if hdrs-match-loop hdrs text rt-hdrs rt-text 0 dr.hd-header-count then 1
               else 0
     p1 <- out-u32 out-dma out-pos dr.hd-status
     p2 <- out-u8 out-dma p1 rt-ok
     p3 <- out-u32 out-dma p2 dr.hd-header-count
-    p4 <- if eq-u32 dr.hd-status hpack-ok then emit-hdrs hdrs text 0 dr.hd-header-count out-dma p3
+    p4 <- if eq-u32 dr.hd-status codec/ok then emit-hdrs hdrs text 0 dr.hd-header-count out-dma p3
       else p3
     run-cases dec rt-enc rt-dec in-ptr next-in (wrapping-add-u32 ci 1) ccount scratch out-dma p4
 
-run-stories: HpackHuffmanTable -> I64 -> U32 -> U32 -> U32 -> I64 -> I64 -> U32 -> [IO, MVar] U32
+run-stories: Table -> I64 -> U32 -> U32 -> U32 -> I64 -> I64 -> U32 -> [IO, MVar] U32
 run-stories huff in-ptr in-pos si scount scratch out-dma out-pos =
   if ge-u32 si scount then out-pos
   else do
     alloc-max <- load-u32-le in-ptr in-pos
     init-max <- load-u32-le in-ptr (wrapping-add-u32 in-pos 4)
     ccount <- load-u32-le in-ptr (wrapping-add-u32 in-pos 8)
-    dec <- hpack-decoder-new-with-huff alloc-max huff
-    rt-enc <- hpack-encoder-new-with-huff alloc-max hpack-str-auto huff
-    rt-dec <- hpack-decoder-new-with-huff alloc-max huff
-    _s1 <- hpack-decoder-set-protocol-max-size dec init-max
-    _s2 <- hpack-encoder-set-max-table-size rt-enc init-max
-    _s3 <- hpack-decoder-set-protocol-max-size rt-dec init-max
+    dec <- decoder-new-with-huff alloc-max huff
+    rt-enc <- encoder-new-with-huff alloc-max str-auto huff
+    rt-dec <- decoder-new-with-huff alloc-max huff
+    _s1 <- decoder-set-protocol-max-size dec init-max
+    _s2 <- encoder-set-max-table-size rt-enc init-max
+    _s3 <- decoder-set-protocol-max-size rt-dec init-max
     packed <- run-cases dec rt-enc rt-dec in-ptr (wrapping-add-u32 in-pos 12) 0 ccount scratch out-dma out-pos
     let next-in = wrapping-u64-to-u32 (wrapping-shr-u64 packed 32)
     let next-out = wrapping-u64-to-u32 packed
-    _d1 <- hpack-decoder-destroy dec
-    _d2 <- hpack-encoder-destroy rt-enc
-    _d3 <- hpack-decoder-destroy rt-dec
+    _d1 <- decoder-destroy dec
+    _d2 <- encoder-destroy rt-enc
+    _d3 <- decoder-destroy rt-dec
     run-stories huff in-ptr next-in (wrapping-add-u32 si 1) scount scratch out-dma next-out
 
 main: [IO, IO r, MVar] Int
-main = case process-args () of
+main = case process/args () of
     Err _ -> 1
     Ok args ->
       case args of
@@ -224,14 +228,14 @@ main = case process-args () of
           case read-file-bytes in-path of
             None -> 2
             Some in-bytes -> do
-              huff <- hpack-huffman-table-new ()
-              if not (hpack-huffman-table-valid huff) then 3
+              huff <- table-new ()
+              if not (table-valid huff) then 3
                 else do
                   scratch-u64 <- engine-dma-alloc 131072 4096
                   out-u64 <- engine-dma-alloc 4194304 4096
                   case eq-u64 scratch-u64 0 || eq-u64 out-u64 0 of
                     True -> do
-                      _ <- hpack-huffman-table-destroy huff
+                      _ <- table-destroy huff
                       4
                     False -> do
                       let in-ptr = bytes-data in-bytes
@@ -241,6 +245,6 @@ main = case process-args () of
                       ok <- write-file-dma out-path (wrapping-u64-to-i64 out-u64) out-len
                       _f1 <- engine-dma-free scratch-u64 131072
                       _f2 <- engine-dma-free out-u64 4194304
-                      _fh <- hpack-huffman-table-destroy huff
+                      _fh <- table-destroy huff
                       if ok then 0 else 5
         _ -> 6

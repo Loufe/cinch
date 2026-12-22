@@ -52,9 +52,12 @@
 --     source first (`Text.Lex`), so a lex failure is one bundle error,
 --     not a resumable stream.
 
+import text/lex as lex
 import data/string as string
-import text/lex
-import text/lex/token (token-spelling)
+import text/lex (
+  Span, span-start, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TEOF,
+  LToken, lt-span, lt-token, error-message, Tokens, Fail, bytes-slice, source)
+import text/lex/token (spelling)
 import data/bool
 import data/bytes hiding (len)
 import data/char hiding (lt)
@@ -62,24 +65,24 @@ import data/list
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
-import data/string hiding (join, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (join, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/scan (join as scan-string-join)
 
 export ErrorItem, ITok, ILabel, IEnd
-export ParseError, EUnexpected, EFail, error-span, error-messages
-export ParseErrorBundle, Bundle, bundle-name, bundle-source, bundle-errors
+export Error, EUnexpected, EFail, error-span, error-messages
+export ErrorBundle, Bundle, bundle-name, bundle-source, bundle-errors
 export render-bundle, render-item
 export PState (..), pstate-tokens, pstate-count, pstate-last, pstate-soft
 export Reply, ROk, RErr
 export Parser, MkParser, run-parser-fn
-export parse-pure, parse-bind, parse-fmap, attempt-p, or-else, label-p
-export token-p, expect-tok, expect-word, expect-punct, expect-op
+export pure, bind, fmap, attempt, or-else, label
+export token, expect-tok, expect-word, expect-punct, expect-op
 export satisfy-var, satisfy-con, satisfy-int, satisfy-float, satisfy-str
-export satisfy-char, expect-eof, fail-p, look-ahead-p, not-followed-by-p
-export many-p, some-p, sep-by-p, optional-p, between-p, choice-p
-export spanned-p, with-recovery-p
+export satisfy-char, expect-eof, fail, look-ahead, not-followed-by
+export many, some, sep-by, optional, between, choice
+export spanned, with-recovery
 export parse-fail, parse-note
-export ParseOutcome, Parsed, Failed
+export Outcome, Parsed, Failed
 export run-parser, run-parser-with
 
 
@@ -97,18 +100,18 @@ data ErrorItem
 -- A typed parse error: megaparsec's trivial error (the offending
 -- item and the expected set) or its fancy `MessageFail`, each with
 -- the source span the error stands at.
-data ParseError
-  | EUnexpected: Span -> Option ErrorItem -> List ErrorItem -> ParseError
-  | EFail: Span -> String -> ParseError
+data Error
+  | EUnexpected: Span -> Option ErrorItem -> List ErrorItem -> Error
+  | EFail: Span -> String -> Error
 
-error-span: ParseError -> Span
+error-span: Error -> Span
 error-span e = case e of
   EUnexpected s u xs -> s
   EFail s m -> s
 
 -- The expected-item set (empty for `EFail`): the `expecting` line of
 -- the rendered bundle.
-error-messages: ParseError -> List ErrorItem
+error-messages: Error -> List ErrorItem
 error-messages e = case e of
   EUnexpected s u xs -> xs
   EFail s m -> Nil
@@ -116,18 +119,18 @@ error-messages e = case e of
 -- The bundle: the source name and text every error's positions
 -- index into, and the errors themselves (the hard failure first,
 -- then the recovered ones in occurrence order).
-data ParseErrorBundle
-  | Bundle: String -> Bytes -> List ParseError -> ParseErrorBundle
+data ErrorBundle
+  | Bundle: String -> Bytes -> List Error -> ErrorBundle
 
-bundle-name: ParseErrorBundle -> String
+bundle-name: ErrorBundle -> String
 bundle-name b = case b of
   Bundle n s es -> n
 
-bundle-source: ParseErrorBundle -> Bytes
+bundle-source: ErrorBundle -> Bytes
 bundle-source b = case b of
   Bundle n s es -> s
 
-bundle-errors: ParseErrorBundle -> List ParseError
+bundle-errors: ErrorBundle -> List Error
 bundle-errors b = case b of
   Bundle n s es -> es
 
@@ -144,7 +147,7 @@ token-describe t = case t of
   TChar n -> case from-u32 n of
     None -> empty
     Some c -> char-string c
-  other -> token-spelling other
+  other -> spelling other
 
 -- | Separate rendered expectations with commas using the scanning module's join policy.
 join-items: List ErrorItem -> String
@@ -199,13 +202,13 @@ u64-to-nat-clamped n = case checked-u64-to-i64 n of
 -- Megaparsec's rendered error: the position header, the source line
 -- with a caret under the offending column, then the `unexpected`
 -- and `expecting` lines.
-render-error: String -> Bytes -> ParseError -> String
+render-error: String -> Bytes -> Error -> String
 render-error name b e = case e of
   EFail s m ->
     string/concat (header name s)
       (string/concat m ("\n"))
   EUnexpected s u xs ->
-    let ln = line s in
+    let ln = lex/span-line s in
     let col = span-col s in
     let gutter = from-u64 ln in
     let pad = repeat (u64-dec-len ln) " " in
@@ -235,17 +238,17 @@ header: String -> Span -> String
 header name s =
   string/concat name
     (string/concat (":")
-      (string/concat (from-u64 (line s))
+      (string/concat (from-u64 (lex/span-line s))
         (string/concat (":")
           (string/concat (from-u64 (span-col s))
             (string/concat (":") ("\n"))))))
 
 -- The bundle's rendering: every error, megaparsec-style, in order.
-render-bundle: ParseErrorBundle -> String
+render-bundle: ErrorBundle -> String
 render-bundle b = case b of
   Bundle name src es -> render-errors name src es
 
-render-errors: String -> Bytes -> List ParseError -> String
+render-errors: String -> Bytes -> List Error -> String
 render-errors name src es = case es of
   Nil -> empty
   Cons e rest -> case rest of
@@ -261,7 +264,7 @@ merge-item-list xs ys = case xs of
   Nil -> ys
   Cons z zs -> Cons z (merge-item-list zs ys)
 
-merge-error: ParseError -> ParseError -> ParseError
+merge-error: Error -> Error -> Error
 merge-error a b = case a of
   EFail s m -> a
   EUnexpected s1 u1 x1 -> case b of
@@ -278,8 +281,8 @@ merge-error a b = case a of
 -- The typed error channel: `parse-fail` aborts with a `ParseError`,
 -- `parse-note` records one and resumes (the soft-error path).
 effect Parse
-  parse-fail: forall a. ParseError -> [Parse] a
-  parse-note: ParseError -> [Parse] Unit
+  parse-fail: forall a. Error -> [Parse] a
+  parse-note: Error -> [Parse] Unit
 
 -- ---------------------------------------------------------------------------
 -- Parser state, replies, the parser type.
@@ -289,7 +292,7 @@ effect Parse
 -- consumed (the span combinator's exactness), the span of the last
 -- consumed token, and the recovered (soft) errors so far.
 data PState
-  | PState: List LToken -> U64 -> Span -> List ParseError -> PState
+  | PState: List LToken -> U64 -> Span -> List Error -> PState
 
 pstate-tokens: PState -> List LToken
 pstate-tokens s = case s of
@@ -303,7 +306,7 @@ pstate-last: PState -> Span
 pstate-last s = case s of
   PState t n l f -> l
 
-pstate-soft: PState -> List ParseError
+pstate-soft: PState -> List Error
 pstate-soft s = case s of
   PState t n l f -> f
 
@@ -312,7 +315,7 @@ pstate-soft s = case s of
 -- `RErr` carries the error and the recovered errors so far.
 data Reply a
   | ROk: Bool -> a -> PState -> List ErrorItem -> Reply a
-  | RErr: Bool -> ParseError -> List ParseError -> Reply a
+  | RErr: Bool -> Error -> List Error -> Reply a
 
 -- A parser: a function from state to reply (megaparsec's `ParsecT`
 -- spine specialized to the pure token stream).
@@ -327,14 +330,14 @@ run-parser-fn p s = case p of
 -- The combinator core.
 -- ---------------------------------------------------------------------------
 
-parse-pure: forall a. a -> Parser a
-parse-pure x = MkParser (\s -> ROk False x s Nil)
+pure: forall a. a -> Parser a
+pure x = MkParser (\s -> ROk False x s Nil)
 
 -- Sequencing (megaparsec's `>>=`): consumed flags combine, and the
 -- expected hints merge only when the second parser consumed
 -- nothing.
-parse-bind: forall a b. Parser a -> (a -> Parser b) -> Parser b
-parse-bind p k = MkParser (\s0 ->
+bind: forall a b. Parser a -> (a -> Parser b) -> Parser b
+bind p k = MkParser (\s0 ->
   case run-parser-fn p s0 of
     RErr c e soft -> RErr c e soft
     ROk c1 x s1 exp1 -> case run-parser-fn (k x) s1 of
@@ -342,13 +345,13 @@ parse-bind p k = MkParser (\s0 ->
       ROk c2 y s2 exp2 ->
         ROk (c1 || c2) y s2 (if c2 then exp2 else merge-item-list exp1 exp2))
 
-parse-fmap: forall a b. (a -> b) -> Parser a -> Parser b
-parse-fmap f p = parse-bind p (\x -> parse-pure (f x))
+fmap: forall a b. (a -> b) -> Parser a -> Parser b
+fmap f p = bind p (\x -> pure (f x))
 
 -- Backtracking (megaparsec's `try`): a failure becomes an
 -- empty-failure so `or-else` may try the alternative.
-attempt-p: forall a. Parser a -> Parser a
-attempt-p p = MkParser (\s0 ->
+attempt: forall a. Parser a -> Parser a
+attempt p = MkParser (\s0 ->
   case run-parser-fn p s0 of
     RErr c e soft -> RErr False e soft
     ok -> ok)
@@ -364,23 +367,23 @@ or-else p q = MkParser (\s0 ->
       RErr False e2 soft2 -> RErr False (merge-error e e2) soft2
       other -> other)
 
-choice-p: forall a. List (Parser a) -> Parser a
-choice-p ps = case ps of
-  Nil -> fail-p ("no alternative")
+choice: forall a. List (Parser a) -> Parser a
+choice ps = case ps of
+  Nil -> fail ("no alternative")
   Cons p rest -> case rest of
     Nil -> p
-    _ -> or-else p (choice-p rest)
+    _ -> or-else p (choice rest)
 
 -- Naming a parser's expectation (megaparsec's `label`): an
 -- empty-failure's expected set becomes the label.
-label-p: forall a. String -> Parser a -> Parser a
-label-p l p = MkParser (\s0 ->
+label: forall a. String -> Parser a -> Parser a
+label l p = MkParser (\s0 ->
   case run-parser-fn p s0 of
     ROk c x s1 e -> if c then ROk c x s1 e else ROk c x s1 (Cons (ILabel l) Nil)
     RErr False e soft -> RErr False (relabel e l) soft
     other -> other)
 
-relabel: ParseError -> String -> ParseError
+relabel: Error -> String -> Error
 relabel e l = case e of
   EFail s m -> e
   EUnexpected s u xs -> EUnexpected s u (Cons (ILabel l) Nil)
@@ -388,8 +391,8 @@ relabel e l = case e of
 -- The token matcher primitive: consume the head token when the
 -- predicate decodes it, otherwise an empty failure carrying the
 -- offending item and the expected set.
-token-p: forall a. (Token -> Option a) -> List ErrorItem -> Parser a
-token-p f expected = MkParser (\s0 -> case s0 of
+token: forall a. (Token -> Option a) -> List ErrorItem -> Parser a
+token f expected = MkParser (\s0 -> case s0 of
   PState toks n last soft -> case toks of
     Nil -> RErr False
       (EUnexpected (zero-at last) (Some IEnd) expected)
@@ -407,50 +410,50 @@ zero-at s = case s of
   Span a b l c -> Span b b l c
 
 expect-tok: Token -> Parser Token
-expect-tok t = token-p (\k -> if eq-token k t then Some t else None) (Cons (ITok t) Nil)
+expect-tok t = token (\k -> if lex/eq k t then Some t else None) (Cons (ITok t) Nil)
 
 expect-word: String -> Parser String
-expect-word w = token-p (\k -> case k of
+expect-word w = token (\k -> case k of
   TWord s -> if string/compare s w == 0 then Some s else None
   _ -> None) (Cons (ITok (TWord w)) Nil)
 
 expect-punct: String -> Parser String
-expect-punct w = token-p (\k -> case k of
+expect-punct w = token (\k -> case k of
   TPunct s -> if string/compare s w == 0 then Some s else None
   _ -> None) (Cons (ITok (TPunct w)) Nil)
 
 expect-op: String -> Parser String
-expect-op w = token-p (\k -> case k of
+expect-op w = token (\k -> case k of
   TOp s -> if string/compare s w == 0 then Some s else None
   _ -> None) (Cons (ITok (TOp w)) Nil)
 
 satisfy-var: Parser String
-satisfy-var = token-p (\k -> case k of
+satisfy-var = token (\k -> case k of
   TVar s -> Some s
   _ -> None) (Cons (ILabel ("name")) Nil)
 
 satisfy-con: Parser String
-satisfy-con = token-p (\k -> case k of
+satisfy-con = token (\k -> case k of
   TCon s -> Some s
   _ -> None) (Cons (ILabel ("constructor")) Nil)
 
 satisfy-int: Parser String
-satisfy-int = token-p (\k -> case k of
+satisfy-int = token (\k -> case k of
   TInt s -> Some s
   _ -> None) (Cons (ILabel ("integer")) Nil)
 
 satisfy-float: Parser String
-satisfy-float = token-p (\k -> case k of
+satisfy-float = token (\k -> case k of
   TFloat s -> Some s
   _ -> None) (Cons (ILabel ("float")) Nil)
 
 satisfy-str: Parser Bytes
-satisfy-str = token-p (\k -> case k of
+satisfy-str = token (\k -> case k of
   TStr b -> Some b
   _ -> None) (Cons (ILabel ("string")) Nil)
 
 satisfy-char: Parser U32
-satisfy-char = token-p (\k -> case k of
+satisfy-char = token (\k -> case k of
   TChar n -> Some n
   _ -> None) (Cons (ILabel ("character")) Nil)
 
@@ -474,20 +477,20 @@ expect-eof = MkParser (\s0 -> case s0 of
 
 -- The explicit failure (megaparsec's `fail`): a fancy error at the
 -- current position.
-fail-p: forall a. String -> Parser a
-fail-p msg = MkParser (\s0 -> case s0 of
+fail: forall a. String -> Parser a
+fail msg = MkParser (\s0 -> case s0 of
   PState toks n last soft -> RErr False (EFail (zero-at last) msg) soft)
 
 -- Look-ahead: parse without consuming.
-look-ahead-p: forall a. Parser a -> Parser a
-look-ahead-p p = MkParser (\s0 -> case run-parser-fn p s0 of
+look-ahead: forall a. Parser a -> Parser a
+look-ahead p = MkParser (\s0 -> case run-parser-fn p s0 of
   RErr c e soft -> RErr False e soft
   ROk c x s1 e -> ROk False x s0 e)
 
 -- megaparsec's `notFollowedBy`: succeed (consuming nothing) only
 -- when the parser fails.
-not-followed-by-p: forall a. Parser a -> Parser Unit
-not-followed-by-p p = MkParser (\s0 -> case run-parser-fn p s0 of
+not-followed-by: forall a. Parser a -> Parser Unit
+not-followed-by p = MkParser (\s0 -> case run-parser-fn p s0 of
   ROk c x s1 e -> RErr False
     (EUnexpected (head-span s0) (Some IEnd) Nil)
     (pstate-soft s0)
@@ -500,8 +503,8 @@ head-span s = case pstate-tokens s of
 
 -- Repetition and separators. `many-p` never fails; both stop at the
 -- first empty-failure and propagate consumed failures.
-many-p: forall a. Parser a -> Parser (List a)
-many-p p = MkParser (\s0 -> many-run p s0 Nil)
+many: forall a. Parser a -> Parser (List a)
+many p = MkParser (\s0 -> many-run p s0 Nil)
 
 #[diverges]
 many-run: forall a. Parser a -> PState -> List a -> Reply (List a)
@@ -512,29 +515,29 @@ many-run p s0 acc = case run-parser-fn p s0 of
     if c then many-run p s1 (Cons x acc)
     else ROk False (reverse acc) s0 Nil
 
-some-p: forall a. Parser a -> Parser (List a)
-some-p p = parse-bind p (\x -> parse-fmap (\xs -> Cons x xs) (many-p p))
+some: forall a. Parser a -> Parser (List a)
+some p = bind p (\x -> fmap (\xs -> Cons x xs) (many p))
 
-sep-by-p: forall a s. Parser a -> Parser s -> Parser (List a)
-sep-by-p p sep = or-else (sep-by1-p p sep) (parse-pure Nil)
+sep-by: forall a s. Parser a -> Parser s -> Parser (List a)
+sep-by p sep = or-else (sep-by1 p sep) (pure Nil)
 
-sep-by1-p: forall a s. Parser a -> Parser s -> Parser (List a)
-sep-by1-p p sep = parse-bind p (\x ->
-  parse-fmap (\xs -> Cons x xs) (many-p (parse-bind sep (\_ -> p))))
+sep-by1: forall a s. Parser a -> Parser s -> Parser (List a)
+sep-by1 p sep = bind p (\x ->
+  fmap (\xs -> Cons x xs) (many (bind sep (\_ -> p))))
 
-optional-p: forall a. Parser a -> Parser (Option a)
-optional-p p = or-else (parse-fmap (\x -> Some x) p) (parse-pure None)
+optional: forall a. Parser a -> Parser (Option a)
+optional p = or-else (fmap (\x -> Some x) p) (pure None)
 
-between-p: forall a open close. Parser open -> Parser close -> Parser a -> Parser a
-between-p open close p = parse-bind open (\_ ->
-  parse-bind p (\x -> parse-fmap (\_ -> x) close))
+between: forall a open close. Parser open -> Parser close -> Parser a -> Parser a
+between open close p = bind open (\_ ->
+  bind p (\x -> fmap (\_ -> x) close))
 
 -- Source spans (the toolkit's span story): the consumed tokens'
 -- span, from the first consumed token's start to the last
 -- consumed token's end; a parse that consumes nothing reports a
 -- zero-width span at the current token.
-spanned-p: forall a. Parser a -> Parser (Span, a)
-spanned-p p = MkParser (\s0 -> case run-parser-fn p s0 of
+spanned: forall a. Parser a -> Parser (Span, a)
+spanned p = MkParser (\s0 -> case run-parser-fn p s0 of
   RErr c e soft -> RErr c e soft
   ROk c x s1 e -> ROk c (span-of-run s0 s1, x) s1 e)
 
@@ -555,19 +558,19 @@ span-of-run s0 s1 =
 -- recovered error in the bundle's soft list and the parse
 -- continues. If the recovery handler fails too, the original error
 -- stands (the handler is tried once: one-shot recovery).
-with-recovery-p: forall a. (ParseError -> Parser a) -> Parser a -> Parser a
-with-recovery-p rec p = MkParser (\s0 -> case run-parser-fn p s0 of
+with-recovery: forall a. (Error -> Parser a) -> Parser a -> Parser a
+with-recovery rec p = MkParser (\s0 -> case run-parser-fn p s0 of
   ROk c x s1 e -> ROk c x s1 e
   RErr c e soft -> case run-parser-fn (rec e) s0 of
     ROk c2 x s2 e2 ->
       ROk (c || c2) x (record-soft s2 e) e2
     RErr c2 e2 soft2 -> RErr (c || c2) e soft2)
 
-record-soft: PState -> ParseError -> PState
+record-soft: PState -> Error -> PState
 record-soft s e = case s of
   PState t n l f -> PState t n l (append-errs f (Cons e Nil))
 
-append-errs: List ParseError -> List ParseError -> List ParseError
+append-errs: List Error -> List Error -> List Error
 append-errs xs ys = case xs of
   Nil -> ys
   Cons z zs -> Cons z (append-errs zs ys)
@@ -578,18 +581,18 @@ append-errs xs ys = case xs of
 
 -- The parse outcome: the value with its recovered errors, or the
 -- megaparsec-style bundle of the hard failure plus recovered ones.
-data ParseOutcome a
-  | Parsed: a -> List ParseError -> ParseOutcome a
-  | Failed: ParseErrorBundle -> ParseOutcome a
+data Outcome a
+  | Parsed: a -> List Error -> Outcome a
+  | Failed: ErrorBundle -> Outcome a
 
 -- The pure run: lex and lay out (`Text.Lex`), parse, require the
 -- end of input. A lex failure is one bundle error.
-run-parser-pure: forall a. String -> Bytes -> Parser a -> ParseOutcome a
-run-parser-pure name src p = case lex-source src of
-  LexedFail sp k -> Failed (Bundle name src (Cons (EFail sp (lex-error-message k)) Nil))
-  LexedTokens toks ->
+run-parser-pure: forall a. String -> Bytes -> Parser a -> Outcome a
+run-parser-pure name src p = case source src of
+  Fail sp k -> Failed (Bundle name src (Cons (EFail sp (error-message k)) Nil))
+  Tokens toks ->
     let s0 = PState toks 0 (Span 0 0 1 1) Nil in
-    case run-parser-fn (parse-bind p (\x -> parse-fmap (\_ -> x) expect-eof)) s0 of
+    case run-parser-fn (bind p (\x -> fmap (\_ -> x) expect-eof)) s0 of
       RErr c e soft -> Failed (Bundle name src (append-errs (Cons e Nil) soft))
       ROk c x s1 e -> Parsed x (pstate-soft s1)
 
@@ -602,7 +605,7 @@ run-parser-pure name src p = case lex-source src of
 -- dispatch (named refusal above, decision D23). The hard error
 -- passes through `recover`; the recovered errors of the run stay in
 -- the bundle.
-run-parser-with: forall a. String -> Bytes -> (ParseError -> ParseError) -> Parser a -> ParseOutcome a
+run-parser-with: forall a. String -> Bytes -> (Error -> Error) -> Parser a -> Outcome a
 run-parser-with name src recover p =
   case run-parser-pure name src p of
     Parsed x soft -> Parsed x soft
@@ -613,18 +616,18 @@ run-parser-with name src recover p =
           parse-fail e resume k -> Failed (Bundle name src (Cons (recover e) (bundle-rest b)))
           parse-note e resume k -> k ())
 
-first-error: ParseErrorBundle -> ParseError
+first-error: ErrorBundle -> Error
 first-error b = case bundle-errors b of
   Cons e rest -> e
   Nil -> EFail (Span 0 0 1 1) ("empty bundle")
 
 -- The errors after the hard one (the recovered ones).
-bundle-rest: ParseErrorBundle -> List ParseError
+bundle-rest: ErrorBundle -> List Error
 bundle-rest b = case bundle-errors b of
   Cons e rest -> rest
   Nil -> Nil
 
 -- The runner with the identity recovery handler: the bundle carries
 -- the typed errors exactly as the parser reported them.
-run-parser: forall a. String -> Bytes -> Parser a -> ParseOutcome a
+run-parser: forall a. String -> Bytes -> Parser a -> Outcome a
 run-parser name src p = run-parser-with name src (\e -> e) p

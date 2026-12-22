@@ -8,57 +8,57 @@
 import data/string as string
 import data/bytes as bytes
 import algebra/arithmetic
-import algebra/bits hiding (clear)
+import algebra/bits hiding (clear-bit)
 import data/bytes hiding (set, len)
-import data/bytes/build
+import data/bytes/build as build
 import data/bytes/word
 import data/list
 import data/machine
 import data/nat hiding (add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide (u128-to-u128)
 import text/show (nat-to-string)
 
-export LzwOrder, LzwLsb, LzwMsb, LzwError, InvalidLiteralWidth, LiteralTooLarge, InvalidLzwCode, UnexpectedLzwEnd
-export lzw-error-message, lzw-compress, lzw-decompress
-export LzwEnd, LzwEnded, LzwExhausted, LzwOverflow, lzw-decompress-bounded
+export Order, Lsb, Msb, Error, InvalidLiteralWidth, LiteralTooLarge, InvalidLzwCode, UnexpectedLzwEnd
+export error-message, compress, decompress
+export End, LzwEnded, LzwExhausted, LzwOverflow, decompress-bounded
 
 -- | Bit order used to pack codes into bytes.
-data LzwOrder
+data Order
   -- | Least-significant bit first, as in GIF.
-  | LzwLsb: LzwOrder
+  | Lsb: Order
   -- | Most-significant bit first, as in TIFF and PDF.
-  | LzwMsb: LzwOrder
+  | Msb: Order
 
 -- | A rejected parameter or malformed compressed stream.
-data LzwError
+data Error
   -- | The literal width must be between 2 and 8 bits.
-  | InvalidLiteralWidth: Nat -> LzwError
+  | InvalidLiteralWidth: Nat -> Error
   -- | An input byte at this offset does not fit in the literal width.
-  | LiteralTooLarge: Nat -> LzwError
+  | LiteralTooLarge: Nat -> Error
   -- | A code that names no dictionary entry, with the number of codes read before it.
-  | InvalidLzwCode: Nat -> Nat -> LzwError
+  | InvalidLzwCode: Nat -> Nat -> Error
   -- | The data ended before the end-of-data code.
-  | UnexpectedLzwEnd: LzwError
+  | UnexpectedLzwEnd: Error
 
 -- | Render an LZW error.
-lzw-error-message: LzwError -> String
-lzw-error-message error = case error of
+error-message: Error -> String
+error-message error = case error of
   InvalidLiteralWidth width -> string/concat "LZW literal width must be 2 to 8 bits; received " (nat-to-string width)
   LiteralTooLarge offset -> string/concat "LZW input byte is too large for the literal width at offset " (nat-to-string offset)
   InvalidLzwCode code index -> string/concat "invalid LZW code " (string/concat (nat-to-string code) (string/concat " at code index " (nat-to-string index)))
   UnexpectedLzwEnd -> "LZW data ended before the end-of-data code"
 
 -- | How a bounded decompression stopped.
-data LzwEnd
+data End
   -- | The end-of-data code was read; the output may be shorter than the limit.
-  | LzwEnded: LzwEnd
+  | LzwEnded: End
   -- | The input ran out without an end-of-data code after the limit was reached.
-  | LzwExhausted: LzwEnd
+  | LzwExhausted: End
   -- | More output follows the limit: the bytes returned extend past it, or another data code was read.
-  | LzwOverflow: LzwEnd
+  | LzwOverflow: End
 
 -- ---------------------------------------------------------------------
 -- Private `%1`-linear buffer primitives.
@@ -328,8 +328,8 @@ first-too-large input n i limit-u8 = with (add = WrappingAddI64) in
   else None
 
 -- | Compress a complete input. Every byte must be below `2^width`.
-lzw-compress: LzwOrder -> Nat -> Bytes -> Result LzwError Bytes
-lzw-compress order width input =
+compress: Order -> Nat -> Bytes -> Result Error Bytes
+compress order width input =
   if width < 2 || width > 8 then Err (InvalidLiteralWidth width)
   else
     with (add = WrappingAddI64) in
@@ -342,7 +342,7 @@ lzw-compress order width input =
       Some offset -> Err (LiteralTooLarge offset)
       None ->
         let
-          is-lsb = case order of LzwLsb -> True; LzwMsb -> False
+          is-lsb = case order of Lsb -> True; Msb -> False
           init-cap-nat = bytes/len input + 64
           out0 = new init-cap-nat
           cap0 = len-i64 out0
@@ -411,23 +411,23 @@ encode-loop is-lsb input in-len i code lit clear width next-code overflow acc bc
 -- ---------------------------------------------------------------------
 
 -- | Decompress a complete stream through its end-of-data code.
-lzw-decompress: LzwOrder -> Nat -> Bytes -> Result LzwError Bytes
-lzw-decompress order width input =
+decompress: Order -> Nat -> Bytes -> Result Error Bytes
+decompress order width input =
   if width < 2 || width > 8 then Err (InvalidLiteralWidth width)
   else case decode-fresh order width input False 0 of
     Err error -> Err error
     Ok (out, end) -> Ok out
 
 -- | Decompress until the end-of-data code or until `limit` bytes have been produced, whichever comes first.
-lzw-decompress-bounded: LzwOrder -> Nat -> Bytes -> Nat -> Result LzwError (Bytes, LzwEnd)
-lzw-decompress-bounded order width input limit =
+decompress-bounded: Order -> Nat -> Bytes -> Nat -> Result Error (Bytes, End)
+decompress-bounded order width input limit =
   if width < 2 || width > 8 then Err (InvalidLiteralWidth width)
   else
     let lim-i64 = nat-to-i64-cap limit in
     decode-fresh order width input True lim-i64
 
 -- | Allocate linear dictionary tables and growable output buffer, then decode codes.
-decode-fresh: LzwOrder -> Nat -> Bytes -> Bool -> I64 -> Result LzwError (Bytes, LzwEnd)
+decode-fresh: Order -> Nat -> Bytes -> Bool -> I64 -> Result Error (Bytes, End)
 decode-fresh order width input has-limit limit =
   let
     lit = nat-to-i64-cap width
@@ -441,7 +441,7 @@ decode-fresh order width input has-limit limit =
                    else bytes/len input * 4 + 64
     out0 = new init-cap-nat
     cap0 = len-i64 out0
-    is-lsb = case order of LzwLsb -> True; LzwMsb -> False
+    is-lsb = case order of Lsb -> True; Msb -> False
   in with (add = WrappingAddI64) in
     decode-loop is-lsb input in-len prefixes0 suffixes0 lengths0 lit clear (lit + 1) (clear + 2) 4096 0 0 0 out0 cap0 0 0 has-limit limit
 
@@ -517,7 +517,7 @@ ensure-cap-lin out cap len need =
 
 -- | Hot tail-recursive decoder loop expanding every code directly into `%1`-linear `out`.
 #[diverges]
-decode-loop: Bool -> Bytes -> I64 -> Bytes %1 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> I64 -> I64 -> I64 -> U64 -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> I64 -> Bool -> I64 -> Result LzwError (Bytes, LzwEnd)
+decode-loop: Bool -> Bytes -> I64 -> Bytes %1 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> I64 -> I64 -> I64 -> U64 -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> I64 -> Bool -> I64 -> Result Error (Bytes, End)
 decode-loop is-lsb input in-len prefixes suffixes lengths lit clear width hi last acc bcnt at out cap out-len index has-limit limit =
   with (add = WrappingAddI64) in
   case read-code is-lsb input in-len acc bcnt at width of

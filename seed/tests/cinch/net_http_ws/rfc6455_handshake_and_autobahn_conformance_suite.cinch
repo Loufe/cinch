@@ -6,11 +6,13 @@ import data/bytes hiding (len)
 import data/machine
 import data/nat
 import data/option hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
-import net/http/types
+import net/http/types (method-code-get, method-code-connect)
 import net/http/web-socket/frame
-import net/http/web-socket/hub
+import net/http/web-socket/hub (
+  ctrl-send-pong, ctrl-send-close, new-standalone, destroy, connect, disconnect, conn-stats, subscribe,
+  unsubscribe, topic-sub-count, publish, handle-control-dma)
 import prim/atomic
 
 copy-str-to-dma: String -> I64 -> [MVar] U32
@@ -64,52 +66,52 @@ verify-pattern src i n =
 test-payload-class: I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] Bool
 test-payload-class src-buf wire-buf plen mask-key expect-hdr-len = do
   _ <- fill-pattern src-buf 0 plen
-  wlen <- ws-frame-encode-masked-raw wire-buf 131072 True ws-op-binary mask-key src-buf plen
-  let ps = ws-parser-init-server 131072
+  wlen <- frame-encode-masked-raw wire-buf 131072 True op-binary mask-key src-buf plen
+  let ps = parser-init-server 131072
   -- Check incremental NeedMore at 1 byte and at wlen - 1 (when wlen > 1)
-  r-short1 <- ws-parse-frame-dma ps wire-buf 0 1
-  r-short2 <- ws-parse-frame-dma ps wire-buf 0 (wrapping-sub-u32 wlen 1)
-  r-full <- ws-parse-frame-dma ps wire-buf 0 wlen
+  r-short1 <- parse-frame-dma ps wire-buf 0 1
+  r-short2 <- parse-frame-dma ps wire-buf 0 (wrapping-sub-u32 wlen 1)
+  r-full <- parse-frame-dma ps wire-buf 0 wlen
   eq-u32 wlen (wrapping-add-u32 expect-hdr-len plen)
-    && eq-u8 r-short1.wfr-status ws-parse-need-more
-    && eq-u8 r-short2.wfr-status ws-parse-need-more
-    && eq-u8 r-full.wfr-status ws-parse-ok
-    && eq-u16 r-full.wfr-header-len (wrapping-u32-to-u16 expect-hdr-len)
-    && eq-u32 r-full.wfr-payload-len plen
-    && eq-u32 r-full.wfr-consumed wlen
-    && eq-u8 r-full.wfr-opcode ws-op-binary
-    && eq-u8 r-full.wfr-fin 1
-    && verify-pattern (wrapping-add-i64 wire-buf (u32-to-i64 r-full.wfr-payload-off)) 0 plen
+    && eq-u8 r-short1.status parse-need-more
+    && eq-u8 r-short2.status parse-need-more
+    && eq-u8 r-full.status parse-ok
+    && eq-u16 r-full.header-len (wrapping-u32-to-u16 expect-hdr-len)
+    && eq-u32 r-full.payload-len plen
+    && eq-u32 r-full.consumed wlen
+    && eq-u8 r-full.opcode op-binary
+    && eq-u8 r-full.fin 1
+    && verify-pattern (wrapping-add-i64 wire-buf (u32-to-i64 r-full.payload-off)) 0 plen
 
 -- Helper: check a raw 2-byte header + masked payload triggers expected status & close code.
 check-raw-text-bytes: I64 -> I64 -> U32 -> U8 -> U16 -> [MVar] Bool
 check-raw-text-bytes payload wire plen want-status want-code = do
-  wlen <- ws-frame-encode-masked-raw wire 4096 True ws-op-text 0x37FA213D payload plen
-  let ps = ws-parser-init-server 4096
-  res <- ws-parse-frame-dma ps wire 0 wlen
-  eq-u8 res.wfr-status want-status && eq-u16 res.wfr-close-code want-code
+  wlen <- frame-encode-masked-raw wire 4096 True op-text 0x37FA213D payload plen
+  let ps = parser-init-server 4096
+  res <- parse-frame-dma ps wire 0 wlen
+  eq-u8 res.status want-status && eq-u16 res.close-code want-code
 
 -- Helper: test a Close frame with given 16-bit status code (masked client -> server).
 check-close-code: I64 -> I64 -> U16 -> U8 -> U16 -> [MVar] Bool
 check-close-code pbuf wire code want-status want-close = do
   _ <- raw-store-u8 pbuf (wrapping-u16-to-u8 (wrapping-shr-u16 code 8))
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) (wrapping-u16-to-u8 code)
-  wlen <- ws-frame-encode-masked-raw wire 256 True ws-op-close 0x11223344 pbuf 2
-  let ps = ws-parser-init-server 4096
-  res <- ws-parse-frame-dma ps wire 0 wlen
-  eq-u8 res.wfr-status want-status && eq-u16 res.wfr-close-code want-close
+  wlen <- frame-encode-masked-raw wire 256 True op-close 0x11223344 pbuf 2
+  let ps = parser-init-server 4096
+  res <- parse-frame-dma ps wire 0 wlen
+  eq-u8 res.status want-status && eq-u16 res.close-code want-close
 
 -- Part 1 + 2: RFC 6455 §1.3 Handshake + RFC 8441 Extended CONNECT
 test-part1-and2: I64 -> I64 -> I64 -> [MVar] Int
 test-part1-and2 key-buf out-buf pbuf = do
-  let acc-str = ws-compute-accept "dGhlIHNhbXBsZSBub25jZQ=="
+  let acc-str = compute-accept "dGhlIHNhbXBsZSBub25jZQ=="
   klen <- copy-str-to-dma "dGhlIHNhbXBsZSBub25jZQ==" key-buf
-  acc-len <- ws-compute-accept-dma key-buf klen out-buf
-  key-ok <- ws-handshake-validate-h1-key-dma key-buf klen
+  acc-len <- compute-accept-dma key-buf klen out-buf
+  key-ok <- handshake-validate-h1-key-dma key-buf klen
   bad-klen <- copy-str-to-dma "not-a-valid-key" pbuf
-  bad-kv <- ws-handshake-validate-h1-key-dma pbuf bad-klen
+  bad-kv <- handshake-validate-h1-key-dma pbuf bad-klen
   let key-bad = not bad-kv
-  resp-len <- ws-handshake-write-upgrade-dma out-buf 64 512 key-buf klen
+  resp-len <- handshake-write-upgrade-dma out-buf 64 512 key-buf klen
   ok-h1 <- (
     string/compare acc-str "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" == 0
       && eq-u32 acc-len 28
@@ -126,14 +128,14 @@ test-part1-and2 key-buf out-buf pbuf = do
       s-ftp <- copy-str-to-dma "ftp" (wrapping-add-i64 pbuf 96)
       v13 <- copy-str-to-dma "13" (wrapping-add-i64 pbuf 128)
       v12 <- copy-str-to-dma "12" (wrapping-add-i64 pbuf 144)
-      r84-ok <- ws-rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 64 s-https 10 5 pbuf 128 v13
-      bm <- ws-rfc8441-validate-connect-dma method-code-get pbuf 0 p-ws pbuf 64 s-https 10 5 pbuf 128 v13
-      bp <- ws-rfc8441-validate-connect-dma method-code-connect pbuf 32 p-bad pbuf 64 s-https 10 5 pbuf 128 v13
-      bs <- ws-rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 96 s-ftp 10 5 pbuf 128 v13
-      bv <- ws-rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 64 s-https 10 5 pbuf 144 v12
-      ba <- ws-rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 64 s-https 0 5 pbuf 128 v13
-      h2-n <- ws-rfc8441-write-ok-h2-dma out-buf 0 16
-      h3-n <- ws-rfc8441-write-ok-h3-dma out-buf 16 32
+      r84-ok <- rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 64 s-https 10 5 pbuf 128 v13
+      bm <- rfc8441-validate-connect-dma method-code-get pbuf 0 p-ws pbuf 64 s-https 10 5 pbuf 128 v13
+      bp <- rfc8441-validate-connect-dma method-code-connect pbuf 32 p-bad pbuf 64 s-https 10 5 pbuf 128 v13
+      bs <- rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 96 s-ftp 10 5 pbuf 128 v13
+      bv <- rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 64 s-https 10 5 pbuf 144 v12
+      ba <- rfc8441-validate-connect-dma method-code-connect pbuf 0 p-ws pbuf 64 s-https 0 5 pbuf 128 v13
+      h2-n <- rfc8441-write-ok-h2-dma out-buf 0 16
+      h3-n <- rfc8441-write-ok-h3-dma out-buf 16 32
       b0 <- raw-load-u8 out-buf
       b16 <- raw-load-u8 (wrapping-add-i64 out-buf 16)
       b17 <- raw-load-u8 (wrapping-add-i64 out-buf 17)
@@ -145,7 +147,7 @@ test-part1-and2 key-buf out-buf pbuf = do
           && eq-u8 b16 0
           && eq-u8 b17 0
           && eq-u8 b18 217
-          && eq-u16 (ws-rfc8441-ok-status ()).status-code 200)
+          && eq-u16 (rfc8441-ok-status ()).status-code 200)
       if not ok-r84 then 11 else 0
 
 -- Part 3: All 3 payload length classes (<=125, 126/16-bit, 127/64-bit) + MSB=1 + max-frame-size
@@ -162,13 +164,13 @@ test-part3-lengths src-buf wire-buf = do
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 255
   _ <- raw-store-u64 (wrapping-add-i64 wire-buf 2) (swap-bytes-u64 9223372036854775809)
   _ <- raw-store-u32 (wrapping-add-i64 wire-buf 10) 0x11223344
-  r-msb <- ws-parse-header-dma (ws-parser-init-server ws-default-max-frame-size) wire-buf 0 14
-  _ <- ws-frame-encode-header-dma wire-buf 64 True ws-op-binary True 0x11223344 2048
-  r-big <- ws-parse-header-dma (ws-parser-init-server 1024) wire-buf 0 16
+  r-msb <- parse-header-dma (parser-init-server default-max-frame-size) wire-buf 0 14
+  _ <- frame-encode-header-dma wire-buf 64 True op-binary True 0x11223344 2048
+  r-big <- parse-header-dma (parser-init-server 1024) wire-buf 0 16
   let ok-lens = (
     ok-l0 && ok-l1 && ok-l125 && ok-l126 && ok-l1000 && ok-l65535 && ok-l70000
-      && eq-u8 r-msb.wfh-status ws-parse-err-protocol && eq-u16 r-msb.wfh-close-code ws-close-protocol-error
-      && eq-u8 r-big.wfh-status ws-parse-err-too-big && eq-u16 r-big.wfh-close-code ws-close-message-too-big)
+      && eq-u8 r-msb.status parse-err-protocol && eq-u16 r-msb.close-code close-protocol-error
+      && eq-u8 r-big.status parse-err-too-big && eq-u16 r-big.close-code close-message-too-big)
   if ok-lens then 0 else 12
 
 -- Part 4: Fragmented multi-frame Text with split 4-byte UTF-8 + interleaved Ping/Pong
@@ -179,43 +181,43 @@ test-part4-fragments pbuf wire-buf = do
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 154
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 3) 128
   ping-len <- copy-str-to-dma "hi-ping" (wrapping-add-i64 pbuf 16)
-  f1-n <- ws-frame-encode-masked-raw wire-buf 256 False ws-op-text 0x10203040 pbuf 1
-  f2-n <- ws-frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 f1-n)) 256 False ws-op-cont 0x20304050 (wrapping-add-i64 pbuf 1) 1
-  fp-n <- ws-frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 (wrapping-add-u32 f1-n f2-n))) 256 True ws-op-ping 0x30405060 (wrapping-add-i64 pbuf 16) ping-len
+  f1-n <- frame-encode-masked-raw wire-buf 256 False op-text 0x10203040 pbuf 1
+  f2-n <- frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 f1-n)) 256 False op-cont 0x20304050 (wrapping-add-i64 pbuf 1) 1
+  fp-n <- frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 (wrapping-add-u32 f1-n f2-n))) 256 True op-ping 0x30405060 (wrapping-add-i64 pbuf 16) ping-len
   let off-f3 = wrapping-add-u32 (wrapping-add-u32 f1-n f2-n) fp-n
-  f3-n <- ws-frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 off-f3)) 256 False ws-op-cont 0x40506070 (wrapping-add-i64 pbuf 2) 1
+  f3-n <- frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 off-f3)) 256 False op-cont 0x40506070 (wrapping-add-i64 pbuf 2) 1
   let off-f4 = wrapping-add-u32 off-f3 f3-n
-  f4-n <- ws-frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 off-f4)) 256 True ws-op-cont 0x50607080 (wrapping-add-i64 pbuf 3) 1
+  f4-n <- frame-encode-masked-raw (wrapping-add-i64 wire-buf (u32-to-i64 off-f4)) 256 True op-cont 0x50607080 (wrapping-add-i64 pbuf 3) 1
   let tot-frag = wrapping-add-u32 off-f4 f4-n
-  let ps0 = ws-parser-init-server 4096
-  rf1 <- ws-parse-frame-dma ps0 wire-buf 0 tot-frag
-  let ps1 = ws-parser-apply ps0 rf1
-  rf2 <- ws-parse-frame-dma ps1 wire-buf rf1.wfr-consumed tot-frag
-  let ps2 = ws-parser-apply ps1 rf2
-  let off2 = wrapping-add-u32 rf1.wfr-consumed rf2.wfr-consumed
-  rfp <- ws-parse-frame-dma ps2 wire-buf off2 tot-frag
-  let ps3 = ws-parser-apply ps2 rfp
-  let off3 = wrapping-add-u32 off2 rfp.wfr-consumed
-  rf3 <- ws-parse-frame-dma ps3 wire-buf off3 tot-frag
-  let ps4 = ws-parser-apply ps3 rf3
-  let off4 = wrapping-add-u32 off3 rf3.wfr-consumed
-  rf4 <- ws-parse-frame-dma ps4 wire-buf off4 tot-frag
-  let ps5 = ws-parser-apply ps4 rf4
+  let ps0 = parser-init-server 4096
+  rf1 <- parse-frame-dma ps0 wire-buf 0 tot-frag
+  let ps1 = parser-apply ps0 rf1
+  rf2 <- parse-frame-dma ps1 wire-buf rf1.consumed tot-frag
+  let ps2 = parser-apply ps1 rf2
+  let off2 = wrapping-add-u32 rf1.consumed rf2.consumed
+  rfp <- parse-frame-dma ps2 wire-buf off2 tot-frag
+  let ps3 = parser-apply ps2 rfp
+  let off3 = wrapping-add-u32 off2 rfp.consumed
+  rf3 <- parse-frame-dma ps3 wire-buf off3 tot-frag
+  let ps4 = parser-apply ps3 rf3
+  let off4 = wrapping-add-u32 off3 rf3.consumed
+  rf4 <- parse-frame-dma ps4 wire-buf off4 tot-frag
+  let ps5 = parser-apply ps4 rf4
   -- Also test interleaved new Text while fragmented message in progress (ps1) -> 1002
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 512) 129
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 513) 128
   _ <- raw-store-u32 (wrapping-add-i64 wire-buf 514) 0
-  fi <- ws-parse-frame-dma ps1 wire-buf 512 518
-  let e-interleave = eq-u16 fi.wfr-close-code 1002
+  fi <- parse-frame-dma ps1 wire-buf 512 518
+  let e-interleave = eq-u16 fi.close-code 1002
   ok-frag <- (
-    eq-u8 rf1.wfr-status ws-parse-ok && eq-u8 rf1.wfr-fin 0 && eq-u8 ps1.ws-ps-frag-opcode ws-op-text
-      && eq-u8 rf2.wfr-status ws-parse-ok && eq-u8 rf2.wfr-msg-opcode ws-op-text
-      && eq-u8 rfp.wfr-status ws-parse-ok && eq-u8 rfp.wfr-opcode ws-op-ping
-      && dma-eq-str wire-buf rfp.wfr-payload-off rfp.wfr-payload-len "hi-ping"
-      && eq-u8 ps3.ws-ps-frag-opcode ws-op-text
-      && eq-u8 rf3.wfr-status ws-parse-ok
-      && eq-u8 rf4.wfr-status ws-parse-ok && eq-u8 rf4.wfr-fin 1
-      && eq-u8 ps5.ws-ps-frag-opcode 0 && eq-u8 ps5.ws-ps-utf8-state ws-utf8-accept
+    eq-u8 rf1.status parse-ok && eq-u8 rf1.fin 0 && eq-u8 ps1.ws-ps-frag-opcode op-text
+      && eq-u8 rf2.status parse-ok && eq-u8 rf2.msg-opcode op-text
+      && eq-u8 rfp.status parse-ok && eq-u8 rfp.opcode op-ping
+      && dma-eq-str wire-buf rfp.payload-off rfp.payload-len "hi-ping"
+      && eq-u8 ps3.ws-ps-frag-opcode op-text
+      && eq-u8 rf3.status parse-ok
+      && eq-u8 rf4.status parse-ok && eq-u8 rf4.fin 1
+      && eq-u8 ps5.ws-ps-frag-opcode 0 && eq-u8 ps5.ws-ps-utf8-state utf8-accept
       && e-interleave)
   (if ok-frag then 0 else 13, rfp)
 
@@ -223,124 +225,124 @@ test-part4-fragments pbuf wire-buf = do
 test-part5-utf8: I64 -> I64 -> [MVar] Int
 test-part5-utf8 pbuf wire-buf = do
   vlen <- copy-str-to-dma "Hello WebSocket SIMD UTF-8: café € 日本語 🚀" pbuf
-  u-valid <- check-raw-text-bytes pbuf wire-buf vlen ws-parse-ok 0
+  u-valid <- check-raw-text-bytes pbuf wire-buf vlen parse-ok 0
   _ <- raw-store-u8 pbuf 192
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 175
-  u-ov2 <- check-raw-text-bytes pbuf wire-buf 2 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-ov2 <- check-raw-text-bytes pbuf wire-buf 2 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 224
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 128
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 128
-  u-ov3 <- check-raw-text-bytes pbuf wire-buf 3 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-ov3 <- check-raw-text-bytes pbuf wire-buf 3 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 240
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 128
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 128
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 3) 128
-  u-ov4 <- check-raw-text-bytes pbuf wire-buf 4 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-ov4 <- check-raw-text-bytes pbuf wire-buf 4 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 237
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 160
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 128
-  u-sur1 <- check-raw-text-bytes pbuf wire-buf 3 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-sur1 <- check-raw-text-bytes pbuf wire-buf 3 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 237
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 191
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 191
-  u-sur2 <- check-raw-text-bytes pbuf wire-buf 3 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-sur2 <- check-raw-text-bytes pbuf wire-buf 3 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 244
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 144
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 128
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 3) 128
-  u-hi1 <- check-raw-text-bytes pbuf wire-buf 4 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-hi1 <- check-raw-text-bytes pbuf wire-buf 4 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 245
-  u-hi2 <- check-raw-text-bytes pbuf wire-buf 1 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-hi2 <- check-raw-text-bytes pbuf wire-buf 1 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 128
-  u-cont <- check-raw-text-bytes pbuf wire-buf 1 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-cont <- check-raw-text-bytes pbuf wire-buf 1 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 226
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 130
-  u-trunc <- check-raw-text-bytes pbuf wire-buf 2 ws-parse-err-invalid-utf8 ws-close-invalid-payload
+  u-trunc <- check-raw-text-bytes pbuf wire-buf 2 parse-err-invalid-utf8 close-invalid-payload
   _ <- raw-store-u8 pbuf 3
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 1) 232
   _ <- raw-store-u8 (wrapping-add-i64 pbuf 2) 255
-  cl-bad-u-len <- ws-frame-encode-masked-raw wire-buf 256 True ws-op-close 0x12341234 pbuf 3
-  cl-bad-u <- ws-parse-frame-dma (ws-parser-init-server 4096) wire-buf 0 cl-bad-u-len
+  cl-bad-u-len <- frame-encode-masked-raw wire-buf 256 True op-close 0x12341234 pbuf 3
+  cl-bad-u <- parse-frame-dma (parser-init-server 4096) wire-buf 0 cl-bad-u-len
   let ok-utf8 = (
     u-valid && u-ov2 && u-ov3 && u-ov4 && u-sur1 && u-sur2 && u-hi1 && u-hi2 && u-cont && u-trunc
-      && eq-u8 cl-bad-u.wfr-status ws-parse-err-invalid-utf8
-      && eq-u16 cl-bad-u.wfr-close-code ws-close-invalid-payload)
+      && eq-u8 cl-bad-u.status parse-err-invalid-utf8
+      && eq-u16 cl-bad-u.close-code close-invalid-payload)
   if ok-utf8 then 0 else 14
 
 -- Part 6: All RFC 6455 protocol error cases -> 1002
 test-part6-proto: I64 -> I64 -> [MVar] Int
 test-part6-proto pbuf wire-buf = do
-  let ps-srv = ws-parser-init-server 4096
-  let ps-cli = ws-parser-init-client 4096
+  let ps-srv = parser-init-server 4096
+  let ps-cli = parser-init-client 4096
   _ <- raw-store-u8 wire-buf 193
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 128
   _ <- raw-store-u32 (wrapping-add-i64 wire-buf 2) 0
-  f-rsv1 <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-rsv1 <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 161
-  f-rsv2 <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-rsv2 <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 145
-  f-rsv3 <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-rsv3 <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 129
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 0
-  f-unmasked <- ws-parse-frame-dma ps-srv wire-buf 0 2
+  f-unmasked <- parse-frame-dma ps-srv wire-buf 0 2
   _ <- raw-store-u8 wire-buf 129
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 128
-  f-masked-s <- ws-parse-frame-dma ps-cli wire-buf 0 6
+  f-masked-s <- parse-frame-dma ps-cli wire-buf 0 6
   _ <- raw-store-u8 wire-buf 9
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 128
-  f-fping <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-fping <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 8
-  f-fclose <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-fclose <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 137
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 254
-  f-bigctrl <- ws-parse-frame-dma ps-srv wire-buf 0 8
+  f-bigctrl <- parse-frame-dma ps-srv wire-buf 0 8
   _ <- raw-store-u8 wire-buf 131
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 128
-  f-op3 <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-op3 <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 135
-  f-op7 <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-op7 <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 139
-  f-opb <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-opb <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 143
-  f-opf <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-opf <- parse-frame-dma ps-srv wire-buf 0 6
   _ <- raw-store-u8 wire-buf 128
   _ <- raw-store-u8 (wrapping-add-i64 wire-buf 1) 128
-  f-stray-cont <- ws-parse-frame-dma ps-srv wire-buf 0 6
+  f-stray-cont <- parse-frame-dma ps-srv wire-buf 0 6
   let ok-a = (
-    eq-u16 f-rsv1.wfr-close-code 1002
-      && eq-u16 f-rsv2.wfr-close-code 1002
-      && eq-u16 f-rsv3.wfr-close-code 1002
-      && eq-u16 f-unmasked.wfr-close-code 1002
-      && eq-u16 f-masked-s.wfr-close-code 1002
-      && eq-u16 f-fping.wfr-close-code 1002
-      && eq-u16 f-fclose.wfr-close-code 1002
-      && eq-u16 f-bigctrl.wfr-close-code 1002
-      && eq-u16 f-op3.wfr-close-code 1002
-      && eq-u16 f-op7.wfr-close-code 1002
-      && eq-u16 f-opb.wfr-close-code 1002
-      && eq-u16 f-opf.wfr-close-code 1002
-      && eq-u16 f-stray-cont.wfr-close-code 1002)
+    eq-u16 f-rsv1.close-code 1002
+      && eq-u16 f-rsv2.close-code 1002
+      && eq-u16 f-rsv3.close-code 1002
+      && eq-u16 f-unmasked.close-code 1002
+      && eq-u16 f-masked-s.close-code 1002
+      && eq-u16 f-fping.close-code 1002
+      && eq-u16 f-fclose.close-code 1002
+      && eq-u16 f-bigctrl.close-code 1002
+      && eq-u16 f-op3.close-code 1002
+      && eq-u16 f-op7.close-code 1002
+      && eq-u16 f-opb.close-code 1002
+      && eq-u16 f-opf.close-code 1002
+      && eq-u16 f-stray-cont.close-code 1002)
   if not ok-a then 15
     else test-part6-close-codes pbuf wire-buf
 
 test-part6-close-codes: I64 -> I64 -> [MVar] Int
 test-part6-close-codes pbuf wire-buf = do
-  let ps-srv = ws-parser-init-server 4096
-  e-cl0 <- check-close-code pbuf wire-buf 0 ws-parse-err-protocol 1002
-  e-cl999 <- check-close-code pbuf wire-buf 999 ws-parse-err-protocol 1002
-  e-cl1004 <- check-close-code pbuf wire-buf 1004 ws-parse-err-protocol 1002
-  e-cl1005 <- check-close-code pbuf wire-buf 1005 ws-parse-err-protocol 1002
-  e-cl1006 <- check-close-code pbuf wire-buf 1006 ws-parse-err-protocol 1002
-  e-cl1015 <- check-close-code pbuf wire-buf 1015 ws-parse-err-protocol 1002
-  e-cl2999 <- check-close-code pbuf wire-buf 2999 ws-parse-err-protocol 1002
-  e-cl5000 <- check-close-code pbuf wire-buf 5000 ws-parse-err-protocol 1002
-  v-cl1000 <- check-close-code pbuf wire-buf 1000 ws-parse-ok 1000
-  v-cl3000 <- check-close-code pbuf wire-buf 3000 ws-parse-ok 3000
-  v-cl4999 <- check-close-code pbuf wire-buf 4999 ws-parse-ok 4999
+  let ps-srv = parser-init-server 4096
+  e-cl0 <- check-close-code pbuf wire-buf 0 parse-err-protocol 1002
+  e-cl999 <- check-close-code pbuf wire-buf 999 parse-err-protocol 1002
+  e-cl1004 <- check-close-code pbuf wire-buf 1004 parse-err-protocol 1002
+  e-cl1005 <- check-close-code pbuf wire-buf 1005 parse-err-protocol 1002
+  e-cl1006 <- check-close-code pbuf wire-buf 1006 parse-err-protocol 1002
+  e-cl1015 <- check-close-code pbuf wire-buf 1015 parse-err-protocol 1002
+  e-cl2999 <- check-close-code pbuf wire-buf 2999 parse-err-protocol 1002
+  e-cl5000 <- check-close-code pbuf wire-buf 5000 parse-err-protocol 1002
+  v-cl1000 <- check-close-code pbuf wire-buf 1000 parse-ok 1000
+  v-cl3000 <- check-close-code pbuf wire-buf 3000 parse-ok 3000
+  v-cl4999 <- check-close-code pbuf wire-buf 4999 parse-ok 4999
   _ <- raw-store-u8 pbuf 42
-  cl1-len <- ws-frame-encode-masked-raw wire-buf 64 True ws-op-close 0x55555555 pbuf 1
-  f-cl1b <- ws-parse-frame-dma ps-srv wire-buf 0 cl1-len
-  let e-cl1b = eq-u16 f-cl1b.wfr-close-code 1002
+  cl1-len <- frame-encode-masked-raw wire-buf 64 True op-close 0x55555555 pbuf 1
+  f-cl1b <- parse-frame-dma ps-srv wire-buf 0 cl1-len
+  let e-cl1b = eq-u16 f-cl1b.close-code 1002
   let ok-b = (
     e-cl0 && e-cl999 && e-cl1004 && e-cl1005 && e-cl1006 && e-cl1015 && e-cl2999 && e-cl5000
       && v-cl1000 && v-cl3000 && v-cl4999 && e-cl1b)
@@ -349,58 +351,58 @@ test-part6-close-codes pbuf wire-buf = do
 -- Part 7: Zero-copy headroom encoder + WsHub O(1) sub/unsub & automatic Ping/Close echo
 test-part7-headroom-hub: I64 -> I64 -> I64 -> [IO, MVar] Int
 test-part7-headroom-hub pbuf out-buf wire-buf = do
-  let ps-srv = ws-parser-init-server 4096
-  let ps-cli = ws-parser-init-client 4096
+  let ps-srv = parser-init-server 4096
+  let ps-cli = parser-init-client 4096
   let hr-payload = wrapping-add-i64 out-buf 64
   hr-len <- copy-str-to-dma "headroom-zero-copy" hr-payload
-  hr-hdr <- ws-frame-encode-headroom-raw hr-payload hr-len True ws-op-text
+  hr-hdr <- frame-encode-headroom-raw hr-payload hr-len True op-text
   let hr-start = wrapping-sub-i64 hr-payload (u32-to-i64 hr-hdr)
-  hr-res <- ws-parse-frame-dma ps-cli hr-start 0 (wrapping-add-u32 hr-hdr hr-len)
+  hr-res <- parse-frame-dma ps-cli hr-start 0 (wrapping-add-u32 hr-hdr hr-len)
   ok-hr <- (
-    eq-u32 hr-hdr 2 && eq-u8 hr-res.wfr-status ws-parse-ok
-      && dma-eq-str hr-start hr-res.wfr-payload-off hr-res.wfr-payload-len "headroom-zero-copy")
-  hub-opt <- ws-hub-new-standalone (core-id 0) 64 16 128
+    eq-u32 hr-hdr 2 && eq-u8 hr-res.status parse-ok
+      && dma-eq-str hr-start hr-res.payload-off hr-res.payload-len "headroom-zero-copy")
+  hub-opt <- new-standalone (core-id 0) 64 16 128
   case hub-opt of
     None -> 17
     Some hub -> do
-      c1 <- ws-hub-connect hub (fd-of 10) 1
-      c2 <- ws-hub-connect hub (fd-of 11) 2
-      c3 <- ws-hub-connect hub (fd-of 12) 3
-      _ <- ws-hub-subscribe hub c1 5
-      s2 <- ws-hub-subscribe hub c2 5
-      _ <- ws-hub-subscribe hub c3 5
-      un2 <- ws-hub-unsubscribe hub s2
-      un2-second <- ws-hub-unsubscribe hub s2
+      c1 <- connect hub (fd-of 10) 1
+      c2 <- connect hub (fd-of 11) 2
+      c3 <- connect hub (fd-of 12) 3
+      _ <- subscribe hub c1 5
+      s2 <- subscribe hub c2 5
+      _ <- subscribe hub c3 5
+      un2 <- unsubscribe hub s2
+      un2-second <- unsubscribe hub s2
       let un2-dup = not un2-second
-      ps-pub <- ws-hub-publish hub 5 ws-op-text (wrapping-i64-to-u64 hr-payload) hr-len 77 0
-      st1 <- ws-hub-conn-stats hub c1
-      st2 <- ws-hub-conn-stats hub c2
-      st3 <- ws-hub-conn-stats hub c3
+      ps-pub <- publish hub 5 op-text (wrapping-i64-to-u64 hr-payload) hr-len 77 0
+      st1 <- conn-stats hub c1
+      st2 <- conn-stats hub c2
+      st3 <- conn-stats hub c3
       ping-len <- copy-str-to-dma "hi-ping" pbuf
-      ping-wire <- ws-frame-encode-masked-raw wire-buf 128 True ws-op-ping 0x33445566 pbuf ping-len
-      rfp <- ws-parse-frame-dma ps-srv wire-buf 0 ping-wire
-      act-pong <- ws-hub-handle-control-dma hub c1 rfp wire-buf out-buf 256
-      pong-parsed <- ws-parse-frame-dma ps-cli out-buf 0 act-pong.ctrl-tx-len
-      pong-payload-ok <- dma-eq-str out-buf pong-parsed.wfr-payload-off pong-parsed.wfr-payload-len "hi-ping"
+      ping-wire <- frame-encode-masked-raw wire-buf 128 True op-ping 0x33445566 pbuf ping-len
+      rfp <- parse-frame-dma ps-srv wire-buf 0 ping-wire
+      act-pong <- handle-control-dma hub c1 rfp wire-buf out-buf 256
+      pong-parsed <- parse-frame-dma ps-cli out-buf 0 act-pong.ctrl-tx-len
+      pong-payload-ok <- dma-eq-str out-buf pong-parsed.payload-off pong-parsed.payload-len "hi-ping"
       let cl-out = wrapping-add-i64 out-buf 256
-      cl-ok-n <- ws-frame-encode-masked-raw wire-buf 64 True ws-op-close 0x12345678 pbuf 0
-      cl-parsed <- ws-parse-frame-dma ps-srv wire-buf 0 cl-ok-n
-      act-cl <- ws-hub-handle-control-dma hub c1 cl-parsed wire-buf cl-out 256
-      cl-echo-parsed <- ws-parse-frame-dma ps-cli cl-out 0 act-cl.ctrl-tx-len
-      dc1 <- ws-hub-disconnect hub c1
-      dc3 <- ws-hub-disconnect hub c3
-      rem-subs <- ws-hub-topic-sub-count hub 5
-      _ <- ws-hub-destroy hub
+      cl-ok-n <- frame-encode-masked-raw wire-buf 64 True op-close 0x12345678 pbuf 0
+      cl-parsed <- parse-frame-dma ps-srv wire-buf 0 cl-ok-n
+      act-cl <- handle-control-dma hub c1 cl-parsed wire-buf cl-out 256
+      cl-echo-parsed <- parse-frame-dma ps-cli cl-out 0 act-cl.ctrl-tx-len
+      dc1 <- disconnect hub c1
+      dc3 <- disconnect hub c3
+      rem-subs <- topic-sub-count hub 5
+      _ <- destroy hub
       let ok-hub = (
         ok-hr && un2 && un2-dup
-          && eq-u32 ps-pub.pub-local-delivered 2
+          && eq-u32 ps-pub.local-delivered 2
           && eq-u64 st1.cs-frames-sent 1 && eq-u64 st2.cs-frames-sent 0 && eq-u64 st3.cs-frames-sent 1
-          && eq-u8 act-pong.ctrl-kind ws-ctrl-send-pong
-          && eq-u8 pong-parsed.wfr-status ws-parse-ok && eq-u8 pong-parsed.wfr-opcode ws-op-pong
+          && eq-u8 act-pong.ctrl-kind ctrl-send-pong
+          && eq-u8 pong-parsed.status parse-ok && eq-u8 pong-parsed.opcode op-pong
           && pong-payload-ok
-          && eq-u8 act-cl.ctrl-kind ws-ctrl-send-close && eq-u16 act-cl.ctrl-close-code 1000
-          && eq-u8 cl-echo-parsed.wfr-status ws-parse-ok && eq-u8 cl-echo-parsed.wfr-opcode ws-op-close
-          && eq-u16 cl-echo-parsed.wfr-close-code 1000
+          && eq-u8 act-cl.ctrl-kind ctrl-send-close && eq-u16 act-cl.ctrl-close-code 1000
+          && eq-u8 cl-echo-parsed.status parse-ok && eq-u8 cl-echo-parsed.opcode op-close
+          && eq-u16 cl-echo-parsed.close-code 1000
           && dc1 && dc3 && eq-u32 rem-subs 0)
       if ok-hub then 0 else 18
 

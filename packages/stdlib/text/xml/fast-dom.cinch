@@ -1,5 +1,6 @@
 -- | Source-backed XML trees. Nodes and attributes retain byte intervals rather than copied values.
 
+import text/xml/value as value
 import data/list as list
 import data/bytes
 import data/list (reverse)
@@ -7,49 +8,53 @@ import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, finish)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, sb-finish)
 import text/lex (bytes-slice)
-import text/xml
-import text/xml/value
+import text/xml (
+  Error, SyntaxError, Declaration, XmlStartDocument, XmlEndDocument, XmlOpen, XmlClose, XmlCharacters,
+  XmlCdata, XmlSaxComment, XmlInstruction, SaxDecoder, sax-decoder, sax-next-span, SpanContext,
+  sax-span-context, span-open, span-characters)
+import text/xml/value (
+  ValueDoc, Element, Text, CdataValue, CommentValue, ProcessingInstruction, ValueChild, ValueEnd)
 
-export XmlSpan, XmlByteSpan, xml-span-read
-export XmlFastDocument, xml-fast-source, xml-fast-root
-export XmlFastNode, XmlFastElement, XmlFastText, XmlFastCdata, XmlFastComment, XmlFastInstruction, XmlFastChild, XmlFastEnd
-export XmlFastAttribute, XmlFastAttr, xml-fast-parse, xml-fast-tag, xml-fast-attributes, xml-fast-children
-export xml-fast-attribute-name, xml-fast-attribute-value, xml-fast-text, xml-fast-materialize
+export Span, ByteSpan, span-read
+export Document, fast-source, fast-root
+export Node, FastElement, FastText, FastCdata, FastComment, FastInstruction, FastChild, FastEnd
+export Attribute, FastAttr, fast-parse, fast-tag, fast-attributes, fast-children
+export attribute-name, attribute-value, fast-text, fast-materialize
 
 -- | Half-open interval measured in bytes of the original document.
-data XmlSpan
-  | XmlByteSpan: Nat -> Nat -> XmlSpan
+data Span
+  | ByteSpan: Nat -> Nat -> Span
 
 -- | A name and value interval, excluding the attribute's quotes.
-data XmlFastAttribute
-  | XmlFastAttr: XmlSpan -> XmlSpan -> XmlFastAttribute
+data Attribute
+  | FastAttr: Span -> Span -> Attribute
 
 -- | Source-backed element, text, and markup nodes with a linked child list.
-data XmlFastNode
-  | XmlFastElement: XmlSpan -> list/List XmlFastAttribute -> XmlFastNode -> XmlFastNode
-  | XmlFastText: XmlSpan -> XmlFastNode
-  | XmlFastCdata: XmlSpan -> XmlFastNode
-  | XmlFastComment: XmlSpan -> XmlFastNode
-  | XmlFastInstruction: XmlSpan -> XmlSpan -> XmlFastNode
-  | XmlFastChild: XmlFastNode -> XmlFastNode -> XmlFastNode
-  | XmlFastEnd: XmlFastNode
+data Node
+  | FastElement: Span -> list/List Attribute -> Node -> Node
+  | FastText: Span -> Node
+  | FastCdata: Span -> Node
+  | FastComment: Span -> Node
+  | FastInstruction: Span -> Span -> Node
+  | FastChild: Node -> Node -> Node
+  | FastEnd: Node
 
 -- | The source is retained once for all spans.
-data XmlFastDocument
-  | FastDocument: Bytes -> XmlFastNode -> Option XmlDeclaration -> XmlSpanContext -> XmlFastDocument
+data Document
+  | FastDocument: Bytes -> Node -> Option Declaration -> SpanContext -> Document
 
 data OpenNode
-  | OpenNode: XmlSpan -> list/List XmlFastAttribute -> list/List XmlFastNode -> OpenNode
+  | OpenNode: Span -> list/List Attribute -> list/List Node -> OpenNode
 
 -- | The original input bytes.
-xml-fast-source: XmlFastDocument -> Bytes
-xml-fast-source doc = case doc of FastDocument source _ _ _ -> source
+fast-source: Document -> Bytes
+fast-source doc = case doc of FastDocument source _ _ _ -> source
 
 -- | The document element.
-xml-fast-root: XmlFastDocument -> XmlFastNode
-xml-fast-root doc = case doc of FastDocument _ root _ _ -> root
+fast-root: Document -> Node
+fast-root doc = case doc of FastDocument _ root _ _ -> root
 
 -- | Clamp a `Nat` offset to `U64`.
 fastdom-nat-to-u64: Nat -> U64
@@ -58,50 +63,50 @@ fastdom-nat-to-u64 n = case checked-to-i64 n of
   None -> max-bound-u64
 
 -- | Copy a span when the caller needs a standalone byte buffer.
-xml-span-read: XmlFastDocument -> XmlSpan -> Bytes
-xml-span-read doc span = case span of
-  XmlByteSpan start finish ->
-    let source = xml-fast-source doc in
+span-read: Document -> Span -> Bytes
+span-read doc span = case span of
+  ByteSpan start finish ->
+    let source = fast-source doc in
     if finish <= len source then bytes-slice source (fastdom-nat-to-u64 start) (fastdom-nat-to-u64 finish) else new 0
 
 -- | Read the source spelling of an element name.
-xml-fast-tag: XmlFastDocument -> XmlFastNode -> Bytes
-xml-fast-tag doc node = case node of
-  XmlFastElement span _ _ -> xml-span-read doc span
+fast-tag: Document -> Node -> Bytes
+fast-tag doc node = case node of
+  FastElement span _ _ -> span-read doc span
   _ -> new 0
 
 -- | Get attributes in source order.
-xml-fast-attributes: XmlFastNode -> list/List XmlFastAttribute
-xml-fast-attributes node = case node of XmlFastElement _ attrs _ -> attrs; _ -> list/Nil
+fast-attributes: Node -> list/List Attribute
+fast-attributes node = case node of FastElement _ attrs _ -> attrs; _ -> list/Nil
 
 -- | Get direct children as a source-order sibling spine.
-xml-fast-children: XmlFastNode -> XmlFastNode
-xml-fast-children node = case node of XmlFastElement _ _ children -> children; _ -> XmlFastEnd
+fast-children: Node -> Node
+fast-children node = case node of FastElement _ _ children -> children; _ -> FastEnd
 
 -- | Read a raw attribute name, including any namespace prefix.
-xml-fast-attribute-name: XmlFastDocument -> XmlFastAttribute -> Bytes
-xml-fast-attribute-name doc attr = case attr of XmlFastAttr name _ -> xml-span-read doc name
+attribute-name: Document -> Attribute -> Bytes
+attribute-name doc attr = case attr of FastAttr name _ -> span-read doc name
 
 -- | Read a raw attribute value, preserving source entity references.
-xml-fast-attribute-value: XmlFastDocument -> XmlFastAttribute -> Bytes
-xml-fast-attribute-value doc attr = case attr of XmlFastAttr _ value -> xml-span-read doc value
+attribute-value: Document -> Attribute -> Bytes
+attribute-value doc attr = case attr of FastAttr _ value -> span-read doc value
 
 -- | Read raw text, CDATA, or comment contents.
-xml-fast-text: XmlFastDocument -> XmlFastNode -> Bytes
-xml-fast-text doc node = case node of
-  XmlFastText span -> xml-span-read doc span
-  XmlFastCdata span -> xml-span-read doc span
-  XmlFastComment span -> xml-span-read doc span
-  XmlFastInstruction _ span -> xml-span-read doc span
+fast-text: Document -> Node -> Bytes
+fast-text doc node = case node of
+  FastText span -> span-read doc span
+  FastCdata span -> span-read doc span
+  FastComment span -> span-read doc span
+  FastInstruction _ span -> span-read doc span
   _ -> new 0
 
 -- | Validate a document and build the source-backed tree. Keep the input stable while reading its spans.
-xml-fast-parse: Bytes -> Result XmlError XmlFastDocument
-xml-fast-parse source = fast-from source (xml-sax-decoder source) list/Nil None None
+fast-parse: Bytes -> Result Error Document
+fast-parse source = fast-from source (sax-decoder source) list/Nil None None
 
 #[diverges]
-fast-from: Bytes -> XmlSaxDecoder -> list/List OpenNode -> Option XmlFastNode -> Option XmlDeclaration -> Result XmlError XmlFastDocument
-fast-from source cursor parents root decl = case xml-sax-next-span cursor of
+fast-from: Bytes -> SaxDecoder -> list/List OpenNode -> Option Node -> Option Declaration -> Result Error Document
+fast-from source cursor parents root decl = case sax-next-span cursor of
   Err error -> Err error
   Ok None -> finish source root decl cursor
   Ok (Some (event, start, end, next)) -> case event of
@@ -110,45 +115,45 @@ fast-from source cursor parents root decl = case xml-sax-next-span cursor of
       let name-start = start + 1 in
       let name-end = name-stop source name-start end in
       let attrs = attribute-spans source name-end end list/Nil in
-      fast-from source next (list/Cons (OpenNode (XmlByteSpan name-start name-end) attrs list/Nil) parents) root decl
+      fast-from source next (list/Cons (OpenNode (ByteSpan name-start name-end) attrs list/Nil) parents) root decl
     XmlClose _ -> case parents of
-      list/Nil -> Err (XmlSyntaxError "unexpected XML close" 1)
+      list/Nil -> Err (SyntaxError "unexpected XML close" 1)
       list/Cons (OpenNode name attrs children) rest ->
-        let element = XmlFastElement name attrs (fast-spine children XmlFastEnd) in
+        let element = FastElement name attrs (fast-spine children FastEnd) in
         case rest of
           list/Nil -> case root of
             None -> fast-from source next list/Nil (Some element) decl
-            Some _ -> Err (XmlSyntaxError "multiple XML root elements" 1)
+            Some _ -> Err (SyntaxError "multiple XML root elements" 1)
           _ -> fast-from source next (attach rest element) root decl
     XmlCharacters value ->
-      fast-from source next (attach parents (XmlFastText (XmlByteSpan start end))) root decl
+      fast-from source next (attach parents (FastText (ByteSpan start end))) root decl
     XmlCdata _ ->
-      fast-from source next (attach parents (XmlFastCdata (XmlByteSpan (start + 9) (subtract end 3)))) root decl
+      fast-from source next (attach parents (FastCdata (ByteSpan (start + 9) (subtract end 3)))) root decl
     XmlSaxComment _ ->
-      fast-from source next (attach parents (XmlFastComment (XmlByteSpan (start + 4) (subtract end 3)))) root decl
+      fast-from source next (attach parents (FastComment (ByteSpan (start + 4) (subtract end 3)))) root decl
     XmlInstruction _ _ ->
       let name-start = start + 2 in
       let name-end = name-stop source name-start end in
       let body = skip-space source name-end end in
-      let node = XmlFastInstruction (XmlByteSpan name-start name-end) (XmlByteSpan body (subtract end 2)) in
+      let node = FastInstruction (ByteSpan name-start name-end) (ByteSpan body (subtract end 2)) in
       fast-from source next (attach parents node) root decl
     XmlEndDocument -> finish source root decl cursor
     _ -> fast-from source next parents root decl
 
-finish: Bytes -> Option XmlFastNode -> Option XmlDeclaration -> XmlSaxDecoder -> Result XmlError XmlFastDocument
+finish: Bytes -> Option Node -> Option Declaration -> SaxDecoder -> Result Error Document
 finish source root decl cursor = case root of
-  Some node -> Ok (FastDocument source node decl (xml-sax-span-context cursor))
-  None -> Err (XmlSyntaxError "no XML root element" 1)
+  Some node -> Ok (FastDocument source node decl (sax-span-context cursor))
+  None -> Err (SyntaxError "no XML root element" 1)
 
-attach: list/List OpenNode -> XmlFastNode -> list/List OpenNode
+attach: list/List OpenNode -> Node -> list/List OpenNode
 attach open node = case open of
   list/Nil -> list/Nil
   list/Cons (OpenNode name attrs children) rest -> list/Cons (OpenNode name attrs (list/Cons node children)) rest
 
-fast-spine: list/List XmlFastNode -> XmlFastNode -> XmlFastNode
+fast-spine: list/List Node -> Node -> Node
 fast-spine reversed acc = case reversed of
   list/Nil -> acc
-  list/Cons node rest -> fast-spine rest (XmlFastChild node acc)
+  list/Cons node rest -> fast-spine rest (FastChild node acc)
 
 at: Bytes -> Nat -> Nat
 at source pos = if pos < len source then get source pos else 0
@@ -176,7 +181,7 @@ until-byte source pos limit byte =
   else until-byte source (pos + 1) limit byte
 
 #[diverges]
-attribute-spans: Bytes -> Nat -> Nat -> list/List XmlFastAttribute -> list/List XmlFastAttribute
+attribute-spans: Bytes -> Nat -> Nat -> list/List Attribute -> list/List Attribute
 attribute-spans source pos limit acc =
   let start = skip-space source pos limit in
   if start >= limit || at source start == 47 || at source start == 62 then reverse acc
@@ -185,42 +190,42 @@ attribute-spans source pos limit acc =
     let equal = skip-space source name-end limit in
     let open = skip-space source (equal + 1) limit in
     let value-end = until-byte source (open + 1) limit (at source open) in
-    let attribute = XmlFastAttr (XmlByteSpan start name-end) (XmlByteSpan (open + 1) value-end) in
+    let attribute = FastAttr (ByteSpan start name-end) (ByteSpan (open + 1) value-end) in
     attribute-spans source (value-end + 1) limit (list/Cons attribute acc)
 
 -- | Materialize decoded names, attributes, and text into the ordinary DOM.
-xml-fast-materialize: XmlFastDocument -> Result XmlError XmlValueDocument
-xml-fast-materialize doc = case doc of
+fast-materialize: Document -> Result Error value/Document
+fast-materialize doc = case doc of
   FastDocument _ root decl context ->
     case materialize doc root context of
       Err error -> Err error
-      Ok value -> Ok (XmlValueDoc decl value)
+      Ok value -> Ok (ValueDoc decl value)
 
 -- | Traverse existing spans, restoring namespace scope on return from a child.
-materialize: XmlFastDocument -> XmlFastNode -> XmlSpanContext -> Result XmlError XmlValueNode
+materialize: Document -> Node -> SpanContext -> Result Error value/Node
 materialize doc node context = case node of
-  XmlFastElement (XmlByteSpan offset _) _ children ->
-    case xml-span-open (xml-fast-source doc) offset context of
+  FastElement (ByteSpan offset _) _ children ->
+    case span-open (fast-source doc) offset context of
       Err error -> Err error
       Ok (name, attrs, scope) -> case materialize doc children scope of
         Err error -> Err error
-        Ok values -> Ok (XmlElement name attrs values)
-  XmlFastText (XmlByteSpan offset _) ->
-    case xml-span-characters (xml-fast-source doc) offset False context of
+        Ok values -> Ok (Element name attrs values)
+  FastText (ByteSpan offset _) ->
+    case span-characters (fast-source doc) offset False context of
       Err error -> Err error
-      Ok value -> Ok (XmlText value)
-  XmlFastCdata (XmlByteSpan offset _) ->
-    case xml-span-characters (xml-fast-source doc) offset True context of
+      Ok value -> Ok (Text value)
+  FastCdata (ByteSpan offset _) ->
+    case span-characters (fast-source doc) offset True context of
       Err error -> Err error
-      Ok value -> Ok (XmlCdataValue value)
-  XmlFastComment span -> Ok (XmlCommentValue (xml-span-read doc span))
-  XmlFastInstruction name span ->
-    case from-bytes (xml-span-read doc name) of
-      None -> Err (XmlSyntaxError "invalid XML instruction name" 1)
-      Some goal -> Ok (XmlProcessingInstruction goal (xml-span-read doc span))
-  XmlFastChild first rest -> case materialize doc first context of
+      Ok value -> Ok (CdataValue value)
+  FastComment span -> Ok (CommentValue (span-read doc span))
+  FastInstruction name span ->
+    case from-bytes (span-read doc name) of
+      None -> Err (SyntaxError "invalid XML instruction name" 1)
+      Some goal -> Ok (ProcessingInstruction goal (span-read doc span))
+  FastChild first rest -> case materialize doc first context of
     Err error -> Err error
     Ok node -> case materialize doc rest context of
       Err error -> Err error
-      Ok tail -> Ok (XmlValueChild node tail)
-  XmlFastEnd -> Ok XmlValueEnd
+      Ok tail -> Ok (ValueChild node tail)
+  FastEnd -> Ok ValueEnd

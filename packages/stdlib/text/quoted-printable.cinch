@@ -15,38 +15,38 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 import text/show
 
-export QuotedPrintableMode, QuotedPrintableText, QuotedPrintableBinary
-export QuotedPrintableEncoder, quoted-printable-encoder, quoted-printable-encoder-mode
-export quoted-printable-encoder-policy
-export quoted-printable-encoder-feed, quoted-printable-encoder-finish
-export quoted-printable-encoder-events, quoted-printable-encoder-finish-events
-export quoted-printable-encode, quoted-printable-encode-bytes
-export QuotedPrintableError, QuotedPrintableInvalidByte, QuotedPrintableInvalidHex
-export QuotedPrintableIncompleteEscape, QuotedPrintableInvalidSoftBreak, QuotedPrintableLineTooLong
-export quoted-printable-error-offset, quoted-printable-error-message
-export QuotedPrintableDecoder, quoted-printable-decoder, quoted-printable-decoder-feed
-export quoted-printable-decoder-error, quoted-printable-decoder-capacity, quoted-printable-decoder-position
-export quoted-printable-decoder-end, quoted-printable-decoder-finish
-export quoted-printable-decode-prefix, quoted-printable-decode-bytes
+export Mode, Text, Binary
+export Encoder, encoder, encoder-mode
+export encoder-policy
+export encoder-feed, encoder-finish
+export encoder-events, encoder-finish-events
+export encode, encode-bytes
+export Error, InvalidByte, InvalidHex
+export IncompleteEscape, InvalidSoftBreak, LineTooLong
+export error-offset, error-message
+export Decoder, decoder, decoder-feed
+export decoder-error, decoder-capacity, decoder-position
+export decoder-end, decoder-finish
+export decode-prefix, decode-bytes
 
 -- | Newline policy for subsequent input; mode changes preserve pending bytes and CR carry.
-data QuotedPrintableMode
+data Mode
   -- | Normalize input line endings to CRLF and quote only trailing whitespace.
-  | QuotedPrintableText: QuotedPrintableMode
+  | Text: Mode
   -- | Treat CR and LF as binary bytes and encode them as hexadecimal escapes.
-  | QuotedPrintableBinary: QuotedPrintableMode
+  | Binary: Mode
 
 -- | Private fixed-size line storage, including room for a soft marker and CRLF.
 type EncoderLine = { b: Bytes | len b == 78 }
 
 -- | Immutable encoding continuation. Feeds clone its private line before writing.
-data QuotedPrintableEncoder
+data Encoder
   -- | Private mode, fixed line, bounded payload cursor and preceding text CR flag.
-  | EncodeState: QuotedPrintableMode -> EncoderLine -> InRange 0 75 Nat -> Bool -> QuotedPrintableEncoder
+  | EncodeState: Mode -> EncoderLine -> InRange 0 75 Nat -> Bool -> Encoder
 
 -- | Private bounded line position, CR carry and reversed output events.
 data EncodeWork
@@ -54,24 +54,24 @@ data EncodeWork
   | EncodeWork: InRange 0 75 Nat -> Bool -> List (Nat, Bytes) -> EncodeWork
 
 -- | Begin encoding with empty line state under an explicit newline policy.
-quoted-printable-encoder: QuotedPrintableMode -> QuotedPrintableEncoder
-quoted-printable-encoder mode = EncodeState mode (new 78) 0 False
+encoder: Mode -> Encoder
+encoder mode = EncodeState mode (new 78) 0 False
 
 -- | Change the policy for later feeds without flushing or changing pending input.
-quoted-printable-encoder-mode: QuotedPrintableMode -> QuotedPrintableEncoder -> QuotedPrintableEncoder
-quoted-printable-encoder-mode mode state = case state of
+encoder-mode: Mode -> Encoder -> Encoder
+encoder-mode mode state = case state of
   EncodeState old line pos cr -> EncodeState mode line pos cr
 
 -- | Observe the policy used for subsequent feeds without advancing or copying state.
-quoted-printable-encoder-policy: QuotedPrintableEncoder -> QuotedPrintableMode
-quoted-printable-encoder-policy state = case state of
+encoder-policy: Encoder -> Mode
+encoder-policy state = case state of
   EncodeState mode line pos cr -> mode
 
 -- | Whether CR and LF must be encoded as bytes rather than normalized.
-binary-mode: QuotedPrintableMode -> Bool
+binary-mode: Mode -> Bool
 binary-mode mode = case mode of
-  QuotedPrintableText -> False
-  QuotedPrintableBinary -> True
+  Text -> False
+  Binary -> True
 
 -- | Copy an exact checked interval into independent byte storage.
 part: Bytes -> Nat -> Nat -> Bytes
@@ -94,7 +94,7 @@ whitespace: Nat -> Bool
 whitespace b = b == 32 || b == 9
 
 -- | Recognize one byte accepted by the writer's plain-input batch path.
-raw-byte: QuotedPrintableMode -> Nat -> Bool
+raw-byte: Mode -> Nat -> Bool
 raw-byte mode b =
   (b >= 33 && b <= 126 && b /= 61) || whitespace b ||
   (if binary-mode mode then False else b == 13 || b == 10)
@@ -104,7 +104,7 @@ good-byte: U8 -> Nat -> Bool
 good-byte kind byte =
   if eq-u8 kind 3 then byte /= 10
   else if eq-u8 kind 2 then byte /= 61 && ((byte >= 32 && byte /= 127) || byte == 9 || byte == 13 || byte == 10)
-  else raw-byte (if eq-u8 kind 0 then QuotedPrintableText else QuotedPrintableBinary) byte
+  else raw-byte (if eq-u8 kind 0 then Text else Binary) byte
 
 -- | Find the first byte outside one selected class within an explicit bound.
 -- Complete sixteen-byte windows use portable 128-bit SIMD; the exact final fringe is scalar.
@@ -123,7 +123,7 @@ scan-end kind input at limit =
   else at
 
 -- | Find a maximal raw writer batch, including CR/LF only under text policy.
-raw-end: (at <= limit, limit <= len input) => QuotedPrintableMode -> (input: Bytes) -> (at: Nat) -> (limit: Nat) -> { r: Nat | at <= r && r <= limit }
+raw-end: (at <= limit, limit <= len input) => Mode -> (input: Bytes) -> (at: Nat) -> (limit: Nat) -> { r: Nat | at <= r && r <= limit }
 raw-end mode input at limit = scan-end (if binary-mode mode then 1 else 0) input at limit
 
 -- | Snapshot one completed soft line; every write is within the private 78-byte allocation.
@@ -181,7 +181,7 @@ plan-raw line input at end checkpoint pos cr events =
     else
       let limit = if end < at + (75 - pos) then end else at + (75 - pos) in
       if at <= limit && limit <= end then
-        let stop = raw-end QuotedPrintableBinary input at limit in
+        let stop = raw-end Binary input at limit in
         let count = stop - at in
         if count > 0 && pos + count <= 75 && at + count <= end then
           let copied = copy-range line input pos at count in
@@ -196,7 +196,7 @@ plan-raw line input at end checkpoint pos cr events =
 
 -- | Preserve the writer's input-count checkpoints at transitions from raw runs to escapes.
 #[diverges]
-plan-input: (at <= len input) => QuotedPrintableMode -> EncoderLine -> (input: Bytes) -> (at: Nat) -> InRange 0 75 Nat -> Bool -> List (Nat, Bytes) -> (List (Nat, Bytes), QuotedPrintableEncoder)
+plan-input: (at <= len input) => Mode -> EncoderLine -> (input: Bytes) -> (at: Nat) -> InRange 0 75 Nat -> Bool -> List (Nat, Bytes) -> (List (Nat, Bytes), Encoder)
 plan-input mode line input at pos cr events =
   let end = raw-end mode input at (len input) in
   case plan-raw line input at end at pos cr events of
@@ -208,15 +208,15 @@ plan-input mode line input at pos cr events =
 -- | Encode a feed as complete sink-write events and an advanced continuation.
 -- Each event carries the input prefix reportable if its sink write fails.
 -- No event or retained state aliases the caller's mutable input.
-quoted-printable-encoder-events: QuotedPrintableEncoder -> Bytes -> (List (Nat, Bytes), QuotedPrintableEncoder)
-quoted-printable-encoder-events state input = case state of
+encoder-events: Encoder -> Bytes -> (List (Nat, Bytes), Encoder)
+encoder-events state input = case state of
   EncodeState mode old pos cr -> plan-input mode (clone-line old) input 0 pos cr Nil
 
 -- | Flush the final line as fresh events, quoting its last space or tab.
 -- The zero-length final event records a logical flush; byte streams may
 -- treat it as an inert empty write under their existing protocol.
-quoted-printable-encoder-finish-events: QuotedPrintableEncoder -> List (Nat, Bytes)
-quoted-printable-encoder-finish-events state = case state of
+encoder-finish-events: Encoder -> List (Nat, Bytes)
+encoder-finish-events state = case state of
   EncodeState mode old pos cr ->
     let line = clone-line old in
     case plan-last line 0 pos cr Nil of
@@ -246,47 +246,47 @@ events-output events = let out = new (events-length events 0) in
   let copied = copy-events out 0 events in out
 
 -- | Encode complete lines from one feed and retain only the unfinished private line.
-quoted-printable-encoder-feed: QuotedPrintableEncoder -> Bytes -> (Bytes, QuotedPrintableEncoder)
-quoted-printable-encoder-feed state input = case quoted-printable-encoder-events state input of
+encoder-feed: Encoder -> Bytes -> (Bytes, Encoder)
+encoder-feed state input = case encoder-events state input of
   (events, next) -> (events-output events, next)
 
 -- | Finish an immutable continuation and return the independent final encoded bytes.
-quoted-printable-encoder-finish: QuotedPrintableEncoder -> Bytes
-quoted-printable-encoder-finish state = events-output (quoted-printable-encoder-finish-events state)
+encoder-finish: Encoder -> Bytes
+encoder-finish state = events-output (encoder-finish-events state)
 
 -- | Encode a complete buffer as fresh ASCII bytes using an explicit newline policy.
-quoted-printable-encode-bytes: QuotedPrintableMode -> Bytes -> Bytes
-quoted-printable-encode-bytes mode input = case quoted-printable-encoder-events (quoted-printable-encoder mode) input of
-  (events, next) -> events-output (events <> quoted-printable-encoder-finish-events next)
+encode-bytes: Mode -> Bytes -> Bytes
+encode-bytes mode input = case encoder-events (encoder mode) input of
+  (events, next) -> events-output (events <> encoder-finish-events next)
 
 -- | Encode a complete buffer as ASCII text; all possible input bytes are representable.
-quoted-printable-encode: QuotedPrintableMode -> Bytes -> String
-quoted-printable-encode mode input = case from-bytes (quoted-printable-encode-bytes mode input) of
+encode: Mode -> Bytes -> String
+encode mode input = case from-bytes (encode-bytes mode input) of
   Some text -> text
   None -> empty
 
 -- | Malformed input or an overlong physical line. Prefix APIs retain all
 -- decoded bytes preceding the failure; offsets count original input bytes.
-data QuotedPrintableError
+data Error
   -- | An unescaped control or DEL byte, with its absolute original offset.
-  | QuotedPrintableInvalidByte: Nat -> InRange 0 255 Nat -> QuotedPrintableError
+  | InvalidByte: Nat -> InRange 0 255 Nat -> Error
   -- | A non-hexadecimal CR/LF byte in an escape that cannot be taken literally.
-  | QuotedPrintableInvalidHex: Nat -> InRange 0 255 Nat -> QuotedPrintableError
+  | InvalidHex: Nat -> InRange 0 255 Nat -> Error
   -- | A final escape in a completed soft line has too few hexadecimal digits.
-  | QuotedPrintableIncompleteEscape: Nat -> QuotedPrintableError
+  | IncompleteEscape: Nat -> Error
   -- | Invalid transport bytes after a soft marker, retained as immutable escaped text.
-  | QuotedPrintableInvalidSoftBreak: Nat -> String -> QuotedPrintableError
+  | InvalidSoftBreak: Nat -> String -> Error
   -- | The next input offset after a full 4096-byte physical-line fragment.
-  | QuotedPrintableLineTooLong: Nat -> QuotedPrintableError
+  | LineTooLong: Nat -> Error
 
 -- | The absolute original input position associated with a codec failure.
-quoted-printable-error-offset: QuotedPrintableError -> Nat
-quoted-printable-error-offset error = case error of
-  QuotedPrintableInvalidByte offset byte -> offset
-  QuotedPrintableInvalidHex offset byte -> offset
-  QuotedPrintableIncompleteEscape offset -> offset
-  QuotedPrintableInvalidSoftBreak offset suffix -> offset
-  QuotedPrintableLineTooLong offset -> offset
+error-offset: Error -> Nat
+error-offset error = case error of
+  InvalidByte offset byte -> offset
+  InvalidHex offset byte -> offset
+  IncompleteEscape offset -> offset
+  InvalidSoftBreak offset suffix -> offset
+  LineTooLong offset -> offset
 
 -- | Lowercase ASCII hexadecimal for a nibble used in diagnostics.
 lower-hex-digit: Nat -> InRange 0 255 Nat
@@ -307,13 +307,13 @@ suffix-text input at = if at < len input then
   else empty
 
 -- | Human-readable diagnostics preserving the exact offending byte or transport suffix.
-quoted-printable-error-message: QuotedPrintableError -> String
-quoted-printable-error-message error = case error of
-  QuotedPrintableInvalidByte offset byte -> string/concat "quotedprintable: invalid unescaped byte 0x" (string/concat (byte-hex byte) " in body")
-  QuotedPrintableInvalidHex offset byte -> string/concat "quotedprintable: invalid hex byte 0x" (byte-hex byte)
-  QuotedPrintableIncompleteEscape offset -> "unexpected EOF"
-  QuotedPrintableInvalidSoftBreak offset suffix -> string/concat "quotedprintable: invalid bytes after =: \"" (string/concat suffix "\"")
-  QuotedPrintableLineTooLong offset -> "quoted-printable physical line buffer is full"
+error-message: Error -> String
+error-message error = case error of
+  InvalidByte offset byte -> string/concat "quotedprintable: invalid unescaped byte 0x" (string/concat (byte-hex byte) " in body")
+  InvalidHex offset byte -> string/concat "quotedprintable: invalid hex byte 0x" (byte-hex byte)
+  IncompleteEscape offset -> "unexpected EOF"
+  InvalidSoftBreak offset suffix -> string/concat "quotedprintable: invalid bytes after =: \"" (string/concat suffix "\"")
+  LineTooLong offset -> "quoted-printable physical line buffer is full"
 
 -- | Private physical-line storage matching the default 4096-byte decoding boundary.
 type DecoderLine = { b: Bytes | len b == 4096 }
@@ -323,35 +323,35 @@ type DecoderOutput = { b: Bytes | len b == 4098 }
 
 -- | Immutable decoder continuation owning its unfinished physical-line snapshot.
 -- Feed results count consumed input separately from the failure's precise offset.
-data QuotedPrintableDecoder
+data Decoder
   -- | Private line, initialized cursor, absolute line origin and sticky first failure.
-  | DecodeState: DecoderLine -> InRange 0 4096 Nat -> Nat -> Option QuotedPrintableError -> QuotedPrintableDecoder
+  | DecodeState: DecoderLine -> InRange 0 4096 Nat -> Nat -> Option Error -> Decoder
 
 -- | Private decoded prefix length with its first inline escape/body failure.
 data DecodeWork
   -- | Retain the initialized output bound across decoding helper results.
-  | DecodeWork: InRange 0 4096 Nat -> Option QuotedPrintableError -> DecodeWork
+  | DecodeWork: InRange 0 4096 Nat -> Option Error -> DecodeWork
 
 -- | Begin independent decoding with original offsets starting at zero.
-quoted-printable-decoder: QuotedPrintableDecoder
-quoted-printable-decoder = DecodeState (new 4096) 0 0 None
+decoder: Decoder
+decoder = DecodeState (new 4096) 0 0 None
 
 -- | Observe the first sticky codec failure without advancing the continuation.
-quoted-printable-decoder-error: QuotedPrintableDecoder -> Option QuotedPrintableError
-quoted-printable-decoder-error state = case state of
+decoder-error: Decoder -> Option Error
+decoder-error state = case state of
   DecodeState line count origin error -> error
 
 -- | Number of bytes that may be fetched without reading past the decoder's
 -- current physical-line buffer capacity. Failed decoders request no input.
-quoted-printable-decoder-capacity: QuotedPrintableDecoder -> Nat
-quoted-printable-decoder-capacity state = case state of
+decoder-capacity: Decoder -> Nat
+decoder-capacity state = case state of
   DecodeState line count origin error -> case error of
     Some failure -> 0
     None -> 4096 - count
 
 -- | Original input bytes consumed so far, including the unfinished physical line.
-quoted-printable-decoder-position: QuotedPrintableDecoder -> Nat
-quoted-printable-decoder-position state = case state of
+decoder-position: Decoder -> Nat
+decoder-position state = case state of
   DecodeState line count origin error -> origin + count
 
 -- | Copy a private physical-line buffer before advancing an immutable state.
@@ -400,9 +400,9 @@ decode-equals line out origin at end written =
     if next /= 13 && next /= 10 then
       let stored = set out written 61 in
       decode-inline line out origin (at + 1) end ((written + 1): Nat)
-    else if at + 2 < end then DecodeWork written (Some (QuotedPrintableInvalidHex (origin + at + 1) next))
-    else DecodeWork written (Some (QuotedPrintableIncompleteEscape (origin + at)))
-  else DecodeWork written (Some (QuotedPrintableIncompleteEscape (origin + at)))
+    else if at + 2 < end then DecodeWork written (Some (InvalidHex (origin + at + 1) next))
+    else DecodeWork written (Some (IncompleteEscape (origin + at)))
+  else DecodeWork written (Some (IncompleteEscape (origin + at)))
 
 -- | Decode initialized line content. Complete literal windows classify and copy
 -- in bulk; escapes and the first invalid byte retain ordered scalar behavior.
@@ -428,27 +428,27 @@ decode-inline line out origin at end written =
       else if good-byte 2 byte then
         let stored = set out written byte in
         decode-inline line out origin (at + 1) end ((written + 1): Nat)
-      else DecodeWork written (Some (QuotedPrintableInvalidByte (origin + at) byte))
+      else DecodeWork written (Some (InvalidByte (origin + at) byte))
   else DecodeWork written None
 
 -- | Validate a trimmed soft marker against transport padding and the actual
 -- end condition. An interrupted source is distinct from genuine EOF.
-soft-error: (marker < count, count <= 4096) => DecoderLine -> Nat -> (marker: Nat) -> (count: Nat) -> Bool -> Option QuotedPrintableError
+soft-error: (marker < count, count <= 4096) => DecoderLine -> Nat -> (marker: Nat) -> (count: Nat) -> Bool -> Option Error
 soft-error line origin marker count eof =
   let right = skip-horizontal line (marker + 1) count in
   let lf = right < count && get line right == 10 in
   let crlf = right + 1 < count && get line right == 13 && get line (right + 1) == 10 in
   if lf || crlf || (eof && right == count && marker > 0) then None
-  else Some (QuotedPrintableInvalidSoftBreak (origin + marker) (suffix-text (part line right (count - right)) 0))
+  else Some (InvalidSoftBreak (origin + marker) (suffix-text (part line right (count - right)) 0))
 
 -- | Decode one physical line, dropping transport whitespace and restoring only
 -- its hard ending. Inline errors precede a delayed line/source-buffer error.
-decode-physical-line: DecoderLine -> DecoderOutput -> (count: InRange 0 4096 Nat) -> Nat -> Bool -> Bool -> (Bytes, Option QuotedPrintableError)
+decode-physical-line: DecoderLine -> DecoderOutput -> (count: InRange 0 4096 Nat) -> Nat -> Bool -> Bool -> (Bytes, Option Error)
 decode-physical-line line out count origin eof full =
   let trimmed = trim-right line count in
   let soft = trimmed > 0 && get line (trimmed - 1) == 61 in
   let content = if soft && trimmed > 0 then ((trimmed - 1): Nat) else trimmed in
-  let error = if soft && trimmed > 0 && trimmed <= count then soft-error line origin (trimmed - 1) count eof else if full then Some (QuotedPrintableLineTooLong (origin + count)) else None in
+  let error = if soft && trimmed > 0 && trimmed <= count then soft-error line origin (trimmed - 1) count eof else if full then Some (LineTooLong (origin + count)) else None in
   if content <= 4096 then
     case decode-inline line out origin 0 content 0 of
       DecodeWork written inlineError -> case inlineError of
@@ -465,7 +465,7 @@ decode-physical-line line out count origin eof full =
               let nl = set out written 10 in
               (part out 0 (written + 1), error)
           else (part out 0 written, error)
-  else (new 0, Some (QuotedPrintableLineTooLong (origin + count)))
+  else (new 0, Some (LineTooLong (origin + count)))
 
 -- | Lazily allocate one private output scratch per feed, then reuse it
 -- across completed lines. Every emitted prefix is copied before reuse.
@@ -477,7 +477,7 @@ decoder-output output = case output of
 -- | Fill remaining physical-line capacity in bulk and decode complete lines.
 -- A full non-newline fragment is terminal and does not consume later input.
 #[diverges]
-decode-feed: (at <= len input) => DecoderLine -> Option DecoderOutput -> InRange 0 4096 Nat -> Nat -> (input: Bytes) -> (at: Nat) -> List (Nat, Bytes) -> (Bytes, (Nat, QuotedPrintableDecoder))
+decode-feed: (at <= len input) => DecoderLine -> Option DecoderOutput -> InRange 0 4096 Nat -> Nat -> (input: Bytes) -> (at: Nat) -> List (Nat, Bytes) -> (Bytes, (Nat, Decoder))
 decode-feed line output count origin input at chunks =
   if count == 4096 then
     let scratch = decoder-output output in
@@ -507,7 +507,7 @@ decode-feed line output count origin input at chunks =
   else (events-output (reverse chunks), (at, DecodeState line count origin None))
 
 -- | Scalar progress for an incomplete SIMD fringe, preserving all capacity checks.
-decode-feed-byte: (at < len input) => DecoderLine -> Option DecoderOutput -> (count: InRange 0 4096 Nat) -> Nat -> (input: Bytes) -> (at: Nat) -> List (Nat, Bytes) -> (Bytes, (Nat, QuotedPrintableDecoder))
+decode-feed-byte: (at < len input) => DecoderLine -> Option DecoderOutput -> (count: InRange 0 4096 Nat) -> Nat -> (input: Bytes) -> (at: Nat) -> List (Nat, Bytes) -> (Bytes, (Nat, Decoder))
 decode-feed-byte line output count origin input at chunks =
   if count < 4096 then
     let byte = get input at in
@@ -524,36 +524,36 @@ decode-feed-byte line output count origin input at chunks =
 -- | Decode complete physical lines from a feed, returning fresh prefix bytes,
 -- the consumed input count, and an advanced immutable continuation. Input after
 -- a terminal error remains unconsumed; previously returned buffers never alias state.
-quoted-printable-decoder-feed: QuotedPrintableDecoder -> Bytes -> (Bytes, (Nat, QuotedPrintableDecoder))
-quoted-printable-decoder-feed state input = case state of
+decoder-feed: Decoder -> Bytes -> (Bytes, (Nat, Decoder))
+decoder-feed state input = case state of
   DecodeState old count origin error -> case error of
     Some failure -> (new 0, (0, state))
     None -> decode-feed (clone-decoder-line old) None count origin input 0 Nil
 
 -- | End an unfinished physical line, distinguishing genuine EOF from an
 -- interrupted source. A codec error may supersede a pending source failure.
-quoted-printable-decoder-end: Bool -> QuotedPrintableDecoder -> (Bytes, Option QuotedPrintableError)
-quoted-printable-decoder-end eof state = case state of
+decoder-end: Bool -> Decoder -> (Bytes, Option Error)
+decoder-end eof state = case state of
   DecodeState line count origin error -> case error of
     Some failure -> (new 0, error)
     None -> decode-physical-line line (new 4098) count origin eof False
 
 -- | Finish at genuine EOF, preserving decoded prefix bytes before a final error.
-quoted-printable-decoder-finish: QuotedPrintableDecoder -> (Bytes, Option QuotedPrintableError)
-quoted-printable-decoder-finish state = quoted-printable-decoder-end True state
+decoder-finish: Decoder -> (Bytes, Option Error)
+decoder-finish state = decoder-end True state
 
 -- | Decode a complete buffer to fresh bytes and an optional first error.
-quoted-printable-decode-prefix: Bytes -> (Bytes, Option QuotedPrintableError)
-quoted-printable-decode-prefix input = case quoted-printable-decoder-feed quoted-printable-decoder input of
+decode-prefix: Bytes -> (Bytes, Option Error)
+decode-prefix input = case decoder-feed decoder input of
   (out, pair) -> case pair of
-    (consumed, state) -> case quoted-printable-decoder-finish state of
+    (consumed, state) -> case decoder-finish state of
       (tail, error) -> (events-output (Cons (0, out) (Cons (0, tail) Nil)), error)
 
 -- | Return fresh decoded bytes or the first failure under the decoder
 -- acceptance rules. Lowercase hex and malformed non-newline escapes are accepted.
 -- Use decode-prefix when the successfully decoded bytes before an error matter.
-quoted-printable-decode-bytes: Bytes -> Result QuotedPrintableError Bytes
-quoted-printable-decode-bytes input = case quoted-printable-decode-prefix input of
+decode-bytes: Bytes -> Result Error Bytes
+decode-bytes input = case decode-prefix input of
   (out, None) -> Ok out
   (out, Some error) -> Err error
 

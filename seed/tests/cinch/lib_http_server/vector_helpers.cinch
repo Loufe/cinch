@@ -1,4 +1,5 @@
 -- | Reference vector consumer for Text.Http, Effect.Http.Server, and Effect.HttpTest.
+import text/http as http
 import data/bool
 import data/bytes
 import data/list
@@ -6,10 +7,19 @@ import data/machine
 import data/nat hiding (cmp)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/http/server
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/http/server as server
 import effect/http-test
-import text/http
+import text/http (
+  status-created, status-not-found, status-text, ProtoConflictingContentLength, proto-error-message,
+  canonical-header-key, header-get, header-to-pairs, new-request, req-method, req-request-uri,
+  req-host, req-path, req-raw-query, req-proto-major, req-proto-minor, req-headers, req-body,
+  req-remote-addr, req-content-length, req-close, req-with-header, req-with-host, req-query-param,
+  req-form-value, response-text, resp-status, resp-proto-major, resp-proto-minor, resp-headers,
+  resp-header, resp-body, resp-with-header, parse-request, render-request, render-request-chunked,
+  parse-response, parse-response-for, render-response, render-response-chunked, chunk-encode,
+  chunk-decode, ServeMux, mux-empty, mux-handle, MuxMatched, MuxRedirect, MuxMethodNotAllowed,
+  MuxNotFound, mux-match, mux-allow-header)
 
 -- | Convert bytes to lowercase hex string.
 to-hex: Bytes -> String
@@ -35,14 +45,14 @@ hex-nib d =
 
 -- | Check one status-text row.
 check-status: Nat -> String -> Bool
-check-status code want = http-status-text code == want
+check-status code want = status-text code == want
 
 -- | Check one canonical-header-key row.
 check-canon: String -> String -> Bool
-check-canon inp want = http-canonical-header-key inp == want
+check-canon inp want = canonical-header-key inp == want
 
 -- | Register a list of patterns in sequence into a ServeMux.
-register-all: List String -> ServeMux String -> Result HttpProtoError (ServeMux String)
+register-all: List String -> ServeMux String -> Result http/ProtoError (ServeMux String)
 register-all pats mux = case pats of
   Nil -> Ok mux
   Cons p rest -> case mux-handle p p mux of
@@ -118,7 +128,7 @@ check-all-params lookup expected = case expected of
 -- | Check a valid wire HTTP/1.1 request vector.
 check-wire-req: String -> String -> String -> String -> String -> String -> Nat -> Nat -> List (String, String) -> String -> Bool -> Int -> List (String, String) -> List (String, String) -> Bool
 check-wire-req raw m uri path rq host maj min hdrs body-hex clz cl qp fp =
-  case http-parse-request (to-bytes raw) of
+  case parse-request (to-bytes raw) of
     Err _ -> False
     Ok (req, used) ->
       used == len (to-bytes raw)
@@ -129,7 +139,7 @@ check-wire-req raw m uri path rq host maj min hdrs body-hex clz cl qp fp =
       && req-host req == host
       && req-proto-major req == maj
       && req-proto-minor req == min
-      && pairs-eq (sort-pairs (http-header-to-pairs (req-headers req))) hdrs
+      && pairs-eq (sort-pairs (header-to-pairs (req-headers req))) hdrs
       && to-hex (req-body req) == body-hex
       && req-close req == clz
       && req-content-length req == cl
@@ -138,28 +148,28 @@ check-wire-req raw m uri path rq host maj min hdrs body-hex clz cl qp fp =
 
 -- | Check an invalid wire HTTP/1.1 request vector.
 check-wire-req-bad: String -> Bool
-check-wire-req-bad raw = case http-parse-request (to-bytes raw) of
+check-wire-req-bad raw = case parse-request (to-bytes raw) of
   Ok _ -> False
-  Err e -> not (http-proto-error-message e == "")
+  Err e -> not (proto-error-message e == "")
 
 -- | Check a valid wire HTTP/1.1 response vector.
 check-wire-resp: String -> String -> Nat -> Nat -> Nat -> List (String, String) -> String -> Bool
 check-wire-resp req-m raw status maj min hdrs body-hex =
-  case http-parse-response-for req-m (to-bytes raw) of
+  case parse-response-for req-m (to-bytes raw) of
     Err _ -> False
     Ok (resp, used) ->
       used == len (to-bytes raw)
       && resp-status resp == status
       && resp-proto-major resp == maj
       && resp-proto-minor resp == min
-      && pairs-eq (sort-pairs (http-header-to-pairs (resp-headers resp))) hdrs
+      && pairs-eq (sort-pairs (header-to-pairs (resp-headers resp))) hdrs
       && to-hex (resp-body resp) == body-hex
 
 -- | Check an invalid wire HTTP/1.1 response vector.
 check-wire-resp-bad: String -> String -> Bool
-check-wire-resp-bad req-m raw = case http-parse-response-for req-m (to-bytes raw) of
+check-wire-resp-bad req-m raw = case parse-response-for req-m (to-bytes raw) of
   Ok _ -> False
-  Err e -> not (http-proto-error-message e == "")
+  Err e -> not (proto-error-message e == "")
 
 -- | Run the named ResponseRecorder scenario matching Go httptest.
 run-recorder-scenario: String -> ResponseRecorder
@@ -190,7 +200,7 @@ check-recorder name want-status want-body want-ct want-hdrs want-flushed =
   resp-status res == want-status
   && recorder-body-string rec == want-body
   && got-ct == want-ct
-  && pairs-eq (sort-pairs (http-header-to-pairs (resp-headers res))) want-hdrs
+  && pairs-eq (sort-pairs (header-to-pairs (resp-headers res))) want-hdrs
   && recorder-flushed rec == want-flushed
 
 -- | Check one httptest-new-request reference row.
@@ -210,38 +220,38 @@ check-new-req m raw-uri body want-m want-host want-path want-q want-uri want-maj
 check-chunk-roundtrip: Bool
 check-chunk-roundtrip =
   let payload = to-bytes "The quick brown fox jumps over the lazy dog!" in
-  let encoded = http-chunk-encode payload 7 in
-  let ok1 = (case http-chunk-decode encoded 0 of
+  let encoded = chunk-encode payload 7 in
+  let ok1 = (case chunk-decode encoded 0 of
     Ok (decoded, _, end-pos) -> end-pos == len encoded && eq-i64 (compare decoded payload) 0
     Err _ -> False) in
   let with-trailer = to-bytes "4\r\nData\r\n0\r\nX-Checksum: abcd\r\n\r\n" in
-  let ok2 = (case http-chunk-decode with-trailer 0 of
+  let ok2 = (case chunk-decode with-trailer 0 of
     Ok (decoded, tr, end-pos) ->
       end-pos == len with-trailer
       && (case from-bytes decoded of Some s -> s == "Data"; None -> False)
-      && (case http-header-get tr "x-checksum" of Some v -> v == "abcd"; None -> False)
+      && (case header-get tr "x-checksum" of Some v -> v == "abcd"; None -> False)
     Err _ -> False) in
   ok1 && ok2
 
 -- | Check HTTP/1.1 request and response render + parse roundtrips (Content-Length & chunked).
 check-wire-roundtrip: Bool
 check-wire-roundtrip =
-  let req0 = req-with-header (req-with-host (http-new-request "POST" "/api/v1?a=1" (to-bytes "body-data")) "api.test") "X-Test" "yes" in
-  let r1 = http-render-request req0 in
-  let ok-req = (case http-parse-request r1 of
+  let req0 = req-with-header (req-with-host (new-request "POST" "/api/v1?a=1" (to-bytes "body-data")) "api.test") "X-Test" "yes" in
+  let r1 = render-request req0 in
+  let ok-req = (case parse-request r1 of
     Ok (p, _) -> req-method p == "POST" && req-host p == "api.test" && req-path p == "/api/v1" && eq-i64 (compare (req-body p) (to-bytes "body-data")) 0
     Err _ -> False) in
-  let r2 = http-render-request-chunked req0 4 in
-  let ok-req-chunk = (case http-parse-request r2 of
+  let r2 = render-request-chunked req0 4 in
+  let ok-req-chunk = (case parse-request r2 of
     Ok (p, _) -> req-content-length p == (0 - 1) && eq-i64 (compare (req-body p) (to-bytes "body-data")) 0
     Err _ -> False) in
-  let resp0 = resp-with-header (http-response-text status-created "created-ok") "X-Id" "99" in
-  let w1 = http-render-response resp0 in
-  let ok-resp = (case http-parse-response w1 of
+  let resp0 = resp-with-header (response-text status-created "created-ok") "X-Id" "99" in
+  let w1 = render-response resp0 in
+  let ok-resp = (case parse-response w1 of
     Ok (p, _) -> resp-status p == 201 && eq-i64 (compare (resp-body p) (to-bytes "created-ok")) 0
     Err _ -> False) in
-  let w2 = http-render-response-chunked resp0 3 in
-  let ok-resp-chunk = (case http-parse-response w2 of
+  let w2 = render-response-chunked resp0 3 in
+  let ok-resp-chunk = (case parse-response w2 of
     Ok (p, _) -> resp-status p == 201 && eq-i64 (compare (resp-body p) (to-bytes "created-ok")) 0
     Err _ -> False) in
   ok-req && ok-req-chunk && ok-resp && ok-resp-chunk
@@ -250,8 +260,8 @@ check-wire-roundtrip =
 check-conflicting-cl: Bool
 check-conflicting-cl =
   let raw = to-bytes "POST /x HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\n12345" in
-  case http-parse-request raw of
-    Err HttpProtoConflictingContentLength -> True
+  case parse-request raw of
+    Err ProtoConflictingContentLength -> True
     _ -> False
 
 -- | Return the index of the first failing row, or 200 when all pass.

@@ -1,6 +1,7 @@
 -- Emit the same sectioned package read by cinch/package. Contract bodies
 -- are postorder nodes whether they came from source or an admitted package.
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/string as string
@@ -8,8 +9,8 @@ import algebra/semigroup
 import cinch/document
 import cinch/packed-body
 import data/bytes (copy-range, len, new)
-import data/bytes/word (bytes-write-le32, bytes-write-le64)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/bytes/word (write-le32, write-le64)
+import data/hash-map (HashMap, empty)
 import data/list (length-nat, reverse, sort, sort-by)
 import data/nat (from-int, to-i64, saturating-sub)
 import effect/sequencing (ResultSequencing)
@@ -36,12 +37,12 @@ append-word word (Tape count cur cur-off chunks overflow) =
   if overflow || word > 4294967295 then
     Tape (count + 1) cur cur-off chunks True
   else if cur-off + 4 <= len cur then
-    let _ = bytes-write-le32 cur (to-i64 cur-off) (wrapping-i64-to-u32 (to-i64 word)) in
+    let _ = write-le32 cur (to-i64 cur-off) (wrapping-i64-to-u32 (to-i64 word)) in
     Tape (count + 1) cur (cur-off + 4) chunks False
   else
     let prev = if len cur == 0 then chunks else cur : chunks in
     let buf = new tape-chunk-bytes in
-    let _ = if 4 <= len buf then bytes-write-le32 buf 0 (wrapping-i64-to-u32 (to-i64 word)) else () in
+    let _ = if 4 <= len buf then write-le32 buf 0 (wrapping-i64-to-u32 (to-i64 word)) else () in
     Tape (count + 1) buf 4 prev False
 
 -- Tags and lengths, string spans and references all occupy two words.
@@ -52,7 +53,7 @@ append-pair first second tape = case tape of
     if bool/not overflow && first <= 4294967295 && second <= 4294967295 && off + 8 <= len cur then
       let low = wrapping-i64-to-u64 (to-i64 first) in
       let high = wrapping-shl-u64 (wrapping-i64-to-u64 (to-i64 second)) 32 in
-      let _ = bytes-write-le64 cur (to-i64 off) (bit-or-u64 low high) in
+      let _ = write-le64 cur (to-i64 off) (bit-or-u64 low high) in
       Tape (count + 2) cur (off + 8) chunks False
     else append-word second (append-word first tape)
 
@@ -73,16 +74,16 @@ data Strings = {
 
 }
 empty-strings: Strings
-empty-strings = Strings hash-map-empty 0 0 empty-tape []
+empty-strings = Strings empty 0 0 empty-tape []
 
 intern: String -> Strings -> ((Nat, Nat, Nat), Strings)
 intern text pool = case pool of
-  Strings index count size spans chunks -> (case hash-map-lookup text index of
+  Strings index count size spans chunks -> (case hash-map/lookup text index of
     Some row -> (row, pool)
     None ->
       let bytes = to-bytes text in let width = len bytes in
       let row = (count, size, width) in
-      (row, Strings (hash-map-insert text row index) (count + 1) (size + width)
+      (row, Strings (hash-map/insert text row index) (count + 1) (size + width)
         (append-pair size width spans) (bytes : chunks)))
 
 intern-id: String -> Strings -> (Nat, Strings)
@@ -119,9 +120,9 @@ data Definitions = {
 collect-definitions: Json -> Definitions -> Result String Definitions
 collect-definitions rows state = case rows of
   JArr row rest -> (case (field "identity" row, state) of
-    (JStr identity, Definitions index ordered) -> (case hash-map-lookup identity index of
+    (JStr identity, Definitions index ordered) -> (case hash-map/lookup identity index of
       Some old -> if json-eq old row then collect-definitions rest state else Err "conflicting packed body definitions"
-      None -> collect-definitions rest (Definitions (hash-map-insert identity row index) ((identity, row) : ordered)))
+      None -> collect-definitions rest (Definitions (hash-map/insert identity row index) ((identity, row) : ordered)))
     other -> Err "missing packed body identity")
   JArrEnd -> Ok state
   other -> Err "invalid packed body definition table"
@@ -148,7 +149,7 @@ collect-bodies value state = case value of
 index-bodies: list/List (String, Json) -> Nat -> HashMap String Nat -> HashMap String Nat
 index-bodies rows position index = case rows of
   [] -> index
-  (name, value) : rest -> index-bodies rest (position + 1) (hash-map-insert name position index)
+  (name, value) : rest -> index-bodies rest (position + 1) (hash-map/insert name position index)
 
 data Nodes = {
   pool: Strings,
@@ -215,7 +216,7 @@ emit-arguments fuel index depth args backwards count state =
 
 emit-application: HashMap String Nat -> Bool -> String -> Nat -> Nat -> Nodes -> Result String (Nat, Nodes)
 emit-application index call name start count (Nodes pool nodes operands targets) =
-  if call then (case hash-map-lookup name index of
+  if call then (case hash-map/lookup name index of
     None -> Err ("missing packed call target " <> name)
     Some id -> Ok (add-node 4 id start count (Nodes pool nodes operands (id : targets))))
   else let (id, next) = intern-id name pool in Ok (add-node 3 id start count (Nodes next nodes operands targets))
@@ -299,7 +300,7 @@ data Emission
 emit-body-root: HashMap String Nat -> Json -> Tape -> Strings -> Emission
 emit-body-root index doc tape pool = case body-root doc of
   None -> EmitError "missing packed body root"
-  Some name -> (case hash-map-lookup name index of
+  Some name -> (case hash-map/lookup name index of
     None -> EmitError ("missing packed body definition " <> name)
     Some id -> Emitted (append-pair 9 id tape) pool)
 
@@ -371,7 +372,7 @@ emit-value-rows index rows tape pool = case rows of
     (JStr name, JStr symbol, JStr scheme, JNum arity) | arity >= 0 ->
       let root = (case field "total_body" row of
         JNull -> Some 4294967295
-        other -> hash-map-lookup symbol index) in
+        other -> hash-map/lookup symbol index) in
       (case root of
         None -> Err "missing packed value body"
         Some id ->
@@ -395,9 +396,9 @@ collect-modules rows state = case rows of
 module-indices: list/List (String, String, Json) -> Nat -> HashMap String Nat -> Result String (HashMap String Nat)
 module-indices rows position index = case rows of
   [] -> Ok index
-  (name, hash, doc) : rest -> (case hash-map-lookup name index of
+  (name, hash, doc) : rest -> (case hash-map/lookup name index of
     Some old -> Err "duplicate packed module"
-    None -> module-indices rest (position + 1) (hash-map-insert name position index))
+    None -> module-indices rest (position + 1) (hash-map/insert name position index))
 
 data Directories = {
   field0: Tape,
@@ -412,7 +413,7 @@ emit-modules index bodies sorted original state = case (sorted, original, state)
   ((name, hash, doc) : rest, (input, digest, source) : inputs, Directories modules values contracts pool) ->
     let old-contracts-count = contracts.count
         old-values-count = values.count
-    in (case hash-map-lookup input index of
+    in (case hash-map/lookup input index of
       None -> Err "missing packed module position"
       Some position -> (case emit-value (Some bodies) 256 doc contracts pool of
         EmitError error -> Err error
@@ -500,12 +501,12 @@ data PreparedPackage
 prepare-package: (seq: ResultSequencing String) => list/List (String, String, Json) -> Result String PreparedPackage
 prepare-package rows = do
   let sorted = sort-by compare-modules rows
-  indices <- module-indices sorted 0 hash-map-empty
-  collected <- collect-modules sorted (Definitions hash-map-empty [])
+  indices <- module-indices sorted 0 empty
+  collected <- collect-modules sorted (Definitions empty [])
   case collected of
     Definitions definitions order -> do
       let body-rows = sort-by compare-fields order
-      let body-ids = index-bodies body-rows 0 hash-map-empty
+      let body-ids = index-bodies body-rows 0 empty
       emitted-bodies <- emit-bodies body-rows body-ids empty-tape empty-tape (Nodes empty-strings empty-tape empty-tape [])
       case emitted-bodies of
         (bodies, edges, Nodes body-strings nodes operands targets) -> do

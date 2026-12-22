@@ -1,12 +1,19 @@
 -- | Independent JSON value and formatting consumer with runtime inputs and complete byte comparisons.
+import text/json/value as value
 import data/nat as nat
 import data/bytes as bytes
 import data/bool as bool
 import data/list as list
 import data/string as string
-import text/json/value
-import text/json/codec
-import data/array
+import text/json/value (
+  Error, SyntaxError, TypeError, ValueError, CustomError, PathError, TypeCause, error-offset,
+  error-path, json-error-type, error-value, Number, empty-number, number-text, number-int64,
+  number-float64, document-value, document-input, source, value-string, indent-bytes, compact, indent,
+  quote-bytes)
+import text/json/codec (
+  JsonType, decoded-value, decoded-error, marshal, update, FieldDefaultMatch, field-options, field,
+  json-field-with, record-type, bool-type, string-type, int64-type)
+import data/array as array
 import data/machine
 -- | Keep input preparation live through front-end evaluation.
 prim runtime-size: U32 -> U32
@@ -30,45 +37,45 @@ runtime-bytes input =
 same-bytes: Bytes -> Bytes -> Bool
 same-bytes left right = eq-i64 (bytes/compare left right) 0
 -- | Compare syntax failures using original offsets and neutral JSON diagnostic text.
-syntax-error: JsonError -> Nat -> String -> Bool
-syntax-error actual offset message = case actual of JsonSyntaxError at text -> at == offset && text == message; other -> False
+syntax-error: Error -> Nat -> String -> Bool
+syntax-error actual offset message = case actual of SyntaxError at text -> at == offset && text == message; other -> False
 -- | Check validation and exact retained raw source for a complete valid document.
 valid-case: Bytes -> Bytes -> Bool
-valid-case input raw = json-valid input && (case json-document input of Err error -> False; Ok document -> same-bytes (json-value-source (json-document-value document)) raw && same-bytes (json-document-input document) input)
+valid-case input raw = value/valid input && (case value/document input of Err error -> False; Ok document -> same-bytes (source (document-value document)) raw && same-bytes (document-input document) input)
 -- | Check named syntax failure before a document or output can escape.
 invalid-case: Bytes -> Nat -> String -> Bool
-invalid-case input offset message = bool/not (json-valid input) && (case json-document input of Err error -> syntax-error error offset message; Ok document -> False)
+invalid-case input offset message = bool/not (value/valid input) && (case value/document input of Err error -> syntax-error error offset message; Ok document -> False)
 -- | Compare the entire compact output or its exact original syntax refusal.
 compact-case: Bytes -> Bytes -> Bool -> Nat -> String -> Bool
-compact-case input expected valid offset message = case json-compact input of
+compact-case input expected valid offset message = case compact input of
   Ok out -> valid && same-bytes out expected
   Err error -> bool/not valid && syntax-error error offset message
 -- | Compare indentation, including arbitrary line prefixes and preserved trailing whitespace.
 indent-case: Bytes -> String -> String -> Bytes -> Bool -> Nat -> String -> Bool
-indent-case input prefix step expected valid offset message = case json-indent input prefix step of
+indent-case input prefix step expected valid offset message = case indent input prefix step of
   Ok out -> valid && same-bytes out expected
   Err error -> bool/not valid && syntax-error error offset message
 -- | Compare raw-byte indentation fragments independently of scalar text validity.
 indent-byte-case: Bytes -> Bytes -> Bytes -> Bytes -> Bool -> Nat -> String -> Bool
-indent-byte-case input prefix step expected valid offset message = case json-indent-bytes input prefix step of
+indent-byte-case input prefix step expected valid offset message = case indent-bytes input prefix step of
   Ok out -> valid && same-bytes out expected
   Err error -> bool/not valid && syntax-error error offset message
 -- | Compare quoted arbitrary bytes and their decoded replacement-scalar text.
 quote-case: Bytes -> Bool -> Bytes -> Bytes -> Bool
 quote-case input html expected decoded =
-  let out = json-quote-bytes input html in same-bytes out expected && (case json-document out of
+  let out = quote-bytes input html in same-bytes out expected && (case value/document out of
     Err error -> False
-    Ok document -> case json-value-string (json-document-value document) of None -> False; Some text -> same-bytes (to-bytes text) decoded)
+    Ok document -> case value-string (document-value document) of None -> False; Some text -> same-bytes (to-bytes text) decoded)
 -- | Compare valid number spellings and integer/float conversions without a rounding-based oracle.
 number-case: String -> Bool -> I64 -> Bool -> U64 -> Bool
-number-case text integer-ok integer float-ok bits = case json-number text of
+number-case text integer-ok integer float-ok bits = case value/number text of
   Err error -> False
-  Ok number -> json-number-text number == text
-    && (case json-number-int64 number of Ok actual -> integer-ok && eq-i64 actual integer; Err error -> bool/not integer-ok)
-    && (case json-number-float64 number of Ok actual -> float-ok && eq-u64 (float-bits actual) bits; Err error -> bool/not float-ok)
+  Ok number -> number-text number == text
+    && (case number-int64 number of Ok actual -> integer-ok && eq-i64 actual integer; Err error -> bool/not integer-ok)
+    && (case number-float64 number of Ok actual -> float-ok && eq-u64 (float-bits actual) bits; Err error -> bool/not float-ok)
 -- | Reject malformed number spellings at construction rather than admitting an invalid number value.
 number-invalid: String -> Bool
-number-invalid text = case json-number text of Err error -> True; Ok value -> False
+number-invalid text = case value/number text of Err error -> True; Ok value -> False
 -- | Preserve a failing fixture index within a bounded group.
 first-failure: list/List Bool -> Nat -> Nat
 first-failure checks index = case checks of list/Nil -> 0; list/Cons first rest -> if first then first-failure rest (index + 1) else index
@@ -118,50 +125,50 @@ app-is-zero: ApplicationRecord -> Bool
 app-is-zero value = case value of App ident name enabled quoted zero -> eq-i64 ident 0 && name == "" && bool/not enabled && eq-i64 quoted 0 && eq-i64 zero 0
 -- | Describe explicit application fields with omission, naming and quoted-number metadata.
 app-type: Unit -> JsonType ApplicationRecord
-app-type unit = json-record-type "ApplicationRecord" app-default app-is-zero [
-  json-field-with "id" (json-field-options False False False 0 True JsonFieldDefaultMatch) json-int64-type app-id app-id-set,
-  json-field-with "name" (json-field-options False False False 0 True JsonFieldDefaultMatch) json-string-type app-name app-name-set,
-  json-field-with "enabled" (json-field-options True False False 0 True JsonFieldDefaultMatch) json-bool-type app-enabled app-enabled-set,
-  json-field-with "quoted" (json-field-options False False True 0 True JsonFieldDefaultMatch) json-int64-type app-quoted app-quoted-set,
-  json-field-with "zero" (json-field-options False True False 0 True JsonFieldDefaultMatch) json-int64-type app-zero app-zero-set]
+app-type unit = record-type "ApplicationRecord" app-default app-is-zero [
+  json-field-with "id" (field-options False False False 0 True FieldDefaultMatch) int64-type app-id app-id-set,
+  json-field-with "name" (field-options False False False 0 True FieldDefaultMatch) string-type app-name app-name-set,
+  json-field-with "enabled" (field-options True False False 0 True FieldDefaultMatch) bool-type app-enabled app-enabled-set,
+  json-field-with "quoted" (field-options False False True 0 True FieldDefaultMatch) int64-type app-quoted app-quoted-set,
+  json-field-with "zero" (field-options False True False 0 True FieldDefaultMatch) int64-type app-zero app-zero-set]
 -- | Construct a known valid initial exact number through the public checked constructor.
-initial-number: Unit -> JsonNumber
-initial-number unit = case json-number "7" of Ok value -> value; Err error -> json-empty-number
+initial-number: Unit -> Number
+initial-number unit = case value/number "7" of Ok value -> value; Err error -> empty-number
 -- | Inspect the semantic error family without conflating path context with an underlying cause.
-error-family: JsonError -> String
+error-family: Error -> String
 error-family error = case error of
-  JsonSyntaxError at text -> "syntax"
-  JsonTypeError expected actual at path -> "type"
-  JsonTypeCause expected actual at path cause -> "type"
-  JsonPathError path cause -> error-family cause
-  JsonCustomError label cause -> "custom"
-  JsonValueError label text -> "value"
+  SyntaxError at text -> "syntax"
+  TypeError expected actual at path -> "type"
+  TypeCause expected actual at path cause -> "type"
+  PathError path cause -> error-family cause
+  CustomError label cause -> "custom"
+  ValueError label text -> "value"
   other -> "other"
 -- | Compare the complete remarshal of a partially updated value.
 typed-value-ok: forall a. JsonType a -> a -> Bytes -> Bool
-typed-value-ok descriptor value expected = case json-marshal descriptor value of
+typed-value-ok descriptor value expected = case marshal descriptor value of
   Ok output -> same-bytes output expected
   Err error -> False
 -- | Treat absent optional diagnostic metadata as the empty reference field.
 optional-text: Option String -> String
 optional-text value = case value of None -> ""; Some text -> text
 -- | Compare the original structured error independently of conversion success.
-typed-error-ok: Option JsonError -> String -> Nat -> String -> String -> String -> Bool
+typed-error-ok: Option Error -> String -> Nat -> String -> String -> String -> Bool
 typed-error-ok error family offset actual expected-type path = case error of
   None -> family == ""
-  Some value -> error-family value == family && json-error-offset value == offset && optional-text (json-error-value value) == actual && optional-text (json-error-type value) == expected-type && json-error-path value == path
+  Some value -> error-family value == family && error-offset value == offset && optional-text (error-value value) == actual && optional-text (json-error-type value) == expected-type && error-path value == path
 -- | Compare complete partial-update state and original error metadata against an independent observation.
 typed-case: forall a. JsonType a -> Bytes -> a -> Bytes -> String -> Nat -> String -> String -> String -> Bool
 typed-case descriptor input prior expected family offset actual expected-type path =
-  let decoded = json-update descriptor (runtime-bytes input) prior in
-  typed-value-ok descriptor (json-decoded-value decoded) expected && typed-error-ok (json-decoded-error decoded) family offset actual expected-type path
+  let decoded = update descriptor (runtime-bytes input) prior in
+  typed-value-ok descriptor (decoded-value decoded) expected && typed-error-ok (decoded-error decoded) family offset actual expected-type path
 
 -- | Resolve a runtime-constructed field descriptor and compare the complete independent result.
 field-case: String -> Bytes -> I64 -> Bytes -> Bool
 field-case name input expected output =
-  let descriptor = json-record-type "Named" (\unit -> 0) (\value -> eq-i64 value 0) [json-field name json-int64-type (\value -> value) (\value prior -> value)] in
-  let decoded = json-update descriptor (runtime-bytes input) 0 in
-  eq-i64 (json-decoded-value decoded) expected && (case json-decoded-error decoded of None -> True; Some error -> False) && typed-value-ok descriptor (json-decoded-value decoded) output
+  let descriptor = record-type "Named" (\unit -> 0) (\value -> eq-i64 value 0) [field name int64-type (\value -> value) (\value prior -> value)] in
+  let decoded = update descriptor (runtime-bytes input) 0 in
+  eq-i64 (decoded-value decoded) expected && (case decoded-error decoded of None -> True; Some error -> False) && typed-value-ok descriptor (decoded-value decoded) output
 
 -- | Evaluate bounded independent field checks with global failure indexes.
 check-batch0: Unit -> Nat

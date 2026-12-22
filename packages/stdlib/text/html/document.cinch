@@ -1,29 +1,34 @@
 -- | Native HTML5 document and fragment parsing and serialization.
 -- The parser fuses Wireform's byte tokenizer and insertion-mode dispatcher.
 
+import text/html/tokenizer as tokenizer
+import data/bytes-builder as bytes-builder
 import data/string as string
 import algebra/semigroup
 import data/bytes hiding (len, new)
-import data/bytes-builder
+import data/bytes-builder (
+  BytesBuilder, with-capacity, push-u8, push-u16-le, push-u32-le, push-bytes, push-bytes-slice)
 import data/list
 import data/machine
 import data/nat
 import data/option hiding (from-list, map, from)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish)
 import data/wide
-import text/html/tokenizer
+import text/html/tokenizer (
+  Token, StartTag, EndTag, Characters, SourceText, Null, CommentToken, DocumentType, Ignored, End,
+  Mode, Data, Foreign, RawText, Rcdata, Plaintext, text-span, ascii-lower, space)
 import text/scan (string-starts-with)
 
 export HtmlDocument, Document, HtmlDoctype, Doctype
-export HtmlNode, HtmlElement, HtmlText, HtmlComment, HtmlDoctypeNode, HtmlNodesEnd
-export html-parse, html-parse-nodes, html-parse-fragment
-export html-serialize, html-serialize-node, html-serialize-nodes, html-next, html-attribute, html-text-content
-export html-element-mode, html-void-element, html-escape-attribute-bytes
+export Node, HtmlElement, HtmlText, HtmlComment, HtmlDoctypeNode, HtmlNodesEnd
+export parse, parse-nodes, parse-fragment
+export serialize, serialize-node, serialize-nodes, next, attribute, text-content
+export element-mode, void-element, escape-attribute-bytes
 
 -- | A doctype and the document element.
 data HtmlDocument
   -- | Optional doctype and root element.
-  | Document: Option HtmlDoctype -> HtmlNode -> HtmlDocument
+  | Document: Option HtmlDoctype -> Node -> HtmlDocument
 
 -- | The optional name, public identifier and system identifier.
 data HtmlDoctype
@@ -31,17 +36,17 @@ data HtmlDoctype
   | Doctype: Option String -> Option String -> Option String -> HtmlDoctype
 
 -- | HTML nodes linked in document order.
-data HtmlNode
+data Node
   -- | Element name, ordered attributes, children and next sibling.
-  | HtmlElement: String -> List (String, String) -> HtmlNode -> HtmlNode -> HtmlNode
+  | HtmlElement: String -> List (String, String) -> Node -> Node -> Node
   -- | Character data and next sibling.
-  | HtmlText: String -> HtmlNode -> HtmlNode
+  | HtmlText: String -> Node -> Node
   -- | Comment contents and next sibling.
-  | HtmlComment: String -> HtmlNode -> HtmlNode
+  | HtmlComment: String -> Node -> Node
   -- | Doctype name, public identifier, system identifier and next sibling.
-  | HtmlDoctypeNode: String -> Option String -> Option String -> HtmlNode -> HtmlNode
+  | HtmlDoctypeNode: String -> Option String -> Option String -> Node -> Node
   -- | End of a sibling list.
-  | HtmlNodesEnd: HtmlNode
+  | HtmlNodesEnd: Node
 
 -- | Insertion modes outside the body's stack-derived table modes.
 data Insertion
@@ -61,13 +66,13 @@ data Insertion
 -- | An open element. Children and fostered siblings are stored in reverse order.
 -- The optional namespace uses the Wireform "svg" and "math" labels.
 data Frame
-  | Open: String -> List (String, String) -> String -> HtmlMode -> Children -> Children -> U16 -> Frame
+  | Open: String -> List (String, String) -> String -> Mode -> Children -> Children -> U16 -> Frame
 
 -- | Reverse children where adjacent text chunks are joined only when freezing the element.
 data Children
   | NoChildren: Children
-  | ChildNode: HtmlNode -> Children -> Children
-  | ChildElement: String -> List (String, String) -> HtmlNode -> Children -> Children
+  | ChildNode: Node -> Children -> Children
+  | ChildElement: String -> List (String, String) -> Node -> Children -> Children
   | TextRun: String -> List String -> Children -> Children
 
 -- | Detached formatting entries, isolated by cell, caption and template markers.
@@ -81,7 +86,7 @@ data Tree
   | Building: Insertion -> List Frame -> Children -> Formatting -> U8 -> Tree
 
 -- | Add a standalone node to a sibling spine.
-link: HtmlNode -> HtmlNode -> HtmlNode
+link: Node -> Node -> Node
 link node tail = case node of
   HtmlElement name attrs kids _ -> HtmlElement name attrs kids tail
   HtmlText value _ -> HtmlText value tail
@@ -90,7 +95,7 @@ link node tail = case node of
   HtmlNodesEnd -> tail
 
 -- | Freeze a reverse child list into document order.
-freeze: Children -> HtmlNode -> HtmlNode
+freeze: Children -> Node -> Node
 freeze children tail = case children of
   NoChildren -> tail
   ChildNode node rest -> freeze rest (link node tail)
@@ -108,8 +113,8 @@ append-children first rest = case first of
   TextRun latest parts tail -> TextRun latest parts (append-children tail rest)
 
 -- | The next sibling in the tree.
-html-next: HtmlNode -> HtmlNode
-html-next node = case node of
+next: Node -> Node
+next node = case node of
   HtmlElement _ _ _ rest -> rest
   HtmlText _ rest -> rest
   HtmlComment _ rest -> rest
@@ -117,8 +122,8 @@ html-next node = case node of
   HtmlNodesEnd -> HtmlNodesEnd
 
 -- | Find a named attribute on an element.
-html-attribute: HtmlNode -> String -> Option String
-html-attribute node key = case node of
+attribute: Node -> String -> Option String
+attribute node key = case node of
   HtmlElement _ attrs _ _ -> find-attribute attrs key
   _ -> None
 
@@ -129,26 +134,26 @@ find-attribute attrs key = case attrs of
   Cons (name, value) rest -> if key == name then Some value else find-attribute rest key
 
 -- | Choose a tokenizer mode for an open element.
-text-mode: String -> String -> HtmlMode
+text-mode: String -> String -> Mode
 text-mode name ns =
   if ns == "svg" then
-    if name == "foreignobject" || name == "desc" || name == "title" then HtmlData else HtmlForeign
+    if name == "foreignobject" || name == "desc" || name == "title" then Data else Foreign
   else if ns == "math" then
-    if member name ["mi", "mo", "mn", "ms", "mtext"] then HtmlData else HtmlForeign
+    if member name ["mi", "mo", "mn", "ms", "mtext"] then Data else Foreign
   else case byte-length name of
-    3 -> if name == "xmp" then HtmlRawText name else HtmlData
-    5 -> if name == "title" then HtmlRcdata name
-         else if name == "style" then HtmlRawText name else HtmlData
-    6 -> if name == "script" || name == "iframe" then HtmlRawText name else HtmlData
-    7 -> if name == "noembed" then HtmlRawText name else HtmlData
-    8 -> if name == "textarea" then HtmlRcdata name
-         else if name == "noframes" || name == "noscript" then HtmlRawText name else HtmlData
-    9 -> if name == "plaintext" then HtmlPlaintext else HtmlData
-    _ -> HtmlData
+    3 -> if name == "xmp" then RawText name else Data
+    5 -> if name == "title" then Rcdata name
+         else if name == "style" then RawText name else Data
+    6 -> if name == "script" || name == "iframe" then RawText name else Data
+    7 -> if name == "noembed" then RawText name else Data
+    8 -> if name == "textarea" then Rcdata name
+         else if name == "noframes" || name == "noscript" then RawText name else Data
+    9 -> if name == "plaintext" then Plaintext else Data
+    _ -> Data
 
 -- | The tokenizer state selected by an open HTML element.
-html-element-mode: String -> HtmlMode
-html-element-mode name = text-mode name ""
+element-mode: String -> Mode
+element-mode name = text-mode name ""
 
 -- | Membership in one of the insertion-mode tag sets.
 member: String -> List String -> Bool
@@ -219,19 +224,19 @@ set-template-mode stack mode = case stack of
     Cons (Open name attrs ns text children before current) (if name == "template" then rest else set-template-mode rest mode)
 
 -- | Drive the tokenizer with the current node's mode.
-top-mode: Tree -> HtmlMode
+top-mode: Tree -> Mode
 top-mode tree = case tree of
   Building _ stack _ _ _ -> case stack of
     Cons (Open _ _ _ mode _ _ _) _ -> mode
-    Nil -> HtmlData
+    Nil -> Data
 
 -- | Whether the open element is handling text instead of data.
 raw-mode: List Frame -> Bool
 raw-mode stack = case stack of
   Cons (Open _ _ _ mode _ _ _) _ -> case mode of
-    HtmlRawText _ -> True
-    HtmlRcdata _ -> True
-    HtmlPlaintext -> True
+    RawText _ -> True
+    Rcdata _ -> True
+    Plaintext -> True
     _ -> False
   Nil -> False
 
@@ -318,7 +323,7 @@ push tree name attrs ns =
   else opened
 
 -- | Push with a tokenizer mode already determined by the caller.
-push-with-mode: Tree -> String -> List (String, String) -> String -> HtmlMode -> Tree
+push-with-mode: Tree -> String -> List (String, String) -> String -> Mode -> Tree
 push-with-mode tree name attrs ns text = case tree of
   Building mode stack nodes formatting skip ->
     Building mode (Cons (Open name attrs ns text NoChildren NoChildren (push-context stack name ns)) stack) nodes formatting skip
@@ -332,12 +337,12 @@ qualified-name name ns =
   else concat-all [ns, " ", if ns == "svg" then svg-name name else name]
 
 -- | Construct a detached element including foreign name adjustments.
-element: String -> List (String, String) -> String -> HtmlNode -> HtmlNode
+element: String -> List (String, String) -> String -> Node -> Node
 element name attrs ns children =
   HtmlElement (qualified-name name ns) (if ns == "" then attrs else map (adjust-attribute ns) attrs) children HtmlNodesEnd
 
 -- | Append a completed child to the adjusted current node.
-append-node: Tree -> HtmlNode -> Tree
+append-node: Tree -> Node -> Tree
 append-node tree node = case tree of
   Building mode stack nodes formatting skip -> case stack of
     Nil -> Building mode Nil (ChildNode node nodes) formatting skip
@@ -347,7 +352,7 @@ append-node tree node = case tree of
       else Building mode (Cons (Open name attrs ns text (ChildNode node children) fostered flags) rest) nodes formatting skip
 
 -- | Append a top-level node even after the document element is closed.
-append-document: Tree -> HtmlNode -> Tree
+append-document: Tree -> Node -> Tree
 append-document tree node = case tree of
   Building mode stack nodes formatting skip -> Building mode stack (ChildNode node nodes) formatting skip
 
@@ -390,7 +395,7 @@ close-top tree = case tree of
 
 -- | Attach a node and its fostered siblings or trailing document comments.
 #[inline(always)]
-attach-frame: String -> List (String, String) -> HtmlNode -> Children -> Children -> Children
+attach-frame: String -> List (String, String) -> Node -> Children -> Children -> Children
 attach-frame name attrs kids nearby siblings = case nearby of
   NoChildren -> ChildElement name attrs kids siblings
   _ -> if name == "html" || name == "body" || name == "tr" || row-group name then
@@ -406,7 +411,7 @@ close-late-head tree = case tree of
   _ -> tree
 
 -- | Locate the completed head among its parent's reversed children.
-add-head-children: Children -> HtmlNode -> Children
+add-head-children: Children -> Node -> Children
 add-head-children siblings late = case siblings of
   NoChildren -> NoChildren
   ChildElement "head" attrs children rest -> ChildElement "head" attrs (join-siblings children late) rest
@@ -416,10 +421,10 @@ add-head-children siblings late = case siblings of
 
 -- | Join a finite sibling list to a second list in document order.
 #[diverges]
-join-siblings: HtmlNode -> HtmlNode -> HtmlNode
+join-siblings: Node -> Node -> Node
 join-siblings first tail = case first of
   HtmlNodesEnd -> tail
-  _ -> link first (join-siblings (html-next first) tail)
+  _ -> link first (join-siblings (next first) tail)
 
 -- | Restore after-head mode once a late metadata element has closed.
 restore-head: Tree -> Tree
@@ -526,8 +531,8 @@ parser-void tag = case tag of
   _ -> void-tag tag
 
 -- | Whether a parser element has an implicit close.
-html-void-element: String -> Bool
-html-void-element name = parser-void name
+void-element: String -> Bool
+void-element name = parser-void name
 
 -- | Elements which populate the head without opening a body.
 head-tag: String -> Bool
@@ -736,7 +741,7 @@ adopt-block tree name attrs between block descendants original below =
     Open tag block-attrs ns mode children fostered _ ->
       let parents = tree-stack context in
       let relocated = Cons (Open tag block-attrs ns mode NoChildren fostered (push-context parents tag ns)) parents in
-      let formatted = Cons (Open name attrs "" HtmlData children NoChildren (push-context relocated name "")) relocated in
+      let formatted = Cons (Open name attrs "" Data children NoChildren (push-context relocated name "")) relocated in
       with-stack context (restore-open descendants formatted)
 
 -- | The adoption agency only clones formatting within three frames of the block.
@@ -911,7 +916,7 @@ foster-sibling name rest =
   name == "table" || ((name == "tr" || row-group name) && top-name rest == "template" && top-namespace rest == "")
 
 -- | A table's non-table element children move in front of the table.
-foster-parent: String -> HtmlNode -> Bool
+foster-parent: String -> Node -> Bool
 foster-parent parent node = case node of
   HtmlElement name attrs _ _ -> foster-element parent name attrs
   _ -> False
@@ -921,12 +926,12 @@ foster-element: String -> String -> List (String, String) -> Bool
 foster-element parent name attrs =
   if parent == "table" || row-group parent || parent == "tr" then
     if name == "input" then
-      case find-attribute attrs "type" of Some value -> not (html-ascii-lower value == "hidden"); None -> True
+      case find-attribute attrs "type" of Some value -> not (ascii-lower value == "hidden"); None -> True
     else not (table-tag name || member name ["template", "script", "style", "form"])
   else False
 
 -- | Store a fostered element on the nearest open table.
-foster-node: List Frame -> HtmlNode -> List Frame
+foster-node: List Frame -> Node -> List Frame
 foster-node stack node = case stack of
   Nil -> Nil
   Cons frame rest -> case frame of
@@ -942,7 +947,7 @@ foreign-integration stack tag = case stack of
     if ns == "svg" then member name ["foreignobject", "desc", "title"]
     else if ns == "math" then
       let html-encoding = case find-attribute attrs "encoding" of
-            Some value -> member (html-ascii-lower value) ["text/html", "application/xhtml+xml"]
+            Some value -> member (ascii-lower value) ["text/html", "application/xhtml+xml"]
             None -> False in
       (member name ["mi", "mo", "mn", "ms", "mtext"] && not (tag == "mglyph" || tag == "malignmark")) ||
       (name == "annotation-xml" && (tag == "svg" || html-encoding))
@@ -1151,7 +1156,7 @@ frameset-name: String -> List (String, String) -> String -> Bool
 frameset-name name attrs ns =
   if not (ns == "") || formatting-tag name then True
   else if name == "input" then
-    case find-attribute attrs "type" of Some value -> html-ascii-lower value == "hidden"; None -> False
+    case find-attribute attrs "type" of Some value -> ascii-lower value == "hidden"; None -> False
   else if block-tag name then not (member name ["table", "pre", "listing", "li", "dd", "dt", "hr", "xmp", "plaintext"])
   else member name ["body", "param", "source", "track", "option", "optgroup", "script", "style", "noembed", "noframes", "rb", "rtc", "rp", "rt"]
 
@@ -1165,27 +1170,27 @@ frameset-children children = case children of
     text-space latest && not (some-item (\part -> not (text-space part)) parts) && frameset-children rest
 
 -- | Check a completed element and its children before accepting a frameset.
-frameset-element: String -> List (String, String) -> HtmlNode -> Bool
+frameset-element: String -> List (String, String) -> Node -> Bool
 frameset-element name attrs kids =
   let ns = if byte-length name >= 4 && member (slice name 0 4) ["svg ", "math"] then "foreign" else "" in
   frameset-name name attrs ns && (if ns == "" then frameset-node kids else frameset-foreign-children kids)
 
 -- | The foreign text flag already accounts for character data in these children.
 #[diverges]
-frameset-foreign-children: HtmlNode -> Bool
+frameset-foreign-children: Node -> Bool
 frameset-foreign-children node = case node of
   HtmlElement name attrs children rest -> frameset-element name attrs children && frameset-foreign-children rest
   HtmlNodesEnd -> True
-  _ -> frameset-foreign-children (html-next node)
+  _ -> frameset-foreign-children (next node)
 
 -- | Check a completed node stored in the pending body.
 #[diverges]
-frameset-node: HtmlNode -> Bool
+frameset-node: Node -> Bool
 frameset-node node = case node of
   HtmlElement name attrs children next -> frameset-element name attrs children && frameset-node next
   HtmlText text next -> text-space text && frameset-node next
   HtmlNodesEnd -> True
-  _ -> frameset-node (html-next node)
+  _ -> frameset-node (text/html/document/next node)
 
 -- | Apply pre-insertion paragraph, heading, form-control and ruby scope rules.
 prepare-body-tag: Tree -> List Frame -> String -> Bool -> Tree
@@ -1344,13 +1349,13 @@ end-in-scope stack tag = case stack of
 -- | Advance over the whitespace prefix of a byte span.
 leading-space: Bytes -> I64 -> I64 -> I64
 leading-space b i end =
-  if 0 <= i && i < end && i < len-i64 b && html-space (get-u8-at b i)
+  if 0 <= i && i < end && i < len-i64 b && space (get-u8-at b i)
   then leading-space b (wrapping-add-i64 i 1) end else i
 
 -- | Advance to the next whitespace byte in a frameset text interval.
 leading-nonspace: Bytes -> I64 -> I64 -> I64
 leading-nonspace b i end =
-  if 0 <= i && i < end && i < len-i64 b && not (html-space (get-u8-at b i))
+  if 0 <= i && i < end && i < len-i64 b && not (space (get-u8-at b i))
   then leading-nonspace b (wrapping-add-i64 i 1) end else i
 
 -- | Preserve every whitespace run while ignoring other frameset text.
@@ -1361,7 +1366,7 @@ frameset-text b i end tree =
     let start = leading-nonspace b i end in
     let stop = leading-space b start end in
     if stop <= start then tree
-    else frameset-text b stop end (append-characters tree (html-text-span b start stop))
+    else frameset-text b stop end (append-characters tree (text-span b start stop))
 
 -- | Classify a synthesized character token for the insertion dispatcher.
 text-space: String -> Bool
@@ -1405,7 +1410,7 @@ append-raw-characters: Tree -> String -> Tree
 append-raw-characters tree value = case tree of
   Building _ _ _ formatting _ -> case formatting of
     PendingFormatting _ _ -> case top-mode tree of
-      HtmlPlaintext -> append-characters (set-current-mode (reconstruct tree) HtmlPlaintext) value
+      Plaintext -> append-characters (set-current-mode (reconstruct tree) Plaintext) value
       _ -> append-characters tree value
     _ -> append-characters tree value
 
@@ -1442,28 +1447,28 @@ source-characters b start end tree = case tree of
                then wrapping-add-i64 start 1 else start in
     let prepared = if skip then with-leading-lf tree False else tree in
     if from >= end then prepared
-    else if raw-mode stack then append-raw-characters prepared (html-text-span b from end)
+    else if raw-mode stack then append-raw-characters prepared (text-span b from end)
     else if not (top-namespace stack == "") then
-      append-foreign-characters prepared (html-text-span b from end) (leading-space b from end == end)
+      append-foreign-characters prepared (text-span b from end) (leading-space b from end == end)
     else case mode of
       InBody ->
         let context = top-name stack in
         if not (context-open stack 10) && not (context == "colgroup") then
-          append-characters (reconstruct prepared) (html-text-span b from end)
+          append-characters (reconstruct prepared) (text-span b from end)
         else if context == "colgroup" || eq-u8 (template-mode stack) 32 then
           let split = leading-space b from end in
-          let prefix = if from < split then body-text prepared (html-text-span b from split) True else prepared in
-          if split < end then body-text prefix (html-text-span b split end) False else prefix
+          let prefix = if from < split then body-text prepared (text-span b from split) True else prepared in
+          if split < end then body-text prefix (text-span b split end) False else prefix
         else
           let table = context == "table" || row-group context || context == "tr" in
-          body-text prepared (html-text-span b from end) (table && leading-space b from end == end)
+          body-text prepared (text-span b from end) (table && leading-space b from end == end)
       InFrameset -> frameset-text b from end prepared
       AfterFrameset -> frameset-text b from end prepared
       AfterFramesetHtml -> frameset-text b from end prepared
       _ ->
         let split = leading-space b from end in
-        let prefix = if from < split then characters prepared (html-text-span b from split) True else prepared in
-        if split < end then characters prefix (html-text-span b split end) False else prefix
+        let prefix = if from < split then characters prepared (text-span b from split) True else prepared in
+        if split < end then characters prefix (text-span b split end) False else prefix
 
 -- | Accept a comment at the correct document insertion location.
 insert-comment: Tree -> String -> Tree
@@ -1477,7 +1482,7 @@ insert-comment tree text = case tree of
       _ -> append-node tree node
 
 -- | Remember a comment after the document or body without closing its open descendants.
-trailing-comment: List Frame -> String -> HtmlNode -> List Frame
+trailing-comment: List Frame -> String -> Node -> List Frame
 trailing-comment stack parent node = case stack of
   Nil -> Nil
   Cons (Open name attrs ns mode kids nearby flags) rest ->
@@ -1527,13 +1532,13 @@ start tree tag attrs self = case tree of
 -- | Dispatch common tags directly in normal body content.
 simple-body-start: Tree -> List Frame -> String -> List (String, String) -> Bool -> Tree
 simple-body-start tree stack tag attrs self = case tag of
-  "div" -> push-with-mode (close-paragraph tree) tag attrs "" HtmlData
-  "p" -> push-with-mode (close-paragraph tree) tag attrs "" HtmlData
-  "span" -> push-with-mode (reconstruct tree) tag attrs "" HtmlData
-  "em" -> push-with-mode (reconstruct tree) tag attrs "" HtmlData
-  "b" -> push-with-mode (reconstruct tree) tag attrs "" HtmlData
-  "i" -> push-with-mode (reconstruct tree) tag attrs "" HtmlData
-  "strong" -> push-with-mode (reconstruct tree) tag attrs "" HtmlData
+  "div" -> push-with-mode (close-paragraph tree) tag attrs "" Data
+  "p" -> push-with-mode (close-paragraph tree) tag attrs "" Data
+  "span" -> push-with-mode (reconstruct tree) tag attrs "" Data
+  "em" -> push-with-mode (reconstruct tree) tag attrs "" Data
+  "b" -> push-with-mode (reconstruct tree) tag attrs "" Data
+  "i" -> push-with-mode (reconstruct tree) tag attrs "" Data
+  "strong" -> push-with-mode (reconstruct tree) tag attrs "" Data
   "head" -> tree
   "frame" -> tree
   "html" -> body-start tree tag attrs self
@@ -1553,7 +1558,7 @@ after-frameset-start tree tag attrs self =
 end-tag: Tree -> String -> Tree
 end-tag tree tag = case tree of
   Building mode stack _ _ _ ->
-    if raw-mode stack then if real-top stack then restore-head (close-top tree) else set-current-mode tree HtmlData
+    if raw-mode stack then if real-top stack then restore-head (close-top tree) else set-current-mode tree Data
     else case mode of
       Initial -> end-tag (with-mode tree BeforeHtml) tag
       BeforeHtml ->
@@ -1582,42 +1587,42 @@ end-tag tree tag = case tree of
       _ -> body-end tree tag
 
 -- | A fragment's synthetic element can leave RCDATA without being inserted into its output.
-set-current-mode: Tree -> HtmlMode -> Tree
+set-current-mode: Tree -> Mode -> Tree
 set-current-mode tree mode = case tree of
   Building _ stack _ _ _ -> case stack of
     Cons (Open name attrs ns _ children fostered flags) rest -> with-stack tree (Cons (Open name attrs ns mode children fostered flags) rest)
     Nil -> tree
 
 -- | Consume a non-EOF token from the tokenizer.
-insert-token: Bytes -> Tree -> HtmlToken -> Tree
+insert-token: Bytes -> Tree -> Token -> Tree
 insert-token b tree token = case tree of
   Building mode stack _ _ flags ->
     let skip = ne-u8 (bit-and-u8 flags 1) 0 in
     let cleared = if skip then with-leading-lf tree False else tree in
     case token of
-      HtmlSourceText lo hi -> source-characters b lo hi tree
-      HtmlCharacters value ->
+      SourceText lo hi -> source-characters b lo hi tree
+      Characters value ->
         if skip && value == "\n" then cleared
         else characters cleared value (text-space value)
-      HtmlNull -> if foreign-integration stack "" then cleared else append-characters cleared "�"
-      HtmlCommentToken text -> insert-comment cleared text
-      HtmlDocumentType name public system force -> case mode of
+      Null -> if foreign-integration stack "" then cleared else append-characters cleared "�"
+      CommentToken text -> insert-comment cleared text
+      DocumentType name public system force -> case mode of
         Initial ->
           let value = case name of None -> ""; Some tag -> tag in
           let standards = not force && value == "html" && not (quirks-public public || quirks-system system) in
           append-document (with-mode (set-standards tree standards) BeforeHtml)
             (HtmlDoctypeNode value public system HtmlNodesEnd)
         _ -> tree
-      HtmlStartTag name attrs self -> start cleared name attrs self
-      HtmlEndTag name -> end-tag cleared name
-      HtmlIgnored -> tree
-      HtmlEnd -> tree
+      StartTag name attrs self -> start cleared name attrs self
+      EndTag name -> end-tag cleared name
+      Ignored -> tree
+      End -> tree
 
 -- | Tokenize and insert in one pass without allocating a token list.
 #[diverges]
 parse-from: Bytes -> I64 -> Tree -> Tree
-parse-from b at tree = case html-token b at (top-mode tree) of
-  (HtmlEnd, _) -> tree
+parse-from b at tree = case tokenizer/token b at (top-mode tree) of
+  (End, _) -> tree
   (token, after) -> if at < after then parse-from b after (insert-token b tree token) else tree
 
 -- | Insert missing document elements at EOF.
@@ -1637,7 +1642,7 @@ complete-document tree = case tree of
 
 -- | Close all open frames and return the resulting top-level spine.
 #[diverges]
-finish: Tree -> HtmlNode
+finish: Tree -> Node
 finish tree = case tree of
   Building _ stack nodes _ _ -> case stack of
     Nil -> freeze nodes HtmlNodesEnd
@@ -1649,8 +1654,8 @@ parse-document-tree source =
   complete-document (parse-from source 0 (Building Initial Nil NoChildren NoFormatting 0))
 
 -- | Parse top-level nodes, including document comments and any populated selected content.
-html-parse-nodes: Bytes -> HtmlNode
-html-parse-nodes source =
+parse-nodes: Bytes -> Node
+parse-nodes source =
   let tree = parse-document-tree source in
   let nodes = finish tree in
   case tree of
@@ -1659,7 +1664,7 @@ html-parse-nodes source =
 
 -- | Find a select's first explicitly selected option or its first option in tree order.
 #[diverges]
-find-option: HtmlNode -> Bool -> Option HtmlNode
+find-option: Node -> Bool -> Option Node
 find-option nodes explicit = case nodes of
   HtmlNodesEnd -> None
   HtmlElement "option" attrs children rest ->
@@ -1670,30 +1675,30 @@ find-option nodes explicit = case nodes of
   HtmlElement _ _ children rest -> case find-option children explicit of
     None -> find-option rest explicit
     found -> found
-  _ -> find-option (html-next nodes) explicit
+  _ -> find-option (next nodes) explicit
 
 -- | Test for a selectedcontent descendant before copying select children.
 #[diverges]
-contains-selected-content: HtmlNode -> Bool
+contains-selected-content: Node -> Bool
 contains-selected-content nodes = case nodes of
   HtmlElement name _ children rest ->
     name == "selectedcontent" || contains-selected-content children || contains-selected-content rest
   HtmlNodesEnd -> False
-  _ -> contains-selected-content (html-next nodes)
+  _ -> contains-selected-content (next nodes)
 
 -- | Replace each selectedcontent subtree with the chosen option's children.
 #[diverges]
-fill-selected-content: HtmlNode -> HtmlNode -> HtmlNode
+fill-selected-content: Node -> Node -> Node
 fill-selected-content nodes selected = case nodes of
   HtmlNodesEnd -> nodes
   HtmlElement name attrs children rest ->
     let kids = if name == "selectedcontent" then selected else fill-selected-content children selected in
     HtmlElement name attrs kids (fill-selected-content rest selected)
-  _ -> link nodes (fill-selected-content (html-next nodes) selected)
+  _ -> link nodes (fill-selected-content (next nodes) selected)
 
 -- | Populate nested selects before visiting a select's own selectedcontent elements.
 #[diverges]
-populate-selected: HtmlNode -> HtmlNode
+populate-selected: Node -> Node
 populate-selected nodes = case nodes of
   HtmlNodesEnd -> nodes
   HtmlElement name attrs children rest ->
@@ -1707,32 +1712,32 @@ populate-selected nodes = case nodes of
                  in fill-selected-content populated option
                else populated in
     HtmlElement name attrs kids (populate-selected rest)
-  _ -> link nodes (populate-selected (html-next nodes))
+  _ -> link nodes (populate-selected (next nodes))
 
 -- | Select the optional doctype from the document's top-level nodes.
 #[diverges]
-find-doctype: HtmlNode -> Option HtmlDoctype
+find-doctype: Node -> Option HtmlDoctype
 find-doctype node = case node of
   HtmlDoctypeNode name public system _ -> Some (Doctype (Some name) public system)
   HtmlNodesEnd -> None
-  _ -> find-doctype (html-next node)
+  _ -> find-doctype (next node)
 
 -- | Select and detach the first HTML element.
 #[diverges]
-find-root: HtmlNode -> HtmlNode
+find-root: Node -> Node
 find-root nodes = case nodes of
   HtmlElement "html" attrs children _ -> HtmlElement "html" attrs children HtmlNodesEnd
   HtmlNodesEnd -> HtmlElement "html" Nil HtmlNodesEnd HtmlNodesEnd
-  _ -> find-root (html-next nodes)
+  _ -> find-root (next nodes)
 
 -- | Parse an HTML document and obtain its doctype and root.
-html-parse: Bytes -> HtmlDocument
-html-parse source =
+parse: Bytes -> HtmlDocument
+parse source =
   let nodes = finish (parse-document-tree source) in Document (find-doctype nodes) (find-root nodes)
 
 -- | The synthetic fragment root is excluded from the result.
 #[diverges]
-fragment-result: Tree -> HtmlNode
+fragment-result: Tree -> Node
 fragment-result tree = case tree of
   Building _ stack _ _ _ -> case stack of
     Cons (Open name _ _ _ kids before _) rest -> case rest of
@@ -1744,48 +1749,48 @@ fragment-result tree = case tree of
     Nil -> HtmlNodesEnd
 
 -- | Parse HTML in an element context, optionally in the SVG or MathML namespace.
-html-parse-fragment: String -> Option String -> Bytes -> HtmlNode
-html-parse-fragment tag namespace source =
-  let name = html-ascii-lower tag in
+parse-fragment: String -> Option String -> Bytes -> Node
+parse-fragment tag namespace source =
+  let name = ascii-lower tag in
   let ns = case namespace of Some domain -> domain; None -> "" in
   let mode = if name == "html" && ns == "" then BeforeHead
              else if name == "frameset" && ns == "" then InFrameset else InBody in
   let fragment = push (push (Building mode Nil NoChildren NoFormatting 2) "#fragment" Nil "") name Nil ns in
   let ready = if ns == "" && member name ["script", "style", "xmp", "iframe", "noembed", "noframes", "noscript"]
-              then set-current-mode fragment HtmlPlaintext else fragment in
+              then set-current-mode fragment Plaintext else fragment in
   let parsed = parse-from source 0 ready in
   fragment-result (if name == "html" && ns == "" then complete-document parsed else parsed)
 
 -- | Collect character data from a node and its descendants.
-html-text-content: HtmlNode -> String
-html-text-content node =
-  string/finish (collect-text node (string/new ()))
+text-content: Node -> String
+text-content node =
+  string/sb-finish (collect-text node (string/sb-new ()))
 
 -- | Append only this node's character data.
-collect-text: HtmlNode -> Builder %1 -> Builder
+collect-text: Node -> Builder %1 -> Builder
 collect-text node builder = case node of
   HtmlElement _ _ children _ -> collect-children children builder
-  HtmlText text _ -> push-str builder text
+  HtmlText text _ -> sb-push-str builder text
   _ -> builder
 
 -- | Collect a child spine in document order.
 #[diverges]
-collect-children: HtmlNode -> Builder %1 -> Builder
+collect-children: Node -> Builder %1 -> Builder
 collect-children node builder = case node of
   HtmlNodesEnd -> builder
-  _ -> collect-children (html-next node) (collect-text node builder)
+  _ -> collect-children (next node) (collect-text node builder)
 
 -- | Emit a string using the byte builder.
 append-string: BytesBuilder %1 -> String -> BytesBuilder
-append-string builder value = bb-push-bytes builder (to-bytes value)
+append-string builder value = push-bytes builder (to-bytes value)
 
 -- | Append the contextual replacement directly as little-endian bytes.
 write-entity: BytesBuilder %1 -> U8 -> BytesBuilder
 write-entity builder c =
-  if eq-u8 c 60 then bb-push-u32-le builder 0x3b746c26 -- &lt;
-  else if eq-u8 c 62 then bb-push-u32-le builder 0x3b746726 -- &gt;
-  else if eq-u8 c 38 then bb-push-u8 (bb-push-u32-le builder 0x706d6126) 59 -- &amp;
-  else bb-push-u16-le (bb-push-u32-le builder 0x6f757126) 0x3b74 -- &quot;
+  if eq-u8 c 60 then push-u32-le builder 0x3b746c26 -- &lt;
+  else if eq-u8 c 62 then push-u32-le builder 0x3b746726 -- &gt;
+  else if eq-u8 c 38 then push-u8 (push-u32-le builder 0x706d6126) 59 -- &amp;
+  else push-u16-le (push-u32-le builder 0x6f757126) 0x3b74 -- &quot;
 
 -- | Search for the first escapable byte in a checked source interval.
 escape-tail: Bytes -> I64 -> Bool -> I64
@@ -1822,16 +1827,16 @@ write-escaped b i attribute builder =
   let stop = escape-scan b i attribute in
   let len = len-i64 b in
   if 0 <= stop && stop < len then
-    let clean = bb-push-bytes-slice builder b i (wrapping-sub-i64 stop i) in
+    let clean = push-bytes-slice builder b i (wrapping-sub-i64 stop i) in
     write-escaped b (wrapping-add-i64 stop 1) attribute (write-entity clean (get-u8-at b stop))
-  else if i == 0 then bb-push-bytes builder b
-  else bb-push-bytes-slice builder b i (wrapping-sub-i64 len i)
+  else if i == 0 then push-bytes builder b
+  else push-bytes-slice builder b i (wrapping-sub-i64 len i)
 
 -- | Escape text for a double-quoted HTML attribute.
-html-escape-attribute-bytes: String -> Bytes
-html-escape-attribute-bytes value =
+escape-attribute-bytes: String -> Bytes
+escape-attribute-bytes value =
   let raw = to-bytes value in
-  bb-finish (write-escaped raw 0 True (bb-with-capacity (len-i64 raw)))
+  bytes-builder/finish (write-escaped raw 0 True (with-capacity (len-i64 raw)))
 
 -- | Boolean attributes serialize without an empty quoted value.
 boolean-attribute: String -> Bool
@@ -1844,59 +1849,59 @@ write-attributes: List (String, String) -> BytesBuilder %1 -> BytesBuilder
 write-attributes attrs builder = case attrs of
   Nil -> builder
   Cons (name, value) rest ->
-    let named = append-string (bb-push-u8 builder 32) name in
+    let named = append-string (push-u8 builder 32) name in
     if value == "" && boolean-attribute name then write-attributes rest named
     else
       -- Emit '=' and the opening double quote in one little-endian write.
-      let quoted = write-escaped (to-bytes value) 0 True (bb-push-u16-le named 8765) in
-      write-attributes rest (bb-push-u8 quoted 34)
+      let quoted = write-escaped (to-bytes value) 0 True (push-u16-le named 8765) in
+      write-attributes rest (push-u8 quoted 34)
 
 -- | Emit one node and its children with Wireform's HTML serializer rules.
-write-node: HtmlNode -> BytesBuilder %1 -> BytesBuilder
+write-node: Node -> BytesBuilder %1 -> BytesBuilder
 write-node node builder = case node of
   HtmlNodesEnd -> builder
   HtmlText text _ -> write-escaped (to-bytes text) 0 False builder
   HtmlComment text _ -> append-string (append-string (append-string builder "<!--") text) "-->"
-  HtmlDoctypeNode name _ _ _ -> bb-push-u8 (append-string (append-string builder "<!DOCTYPE ") name) 62
+  HtmlDoctypeNode name _ _ _ -> push-u8 (append-string (append-string builder "<!DOCTYPE ") name) 62
   HtmlElement name attrs children _ -> write-element name attrs children builder
 
 -- | Encode a general element name and apply the void-element rules.
-write-element: String -> List (String, String) -> HtmlNode -> BytesBuilder %1 -> BytesBuilder
+write-element: String -> List (String, String) -> Node -> BytesBuilder %1 -> BytesBuilder
 write-element name attrs children builder =
   let raw = to-bytes name in
-  let open = bb-push-u8 (write-attributes attrs (bb-push-bytes (bb-push-u8 builder 60) raw)) 62 in
+  let open = push-u8 (write-attributes attrs (push-bytes (push-u8 builder 60) raw)) 62 in
   if void-tag name then open
   else
     let body = write-children children open in
     -- Emit '</' in one little-endian write.
-    bb-push-u8 (bb-push-bytes (bb-push-u16-le body 12092) raw) 62
+    push-u8 (push-bytes (push-u16-le body 12092) raw) 62
 
 -- | Emit all elements in a child spine.
 #[diverges]
-write-children: HtmlNode -> BytesBuilder %1 -> BytesBuilder
+write-children: Node -> BytesBuilder %1 -> BytesBuilder
 write-children nodes builder = case nodes of
   HtmlNodesEnd -> builder
   HtmlElement name attrs children rest -> write-children rest (write-element name attrs children builder)
   HtmlText value rest -> write-children rest (write-escaped (to-bytes value) 0 False builder)
-  _ -> write-children (html-next nodes) (write-node nodes builder)
+  _ -> write-children (next nodes) (write-node nodes builder)
 
 -- | Serialize one node and its descendants to UTF-8 HTML bytes.
-html-serialize-node: HtmlNode -> Bytes
-html-serialize-node node = bb-finish (write-node node (bb-new ()))
+serialize-node: Node -> Bytes
+serialize-node node = bytes-builder/finish (write-node node (bytes-builder/new ()))
 
 -- | Serialize a sibling spine, such as the result of fragment parsing.
-html-serialize-nodes: HtmlNode -> Bytes
-html-serialize-nodes nodes = bb-finish (write-children nodes (bb-new ()))
+serialize-nodes: Node -> Bytes
+serialize-nodes nodes = bytes-builder/finish (write-children nodes (bytes-builder/new ()))
 
 -- | Serialize the document doctype and root to UTF-8 HTML bytes.
-html-serialize: HtmlDocument -> Bytes
-html-serialize doc = case doc of
+serialize: HtmlDocument -> Bytes
+serialize doc = case doc of
   Document doctype root -> case doctype of
-    None -> html-serialize-node root
+    None -> serialize-node root
     Some (Doctype name _ _) ->
       let tag = case name of None -> "html"; Some value -> value in
-      let buffer = write-node (HtmlDoctypeNode tag None None HtmlNodesEnd) (bb-new ()) in
-      bb-finish (write-node root (bb-push-u8 buffer 10))
+      let buffer = write-node (HtmlDoctypeNode tag None None HtmlNodesEnd) (bytes-builder/new ()) in
+      bytes-builder/finish (write-node root (push-u8 buffer 10))
 
 -- | Restore the SVG element-name capitalization used in the DOM.
 svg-name: String -> String
@@ -2103,7 +2108,7 @@ quirks-public: Option String -> Bool
 quirks-public public = case public of
   None -> False
   Some identifier ->
-    let name = html-ascii-lower identifier in
+    let name = ascii-lower identifier in
     member name ["-//w3o//dtd w3 html strict 3.0//en//", "-/w3c/dtd html 4.0 transitional/en", "html"] ||
       some-item (\prefix -> string-starts-with prefix name) quirks-prefixes
 
@@ -2111,7 +2116,7 @@ quirks-public public = case public of
 quirks-system: Option String -> Bool
 quirks-system system = case system of
   None -> False
-  Some identifier -> html-ascii-lower identifier == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
+  Some identifier -> ascii-lower identifier == "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd"
 
 -- | Legacy public identifier prefixes in the HTML5 quirks table.
 quirks-prefixes: List String

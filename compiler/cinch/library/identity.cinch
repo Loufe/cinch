@@ -7,6 +7,7 @@
 -- recorded with an empty symbol, so shadowing is the resolver's answer
 -- rather than a guess from token order.
 
+import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/ast
 import cinch/builtin (builtin-bindings, primitive-type-names)
@@ -18,7 +19,7 @@ import cinch/resolve (build-scope)
 import cinch/resolve/scope (Binding, GlobalId, Scoped, View, binding-symbol, collect-implicit-ctors, global-name, import-views, module-order, own-bindings, reference-names)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import data/bool as bool
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/list as list
 import text/lex (span-start)
 import text/lex/token (Span)
@@ -306,15 +307,15 @@ type-head ty = case ty of
 -- The module that declares each class, or "" when several declare it.
 class-homes: list/List Module -> HashMap String String
 class-homes modules = list/foldl (\acc m -> list/foldl (\seen d -> case d of
-  DClass s name params members -> hash-map-insert name (case hash-map-lookup name seen of Some other -> ""; None -> (m: Module).name) seen
-  other -> seen) acc (module-decls m)) hash-map-empty modules
+  DClass s name params members -> hash-map/insert name (case hash-map/lookup name seen of Some other -> ""; None -> (m: Module).name) seen
+  other -> seen) acc (module-decls m)) empty modules
 
 -- A base module may instantiate a class it does not import. The class keeps
 -- its written name, and its own module may not have been resolved yet.
 class-owner: HashMap String (String, String) -> HashMap String String -> String -> Option (String, String)
-class-owner owners classes head = case hash-map-lookup head owners of
+class-owner owners classes head = case hash-map/lookup head owners of
   Some pair -> Some pair
-  None -> case hash-map-lookup head classes of
+  None -> case hash-map/lookup head classes of
     Some "" -> None
     Some home -> Some (home, head)
     None -> None
@@ -348,7 +349,7 @@ import-row: View -> ImportScope
 import-row v = ImportScope v.path v.qualifier v.only (list/map named-of v.selected)
 
 own-owners: String -> list/List Binding -> HashMap String (String, String) -> HashMap String (String, String)
-own-owners home rows acc = list/foldl (\seen b -> hash-map-insert (binding-symbol b) (home, (b: Binding).name) seen) acc rows
+own-owners home rows acc = list/foldl (\seen b -> hash-map/insert (binding-symbol b) (home, (b: Binding).name) seen) acc rows
 
 -- What a `#[when(...)]` declaration defines. A signature and its clauses
 -- are separate declarations of one name.
@@ -362,7 +363,7 @@ conditional-key d = case d of
 conditional-counts: list/List Decl -> HashMap String Nat
 conditional-counts decls = list/foldl (\acc d -> case conditional-key d of
   None -> acc
-  Some key -> hash-map-insert key (case hash-map-lookup key acc of Some n -> n + 1; None -> 1) acc) hash-map-empty decls
+  Some key -> hash-map/insert key (case hash-map/lookup key acc of Some n -> n + 1; None -> 1) acc) empty decls
 
 -- The compiler keeps one platform's declarations before it resolves names.
 -- Variant `n` keeps the nth definition of every conditional name, or its
@@ -372,10 +373,10 @@ platform-variant n counts decls seen = case decls of
   [] -> []
   d : rest -> case (conditional-key d, d) of
     (Some key, DConditional s guards inner) ->
-      let place = case hash-map-lookup key seen of Some at -> at; None -> 0
-          total = case hash-map-lookup key counts of Some count -> count; None -> 1
+      let place = case hash-map/lookup key seen of Some at -> at; None -> 0
+          total = case hash-map/lookup key counts of Some count -> count; None -> 1
           wanted = if n < total then n else saturating-sub total 1
-          more = platform-variant n counts rest (hash-map-insert key (place + 1) seen)
+          more = platform-variant n counts rest (hash-map/insert key (place + 1) seen)
       in if place == wanted then inner : more else more
     (_, DConditional s guards (DImport at path mods alias members hidden args)) -> d : platform-variant n counts rest seen
     (_, DConditional s guards inner) -> inner : platform-variant n counts rest seen
@@ -389,15 +390,15 @@ variant-uses: list/List NameUse -> list/List (list/List NameUse) -> list/List Na
 variant-uses first others = case others of
   [] -> first
   next : rest ->
-    let known = list/foldl (\acc use -> hash-map-insert (nat-to-string (use: NameUse).use-at) True acc) hash-map-empty first
+    let known = list/foldl (\acc use -> hash-map/insert (nat-to-string (use: NameUse).use-at) True acc) empty first
     in variant-uses (first <> list/filter (\use -> bool/not (member? (nat-to-string (use: NameUse).use-at) known)) next) rest
 
 resolve-one: HashMap String Bool -> HashMap String String -> Bool -> Resolving -> (WorkspaceModule, ParseResult, Module) -> Resolving
 resolve-one sources classes shared st (file, parsed, written) =
   let written-decls = module-decls written
       counts = conditional-counts written-decls
-      variant = \n -> Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (platform-variant n counts written-decls hash-map-empty) hash-map-empty))
-      variants = list/foldl (\most (key, count) -> if count > most then count else most) 1 (hash-map-to-list counts)
+      variant = \n -> Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (platform-variant n counts written-decls empty) empty))
+      variants = list/foldl (\most (key, count) -> if count > most then count else most) 1 (to-list counts)
       later-uses = list/map (\n -> let (body-scope, _, _) = build-scope sources (variant (n + 1)) st.rs-done [] [] []
         in list/reverse (list/foldl decl-uses [] body-scope.body)) (numbers-below (saturating-sub variants 1) [])
       m = variant 0
@@ -417,12 +418,12 @@ resolve-one sources classes shared st (file, parsed, written) =
         (list/concat-map (bundle-rows home) decls)
         errors
         shared
-        (case hash-map-lookup "prelude" st.rs-done of Some _ -> True; None -> False)
-        (platform-alternates st.rs-done written-decls hash-map-empty hash-map-empty)
+        (case hash-map/lookup "prelude" st.rs-done of Some _ -> True; None -> False)
+        (platform-alternates st.rs-done written-decls empty empty)
         (list/filter-map (\d -> case d of
           DConditional s guards (DImport at path mods alias members hidden args) -> Some path
           other -> None) written-decls)
-  in Resolving (if shared then hash-map-insert home scoped st.rs-done else st.rs-done) owners (row : st.rs-out)
+  in Resolving (if shared then hash-map/insert home scoped st.rs-done else st.rs-done) owners (row : st.rs-out)
 
 data Parsed = {
   pw-shared: list/List (WorkspaceModule, ParseResult, Module),
@@ -438,8 +439,8 @@ parse-one root acc file = case parse-module file of
     [] -> acc
     m : rest ->
       let entry = (file, parsed, m)
-          importable = shared-module? root file.workspace-module-path && (case hash-map-lookup m.name acc.pw-names of None -> True; Some _ -> False)
-      in if importable then Parsed (entry : acc.pw-shared) acc.pw-alone acc.pw-unparsed (hash-map-insert m.name entry acc.pw-names)
+          importable = shared-module? root file.workspace-module-path && (case hash-map/lookup m.name acc.pw-names of None -> True; Some _ -> False)
+      in if importable then Parsed (entry : acc.pw-shared) acc.pw-alone acc.pw-unparsed (hash-map/insert m.name entry acc.pw-names)
          else Parsed acc.pw-shared (entry : acc.pw-alone) acc.pw-unparsed acc.pw-names
 
 module-of: (WorkspaceModule, ParseResult, Module) -> Module
@@ -453,10 +454,10 @@ unconditional d = case d of
   other -> other
 
 surface-bindings: HashMap String Scoped -> String -> list/List Binding
-surface-bindings done path = case hash-map-lookup path done of Some source -> source.surface; None -> []
+surface-bindings done path = case hash-map/lookup path done of Some source -> source.surface; None -> []
 
 add-names: list/List String -> HashMap String Bool -> HashMap String Bool
-add-names names set = list/foldl (\acc n -> hash-map-insert n True acc) set names
+add-names names set = list/foldl (\acc n -> hash-map/insert n True acc) set names
 
 platform-alternates: HashMap String Scoped -> list/List Decl -> HashMap String Bool -> HashMap String Bool -> HashMap String Bool
 platform-alternates done decls seen acc = case decls of
@@ -490,38 +491,38 @@ import-paths m = list/filter-map (\d -> case unconditional d of
 
 -- Paths no workspace file provides: generated or toolchain-supplied modules.
 absent-imports: HashMap String (WorkspaceModule, ParseResult, Module) -> list/List Module -> HashMap String Bool
-absent-imports names modules = list/foldl (\acc m -> list/foldl (\seen path -> case hash-map-lookup path names of
+absent-imports names modules = list/foldl (\acc m -> list/foldl (\seen path -> case hash-map/lookup path names of
   Some _ -> seen
-  None -> hash-map-insert path True seen) acc (import-paths m)) hash-map-empty modules
+  None -> hash-map/insert path True seen) acc (import-paths m)) empty modules
 
 #[diverges]
 import-closure: HashMap String (WorkspaceModule, ParseResult, Module) -> list/List String -> HashMap String Bool -> HashMap String Bool
 import-closure names pending seen = case pending of
   [] -> seen
-  path : rest -> case (hash-map-lookup path seen, hash-map-lookup path names) of
-    (None, Some entry) -> import-closure names (import-paths (module-of entry) <> rest) (hash-map-insert path True seen)
+  path : rest -> case (hash-map/lookup path seen, hash-map/lookup path names) of
+    (None, Some entry) -> import-closure names (import-paths (module-of entry) <> rest) (hash-map/insert path True seen)
     other -> import-closure names rest seen
 
 member?: String -> HashMap String Bool -> Bool
-member? name set = case hash-map-lookup name set of Some _ -> True; None -> False
+member? name set = case hash-map/lookup name set of Some _ -> True; None -> False
 
 index-identities: Workspace -> IdentityIndex
 index-identities ws =
-  let parsed = list/foldl (parse-one ws.workspace-root) (Parsed [] [] [] hash-map-empty) ws.workspace-files
+  let parsed = list/foldl (parse-one ws.workspace-root) (Parsed [] [] [] empty) ws.workspace-files
       names = parsed.pw-names
       modules = list/reverse (list/map module-of parsed.pw-shared)
       -- A conditional import orders its module like any other.
       dependencies = list/map (\m -> Module (m: Module).span m.name (decl-spine m.span (list/map unconditional (module-decls m)))) modules
       (ordered, stuck) = module-order dependencies (absent-imports names modules)
-      early = import-closure names ["prelude"] hash-map-empty
+      early = import-closure names ["prelude"] empty
       sorted = list/filter (\m -> member? (m: Module).name early) ordered
         <> list/filter (\m -> bool/not (member? (m: Module).name early)) ordered <> stuck
       sources = reference-names modules
       classes = class-homes modules
-      entries = list/filter-map (\m -> hash-map-lookup (m: Module).name names) sorted
-      shared = list/foldl (resolve-one sources classes True) (Resolving hash-map-empty hash-map-empty []) entries
+      entries = list/filter-map (\m -> hash-map/lookup (m: Module).name names) sorted
+      shared = list/foldl (resolve-one sources classes True) (Resolving empty empty []) entries
       finished = list/foldl (resolve-one sources classes False) shared (list/reverse parsed.pw-alone)
-      prelude-surface = case hash-map-lookup "prelude" shared.rs-done of
+      prelude-surface = case hash-map/lookup "prelude" shared.rs-done of
         Some scoped -> list/map named-of (scoped: Scoped).surface
         None -> []
   in IdentityIndex (list/reverse finished.rs-out) prelude-surface primitive-names finished.rs-owners (list/reverse parsed.pw-unparsed)

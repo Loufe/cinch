@@ -8,15 +8,18 @@
 -- from Crypto.ConstantTime; underlying arbitrary-precision arithmetic uses Data.Nat
 -- and is not constant-time in operand values.
 
+import text/sha256 as sha256
+import text/sha512 as sha512
+import text/asn1 as asn1
 import data/bytes as bytes
 import data/nat as nat
 import data/int as int
 import data/bool as bool
 import algebra/arithmetic
 import algebra/bits
-import crypto/constant-time
+import crypto/constant-time (byte-equal, less-or-equal, select, bytes-equal, copy)
 import data/bytes hiding (set, len)
-import data/bytes/build
+import data/bytes/build as build
 import data/int hiding (mod-nat, sub)
 import data/list
 import data/machine
@@ -24,102 +27,102 @@ import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-righ
 import data/option hiding (from-list, map)
 import data/result as result
 import data/result hiding (from, map)
-import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import effect/sequencing
-import text/asn1
-import text/md5
-import text/sha1
-import text/sha256
-import text/sha512
+import text/asn1 (Asn1, Asn1Integer, Asn1Sequence, sequence, decode, encode)
+import text/md5 as md5
+import text/sha1 as sha1
+import text/sha256 (sha224-sum)
+import text/sha512 (sha384-sum, sha512t224-sum, sha512t256-sum)
 
-export RsaPublicKey, RsaPrivateKey
-export RsaHash, RsaNoHash, RsaMd5, RsaSha1, RsaSha224, RsaSha256, RsaSha384, RsaSha512, RsaSha512t224, RsaSha512t256
-export PssSaltLength, PssSaltAuto, PssSaltEqualsHash, PssSaltExact
-export RsaError, RsaMessageTooLong, RsaDecryptionError, RsaVerificationError, RsaInvalidPublicKey, RsaInvalidPrivateKey, RsaInvalidDigestLength, RsaUnsupportedHash, RsaInvalidParameter, RsaInvalidEncoding, rsa-error-message
-export rsa-public-key, rsa-private-key, rsa-public-key-of, rsa-public-n, rsa-public-e
-export rsa-private-d, rsa-private-p, rsa-private-q, rsa-private-dp, rsa-private-dq, rsa-private-qinv
-export rsa-key-size, rsa-key-bits, rsa-validate-private-key, rsa-public-key-equal, rsa-private-key-equal
-export rsa-hash-size, rsa-hash-sum
-export rsa-parse-pkcs1-public-key, rsa-marshal-pkcs1-public-key, rsa-parse-pkcs1-private-key, rsa-marshal-pkcs1-private-key
-export rsa-sign-pkcs1v15, rsa-verify-pkcs1v15
-export rsa-sign-pss, rsa-sign-pss-deterministic, rsa-verify-pss
-export rsa-encrypt-oaep-with-seed, rsa-decrypt-oaep, rsa-encrypt-oaep-mgf, rsa-decrypt-oaep-mgf
-export rsa-encrypt-pkcs1v15-with-pad, rsa-encrypt-pkcs1v15-from-seed, rsa-decrypt-pkcs1v15, rsa-decrypt-pkcs1v15-session-key
-export rsa-generate-key-from-seed
-export rsa-os2ip, rsa-i2osp
+export PublicKey, PrivateKey
+export Hash, NoHash, Md5, Sha1, Sha224, Sha256, Sha384, Sha512, Sha512t224, Sha512t256
+export PssSaltLength, SaltAuto, SaltEqualsHash, SaltExact
+export Error, MessageTooLong, DecryptionError, VerificationError, InvalidPublicKey, InvalidPrivateKey, InvalidDigestLength, UnsupportedHash, InvalidParameter, InvalidEncoding, error-message
+export public-key, private-key, rsa-public-key-of, public-n, public-e
+export private-d, private-p, private-q, private-dp, private-dq, private-qinv
+export key-size, key-bits, validate-private-key, public-key-equal, private-key-equal
+export hash-size, hash-sum
+export parse-pkcs1-public-key, marshal-pkcs1-public-key, parse-pkcs1-private-key, marshal-pkcs1-private-key
+export sign-pkcs1v15, verify-pkcs1v15
+export sign-pss, sign-pss-deterministic, verify-pss
+export encrypt-oaep-with-seed, decrypt-oaep, encrypt-oaep-mgf, decrypt-oaep-mgf
+export encrypt-pkcs1v15-with-pad, encrypt-pkcs1v15-from-seed, decrypt-pkcs1v15, decrypt-pkcs1v15-session-key
+export generate-key-from-seed
+export os2ip, i2osp
 
 -- ---------------------------------------------------------------------
 -- Public types and errors.
 -- ---------------------------------------------------------------------
 
 -- | Hash algorithm used by RSA signature and OAEP padding schemes.
-data RsaHash
+data Hash
   -- | No DigestInfo prefix; signs or verifies raw pre-encoded digest bytes in PKCS#1 v1.5 only.
-  | RsaNoHash: RsaHash
+  | NoHash: Hash
   -- | MD5 (16-byte digest; legacy interoperability only).
-  | RsaMd5: RsaHash
+  | Md5: Hash
   -- | SHA-1 (20-byte digest; legacy interoperability only).
-  | RsaSha1: RsaHash
+  | Sha1: Hash
   -- | SHA-224 (28-byte digest).
-  | RsaSha224: RsaHash
+  | Sha224: Hash
   -- | SHA-256 (32-byte digest).
-  | RsaSha256: RsaHash
+  | Sha256: Hash
   -- | SHA-384 (48-byte digest).
-  | RsaSha384: RsaHash
+  | Sha384: Hash
   -- | SHA-512 (64-byte digest).
-  | RsaSha512: RsaHash
+  | Sha512: Hash
   -- | SHA-512/224 (28-byte digest).
-  | RsaSha512t224: RsaHash
+  | Sha512t224: Hash
   -- | SHA-512/256 (32-byte digest).
-  | RsaSha512t256: RsaHash
+  | Sha512t256: Hash
 
 -- | Salt length policy for RSASSA-PSS signing and verification.
 data PssSaltLength
   -- | For signing, use the largest salt that fits; for verification, detect the salt length from the padding.
-  | PssSaltAuto: PssSaltLength
+  | SaltAuto: PssSaltLength
   -- | Use a salt length equal to the hash digest length.
-  | PssSaltEqualsHash: PssSaltLength
+  | SaltEqualsHash: PssSaltLength
   -- | Use an explicit fixed salt length in bytes.
-  | PssSaltExact: Nat -> PssSaltLength
+  | SaltExact: Nat -> PssSaltLength
 
 -- | Errors produced by RSA key handling, encoding, signing, verification and encryption.
-data RsaError
+data Error
   -- | The message or digest is too long for the modulus size and padding overhead.
-  | RsaMessageTooLong: RsaError
+  | MessageTooLong: Error
   -- | Ciphertext decryption or padding validation failed.
-  | RsaDecryptionError: RsaError
+  | DecryptionError: Error
   -- | Signature verification failed.
-  | RsaVerificationError: RsaError
+  | VerificationError: Error
   -- | Public key modulus or exponent is outside valid RSA bounds.
-  | RsaInvalidPublicKey: RsaError
+  | InvalidPublicKey: Error
   -- | Private key components fail structural or mathematical invariants.
-  | RsaInvalidPrivateKey: RsaError
+  | InvalidPrivateKey: Error
   -- | The supplied digest length does not match the selected hash algorithm.
-  | RsaInvalidDigestLength: RsaError
+  | InvalidDigestLength: Error
   -- | The selected hash algorithm cannot be used with this operation.
-  | RsaUnsupportedHash: RsaError
+  | UnsupportedHash: Error
   -- | A key size, salt length, seed or padding parameter is invalid.
-  | RsaInvalidParameter: RsaError
+  | InvalidParameter: Error
   -- | PKCS#1 DER parsing failed or contained malformed fields.
-  | RsaInvalidEncoding: RsaError
+  | InvalidEncoding: Error
 
 -- | Render an RSA error as a human-readable message.
-rsa-error-message: RsaError -> String
-rsa-error-message err = case err of
-  RsaMessageTooLong -> "rsa: message too long for RSA key size"
-  RsaDecryptionError -> "rsa: decryption error"
-  RsaVerificationError -> "rsa: verification error"
-  RsaInvalidPublicKey -> "rsa: invalid public key"
-  RsaInvalidPrivateKey -> "rsa: invalid private key"
-  RsaInvalidDigestLength -> "rsa: input must be hashed message"
-  RsaUnsupportedHash -> "rsa: unsupported hash function"
-  RsaInvalidParameter -> "rsa: invalid parameter"
-  RsaInvalidEncoding -> "rsa: invalid PKCS#1 encoding"
+error-message: Error -> String
+error-message err = case err of
+  MessageTooLong -> "rsa: message too long for RSA key size"
+  DecryptionError -> "rsa: decryption error"
+  VerificationError -> "rsa: verification error"
+  InvalidPublicKey -> "rsa: invalid public key"
+  InvalidPrivateKey -> "rsa: invalid private key"
+  InvalidDigestLength -> "rsa: input must be hashed message"
+  UnsupportedHash -> "rsa: unsupported hash function"
+  InvalidParameter -> "rsa: invalid parameter"
+  InvalidEncoding -> "rsa: invalid PKCS#1 encoding"
 
 -- | A validated RSA public key holding modulus n and public exponent e.
-data RsaPublicKey
+data PublicKey
   -- | Private constructor: modulus n, public exponent e, bit length of n, and byte size of n.
-  | MkRsaPublicKey: Nat -> Nat -> Nat -> Nat -> RsaPublicKey
+  | MkRsaPublicKey: Nat -> Nat -> Nat -> Nat -> PublicKey
 
 -- | Precomputed CRT values for two-prime RSA private operations.
 data RsaCrt
@@ -127,9 +130,9 @@ data RsaCrt
   | MkRsaCrt: Nat -> Nat -> Nat -> RsaCrt
 
 -- | A validated two-prime RSA private key with precomputed CRT values.
-data RsaPrivateKey
+data PrivateKey
   -- | Private constructor: public key, private exponent d, prime p, prime q, and CRT parameters.
-  | MkRsaPrivateKey: RsaPublicKey -> Nat -> Nat -> Nat -> RsaCrt -> RsaPrivateKey
+  | MkRsaPrivateKey: PublicKey -> Nat -> Nat -> Nat -> RsaCrt -> PrivateKey
 
 -- | Fixed 16-entry power table for 4-bit windowed modular exponentiation.
 data Window16
@@ -184,7 +187,7 @@ fill-byte buf i stop val =
 
 -- | Convert a Bool to 1 or 0 without branching.
 ct-bool: Bool -> I64
-ct-bool b = constant-select b 1 0
+ct-bool b = select b 1 0
 
 -- | Branchless logical NOT on a 0/1 flag.
 ct-not: I64 -> I64
@@ -200,7 +203,7 @@ ct-or x y = x | y
 
 -- | Branchless byte equality returning 1 or 0.
 ct-eq-u8: U8 -> U8 -> I64
-ct-eq-u8 a b = ct-bool (constant-byte-equal a b)
+ct-eq-u8 a b = ct-bool (byte-equal a b)
 
 -- | Branchless word selection controlled by a 0/1 flag (1 chooses a, 0 chooses b).
 ct-select: I64 -> I64 -> I64 -> I64
@@ -213,7 +216,7 @@ ct-select cond a b =
 ct-le-i64: I64 -> I64 -> I64
 ct-le-i64 a b =
   if 0 <= a && a <= 2147483647 && 0 <= b && b <= 2147483647 then
-    ct-bool (constant-less-or-equal a b)
+    ct-bool (less-or-equal a b)
   else 0
 
 -- | Convert a small Nat (below 2^63) to I64, clamping out-of-range values to zero.
@@ -237,8 +240,8 @@ div-nat a m = case decide (NonZero m) of
   No _ -> 0
 
 -- | Convert an unsigned big-endian byte string to a Nat (RFC 8017 OS2IP).
-rsa-os2ip: Bytes -> Nat
-rsa-os2ip buf = os2ip-loop buf 0 (bytes/len buf) 0
+os2ip: Bytes -> Nat
+os2ip buf = os2ip-loop buf 0 (bytes/len buf) 0
 
 -- | Tail-recursive big-endian byte accumulation.
 os2ip-loop: Bytes -> Nat -> Nat -> Nat -> Nat
@@ -255,8 +258,8 @@ os2ip-loop buf i n acc =
   else acc
 
 -- | Convert a Nat to a fixed-length big-endian byte string, zero-padded on the left (RFC 8017 I2OSP).
-rsa-i2osp: Nat -> Nat -> Bytes
-rsa-i2osp val len = do
+i2osp: Nat -> Nat -> Bytes
+i2osp val len = do
   let out = new len
   i2osp-loop out len val
   out
@@ -276,7 +279,7 @@ nat-to-min-bytes n =
   if n == 0 then new 0
   else
     let len = byte-len n in
-    rsa-i2osp n len
+    i2osp n len
 
 -- | Exact bit length of a Nat (0 for 0).
 bit-len: Nat -> Nat
@@ -425,147 +428,147 @@ modexp-win-bytes tbl exp-bytes i len m acc =
 -- ---------------------------------------------------------------------
 
 -- | Output digest length in bytes for an RSA hash algorithm (0 for RsaNoHash).
-rsa-hash-size: RsaHash -> Nat
-rsa-hash-size h = case h of
-  RsaNoHash -> 0
-  RsaMd5 -> 16
-  RsaSha1 -> 20
-  RsaSha224 -> 28
-  RsaSha256 -> 32
-  RsaSha384 -> 48
-  RsaSha512 -> 64
-  RsaSha512t224 -> 28
-  RsaSha512t256 -> 32
+hash-size: Hash -> Nat
+hash-size h = case h of
+  NoHash -> 0
+  Md5 -> 16
+  Sha1 -> 20
+  Sha224 -> 28
+  Sha256 -> 32
+  Sha384 -> 48
+  Sha512 -> 64
+  Sha512t224 -> 28
+  Sha512t256 -> 32
 
 -- | Compute a hash digest of a message using the specified RSA hash algorithm.
-rsa-hash-sum: RsaHash -> Bytes -> Result RsaError Bytes
-rsa-hash-sum h msg = case h of
-  RsaNoHash -> Err RsaUnsupportedHash
-  RsaMd5 -> Ok (md5-sum msg)
-  RsaSha1 -> Ok (sha1-sum msg)
-  RsaSha224 -> Ok (sha224-sum msg)
-  RsaSha256 -> Ok (sha256-sum msg)
-  RsaSha384 -> Ok (sha384-sum msg)
-  RsaSha512 -> Ok (sha512-sum msg)
-  RsaSha512t224 -> Ok (sha512t224-sum msg)
-  RsaSha512t256 -> Ok (sha512t256-sum msg)
+hash-sum: Hash -> Bytes -> Result Error Bytes
+hash-sum h msg = case h of
+  NoHash -> Err UnsupportedHash
+  Md5 -> Ok (md5/sum msg)
+  Sha1 -> Ok (sha1/sum msg)
+  Sha224 -> Ok (sha224-sum msg)
+  Sha256 -> Ok (sha256/sum msg)
+  Sha384 -> Ok (sha384-sum msg)
+  Sha512 -> Ok (sha512/sum msg)
+  Sha512t224 -> Ok (sha512t224-sum msg)
+  Sha512t256 -> Ok (sha512t256-sum msg)
 
 -- | DER-encoded DigestInfo prefix preceding the digest octet string for PKCS#1 v1.5 signatures.
-digest-info-prefix: RsaHash -> Bytes
+digest-info-prefix: Hash -> Bytes
 digest-info-prefix h = case h of
-  RsaNoHash -> new 0
-  RsaMd5 -> from-u8s [48, 32, 48, 12, 6, 8, 42, 134, 72, 134, 247, 13, 2, 5, 5, 0, 4, 16]
-  RsaSha1 -> from-u8s [48, 33, 48, 9, 6, 5, 43, 14, 3, 2, 26, 5, 0, 4, 20]
-  RsaSha224 -> from-u8s [48, 45, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 4, 5, 0, 4, 28]
-  RsaSha256 -> from-u8s [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
-  RsaSha384 -> from-u8s [48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]
-  RsaSha512 -> from-u8s [48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64]
-  RsaSha512t224 -> from-u8s [48, 45, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 5, 5, 0, 4, 28]
-  RsaSha512t256 -> from-u8s [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 6, 5, 0, 4, 32]
+  NoHash -> new 0
+  Md5 -> from-u8s [48, 32, 48, 12, 6, 8, 42, 134, 72, 134, 247, 13, 2, 5, 5, 0, 4, 16]
+  Sha1 -> from-u8s [48, 33, 48, 9, 6, 5, 43, 14, 3, 2, 26, 5, 0, 4, 20]
+  Sha224 -> from-u8s [48, 45, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 4, 5, 0, 4, 28]
+  Sha256 -> from-u8s [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
+  Sha384 -> from-u8s [48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]
+  Sha512 -> from-u8s [48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64]
+  Sha512t224 -> from-u8s [48, 45, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 5, 5, 0, 4, 28]
+  Sha512t256 -> from-u8s [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 6, 5, 0, 4, 32]
 
 -- ---------------------------------------------------------------------
 -- Key construction, accessors and validation.
 -- ---------------------------------------------------------------------
 
 -- | Construct and validate an RSA public key from modulus n and public exponent e.
-rsa-public-key: Nat -> Nat -> Result RsaError RsaPublicKey
-rsa-public-key n e =
+public-key: Nat -> Nat -> Result Error PublicKey
+public-key n e =
   let bits = bit-len n in
-  if n < 3 || nat/rem n 2 == 0 || bits < 16 then Err RsaInvalidPublicKey
-  else if e < 3 || nat/rem e 2 == 0 || e > 2147483647 then Err RsaInvalidPublicKey
+  if n < 3 || nat/rem n 2 == 0 || bits < 16 then Err InvalidPublicKey
+  else if e < 3 || nat/rem e 2 == 0 || e > 2147483647 then Err InvalidPublicKey
   else Ok (MkRsaPublicKey n e bits (nat/div (bits + 7) 8))
 
 -- | Construct, validate and precompute CRT parameters for a two-prime RSA private key.
-rsa-private-key: Nat -> Nat -> Nat -> Nat -> Nat -> Result RsaError RsaPrivateKey
-rsa-private-key n e d p q = case rsa-public-key n e of
-  Err err -> Err RsaInvalidPrivateKey
+private-key: Nat -> Nat -> Nat -> Nat -> Nat -> Result Error PrivateKey
+private-key n e d p q = case public-key n e of
+  Err err -> Err InvalidPrivateKey
   Ok pub ->
-    if p < 3 || q < 3 || nat/rem p 2 == 0 || nat/rem q 2 == 0 || p == q then Err RsaInvalidPrivateKey
-    else if p * q /= n then Err RsaInvalidPrivateKey
-    else if d < 1 || d >= n then Err RsaInvalidPrivateKey
+    if p < 3 || q < 3 || nat/rem p 2 == 0 || nat/rem q 2 == 0 || p == q then Err InvalidPrivateKey
+    else if p * q /= n then Err InvalidPrivateKey
+    else if d < 1 || d >= n then Err InvalidPrivateKey
     else
       let p1 = p - 1 in
       let q1 = q - 1 in
-      if mod-nat (e * d) p1 /= 1 || mod-nat (e * d) q1 /= 1 then Err RsaInvalidPrivateKey
+      if mod-nat (e * d) p1 /= 1 || mod-nat (e * d) q1 /= 1 then Err InvalidPrivateKey
       else case mod-inverse q p of
-        None -> Err RsaInvalidPrivateKey
+        None -> Err InvalidPrivateKey
         Some qinv ->
           let dp = mod-nat d p1 in
           let dq = mod-nat d q1 in
-          if mod-nat (q * qinv) p /= 1 then Err RsaInvalidPrivateKey
+          if mod-nat (q * qinv) p /= 1 then Err InvalidPrivateKey
           else Ok (MkRsaPrivateKey pub d p q (MkRsaCrt dp dq qinv))
 
 -- | Extract the public key corresponding to an RSA private key.
-rsa-public-key-of: RsaPrivateKey -> RsaPublicKey
+rsa-public-key-of: PrivateKey -> PublicKey
 rsa-public-key-of priv = case priv of MkRsaPrivateKey pub _ _ _ _ -> pub
 
 -- | Modulus n of an RSA public key.
-rsa-public-n: RsaPublicKey -> Nat
-rsa-public-n pub = case pub of MkRsaPublicKey n _ _ _ -> n
+public-n: PublicKey -> Nat
+public-n pub = case pub of MkRsaPublicKey n _ _ _ -> n
 
 -- | Public exponent e of an RSA public key.
-rsa-public-e: RsaPublicKey -> Nat
-rsa-public-e pub = case pub of MkRsaPublicKey _ e _ _ -> e
+public-e: PublicKey -> Nat
+public-e pub = case pub of MkRsaPublicKey _ e _ _ -> e
 
 -- | Private exponent d of an RSA private key.
-rsa-private-d: RsaPrivateKey -> Nat
-rsa-private-d priv = case priv of MkRsaPrivateKey _ d _ _ _ -> d
+private-d: PrivateKey -> Nat
+private-d priv = case priv of MkRsaPrivateKey _ d _ _ _ -> d
 
 -- | First prime factor p of an RSA private key.
-rsa-private-p: RsaPrivateKey -> Nat
-rsa-private-p priv = case priv of MkRsaPrivateKey _ _ p _ _ -> p
+private-p: PrivateKey -> Nat
+private-p priv = case priv of MkRsaPrivateKey _ _ p _ _ -> p
 
 -- | Second prime factor q of an RSA private key.
-rsa-private-q: RsaPrivateKey -> Nat
-rsa-private-q priv = case priv of MkRsaPrivateKey _ _ _ q _ -> q
+private-q: PrivateKey -> Nat
+private-q priv = case priv of MkRsaPrivateKey _ _ _ q _ -> q
 
 -- | Precomputed CRT exponent dp = d mod (p - 1).
-rsa-private-dp: RsaPrivateKey -> Nat
-rsa-private-dp priv = case priv of MkRsaPrivateKey _ _ _ _ crt -> case crt of MkRsaCrt dp _ _ -> dp
+private-dp: PrivateKey -> Nat
+private-dp priv = case priv of MkRsaPrivateKey _ _ _ _ crt -> case crt of MkRsaCrt dp _ _ -> dp
 
 -- | Precomputed CRT exponent dq = d mod (q - 1).
-rsa-private-dq: RsaPrivateKey -> Nat
-rsa-private-dq priv = case priv of MkRsaPrivateKey _ _ _ _ crt -> case crt of MkRsaCrt _ dq _ -> dq
+private-dq: PrivateKey -> Nat
+private-dq priv = case priv of MkRsaPrivateKey _ _ _ _ crt -> case crt of MkRsaCrt _ dq _ -> dq
 
 -- | Precomputed CRT coefficient qinv = q^(-1) mod p.
-rsa-private-qinv: RsaPrivateKey -> Nat
-rsa-private-qinv priv = case priv of MkRsaPrivateKey _ _ _ _ crt -> case crt of MkRsaCrt _ _ qinv -> qinv
+private-qinv: PrivateKey -> Nat
+private-qinv priv = case priv of MkRsaPrivateKey _ _ _ _ crt -> case crt of MkRsaCrt _ _ qinv -> qinv
 
 -- | Length of the RSA modulus in bytes.
-rsa-key-size: RsaPublicKey -> Nat
-rsa-key-size pub = case pub of MkRsaPublicKey _ _ _ size -> size
+key-size: PublicKey -> Nat
+key-size pub = case pub of MkRsaPublicKey _ _ _ size -> size
 
 -- | Length of the RSA modulus in bits.
-rsa-key-bits: RsaPublicKey -> Nat
-rsa-key-bits pub = case pub of MkRsaPublicKey _ _ bits _ -> bits
+key-bits: PublicKey -> Nat
+key-bits pub = case pub of MkRsaPublicKey _ _ bits _ -> bits
 
 -- | Re-validate all structural and mathematical invariants of an RSA private key.
-rsa-validate-private-key: RsaPrivateKey -> Result RsaError Unit
-rsa-validate-private-key priv = case priv of
+validate-private-key: PrivateKey -> Result Error Unit
+validate-private-key priv = case priv of
   MkRsaPrivateKey pub d p q crt -> case (pub, crt) of
     (MkRsaPublicKey n e bits size, MkRsaCrt dp dq qinv) ->
-      if n < 3 || nat/rem n 2 == 0 || bits < 16 || bits /= bit-len n || size /= nat/div (bits + 7) 8 then Err RsaInvalidPrivateKey
-      else if e < 3 || nat/rem e 2 == 0 || e > 2147483647 then Err RsaInvalidPrivateKey
-      else if p < 3 || q < 3 || nat/rem p 2 == 0 || nat/rem q 2 == 0 || p == q || p * q /= n then Err RsaInvalidPrivateKey
-      else if d < 1 || d >= n then Err RsaInvalidPrivateKey
+      if n < 3 || nat/rem n 2 == 0 || bits < 16 || bits /= bit-len n || size /= nat/div (bits + 7) 8 then Err InvalidPrivateKey
+      else if e < 3 || nat/rem e 2 == 0 || e > 2147483647 then Err InvalidPrivateKey
+      else if p < 3 || q < 3 || nat/rem p 2 == 0 || nat/rem q 2 == 0 || p == q || p * q /= n then Err InvalidPrivateKey
+      else if d < 1 || d >= n then Err InvalidPrivateKey
       else
         let p1 = p - 1 in
         let q1 = q - 1 in
-        if mod-nat (e * d) p1 /= 1 || mod-nat (e * d) q1 /= 1 then Err RsaInvalidPrivateKey
-        else if dp /= mod-nat d p1 || dq /= mod-nat d q1 || mod-nat (q * qinv) p /= 1 then Err RsaInvalidPrivateKey
+        if mod-nat (e * d) p1 /= 1 || mod-nat (e * d) q1 /= 1 then Err InvalidPrivateKey
+        else if dp /= mod-nat d p1 || dq /= mod-nat d q1 || mod-nat (q * qinv) p /= 1 then Err InvalidPrivateKey
         else Ok ()
 
 -- | Compare two RSA public keys for equality.
-rsa-public-key-equal: RsaPublicKey -> RsaPublicKey -> Bool
-rsa-public-key-equal a b = rsa-public-n a == rsa-public-n b && rsa-public-e a == rsa-public-e b
+public-key-equal: PublicKey -> PublicKey -> Bool
+public-key-equal a b = public-n a == public-n b && public-e a == public-e b
 
 -- | Compare two RSA private keys for equality.
-rsa-private-key-equal: RsaPrivateKey -> RsaPrivateKey -> Bool
-rsa-private-key-equal a b =
-  rsa-public-key-equal (rsa-public-key-of a) (rsa-public-key-of b)
-    && rsa-private-d a == rsa-private-d b
-    && rsa-private-p a == rsa-private-p b
-    && rsa-private-q a == rsa-private-q b
+private-key-equal: PrivateKey -> PrivateKey -> Bool
+private-key-equal a b =
+  public-key-equal (rsa-public-key-of a) (rsa-public-key-of b)
+    && private-d a == private-d b
+    && private-p a == private-p b
+    && private-q a == private-q b
 
 -- ---------------------------------------------------------------------
 -- PKCS#1 DER marshaling and parsing via Text.Asn1.
@@ -578,71 +581,71 @@ asn1-nat v = case v of
   other -> None
 
 -- | Marshal an RSA public key to PKCS#1 ASN.1 DER (RFC 8017 Appendix A.1.1).
-rsa-marshal-pkcs1-public-key: RsaPublicKey -> Bytes
-rsa-marshal-pkcs1-public-key pub =
-  asn1-encode (asn1-sequence [Asn1Integer (to-int (rsa-public-n pub)), Asn1Integer (to-int (rsa-public-e pub))])
+marshal-pkcs1-public-key: PublicKey -> Bytes
+marshal-pkcs1-public-key pub =
+  encode (sequence [Asn1Integer (to-int (public-n pub)), Asn1Integer (to-int (public-e pub))])
 
 -- | Parse an RSA public key from PKCS#1 ASN.1 DER.
-rsa-parse-pkcs1-public-key: Bytes -> Result RsaError RsaPublicKey
-rsa-parse-pkcs1-public-key der = case asn1-decode der of
-  Err _ -> Err RsaInvalidEncoding
+parse-pkcs1-public-key: Bytes -> Result Error PublicKey
+parse-pkcs1-public-key der = case decode der of
+  Err _ -> Err InvalidEncoding
   Ok val -> case val of
-    Asn1Sequence _ -> case asn1-members val of
+    Asn1Sequence _ -> case asn1/members val of
       Cons ni (Cons ei Nil) -> case (asn1-nat ni, asn1-nat ei) of
-        (Some n, Some e) -> rsa-public-key n e
-        other -> Err RsaInvalidEncoding
-      other -> Err RsaInvalidEncoding
-    other -> Err RsaInvalidEncoding
+        (Some n, Some e) -> public-key n e
+        other -> Err InvalidEncoding
+      other -> Err InvalidEncoding
+    other -> Err InvalidEncoding
 
 -- | Marshal an RSA private key to PKCS#1 ASN.1 DER (RFC 8017 Appendix A.1.2).
-rsa-marshal-pkcs1-private-key: RsaPrivateKey -> Bytes
-rsa-marshal-pkcs1-private-key priv =
+marshal-pkcs1-private-key: PrivateKey -> Bytes
+marshal-pkcs1-private-key priv =
   let pub = rsa-public-key-of priv in
-  asn1-encode (asn1-sequence [
+  encode (sequence [
     Asn1Integer 0,
-    Asn1Integer (to-int (rsa-public-n pub)),
-    Asn1Integer (to-int (rsa-public-e pub)),
-    Asn1Integer (to-int (rsa-private-d priv)),
-    Asn1Integer (to-int (rsa-private-p priv)),
-    Asn1Integer (to-int (rsa-private-q priv)),
-    Asn1Integer (to-int (rsa-private-dp priv)),
-    Asn1Integer (to-int (rsa-private-dq priv)),
-    Asn1Integer (to-int (rsa-private-qinv priv))
+    Asn1Integer (to-int (public-n pub)),
+    Asn1Integer (to-int (public-e pub)),
+    Asn1Integer (to-int (private-d priv)),
+    Asn1Integer (to-int (private-p priv)),
+    Asn1Integer (to-int (private-q priv)),
+    Asn1Integer (to-int (private-dp priv)),
+    Asn1Integer (to-int (private-dq priv)),
+    Asn1Integer (to-int (private-qinv priv))
   ])
 
 -- | Parse a two-prime RSA private key from PKCS#1 ASN.1 DER.
-rsa-parse-pkcs1-private-key: Bytes -> Result RsaError RsaPrivateKey
-rsa-parse-pkcs1-private-key der = case asn1-decode der of
-  Err _ -> Err RsaInvalidEncoding
+parse-pkcs1-private-key: Bytes -> Result Error PrivateKey
+parse-pkcs1-private-key der = case decode der of
+  Err _ -> Err InvalidEncoding
   Ok val -> case val of
-    Asn1Sequence _ -> parse-pkcs1-private-fields (asn1-members val)
-    other -> Err RsaInvalidEncoding
+    Asn1Sequence _ -> parse-pkcs1-private-fields (asn1/members val)
+    other -> Err InvalidEncoding
 
 -- | Decode the nine INTEGER members of a version-0 RSAPrivateKey sequence.
-parse-pkcs1-private-fields: (seq: ResultSequencing RsaError) => List Asn1 -> Result RsaError RsaPrivateKey
+parse-pkcs1-private-fields: (seq: ResultSequencing Error) => List Asn1 -> Result Error PrivateKey
 parse-pkcs1-private-fields members = case members of
   Cons v0 (Cons vn (Cons ve (Cons vd (Cons vp (Cons vq (Cons vdp (Cons vdq (Cons vqinv Nil)))))))) ->
     case (asn1-nat v0, asn1-nat vn, asn1-nat ve, asn1-nat vd) of
       (Some 0, Some n, Some e, Some d) ->
         case (asn1-nat vp, asn1-nat vq, asn1-nat vdp, asn1-nat vdq, asn1-nat vqinv) of
           (Some p, Some q, Some dp, Some dq, Some qinv) -> do
-            priv <- rsa-private-key n e d p q
-            if dp == rsa-private-dp priv && dq == rsa-private-dq priv && qinv == rsa-private-qinv priv then Ok priv
-              else Err RsaInvalidPrivateKey
-          other -> Err RsaInvalidEncoding
-      other -> Err RsaInvalidEncoding
-  other -> Err RsaInvalidEncoding
+            priv <- private-key n e d p q
+            if dp == private-dp priv && dq == private-dq priv && qinv == private-qinv priv then Ok priv
+              else Err InvalidPrivateKey
+          other -> Err InvalidEncoding
+      other -> Err InvalidEncoding
+  other -> Err InvalidEncoding
 
 -- ---------------------------------------------------------------------
 -- Core RSA modular exponentiation (public and CRT private).
 -- ---------------------------------------------------------------------
 
 -- | Public RSA primitive: m^e mod n.
-rsa-public-op: RsaPublicKey -> Nat -> Nat
-rsa-public-op pub m = modexp m (rsa-public-e pub) (rsa-public-n pub)
+rsa-public-op: PublicKey -> Nat -> Nat
+rsa-public-op pub m = modexp m (public-e pub) (public-n pub)
 
 -- | Private RSA primitive using CRT recombination and a public-exponent fault check.
-rsa-private-op: RsaPrivateKey -> Nat -> Nat
+rsa-private-op: PrivateKey -> Nat -> Nat
 rsa-private-op priv c = case priv of
   MkRsaPrivateKey pub d p q crt -> case crt of
     MkRsaCrt dp dq qinv ->
@@ -653,7 +656,7 @@ rsa-private-op priv c = case priv of
           h = mod-nat (diff * qinv) p
           m = m2 + h * q
       in if rsa-public-op pub m == c then m
-      else modexp c d (rsa-public-n pub)
+      else modexp c d (public-n pub)
 
 -- ---------------------------------------------------------------------
 -- Mask Generation Function MGF1 (RFC 8017 Appendix B.2.1).
@@ -671,21 +674,21 @@ counter-be32 c =
   ]
 
 -- | XOR a fresh copy of buf with MGF1(seed, bytes-len buf) using the given hash.
-mgf1-xor: RsaHash -> Bytes -> Bytes -> Result RsaError Bytes
+mgf1-xor: Hash -> Bytes -> Bytes -> Result Error Bytes
 mgf1-xor h seed buf =
-  let hlen = rsa-hash-size h in
-  if hlen == 0 then Err RsaUnsupportedHash
+  let hlen = hash-size h in
+  if hlen == 0 then Err UnsupportedHash
   else
-    let out = bytes-clone buf in
+    let out = build/clone buf in
     mgf1-loop h seed out 0 (bytes/len out) 0
 
 -- | Iterate MGF1 counter blocks and XOR each digest into out.
 #[diverges]
-mgf1-loop: (seq: ResultSequencing RsaError) => RsaHash -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Result RsaError Bytes
+mgf1-loop: (seq: ResultSequencing Error) => Hash -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Result Error Bytes
 mgf1-loop h seed out offset total counter =
   if offset >= total then Ok out
   else do
-    mask <- rsa-hash-sum h (bytes-concat [seed, counter-be32 counter])
+    mask <- hash-sum h (build/concat [seed, counter-be32 counter])
     let remaining = total - offset
         take = if bytes/len mask < remaining then bytes/len mask else remaining
         _ = xor-range out offset mask 0 take
@@ -704,16 +707,16 @@ xor-range dst di src si remaining =
 -- ---------------------------------------------------------------------
 
 -- | Build the EMSA-PKCS1-v1_5 encoded message block of length k.
-pkcs1v15-em: RsaHash -> Bytes -> Nat -> Result RsaError Bytes
+pkcs1v15-em: Hash -> Bytes -> Nat -> Result Error Bytes
 pkcs1v15-em h digest k =
-  let hlen = rsa-hash-size h in
-  if hlen /= 0 && bytes/len digest /= hlen then Err RsaInvalidDigestLength
+  let hlen = hash-size h in
+  if hlen /= 0 && bytes/len digest /= hlen then Err InvalidDigestLength
   else
     let prefix = digest-info-prefix h
         plen = bytes/len prefix
         dlen = bytes/len digest
         tlen = plen + dlen
-    in if k < tlen + 11 then Err RsaMessageTooLong
+    in if k < tlen + 11 then Err MessageTooLong
     else do
       let em = new k
           ps-end = k - tlen - 1
@@ -726,31 +729,31 @@ pkcs1v15-em h digest k =
       Ok em
 
 -- | Sign a pre-computed message digest with RSASSA-PKCS1-v1_5.
-rsa-sign-pkcs1v15: RsaPrivateKey -> RsaHash -> Bytes -> Result RsaError Bytes
-rsa-sign-pkcs1v15 priv h digest =
-  let k = rsa-key-size (rsa-public-key-of priv) in
-  result/map (\em -> rsa-i2osp (rsa-private-op priv (rsa-os2ip em)) k) (pkcs1v15-em h digest k)
+sign-pkcs1v15: PrivateKey -> Hash -> Bytes -> Result Error Bytes
+sign-pkcs1v15 priv h digest =
+  let k = key-size (rsa-public-key-of priv) in
+  result/map (\em -> i2osp (rsa-private-op priv (os2ip em)) k) (pkcs1v15-em h digest k)
 
 -- | Verify an RSASSA-PKCS1-v1_5 signature over a pre-computed message digest.
-rsa-verify-pkcs1v15: RsaPublicKey -> RsaHash -> Bytes -> Bytes -> Result RsaError Unit
-rsa-verify-pkcs1v15 pub h digest sig = verify-pkcs1v15-go pub h digest sig
+verify-pkcs1v15: PublicKey -> Hash -> Bytes -> Bytes -> Result Error Unit
+verify-pkcs1v15 pub h digest sig = verify-pkcs1v15-go pub h digest sig
 
 -- | Internal `ResultSequencing` implementation of `rsa-verify-pkcs1v15`.
-verify-pkcs1v15-go: (seq: ResultSequencing RsaError) => RsaPublicKey -> RsaHash -> Bytes -> Bytes -> Result RsaError Unit
+verify-pkcs1v15-go: (seq: ResultSequencing Error) => PublicKey -> Hash -> Bytes -> Bytes -> Result Error Unit
 verify-pkcs1v15-go pub h digest sig =
-  let hlen = rsa-hash-size h in
-  if hlen /= 0 && bytes/len digest /= hlen then Err RsaInvalidDigestLength
+  let hlen = hash-size h in
+  if hlen /= 0 && bytes/len digest /= hlen then Err InvalidDigestLength
   else
-    let k = rsa-key-size pub in
-    if bytes/len sig /= k then Err RsaVerificationError
+    let k = key-size pub in
+    if bytes/len sig /= k then Err VerificationError
     else
-      let s = rsa-os2ip sig in
-      if s >= rsa-public-n pub then Err RsaVerificationError
+      let s = os2ip sig in
+      if s >= public-n pub then Err VerificationError
       else do
-        expected <- map-err (\_ -> RsaVerificationError) (pkcs1v15-em h digest k)
-        let em = rsa-i2osp (rsa-public-op pub s) k
-        if constant-bytes-equal em expected then Ok ()
-          else Err RsaVerificationError
+        expected <- map-err (\_ -> VerificationError) (pkcs1v15-em h digest k)
+        let em = i2osp (rsa-public-op pub s) k
+        if bytes-equal em expected then Ok ()
+          else Err VerificationError
 
 -- ---------------------------------------------------------------------
 -- RSASSA-PSS Signatures (RFC 8017 Section 8.1 and 9.1).
@@ -763,18 +766,18 @@ top-byte-mask unused-bits =
   (255: U8) >> shift
 
 -- | EMSA-PSS-ENCODE (RFC 8017 Section 9.1.1) with explicit salt bytes.
-emsa-pss-encode: (seq: ResultSequencing RsaError) => RsaHash -> Bytes -> Nat -> Bytes -> Result RsaError Bytes
+emsa-pss-encode: (seq: ResultSequencing Error) => Hash -> Bytes -> Nat -> Bytes -> Result Error Bytes
 emsa-pss-encode h mhash em-bits salt =
-  let hlen = rsa-hash-size h in
-  if hlen == 0 then Err RsaUnsupportedHash
-  else if bytes/len mhash /= hlen then Err RsaInvalidDigestLength
+  let hlen = hash-size h in
+  if hlen == 0 then Err UnsupportedHash
+  else if bytes/len mhash /= hlen then Err InvalidDigestLength
   else
     let slen = bytes/len salt
         em-len = nat/div (em-bits + 7) 8
-    in if em-len < hlen + slen + 2 then Err RsaMessageTooLong
+    in if em-len < hlen + slen + 2 then Err MessageTooLong
     else do
-      let m-prime = bytes-concat [new 8, mhash, salt]
-      h-val <- rsa-hash-sum h m-prime
+      let m-prime = build/concat [new 8, mhash, salt]
+      h-val <- hash-sum h m-prime
       let db-len = em-len - hlen - 1
           db = new db-len
           sep-idx = db-len - slen - 1
@@ -785,74 +788,74 @@ emsa-pss-encode h mhash em-bits salt =
           mask = top-byte-mask unused
           b0 = at-u8 masked-db 0 & mask
           _ = put masked-db 0 (u8-to-nat b0)
-      Ok (bytes-concat [masked-db, h-val, from-u8s [188]])
+      Ok (build/concat [masked-db, h-val, from-u8s [188]])
 
 -- | Sign a pre-computed message digest with RSASSA-PSS using explicit salt bytes.
-rsa-sign-pss-deterministic: RsaPrivateKey -> RsaHash -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-sign-pss-deterministic priv h digest salt =
+sign-pss-deterministic: PrivateKey -> Hash -> Bytes -> Bytes -> Result Error Bytes
+sign-pss-deterministic priv h digest salt =
   let pub = rsa-public-key-of priv
-      em-bits = saturating-sub (rsa-key-bits pub) 1
-  in result/map (\em -> rsa-i2osp (rsa-private-op priv (rsa-os2ip em)) (rsa-key-size pub)) (emsa-pss-encode h digest em-bits salt)
+      em-bits = saturating-sub (key-bits pub) 1
+  in result/map (\em -> i2osp (rsa-private-op priv (os2ip em)) (key-size pub)) (emsa-pss-encode h digest em-bits salt)
 
 -- | Sign a pre-computed message digest with RSASSA-PSS, deriving salt bytes deterministically from seed.
-rsa-sign-pss: RsaPrivateKey -> RsaHash -> Bytes -> PssSaltLength -> Bytes -> Result RsaError Bytes
-rsa-sign-pss priv h digest salt-policy seed = sign-pss-go priv h digest salt-policy seed
+sign-pss: PrivateKey -> Hash -> Bytes -> PssSaltLength -> Bytes -> Result Error Bytes
+sign-pss priv h digest salt-policy seed = sign-pss-go priv h digest salt-policy seed
 
 -- | Internal `ResultSequencing` implementation of `rsa-sign-pss`.
-sign-pss-go: (seq: ResultSequencing RsaError) => RsaPrivateKey -> RsaHash -> Bytes -> PssSaltLength -> Bytes -> Result RsaError Bytes
+sign-pss-go: (seq: ResultSequencing Error) => PrivateKey -> Hash -> Bytes -> PssSaltLength -> Bytes -> Result Error Bytes
 sign-pss-go priv h digest salt-policy seed =
-  let hlen = rsa-hash-size h in
-  if hlen == 0 then Err RsaUnsupportedHash
-  else if bytes/len digest /= hlen then Err RsaInvalidDigestLength
-  else if bytes/len seed == 0 then Err RsaInvalidParameter
+  let hlen = hash-size h in
+  if hlen == 0 then Err UnsupportedHash
+  else if bytes/len digest /= hlen then Err InvalidDigestLength
+  else if bytes/len seed == 0 then Err InvalidParameter
   else do
     let pub = rsa-public-key-of priv
-        em-bits = saturating-sub (rsa-key-bits pub) 1
+        em-bits = saturating-sub (key-bits pub) 1
         em-len = nat/div (em-bits + 7) 8
     slen <- resolve-pss-sign-salt-len em-len hlen salt-policy
     let salt = drbg-bytes (drbg-new seed) slen
-    rsa-sign-pss-deterministic priv h digest salt
+    sign-pss-deterministic priv h digest salt
 
 -- | Resolve the PSS salt length in bytes for signing.
-resolve-pss-sign-salt-len: Nat -> Nat -> PssSaltLength -> Result RsaError Nat
+resolve-pss-sign-salt-len: Nat -> Nat -> PssSaltLength -> Result Error Nat
 resolve-pss-sign-salt-len em-len hlen policy = case policy of
-  PssSaltAuto ->
-    if em-len < hlen + 2 then Err RsaMessageTooLong
+  SaltAuto ->
+    if em-len < hlen + 2 then Err MessageTooLong
     else Ok (em-len - hlen - 2)
-  PssSaltEqualsHash ->
-    if em-len < hlen + hlen + 2 then Err RsaMessageTooLong
+  SaltEqualsHash ->
+    if em-len < hlen + hlen + 2 then Err MessageTooLong
     else Ok hlen
-  PssSaltExact n ->
-    if em-len < hlen + n + 2 then Err RsaMessageTooLong
+  SaltExact n ->
+    if em-len < hlen + n + 2 then Err MessageTooLong
     else Ok n
 
 -- | Verify an RSASSA-PSS signature over a pre-computed message digest.
-rsa-verify-pss: RsaPublicKey -> RsaHash -> Bytes -> Bytes -> PssSaltLength -> Result RsaError Unit
-rsa-verify-pss pub h digest sig salt-policy =
-  let hlen = rsa-hash-size h in
-  if hlen == 0 then Err RsaUnsupportedHash
-  else if bytes/len digest /= hlen then Err RsaInvalidDigestLength
+verify-pss: PublicKey -> Hash -> Bytes -> Bytes -> PssSaltLength -> Result Error Unit
+verify-pss pub h digest sig salt-policy =
+  let hlen = hash-size h in
+  if hlen == 0 then Err UnsupportedHash
+  else if bytes/len digest /= hlen then Err InvalidDigestLength
   else
-    let k = rsa-key-size pub in
-    if bytes/len sig /= k then Err RsaVerificationError
+    let k = key-size pub in
+    if bytes/len sig /= k then Err VerificationError
     else
-      let s = rsa-os2ip sig in
-      if s >= rsa-public-n pub then Err RsaVerificationError
+      let s = os2ip sig in
+      if s >= public-n pub then Err VerificationError
       else
         let m = rsa-public-op pub s
-            em-bits = saturating-sub (rsa-key-bits pub) 1
+            em-bits = saturating-sub (key-bits pub) 1
             em-len = nat/div (em-bits + 7) 8
-        in if bit-len m > em-len * 8 then Err RsaVerificationError
-        else emsa-pss-verify h digest (rsa-i2osp m em-len) em-bits salt-policy
+        in if bit-len m > em-len * 8 then Err VerificationError
+        else emsa-pss-verify h digest (i2osp m em-len) em-bits salt-policy
 
 -- | EMSA-PSS-VERIFY (RFC 8017 Section 9.1.2).
-emsa-pss-verify: (seq: ResultSequencing RsaError) => RsaHash -> Bytes -> Bytes -> Nat -> PssSaltLength -> Result RsaError Unit
+emsa-pss-verify: (seq: ResultSequencing Error) => Hash -> Bytes -> Bytes -> Nat -> PssSaltLength -> Result Error Unit
 emsa-pss-verify h mhash em em-bits salt-policy =
-  let hlen = rsa-hash-size h
+  let hlen = hash-size h
       em-len = bytes/len em
-      min-salt = case salt-policy of PssSaltAuto -> 0; PssSaltEqualsHash -> hlen; PssSaltExact n -> n
-  in if em-len < hlen + min-salt + 2 then Err RsaVerificationError
-  else if at em (em-len - 1) /= 188 then Err RsaVerificationError
+      min-salt = case salt-policy of SaltAuto -> 0; SaltEqualsHash -> hlen; SaltExact n -> n
+  in if em-len < hlen + min-salt + 2 then Err VerificationError
+  else if at em (em-len - 1) /= 188 then Err VerificationError
   else
     let db-len = em-len - hlen - 1
         masked-db = slice em 0 db-len
@@ -860,22 +863,22 @@ emsa-pss-verify h mhash em em-bits salt-policy =
         unused = saturating-sub (em-len * 8) em-bits
         mask = top-byte-mask unused
         top-bits = at-u8 masked-db 0 & not mask
-    in if top-bits /= 0 then Err RsaVerificationError
+    in if top-bits /= 0 then Err VerificationError
     else do
-      db <- map-err (\_ -> RsaVerificationError) (mgf1-xor h h-val masked-db)
+      db <- map-err (\_ -> VerificationError) (mgf1-xor h h-val masked-db)
       let _ = put db 0 (u8-to-nat (at-u8 db 0 & mask))
-      salt <- from-option RsaVerificationError (extract-pss-salt db db-len salt-policy hlen)
-      let m-prime = bytes-concat [new 8, mhash, salt]
-      h-prime <- map-err (\_ -> RsaVerificationError) (rsa-hash-sum h m-prime)
-      if constant-bytes-equal h-val h-prime then Ok ()
-        else Err RsaVerificationError
+      salt <- from-option VerificationError (extract-pss-salt db db-len salt-policy hlen)
+      let m-prime = build/concat [new 8, mhash, salt]
+      h-prime <- map-err (\_ -> VerificationError) (hash-sum h m-prime)
+      if bytes-equal h-val h-prime then Ok ()
+        else Err VerificationError
 
 -- | Validate DB = 0x00* || 0x01 || salt according to the salt length policy and return salt.
 extract-pss-salt: Bytes -> Nat -> PssSaltLength -> Nat -> Option Bytes
 extract-pss-salt db db-len policy hlen = case policy of
-  PssSaltAuto -> find-pss-auto-salt db 0 db-len
-  PssSaltEqualsHash -> check-pss-fixed-salt db db-len hlen
-  PssSaltExact slen -> check-pss-fixed-salt db db-len slen
+  SaltAuto -> find-pss-auto-salt db 0 db-len
+  SaltEqualsHash -> check-pss-fixed-salt db db-len hlen
+  SaltExact slen -> check-pss-fixed-salt db db-len slen
 
 -- | Check fixed-length PSS padding prefix (all zero bytes before 0x01 at db-len - slen - 1).
 check-pss-fixed-salt: Bytes -> Nat -> Nat -> Option Bytes
@@ -909,26 +912,26 @@ find-pss-auto-salt db i db-len =
 -- ---------------------------------------------------------------------
 
 -- | Encrypt a message with RSAES-OAEP using the same hash for the label and MGF1, and explicit seed bytes.
-rsa-encrypt-oaep-with-seed: RsaPublicKey -> RsaHash -> Bytes -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-encrypt-oaep-with-seed pub h label msg seed = rsa-encrypt-oaep-mgf pub h h label msg seed
+encrypt-oaep-with-seed: PublicKey -> Hash -> Bytes -> Bytes -> Bytes -> Result Error Bytes
+encrypt-oaep-with-seed pub h label msg seed = encrypt-oaep-mgf pub h h label msg seed
 
 -- | Encrypt a message with RSAES-OAEP using separate label and MGF1 hashes, and explicit seed bytes.
-rsa-encrypt-oaep-mgf: RsaPublicKey -> RsaHash -> RsaHash -> Bytes -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-encrypt-oaep-mgf pub h mgf-h label msg seed = encrypt-oaep-mgf-go pub h mgf-h label msg seed
+encrypt-oaep-mgf: PublicKey -> Hash -> Hash -> Bytes -> Bytes -> Bytes -> Result Error Bytes
+encrypt-oaep-mgf pub h mgf-h label msg seed = encrypt-oaep-mgf-go pub h mgf-h label msg seed
 
 -- | Internal `ResultSequencing` implementation of `rsa-encrypt-oaep-mgf`.
-encrypt-oaep-mgf-go: (seq: ResultSequencing RsaError) => RsaPublicKey -> RsaHash -> RsaHash -> Bytes -> Bytes -> Bytes -> Result RsaError Bytes
+encrypt-oaep-mgf-go: (seq: ResultSequencing Error) => PublicKey -> Hash -> Hash -> Bytes -> Bytes -> Bytes -> Result Error Bytes
 encrypt-oaep-mgf-go pub h mgf-h label msg seed =
-  let hlen = rsa-hash-size h
-      mgf-len = rsa-hash-size mgf-h
-  in if hlen == 0 || mgf-len == 0 then Err RsaUnsupportedHash
-  else if bytes/len seed /= hlen then Err RsaInvalidParameter
+  let hlen = hash-size h
+      mgf-len = hash-size mgf-h
+  in if hlen == 0 || mgf-len == 0 then Err UnsupportedHash
+  else if bytes/len seed /= hlen then Err InvalidParameter
   else
-    let k = rsa-key-size pub
+    let k = key-size pub
         mlen = bytes/len msg
-    in if k < 2 * hlen + 2 || mlen > k - 2 * hlen - 2 then Err RsaMessageTooLong
+    in if k < 2 * hlen + 2 || mlen > k - 2 * hlen - 2 then Err MessageTooLong
     else do
-      lhash <- rsa-hash-sum h label
+      lhash <- hash-sum h label
       let db-len = k - hlen - 1
           db = new db-len
           _ = copy-into db lhash 0 0 hlen
@@ -937,47 +940,47 @@ encrypt-oaep-mgf-go pub h mgf-h label msg seed =
           _ = copy-into db msg (sep-idx + 1) 0 mlen
       masked-db <- mgf1-xor mgf-h seed db
       masked-seed <- mgf1-xor mgf-h masked-db seed
-      let em = bytes-concat [new 1, masked-seed, masked-db]
-          c = rsa-public-op pub (rsa-os2ip em)
-      Ok (rsa-i2osp c k)
+      let em = build/concat [new 1, masked-seed, masked-db]
+          c = rsa-public-op pub (os2ip em)
+      Ok (i2osp c k)
 
 -- | Decrypt an RSAES-OAEP ciphertext using the same hash for the label and MGF1, with constant-time padding checks.
-rsa-decrypt-oaep: RsaPrivateKey -> RsaHash -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-decrypt-oaep priv h label ciphertext = rsa-decrypt-oaep-mgf priv h h label ciphertext
+decrypt-oaep: PrivateKey -> Hash -> Bytes -> Bytes -> Result Error Bytes
+decrypt-oaep priv h label ciphertext = decrypt-oaep-mgf priv h h label ciphertext
 
 -- | Decrypt an RSAES-OAEP ciphertext with separate label and MGF1 hashes and constant-time padding validation.
-rsa-decrypt-oaep-mgf: RsaPrivateKey -> RsaHash -> RsaHash -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-decrypt-oaep-mgf priv h mgf-h label ciphertext = decrypt-oaep-mgf-go priv h mgf-h label ciphertext
+decrypt-oaep-mgf: PrivateKey -> Hash -> Hash -> Bytes -> Bytes -> Result Error Bytes
+decrypt-oaep-mgf priv h mgf-h label ciphertext = decrypt-oaep-mgf-go priv h mgf-h label ciphertext
 
 -- | Internal `ResultSequencing` implementation of `rsa-decrypt-oaep-mgf`.
-decrypt-oaep-mgf-go: (seq: ResultSequencing RsaError) => RsaPrivateKey -> RsaHash -> RsaHash -> Bytes -> Bytes -> Result RsaError Bytes
+decrypt-oaep-mgf-go: (seq: ResultSequencing Error) => PrivateKey -> Hash -> Hash -> Bytes -> Bytes -> Result Error Bytes
 decrypt-oaep-mgf-go priv h mgf-h label ciphertext =
-  let hlen = rsa-hash-size h
-      mgf-len = rsa-hash-size mgf-h
-  in if hlen == 0 || mgf-len == 0 then Err RsaUnsupportedHash
+  let hlen = hash-size h
+      mgf-len = hash-size mgf-h
+  in if hlen == 0 || mgf-len == 0 then Err UnsupportedHash
   else
     let pub = rsa-public-key-of priv
-        k = rsa-key-size pub
-    in if bytes/len ciphertext /= k || k < 2 * hlen + 2 then Err RsaDecryptionError
+        k = key-size pub
+    in if bytes/len ciphertext /= k || k < 2 * hlen + 2 then Err DecryptionError
     else
-      let c = rsa-os2ip ciphertext in
-      if c >= rsa-public-n pub then Err RsaDecryptionError
+      let c = os2ip ciphertext in
+      if c >= public-n pub then Err DecryptionError
       else do
-        lhash <- rsa-hash-sum h label
-        let em = rsa-i2osp (rsa-private-op priv c) k
+        lhash <- hash-sum h label
+        let em = i2osp (rsa-private-op priv c) k
             first-byte = at-u8 em 0
             masked-seed = slice em 1 (1 + hlen)
             masked-db = slice em (1 + hlen) k
-        seed <- map-err (\_ -> RsaDecryptionError) (mgf1-xor mgf-h masked-db masked-seed)
-        db <- map-err (\_ -> RsaDecryptionError) (mgf1-xor mgf-h seed masked-db)
+        seed <- map-err (\_ -> DecryptionError) (mgf1-xor mgf-h masked-db masked-seed)
+        db <- map-err (\_ -> DecryptionError) (mgf1-xor mgf-h seed masked-db)
         oaep-unpad-ct first-byte db lhash hlen
 
 -- | Constant-time OAEP padding verification over the unmasked DB block.
-oaep-unpad-ct: U8 -> Bytes -> Bytes -> Nat -> Result RsaError Bytes
+oaep-unpad-ct: U8 -> Bytes -> Bytes -> Nat -> Result Error Bytes
 oaep-unpad-ct first-byte db lhash hlen =
   let db-len = bytes/len db
       first-ok = ct-eq-u8 first-byte 0
-      lhash-ok = ct-bool (constant-bytes-equal (slice db 0 hlen) lhash)
+      lhash-ok = ct-bool (bytes-equal (slice db 0 hlen) lhash)
   in case oaep-scan-ct db hlen db-len 1 0 0 of
     (looking, invalid, sep-idx) ->
       let found-ok = ct-not looking
@@ -986,7 +989,7 @@ oaep-unpad-ct first-byte db lhash hlen =
       in if all-ok == 1 && sep-idx >= 0 then
         let start = from-int (from-i64 sep-idx) + 1 in
         Ok (slice db start db-len)
-      else Err RsaDecryptionError
+      else Err DecryptionError
 
 -- | Scan every byte of db[i..db-len) without early exit to locate the 0x01 separator and verify zero padding.
 oaep-scan-ct: Bytes -> Nat -> Nat -> I64 -> I64 -> I64 -> (I64, I64, I64)
@@ -1008,14 +1011,14 @@ oaep-scan-ct db i db-len looking invalid sep-idx =
 -- ---------------------------------------------------------------------
 
 -- | Encrypt a message with RSAES-PKCS1-v1_5 using explicit non-zero padding bytes of length k - len(msg) - 3.
-rsa-encrypt-pkcs1v15-with-pad: RsaPublicKey -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-encrypt-pkcs1v15-with-pad pub msg pad =
-  let k = rsa-key-size pub
+encrypt-pkcs1v15-with-pad: PublicKey -> Bytes -> Bytes -> Result Error Bytes
+encrypt-pkcs1v15-with-pad pub msg pad =
+  let k = key-size pub
       mlen = bytes/len msg
-  in if k < 11 || mlen > k - 11 then Err RsaMessageTooLong
+  in if k < 11 || mlen > k - 11 then Err MessageTooLong
   else
     let ps-len = k - mlen - 3 in
-    if bytes/len pad /= ps-len || bool/not (all-nonzero pad 0 ps-len) then Err RsaInvalidParameter
+    if bytes/len pad /= ps-len || bool/not (all-nonzero pad 0 ps-len) then Err InvalidParameter
     else do
       let em = new k
       put em 0 0
@@ -1023,20 +1026,20 @@ rsa-encrypt-pkcs1v15-with-pad pub msg pad =
       copy-into em pad 2 0 ps-len
       put em (2 + ps-len) 0
       copy-into em msg (3 + ps-len) 0 mlen
-      let c = rsa-public-op pub (rsa-os2ip em)
-      Ok (rsa-i2osp c k)
+      let c = rsa-public-op pub (os2ip em)
+      Ok (i2osp c k)
 
 -- | Encrypt a message with RSAES-PKCS1-v1_5, deriving non-zero padding bytes deterministically from seed.
-rsa-encrypt-pkcs1v15-from-seed: RsaPublicKey -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-encrypt-pkcs1v15-from-seed pub msg seed =
-  let k = rsa-key-size pub
+encrypt-pkcs1v15-from-seed: PublicKey -> Bytes -> Bytes -> Result Error Bytes
+encrypt-pkcs1v15-from-seed pub msg seed =
+  let k = key-size pub
       mlen = bytes/len msg
-  in if k < 11 || mlen > k - 11 then Err RsaMessageTooLong
-  else if bytes/len seed == 0 then Err RsaInvalidParameter
+  in if k < 11 || mlen > k - 11 then Err MessageTooLong
+  else if bytes/len seed == 0 then Err InvalidParameter
   else
     let ps-len = k - mlen - 3
         pad = drbg-nonzero-bytes (drbg-new seed) ps-len
-    in rsa-encrypt-pkcs1v15-with-pad pub msg pad
+    in encrypt-pkcs1v15-with-pad pub msg pad
 
 -- | Return True iff every byte in buf[i..stop) is non-zero.
 all-nonzero: Bytes -> Nat -> Nat -> Bool
@@ -1046,11 +1049,11 @@ all-nonzero buf i stop =
   else all-nonzero buf (i + 1) stop
 
 -- | Decrypt an RSAES-PKCS1-v1_5 ciphertext with constant-time padding validation.
-rsa-decrypt-pkcs1v15: RsaPrivateKey -> Bytes -> Result RsaError Bytes
-rsa-decrypt-pkcs1v15 priv ciphertext = decrypt-pkcs1v15-go priv ciphertext
+decrypt-pkcs1v15: PrivateKey -> Bytes -> Result Error Bytes
+decrypt-pkcs1v15 priv ciphertext = decrypt-pkcs1v15-go priv ciphertext
 
 -- | Internal `ResultSequencing` implementation of `rsa-decrypt-pkcs1v15`.
-decrypt-pkcs1v15-go: (seq: ResultSequencing RsaError) => RsaPrivateKey -> Bytes -> Result RsaError Bytes
+decrypt-pkcs1v15-go: (seq: ResultSequencing Error) => PrivateKey -> Bytes -> Result Error Bytes
 decrypt-pkcs1v15-go priv ciphertext = do
   res <- decrypt-pkcs1v15-em priv ciphertext
   case res of
@@ -1058,18 +1061,18 @@ decrypt-pkcs1v15-go priv ciphertext = do
       if valid == 1 && sep-idx >= 0 then
         let start = from-int (from-i64 sep-idx) + 1 in
         Ok (slice em start (bytes/len em))
-      else Err RsaDecryptionError
+      else Err DecryptionError
 
 -- | Decrypt an RSAES-PKCS1-v1_5 session key of fixed length, returning fallback if padding or length is invalid.
-rsa-decrypt-pkcs1v15-session-key: RsaPrivateKey -> Bytes -> Bytes -> Result RsaError Bytes
-rsa-decrypt-pkcs1v15-session-key priv ciphertext fallback = decrypt-pkcs1v15-session-key-go priv ciphertext fallback
+decrypt-pkcs1v15-session-key: PrivateKey -> Bytes -> Bytes -> Result Error Bytes
+decrypt-pkcs1v15-session-key priv ciphertext fallback = decrypt-pkcs1v15-session-key-go priv ciphertext fallback
 
 -- | Internal `ResultSequencing` implementation of `rsa-decrypt-pkcs1v15-session-key`.
-decrypt-pkcs1v15-session-key-go: (seq: ResultSequencing RsaError) => RsaPrivateKey -> Bytes -> Bytes -> Result RsaError Bytes
+decrypt-pkcs1v15-session-key-go: (seq: ResultSequencing Error) => PrivateKey -> Bytes -> Bytes -> Result Error Bytes
 decrypt-pkcs1v15-session-key-go priv ciphertext fallback =
-  let k = rsa-key-size (rsa-public-key-of priv)
+  let k = key-size (rsa-public-key-of priv)
       key-len = bytes/len fallback
-  in if k < key-len + 11 then Err RsaDecryptionError
+  in if k < key-len + 11 then Err DecryptionError
   else do
     res <- decrypt-pkcs1v15-em priv ciphertext
     case res of
@@ -1077,22 +1080,22 @@ decrypt-pkcs1v15-session-key-go priv ciphertext fallback =
         let expected-sep = nat-to-i64-clamped (k - key-len - 1)
             len-ok = ct-bool (sep-idx == expected-sep)
             use-decrypted = ct-and valid len-ok == 1
-            out = bytes-clone fallback
+            out = build/clone fallback
             candidate = slice em (k - key-len) k
-        _ <- map-err (\_ -> RsaDecryptionError) (constant-copy use-decrypted out candidate)
+        _ <- map-err (\_ -> DecryptionError) (copy use-decrypted out candidate)
         Ok out
 
 -- | Perform RSAES-PKCS1-v1_5 decryption and constant-time EME-PKCS1-v1_5 padding check.
-decrypt-pkcs1v15-em: RsaPrivateKey -> Bytes -> Result RsaError (I64, Bytes, I64)
+decrypt-pkcs1v15-em: PrivateKey -> Bytes -> Result Error (I64, Bytes, I64)
 decrypt-pkcs1v15-em priv ciphertext =
   let pub = rsa-public-key-of priv
-      k = rsa-key-size pub
-  in if bytes/len ciphertext /= k || k < 11 then Err RsaDecryptionError
+      k = key-size pub
+  in if bytes/len ciphertext /= k || k < 11 then Err DecryptionError
   else
-    let c = rsa-os2ip ciphertext in
-    if c >= rsa-public-n pub then Err RsaDecryptionError
+    let c = os2ip ciphertext in
+    if c >= public-n pub then Err DecryptionError
     else
-      let em = rsa-i2osp (rsa-private-op priv c) k
+      let em = i2osp (rsa-private-op priv c) k
           b0-ok = ct-eq-u8 (at-u8 em 0) 0
           b1-ok = ct-eq-u8 (at-u8 em 1) 2
       in case pkcs1v15-scan-ct em 2 k 1 0 of
@@ -1119,7 +1122,7 @@ pkcs1v15-scan-ct em i k looking sep-idx =
 
 -- | Initialize a SHA-256 counter-mode DRBG from an arbitrary seed.
 drbg-new: Bytes -> Drbg
-drbg-new seed = MkDrbg (sha256-sum seed) 0 (new 0) 0
+drbg-new seed = MkDrbg (sha256/sum seed) 0 (new 0) 0
 
 -- | Encode a 64-bit big-endian counter into 8 bytes.
 counter-be64: Nat -> Bytes
@@ -1155,7 +1158,7 @@ drbg-fill out pos total state =
   else case state of
     MkDrbg seed ctr blk idx ->
       if idx >= bytes/len blk then
-        let next-blk = sha256-sum (bytes-concat [seed, counter-be64 ctr]) in
+        let next-blk = sha256/sum (build/concat [seed, counter-be64 ctr]) in
         drbg-fill out pos total (MkDrbg seed (ctr + 1) next-blk 0)
       else do
         let avail = bytes/len blk - idx
@@ -1185,19 +1188,19 @@ drbg-fill-nonzero out pos total state =
         drbg-fill-nonzero out (pos + 1) total next
 
 -- | Generate a validated two-prime RSA private key of the requested bit size (64..8192) deterministically from seed.
-rsa-generate-key-from-seed: Nat -> Bytes -> Result RsaError RsaPrivateKey
-rsa-generate-key-from-seed bits seed =
-  if bits < 64 || bits > 8192 || bytes/len seed == 0 then Err RsaInvalidParameter
+generate-key-from-seed: Nat -> Bytes -> Result Error PrivateKey
+generate-key-from-seed bits seed =
+  if bits < 64 || bits > 8192 || bytes/len seed == 0 then Err InvalidParameter
   else
     let e = (65537: Nat)
         p-bits = nat/div (bits + 1) 2
         q-bits = saturating-sub bits p-bits
-        state0 = drbg-new (bytes-concat [from-u8s [114, 115, 97, 45, 107, 101, 121], counter-be64 bits, seed])
+        state0 = drbg-new (build/concat [from-u8s [114, 115, 97, 45, 107, 101, 121], counter-be64 bits, seed])
     in generate-key-loop bits p-bits q-bits e state0
 
 -- | Search for distinct primes p and q whose product has exact bit length bits and satisfies gcd(e, phi) == 1.
 #[diverges]
-generate-key-loop: Nat -> Nat -> Nat -> Nat -> Drbg -> Result RsaError RsaPrivateKey
+generate-key-loop: Nat -> Nat -> Nat -> Nat -> Drbg -> Result Error PrivateKey
 generate-key-loop bits p-bits q-bits e state0 =
   case generate-prime p-bits e state0 of
     (p, state1) -> case generate-prime q-bits e state1 of
@@ -1212,7 +1215,7 @@ generate-key-loop bits p-bits q-bits e state0 =
                 totient = saturating-sub hi 1 * saturating-sub lo 1
             in case mod-inverse e totient of
               None -> generate-key-loop bits p-bits q-bits e state2
-              Some d -> rsa-private-key n e d hi lo
+              Some d -> private-key n e d hi lo
 
 -- | Generate a probable prime of exact bit length bits with gcd(e, p - 1) == 1.
 generate-prime: Nat -> Nat -> Drbg -> (Nat, Drbg)
@@ -1227,7 +1230,7 @@ generate-prime bits e state =
       put raw 0 shaped0
       if top-bits == 1 && nbytes >= 2 then put raw 1 (u8-to-nat (at-u8 raw 1 | 128)) else ()
       put raw last-idx (u8-to-nat (at-u8 raw last-idx | 1))
-      search-prime-step (rsa-os2ip raw) bits e next-state 0
+      search-prime-step (os2ip raw) bits e next-state 0
 
 -- | Mask unused high bits and set the top two bits so p * q achieves the exact target modulus bit length.
 shape-top-byte: Nat -> Nat -> Nat

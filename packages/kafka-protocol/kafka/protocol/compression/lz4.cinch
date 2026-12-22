@@ -1,19 +1,23 @@
 -- | Kafka RecordBatch v2 LZ4 Frame + Block compression delegating to stdlib
 -- `Text.Lz4` and `Text.XxHash`.
 
+import text/lz4 as lz4
+import kafka/protocol/compression/types as types
 import data/bytes as bytes
 import data/bool
 import data/bytes hiding (len)
 import data/machine
 import data/nat
 import data/result
-import text/lz4
+import text/lz4 (
+  HeaderChecksumMismatch, BlockChecksumMismatch, ContentChecksumMismatch, OutputLimitExceeded,
+  block-compress, block-decompress, frame-compress, frame-decompress)
 import text/xx-hash
-import kafka/protocol/compression/types
+import kafka/protocol/compression/types (CorruptData, ChecksumMismatch, Overflow)
 
 export xxhash32, xxhash32-slice
-export compress-lz4-block, decompress-lz4-block
-export compress-lz4, decompress-lz4
+export compress-block, decompress-block
+export compress, decompress
 
 slice-i64: Bytes -> I64 -> I64 -> Bytes
 slice-i64 src start len =
@@ -33,29 +37,29 @@ xxhash32-slice bs start len seed =
 xxhash32: Bytes -> U32 -> U32
 xxhash32 bs seed = xxh32-seeded seed bs
 
-map-lz4-err: Lz4Error -> CompressionError
+map-lz4-err: lz4/Error -> types/Error
 map-lz4-err e = case e of
-  Lz4Truncated -> CompressionTruncated (lz4-error-message e)
-  Lz4OutputLimitExceeded -> CompressionOverflow (lz4-error-message e)
-  Lz4HeaderChecksumMismatch -> CompressionChecksumMismatch (lz4-error-message e)
-  Lz4BlockChecksumMismatch -> CompressionChecksumMismatch (lz4-error-message e)
-  Lz4ContentChecksumMismatch -> CompressionChecksumMismatch (lz4-error-message e)
-  _ -> CompressionCorruptData (lz4-error-message e)
+  lz4/Truncated -> types/Truncated (lz4/error-message e)
+  OutputLimitExceeded -> Overflow (lz4/error-message e)
+  HeaderChecksumMismatch -> ChecksumMismatch (lz4/error-message e)
+  BlockChecksumMismatch -> ChecksumMismatch (lz4/error-message e)
+  ContentChecksumMismatch -> ChecksumMismatch (lz4/error-message e)
+  _ -> CorruptData (lz4/error-message e)
 
-compress-lz4-block: Bytes -> Bytes
-compress-lz4-block src = lz4-block-compress src
+compress-block: Bytes -> Bytes
+compress-block src = block-compress src
 
-decompress-lz4-block: Bytes -> Result CompressionError Bytes
-decompress-lz4-block src =
-  case lz4-block-decompress src 67108864 of
+decompress-block: Bytes -> Result types/Error Bytes
+decompress-block src =
+  case block-decompress src 67108864 of
     Ok out -> Ok out
     Err e -> Err (map-lz4-err e)
 
-compress-lz4: Bytes -> Result CompressionError Bytes
-compress-lz4 src = Ok (lz4-frame-compress src)
+compress: Bytes -> Result types/Error Bytes
+compress src = Ok (frame-compress src)
 
-decompress-lz4: Bytes -> Result CompressionError Bytes
-decompress-lz4 src =
-  case lz4-frame-decompress src of
+decompress: Bytes -> Result types/Error Bytes
+decompress src =
+  case frame-decompress src of
     Ok out -> Ok out
     Err e -> Err (map-lz4-err e)

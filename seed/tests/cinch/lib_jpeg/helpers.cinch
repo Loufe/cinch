@@ -1,18 +1,26 @@
 -- | Reference JPEG consumers.
+import image/jpeg as jpeg
 import data/bytes as bytes
 import data/list as list
 import data/string as string
-import image/jpeg
-import image/raster
-import data/bytes/build
-import text/hex
+import image/jpeg (
+  TooLarge, ChromaRatio, Chroma444, Chroma422, Chroma420, Chroma440, Chroma411, Chroma410,
+  chroma-width, chroma-height, ycbcr-from-planes, ycbcr-ratio, ycbcr-width, ycbcr-height,
+  ycbcr-y-stride, ycbcr-c-stride, ycbcr-y, ycbcr-cb, ycbcr-cr, cmyk-pixels, Image, Gray, Ycbcr, Rgb,
+  Cmyk, to-raster, GrayModel, YcbcrModel, RgbModel, CmykModel, config-model, config-width,
+  config-height, decode-config, encode-ycbcr)
+import image/raster (
+  PixelFormat, Gray8, Gray16, GrayAlpha8, GrayAlpha16, Rgb8, Rgb16, Rgba8, Rgba16, Indexed, raster,
+  width, height, pixels)
+import data/bytes/build (concat)
+import text/hex as hex
 import text/show (nat-to-string)
 -- | Bytes from hex.
 b: String -> Bytes
-b text = case hex-decode text of Ok v -> v; Err e -> bytes/new 0
+b text = case hex/decode text of Ok v -> v; Err e -> bytes/new 0
 -- | A SHA-256 digest in hex.
 digest: Bytes -> String
-digest x = hex-encode (sha256-bytes x)
+digest x = hex/encode (sha256-bytes x)
 -- | Rows y onwards of a plane: w bytes each at the stride.
 rows: Bytes -> Nat -> Nat -> Nat -> Nat -> list/List Bytes
 rows p stride w h y = if y >= h then list/Nil else list/Cons (part p (y * stride) w) (rows p stride w h (y + 1))
@@ -20,24 +28,24 @@ rows p stride w h y = if y >= h then list/Nil else list/Cons (part p (y * stride
 part: Bytes -> Nat -> Nat -> Bytes
 part p o n = let out = bytes/new n in let c = (if o + n <= bytes/len p then copy-range out p 0 o n else ()) in out
 -- | The visible samples in the reference's order.
-samples: JpegImage -> Bytes
+samples: Image -> Bytes
 samples m = case m of
-  JpegGray r -> raster-pixels r
-  JpegRgb r -> raster-pixels r
-  JpegCmyk c -> cmyk-pixels c
-  JpegYcbcr y ->
+  Gray r -> pixels r
+  Rgb r -> pixels r
+  Cmyk c -> cmyk-pixels c
+  Ycbcr y ->
     let w = ycbcr-width y in
     let h = ycbcr-height y in
     let cw = chroma-width (ycbcr-ratio y) w in
     let ch = chroma-height (ycbcr-ratio y) h in
-    bytes-concat [bytes-concat (rows (ycbcr-y y) (ycbcr-y-stride y) w h 0), bytes-concat (rows (ycbcr-cb y) (ycbcr-c-stride y) cw ch 0), bytes-concat (rows (ycbcr-cr y) (ycbcr-c-stride y) cw ch 0)]
+    concat [concat (rows (ycbcr-y y) (ycbcr-y-stride y) w h 0), concat (rows (ycbcr-cb y) (ycbcr-c-stride y) cw ch 0), concat (rows (ycbcr-cr y) (ycbcr-c-stride y) cw ch 0)]
 -- | The image's kind and chroma ratio names.
-kind-of: JpegImage -> (String, String)
+kind-of: Image -> (String, String)
 kind-of m = case m of
-  JpegGray r -> ("gray", "")
-  JpegRgb r -> ("rgb", "")
-  JpegCmyk c -> ("cmyk", "")
-  JpegYcbcr y -> ("ycbcr", ratio-name (ycbcr-ratio y))
+  Gray r -> ("gray", "")
+  Rgb r -> ("rgb", "")
+  Cmyk c -> ("cmyk", "")
+  Ycbcr y -> ("ycbcr", ratio-name (ycbcr-ratio y))
 -- | The first of a pair.
 fst: (String, String) -> String
 fst p = case p of (a, c) -> a
@@ -55,19 +63,19 @@ ratio-name r = case r of
   Chroma410 -> "410"
 -- | The configuration reader's answer as text.
 config-text: Bytes -> String
-config-text input = case jpeg-decode-config input of
-  Err e -> string/concat "error: " (jpeg-error-message e)
+config-text input = case decode-config input of
+  Err e -> string/concat "error: " (jpeg/error-message e)
   Ok c ->
-    let model = (case jpeg-config-model c of JpegGrayModel -> "gray"; JpegYcbcrModel -> "ycbcr"; JpegRgbModel -> "rgb"; JpegCmykModel -> "cmyk") in
-    string/concat model (string/concat " " (string/concat (nat-to-string (jpeg-config-width c)) (string/concat " " (nat-to-string (jpeg-config-height c)))))
+    let model = (case config-model c of GrayModel -> "gray"; YcbcrModel -> "ycbcr"; RgbModel -> "rgb"; CmykModel -> "cmyk") in
+    string/concat model (string/concat " " (string/concat (nat-to-string (config-width c)) (string/concat " " (nat-to-string (config-height c)))))
 -- | A decoding row: the error, or the kind, size, ratio and digests; and the configuration.
 decodes: String -> String -> String -> Nat -> Nat -> String -> String -> String -> String -> Bool
 decodes input err kind w h ratio planes rgb config =
   let file = b input in
-  config-text file == config && (case jpeg-decode file of
-    Err e -> jpeg-error-message e == err
-    Ok m -> err == "" && fst (kind-of m) == kind && snd (kind-of m) == ratio && raster-width (jpeg-to-raster m) == w && raster-height (jpeg-to-raster m) == h
-      && digest (samples m) == planes && digest (raster-pixels (jpeg-to-raster m)) == rgb)
+  config-text file == config && (case jpeg/decode file of
+    Err e -> jpeg/error-message e == err
+    Ok m -> err == "" && fst (kind-of m) == kind && snd (kind-of m) == ratio && width (to-raster m) == w && height (to-raster m) == h
+      && digest (samples m) == planes && digest (pixels (to-raster m)) == rgb)
 -- | The pixel format named by a row.
 format-of: String -> PixelFormat
 format-of k =
@@ -85,18 +93,18 @@ encodes kind w h pix palette ratio quality want size =
     Ok encoded -> digest encoded == want && bytes/len encoded == size
     Err e -> False
 -- | Encode a raster.
-raster-encode: PixelFormat -> Nat -> Nat -> Bytes -> Bytes -> Nat -> Result JpegError Bytes
+raster-encode: PixelFormat -> Nat -> Nat -> Bytes -> Bytes -> Nat -> Result jpeg/Error Bytes
 raster-encode f w h pix palette quality = case raster f w h pix palette of
-  Some r -> jpeg-encode quality r
-  None -> Err JpegTooLarge
+  Some r -> jpeg/encode quality r
+  None -> Err TooLarge
 -- | Encode YCbCr planes given back to back with tight strides.
-ycbcr-encode: Nat -> Nat -> Bytes -> ChromaRatio -> Nat -> Result JpegError Bytes
+ycbcr-encode: Nat -> Nat -> Bytes -> ChromaRatio -> Nat -> Result jpeg/Error Bytes
 ycbcr-encode w h pix r quality =
   let cw = chroma-width r w in
   let ch = chroma-height r h in
   case ycbcr-from-planes r w h w cw (part pix 0 (w * h)) (part pix (w * h) (cw * ch)) (part pix (w * h + cw * ch) (cw * ch)) of
-    Some m -> jpeg-encode-ycbcr quality m
-    None -> Err JpegTooLarge
+    Some m -> encode-ycbcr quality m
+    None -> Err TooLarge
 -- | The index of the first failing row, or 200.
 first: list/List Bool -> Int -> Int
 first values i = case values of list/Nil -> 200; list/Cons x rest -> if x then first rest (i + 1) else i

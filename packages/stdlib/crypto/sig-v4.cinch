@@ -15,8 +15,8 @@ import data/string as string
 import algebra/arithmetic
 import data/bool
 import data/bytes
-import data/bytes/build
-import data/bytes-builder
+import data/bytes/build as build
+import data/bytes-builder (BytesBuilder, with-capacity, push-u8, finish)
 import data/char
 import data/core
 import data/int
@@ -24,12 +24,12 @@ import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import text/digest
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import text/digest (Sha256, hex, hmac-sha256)
 import text/hex
 import text/show
 
-export SigV4Credentials (..), SigV4Request (..)
+export Credentials (..), Request (..)
 export sigv4-algorithm, sigv4-empty-payload-hash
 export sigv4-uri-encode, sigv4-signing-key
 export sigv4-canonical-query, sigv4-canonical-headers
@@ -42,13 +42,13 @@ sigv4-algorithm = "AWS4-HMAC-SHA256"
 sigv4-empty-payload-hash: String
 sigv4-empty-payload-hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-data SigV4Credentials = {
+data Credentials = {
   access-key-id: String,
   secret-access-key: String,
   session-token: Option String,
 
 }
-data SigV4Request = {
+data Request = {
   method: String,
   canonical-uri: String,
   query-params: list/List (String, String),
@@ -85,11 +85,11 @@ uri-encode-loop src i n encode-slash bb =
     let b = if 0 <= i && i < len-i64 src then get-u8-at src i else 0 in
     let bb1 = (
       if is-unreserved b || (not encode-slash && eq-u8 b 47) then
-        bb-push-u8 bb b
+        push-u8 bb b
       else
         let hi = hex-upper-nibble (wrapping-shr-u8 b 4) in
         let lo = hex-upper-nibble (bit-and-u8 b 15) in
-        bb-push-u8 (bb-push-u8 (bb-push-u8 bb 37) hi) lo
+        push-u8 (push-u8 (push-u8 bb 37) hi) lo
     ) in
     uri-encode-loop src (wrapping-add-i64 i 1) n encode-slash bb1
 
@@ -98,8 +98,8 @@ sigv4-uri-encode: Bool -> String -> String
 sigv4-uri-encode encode-slash s =
   let bs = to-bytes s in
   let n = len-i64 bs in
-  let bb0 = bb-with-capacity (wrapping-add-i64 n 16) in
-  let out = bb-finish (uri-encode-loop bs 0 n encode-slash bb0) in
+  let bb0 = with-capacity (wrapping-add-i64 n 16) in
+  let out = finish (uri-encode-loop bs 0 n encode-slash bb0) in
   case from-bytes out of
     Some str -> str
     None -> s
@@ -228,7 +228,7 @@ sigv4-signing-key secret-key date-stamp region service =
   hmac-sha256 k-service (to-bytes "aws4_request")
 
 -- | Build `(canonical-request, signed-headers)` for `req`.
-sigv4-canonical-request: SigV4Request -> (String, String)
+sigv4-canonical-request: Request -> (String, String)
 sigv4-canonical-request req =
   let uri = if eq-i64 (len-i64 (to-bytes req.canonical-uri)) 0 then "/" else req.canonical-uri in
   let cq = sigv4-canonical-query req.query-params in
@@ -253,7 +253,7 @@ sigv4-string-to-sign: String -> String -> String -> String -> String
 sigv4-string-to-sign amz-date region service canonical-req =
   let date-stamp = date-stamp-from-amz-date amz-date in
   let scope = string/concat date-stamp (string/concat "/" (string/concat region (string/concat "/" (string/concat service "/aws4_request")))) in
-  let req-hash = digest-hex DigestSha256 (to-bytes canonical-req) in
+  let req-hash = hex Sha256 (to-bytes canonical-req) in
   string/concat sigv4-algorithm
     (string/concat "\n"
       (string/concat amz-date
@@ -262,7 +262,7 @@ sigv4-string-to-sign amz-date region service canonical-req =
             (string/concat "\n" req-hash)))))
 
 -- | Sign `req` and return `(signature-hex, authorization-header-value)`.
-sigv4-sign-request: SigV4Credentials -> SigV4Request -> (String, String)
+sigv4-sign-request: Credentials -> Request -> (String, String)
 sigv4-sign-request creds req =
   let date-stamp = date-stamp-from-amz-date req.amz-date in
   let scope = string/concat date-stamp (string/concat "/" (string/concat req.region (string/concat "/" (string/concat req.service "/aws4_request")))) in
@@ -270,7 +270,7 @@ sigv4-sign-request creds req =
     (canon-req, signed-hdrs) ->
       let sts = sigv4-string-to-sign req.amz-date req.region req.service canon-req in
       let skey = sigv4-signing-key creds.secret-access-key date-stamp req.region req.service in
-      let sig-hex = hex-encode (hmac-sha256 skey (to-bytes sts)) in
+      let sig-hex = encode (hmac-sha256 skey (to-bytes sts)) in
       let auth-hdr = (
         string/concat sigv4-algorithm
           (string/concat " Credential="
@@ -284,7 +284,7 @@ sigv4-sign-request creds req =
       (sig-hex, auth-hdr)
 
 -- | Generate a complete SigV4 presigned query string (including `X-Amz-Signature`).
-sigv4-presign-query: SigV4Credentials -> SigV4Request -> I64 -> String
+sigv4-presign-query: Credentials -> Request -> I64 -> String
 sigv4-presign-query creds req expires-sec =
   let date-stamp = date-stamp-from-amz-date req.amz-date in
   let scope = string/concat date-stamp (string/concat "/" (string/concat req.region (string/concat "/" (string/concat req.service "/aws4_request")))) in
@@ -302,7 +302,7 @@ sigv4-presign-query creds req expires-sec =
         None -> base-params
         Some tok -> list/Cons ("X-Amz-Security-Token", tok) base-params) in
       let all-params = append-list req.query-params with-tok in
-      let req2 = SigV4Request {
+      let req2 = Request {
         method = req.method,
         canonical-uri = req.canonical-uri,
         query-params = all-params,

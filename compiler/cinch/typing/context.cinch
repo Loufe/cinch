@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/string as string
 import cinch/core/scheme (scheme-equivalent)
@@ -29,7 +30,7 @@ import data/list (all, any, concat-map, elem, filter-map, find, foldl, map)
 import text/lex/token (Span)
 import text/scan (string-starts-with)
 import text/show (nat-to-string)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import algebra/semigroup
 
 export CountingPlace, MayInterrupt, ResumingContext, TypingContext (..), Uninterrupted, UseInterruptions, actual-types, add-type-rigids, application-result
@@ -71,11 +72,11 @@ data TypingContext = {
 }
 build-data-map: list/List CoreData -> HashMap String CoreData
 build-data-map datas = case datas of
-  [] -> hash-map-empty
-  d : rest -> hash-map-insert (core-data-name d) d (build-data-map rest)
+  [] -> empty
+  d : rest -> hash-map/insert (core-data-name d) d (build-data-map rest)
 collect-signature-owner: CoreGlobal -> HashMap String Nat -> HashMap String Nat
 collect-signature-owner decl acc = case decl of
-  GlobalMethod _ class _ _ -> hash-map-insert class 1 acc
+  GlobalMethod _ class _ _ -> hash-map/insert class 1 acc
   GlobalBody d _ -> collect-signature-owner d acc
   GlobalGuardedBody d _ -> collect-signature-owner d acc
   other -> acc
@@ -278,12 +279,12 @@ effects-registered: KindIndex -> (CoreOperation -> Bool) -> HashMap String () ->
 effects-registered kinds registered seen declarations = case declarations of
   [] -> True
   declaration : rest -> let name = declaration.effect-name in
-    (case hash-map-lookup name seen of
+    (case hash-map/lookup name seen of
       Some already -> False
       None -> core-effect-closed declaration
         && effect-kind-declared name (declaration.effect-kind) kinds
         && all registered (declaration.effect-operations)
-        && effects-registered kinds registered (hash-map-insert name () seen) rest)
+        && effects-registered kinds registered (hash-map/insert name () seen) rest)
 close-typing-context-with-effects: list/List (String, Kind) -> list/List CoreGlobal -> list/List CoreEffect -> Option TypingContext
 close-typing-context-with-effects kinds declarations effects = close-typing-context-with-data kinds declarations effects []
 close-typing-context-with-data: list/List (String, Kind) -> list/List CoreGlobal -> list/List CoreEffect -> list/List CoreData -> Option TypingContext
@@ -347,12 +348,12 @@ close-typing-context-using: KindDeclarations -> list/List CoreGlobal -> list/Lis
 close-typing-context-using kinds declarations effects datas definitions usage registered close =
   let defined = kinds.kind-index
       all = extend-kind-index defined (constructor-index-kinds datas <> builtin-constructor-index-kinds declarations)
-  in if nominal-index-closed defined (kinds.kinds) && global-types all declarations && effects-registered all registered hash-map-empty effects && task-data-closed all datas then
-    (case index-checked-usage all usage hash-map-empty of
+  in if nominal-index-closed defined (kinds.kinds) && global-types all declarations && effects-registered all registered empty effects && task-data-closed all datas then
+    (case index-checked-usage all usage empty of
       Some owners | usage-schemes-closed usage declarations datas -> (case close () of
         Some globals ->
           let certified-owners = annotate-usage-restriction-certificate datas usage owners in
-          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) hash-map-empty)
+          Some (TypingContext all globals effects datas (task-forwarder-names definitions) certified-owners [] [] [] [] (build-data-map datas) (build-signature-owners (globals.declarations) empty)
             (global-proof-scope globals) (prepare-reduction [] []))
         None -> None)
       other -> None)
@@ -361,31 +362,31 @@ close-typing-context-using kinds declarations effects datas definitions usage re
 index-checked-usage: KindIndex -> list/List UsageShape -> HashMap String UsageShape -> Option (HashMap String UsageShape)
 index-checked-usage kinds rows indexed = case rows of
   [] -> Some indexed
-  first : rest -> let name = first.name in case hash-map-lookup name indexed of
+  first : rest -> let name = first.name in case hash-map/lookup name indexed of
     None | usage-shape-closed kinds first ->
-      let next0 = hash-map-insert name first indexed
-          next = if string-starts-with "#mult:" name then hash-map-insert "#mult" first next0 else next0
+      let next0 = hash-map/insert name first indexed
+          next = if string-starts-with "#mult:" name then hash-map/insert "#mult" first next0 else next0
       in index-checked-usage kinds rest next
     other -> None
 
 usage-schemes-closed: list/List UsageShape -> list/List CoreGlobal -> list/List CoreData -> Bool
 usage-schemes-closed rows declarations datas = case rows of
   [] -> True
-  other -> let claims = index-usage-constructors rows hash-map-empty in
+  other -> let claims = index-usage-constructors rows empty in
     usage-globals-closed claims declarations && usage-data-closed claims datas
 
 index-usage-constructors: list/List UsageShape -> HashMap String (list/List UsageConstructor) -> HashMap String (list/List UsageConstructor)
 index-usage-constructors rows indexed = foldl (\acc first -> index-usage-claims (usage-constructor-claims first) acc) indexed rows
 
 index-usage-claims: list/List (String, UsageConstructor) -> HashMap String (list/List UsageConstructor) -> HashMap String (list/List UsageConstructor)
-index-usage-claims claims indexed = foldl (\acc (name, claim) -> let prior = (case hash-map-lookup name acc of Some found -> found; None -> []) in
-    hash-map-insert name (claim : prior) acc) indexed claims
+index-usage-claims claims indexed = foldl (\acc (name, claim) -> let prior = (case hash-map/lookup name acc of Some found -> found; None -> []) in
+    hash-map/insert name (claim : prior) acc) indexed claims
 
 -- | Check actual constructor schemes independently whenever a Core context receives optional private facts.
 usage-scheme-agrees: HashMap String (list/List UsageConstructor) -> String -> Scheme -> Bool
 usage-scheme-agrees indexed name scheme = case usage-constructor-key name of
   None -> True
-  Some key -> (case hash-map-lookup key indexed of
+  Some key -> (case hash-map/lookup key indexed of
     None -> True
     Some claims -> usage-claims-agree claims scheme)
 
@@ -409,7 +410,7 @@ usage-constructors-closed: HashMap String (list/List UsageConstructor) -> list/L
 usage-constructors-closed rows constructors = all (\first -> usage-scheme-agrees rows (first.constructor-name) (first.constructor-scheme)) constructors
 -- | Instantiate a validated defining proof, failing closed when either the owner or roles are unavailable.
 task-usage-fields: TypingContext -> String -> list/List UType -> Option (list/List UType)
-task-usage-fields context owner actuals = case hash-map-lookup owner (context.usage) of
+task-usage-fields context owner actuals = case hash-map/lookup owner (context.usage) of
   None -> None
   Some shape -> usage-fields-for shape actuals
 -- | Run the existing structural property walk over imported fields under the actual type arguments.
@@ -437,7 +438,7 @@ closure-refusal kinds declarations effects datas definitions = let declared = ke
       all = extend-kind-index defined (constructor-index-kinds datas <> builtin-constructor-index-kinds declarations)
   in if not (nominal-index-closed defined declared) then "the nominal kind table is not closed"
   else if not (global-types all declarations) then (string/concat "a global scheme is ill-formed: " (ill-formed-scheme all declarations))
-  else if not (effects-registered all (\operation -> operation-registered operation declarations) hash-map-empty effects) then "an effect declaration is not registered"
+  else if not (effects-registered all (\operation -> operation-registered operation declarations) empty effects) then "an effect declaration is not registered"
   else if not (task-data-closed all datas) then "task data is not closed"
   else case globals-refusal declarations of
     Some reason -> string/concat "the global reference closure refused: " reason
@@ -692,7 +693,7 @@ copyable-data: TypingContext -> list/List UType -> Nat -> UType -> Bool
 copyable-data context seen fuel ty = if task-seen-type ty seen then True else case task-type-spine ty [] of
   (UCon name kind, args) ->
     (case declared-nominal-mult (context.usage) name of
-      UsageMany -> (case hash-map-lookup name (context.data-map) of
+      UsageMany -> (case hash-map/lookup name (context.data-map) of
         Some d -> (case core-data-constructors d of
           [] -> copyable-usage context name args (ty : seen) fuel
           constructors -> length-nat args == length-nat (core-data-params d)
@@ -846,8 +847,8 @@ task-data-walk: TypingContext -> Bool -> list/List UType -> Nat -> UType -> Opti
 task-data-walk context sharing seen fuel ty = if fuel == 0 then None else if task-seen-type ty seen then Some seen else case task-type-spine ty [] of
   (UCon name kind, args) ->
     if sharing && (case declared-nominal-mult (context.usage) name of UsageMany -> False; _ -> True) then None
-    else if sharing && (case hash-map-lookup name (context.signature-owners) of Some _ -> True; None -> False) then task-types-walk context True (ty : seen) (fuel - 1) args else
-    (case hash-map-lookup name (context.data-map) of
+    else if sharing && (case hash-map/lookup name (context.signature-owners) of Some _ -> True; None -> False) then task-types-walk context True (ty : seen) (fuel - 1) args else
+    (case hash-map/lookup name (context.data-map) of
       None -> task-usage-walk context name args sharing (ty : seen) (fuel - 1)
       Some d -> if length-nat args == length-nat (core-data-params d) then (case core-data-constructors d of
         [] -> task-usage-walk context name args sharing (ty : seen) (fuel - 1)
@@ -865,7 +866,7 @@ task-constructors-walk context sharing seen fuel pairs ctors = case ctors of
 map-task-types: list/List (Nat, UType) -> list/List UType -> list/List UType
 map-task-types pairs types = map (\ty -> substitute-bound pairs ty) types
 share-data-index: list/List CoreData -> HashMap String CoreData -> HashMap String CoreData
-share-data-index datas acc = foldl (\acc d -> hash-map-insert (core-data-name d) d acc) acc datas
+share-data-index datas acc = foldl (\acc d -> hash-map/insert (core-data-name d) d acc) acc datas
 share-all-type-quants: list/List Quant -> Bool
 share-all-type-quants qs = all (\q -> case q of Quant id name kind only -> kind-equal kind KType) qs
 share-param-bounds: list/List Quant -> list/List UType
@@ -891,7 +892,7 @@ share-summary-types datas usage seen fuel types = case types of
     Some seen1 -> share-summary-types datas usage seen1 fuel rest
 #[diverges]
 share-summary-usage: HashMap String CoreData -> HashMap String UsageShape -> String -> list/List UType -> list/List UType -> Nat -> Option (list/List UType)
-share-summary-usage datas usage owner actuals seen fuel = case hash-map-lookup owner usage of
+share-summary-usage datas usage owner actuals seen fuel = case hash-map/lookup owner usage of
   None -> None
   Some shape -> case usage-fields-for shape actuals of
     Some fields -> share-summary-types datas usage seen fuel fields
@@ -919,7 +920,7 @@ share-summary-data-walk datas usage seen fuel ty =
   else case task-type-spine ty [] of
     (UCon name kind, args) ->
       if (case declared-nominal-mult usage name of UsageMany -> False; _ -> True) then None
-      else (case hash-map-lookup name datas of
+      else (case hash-map/lookup name datas of
         None -> share-summary-usage datas usage name args (ty : seen) (fuel - 1)
         Some d ->
           if length-nat args == length-nat (core-data-params d) then
@@ -977,9 +978,9 @@ data-is-structurally-share datas usage d =
   let params = core-data-params d in
   if not (share-all-type-quants params) || (case declared-nominal-mult usage (core-data-name d) of UsageMany -> False; _ -> True) then False
   else case core-data-constructors d of
-    [] -> (case hash-map-lookup (core-data-name d) usage of Some _ -> True; None -> False)
+    [] -> (case hash-map/lookup (core-data-name d) usage of Some _ -> True; None -> False)
     ctors ->
-      let data-index = share-data-index datas hash-map-empty
+      let data-index = share-data-index datas empty
           param-bounds = share-param-bounds params
           self-ty = share-apply-args (UCon (core-data-name d) (core-data-kind d)) param-bounds
       in share-summary-ctors data-index usage [self-ty] 64 param-bounds ctors
@@ -1035,7 +1036,7 @@ resuming-kernel-effect label = case label of
   other -> False
 is-direct-user-effect: TypingContext -> UType -> Bool
 is-direct-user-effect context label = case handler-label-name label of
-  Some name -> (case hash-map-lookup ("#direct:" <> name) (context.usage) of Some _ -> True; None -> False)
+  Some name -> (case hash-map/lookup ("#direct:" <> name) (context.usage) of Some _ -> True; None -> False)
   None -> False
 labels-non-interrupting: TypingContext -> UType -> UType -> Bool
 labels-non-interrupting context labels allowed = case labels of
@@ -1196,7 +1197,7 @@ use-count-call interrupted id term =
   let (head, args) = flatten-use-call term [] in
   let callee-opt = case head of CUse _ _ (GlobalSymbol n) _ _ -> Some n; CQualifiedUse _ _ (GlobalSymbol n) _ _ _ -> Some n; other -> None in
   case (callee-opt, context-of-interruptions interrupted) of
-    (Some callee, Some ctx) -> (case hash-map-lookup callee ((ctx.globals).index) of
+    (Some callee, Some ctx) -> (case hash-map/lookup callee ((ctx.globals).index) of
       Some g ->
         let sc = global-scheme g in
         if scheme-has-concurrent-req (scheme-requirements sc) then
@@ -1465,7 +1466,7 @@ record-linear-fields-error context sp id ty body =
     _ ->
       let base = task-base ty in
       case task-type-spine base [] of
-        (UCon name _, args) -> (case hash-map-lookup name (context.data-map) of
+        (UCon name _, args) -> (case hash-map/lookup name (context.data-map) of
           Some d | length-nat args == length-nat (core-data-params d) ->
             case core-data-constructors d of
               [ctor] ->
@@ -1538,7 +1539,7 @@ task-transfer-safe context seen fuel ty = if fuel == 0 then False else
                 (case args of [elem-ty] -> task-transfer-safe context seen remaining elem-ty; _ -> False)
               else if cell-type-name name then task-types-property context True [] remaining args
               else if array-type-name name then task-transfer-types context seen remaining [] args else
-              (case hash-map-lookup name (context.data-map) of
+              (case hash-map/lookup name (context.data-map) of
                 Some d -> length-nat args == length-nat (core-data-params d) && (case core-data-constructors d of
                   [] -> task-usage-transfer context name args (base : seen) remaining
                   fields -> task-transfer-constructors context (base : seen) remaining (task-actuals (core-data-params d) args) fields)

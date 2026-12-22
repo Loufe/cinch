@@ -20,18 +20,27 @@
 --      (`Q`/`D` or `XMM`/`YMM`/`ZMM`) spill, GP spill, direct `BL`/`CALL`, and
 --      `.shared` cold-path budgets.
 
+import data/mach-o as mach-o
+import data/elf as elf
 import data/string as string
 import data/bytes as bytes
 import data/bool
 import data/bytes hiding (len)
-import data/elf
+import data/elf (
+  error-message, ElfType, ElfTypeRel, ElfMachineX8664, ElfMachineAarch64, ShtProgbits, ElfSymType,
+  SttNotype, SttFunc, shf-execinstr, elf-type, machine, SectionHeader, section-type, section-flags,
+  section-addr, section-size, ElfSymbol, sym-section, sym-value, sym-size, sym-type, parse,
+  file-header, sections, section-data, symbols, dynamic-symbols)
 import data/list
 import data/machine
-import data/mach-o
+import data/mach-o (
+  macho-error-message, CpuAmd64, CpuArm64, macho-cpu, Section, sec-name, sec-seg, sec-addr, sec-size,
+  MachOSymbol, msym-name, msym-type, msym-sect, msym-value, macho-parse, macho-header, macho-sections,
+  macho-section-data, macho-symbols)
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/test
 import relation/eq
 
@@ -40,19 +49,19 @@ export IrFnResult (..), ir-fn-name, ir-fn-base, ir-fn-allocs, ir-fn-atomic-rc, i
 export IrModuleResult (..), ir-mod-name, ir-mod-tier, ir-mod-hot-fns, ir-mod-allocs, ir-mod-atomic-rc, ir-mod-applies, ir-mod-shared-defs, ir-mod-shared-calls, ir-mod-passed, ir-mod-fns
 export IrHwChecks (..), ir-hw-crc32c, ir-hw-shuffle-lut, ir-hw-vector-prim-count, ir-hw-vector-ops-ok, ir-hw-crypto-active
 export IrAuditReport (..), ir-report-total-ir-fns, ir-report-audited-modules, ir-report-audited-hot-fns, ir-report-allocs, ir-report-atomic-rc, ir-report-applies, ir-report-shared-defs, ir-report-shared-calls, ir-report-hw-checks, ir-report-modules, ir-report-passed
-export engine-default-ir-targets, audit-llvm-ir, audit-llvm-ir-default, ir-report-to-checks, render-ir-audit-report
+export engine-default-ir-targets, llvm-ir, llvm-ir-default, from-ir-report, render-ir-report
 
-export BinaryFormat, FormatMachO, FormatElf
-export BinaryArch, ArchArm64, ArchX8664, ArchOther
+export BinaryFormat, MachO, Elf
+export BinaryArch, Arm64, X8664, Other
 export CodeSpillStats (..), spill-vec-ops, spill-gp-ops, spill-frame-ops, spill-bl-calls, spill-code-bytes
 export BinarySpillBudget (..), budget-module, budget-fn, budget-max-vec-spills, budget-max-gp-spills, budget-max-bl-calls, budget-forbid-shared
 export BinaryFnAudit (..), bin-fn-symbol, bin-fn-budget, bin-fn-stats, bin-fn-is-shared, bin-fn-passed
 export BinaryAuditError, BinUnknownFormat, BinMachOError, BinElfError, BinMissingTextSection, BinUnsupportedArch, binary-audit-error-message
 export BinaryAuditReport (..), bin-report-format, bin-report-arch, bin-report-total-symbols, bin-report-audited-fns, bin-report-total-vec-spills, bin-report-total-gp-spills, bin-report-total-bl-calls, bin-report-fns, bin-report-missing-budgets, bin-report-passed
-export audit-arm64-code, audit-x86_64-code
-export audit-macho-binary, audit-elf-binary, audit-native-binary
+export arm64-code, audit-x86_64-code
+export macho-binary, elf-binary, native-binary
 export engine-default-spill-budgets, engine-default-spill-budgets-for
-export binary-report-to-checks, audit-report-to-checks, render-binary-audit-report
+export from-binary-report, from-audit-report, render-binary-report
 
 -- =========================================================================
 -- 1. Public Data Vocabulary
@@ -242,18 +251,18 @@ ir-report-passed r = case r of IrAuditReport _ _ _ _ _ _ _ _ _ _ ok -> ok
 -- | Container format of an audited native binary.
 data BinaryFormat
   -- | Mach-O object file or executable.
-  | FormatMachO: BinaryFormat
+  | MachO: BinaryFormat
   -- | ELF object file or executable.
-  | FormatElf: BinaryFormat
+  | Elf: BinaryFormat
 
 -- | CPU instruction set architecture of an audited native binary.
 data BinaryArch
   -- | 64-bit ARM (AArch64).
-  | ArchArm64: BinaryArch
+  | Arm64: BinaryArch
   -- | 64-bit x86 (x86_64 / AMD64).
-  | ArchX8664: BinaryArch
+  | X8664: BinaryArch
   -- | Any other unsupported CPU architecture.
-  | ArchOther: BinaryArch
+  | Other: BinaryArch
 
 -- | Machine-code register-spill and call statistics for one function body.
 data CodeSpillStats
@@ -339,9 +348,9 @@ data BinaryAuditError
   -- | Binary magic does not match Mach-O or ELF.
   | BinUnknownFormat: BinaryAuditError
   -- | Underlying Mach-O parser failure.
-  | BinMachOError: MachOError -> BinaryAuditError
+  | BinMachOError: mach-o/Error -> BinaryAuditError
   -- | Underlying ELF parser failure.
-  | BinElfError: ElfError -> BinaryAuditError
+  | BinElfError: elf/Error -> BinaryAuditError
   -- | Binary lacks an executable `__TEXT,__text` or `.text` section.
   | BinMissingTextSection: BinaryAuditError
   -- | Binary CPU architecture is neither ARM64 nor x86_64.
@@ -352,7 +361,7 @@ binary-audit-error-message: BinaryAuditError -> String
 binary-audit-error-message err = case err of
   BinUnknownFormat -> "unrecognized binary format (expected Mach-O or ELF)"
   BinMachOError e -> string/concat "Mach-O parse error: " (macho-error-message e)
-  BinElfError e -> string/concat "ELF parse error: " (elf-error-message e)
+  BinElfError e -> string/concat "ELF parse error: " (error-message e)
   BinMissingTextSection -> "missing executable __text/.text section"
   BinUnsupportedArch -> "unsupported CPU architecture (expected ARM64 or x86_64)"
 
@@ -1026,8 +1035,8 @@ summarize-ir-report-loop total-defs hw all-mods rem mod-cnt hot-cnt allocs atomi
       (mods-ok && ir-mod-passed m)
 
 -- | Audit raw LLVM IR `.ll` bytes against the provided list of hot-loop module targets.
-audit-llvm-ir: Bytes -> List IrAuditTarget -> IrAuditReport
-audit-llvm-ir ir-bytes targets =
+llvm-ir: Bytes -> List IrAuditTarget -> IrAuditReport
+llvm-ir ir-bytes targets =
   let nd = make-ir-needles in
   let def-pat = case nd of IrNeedles dp _ _ _ _ _ _ _ _ _ _ _ _ -> dp in
   let defs = parse-ir-defs-loop ir-bytes 0 (len-i64 ir-bytes) def-pat Nil in
@@ -1037,12 +1046,12 @@ audit-llvm-ir ir-bytes targets =
   summarize-ir-report total-defs hw mods
 
 -- | Audit raw LLVM IR `.ll` bytes using `engine-default-ir-targets`.
-audit-llvm-ir-default: Bytes -> IrAuditReport
-audit-llvm-ir-default ir-bytes = audit-llvm-ir ir-bytes engine-default-ir-targets
+llvm-ir-default: Bytes -> IrAuditReport
+llvm-ir-default ir-bytes = llvm-ir ir-bytes engine-default-ir-targets
 
 -- | Convert an `IrAuditReport` into `Effect.Test.Check` assertions.
-ir-report-to-checks: IrAuditReport -> List Check
-ir-report-to-checks rep =
+from-ir-report: IrAuditReport -> List Check
+from-ir-report rep =
   let hw = ir-report-hw-checks rep in
   let mod-checks = ir-modules-to-checks (ir-report-modules rep) Nil in
   let hw-checks = (
@@ -1071,8 +1080,8 @@ ir-modules-to-checks mods acc = case mods of
     ir-modules-to-checks rest (Cons chk acc)
 
 -- | Render a concise human-readable summary of an LLVM IR audit report.
-render-ir-audit-report: IrAuditReport -> String
-render-ir-audit-report rep =
+render-ir-report: IrAuditReport -> String
+render-ir-report rep =
   let hw = ir-report-hw-checks rep in
   let hdr = concat-all (
     Cons "Cinch LLVM IR Hot-Loop & Cold-Path Audit (" (
@@ -1180,8 +1189,8 @@ is-arm64-bl: U32 -> Bool
 is-arm64-bl insn = eq-u32 (bit-and-u32 insn 0xFC000000) 0x94000000
 
 -- | Decode a range `[off .. off + len)` of AArch64 machine code and count vector spills, GP spills, frame ops, and BL calls.
-audit-arm64-code: Bytes -> U64 -> U64 -> CodeSpillStats
-audit-arm64-code buf off len =
+arm64-code: Bytes -> U64 -> U64 -> CodeSpillStats
+arm64-code buf off len =
   let blen-u = wrapping-i64-to-u64 (len-i64 buf) in
   if ge-u64 off blen-u then CodeSpillStats 0 0 0 0 0
   else
@@ -1538,9 +1547,9 @@ find-matching-budget sym budgets = case budgets of
 -- | Audit one function's machine-code slice using the binary's architecture decoder.
 decode-arch-code: BinaryArch -> Bytes -> U64 -> U64 -> CodeSpillStats
 decode-arch-code arch text-bytes off len = case arch of
-  ArchArm64 -> audit-arm64-code text-bytes off len
-  ArchX8664 -> audit-x86_64-code text-bytes off len
-  ArchOther -> CodeSpillStats 0 0 0 0 len
+  Arm64 -> arm64-code text-bytes off len
+  X8664 -> audit-x86_64-code text-bytes off len
+  Other -> CodeSpillStats 0 0 0 0 len
 
 -- | Walk address-sorted symbols, auditing every symbol that matches any budget.
 audit-sorted-syms: BinaryArch -> Bytes -> U64 -> U64 -> List TextSym -> List BinarySpillBudget -> List BinaryFnAudit -> List BinaryFnAudit
@@ -1615,7 +1624,7 @@ summarize-binary-loop fmt arch total-syms all-fns rem missing cnt vec gp bl all-
 -- =========================================================================
 
 -- | Find the 1-based section index and header of Mach-O `__TEXT,__text`.
-find-macho-text-section: List MachOSection -> U64 -> Option (U64, MachOSection)
+find-macho-text-section: List Section -> U64 -> Option (U64, Section)
 find-macho-text-section secs idx = case secs of
   Nil -> None
   Cons s rest ->
@@ -1640,16 +1649,16 @@ collect-macho-text-syms syms text-sect-idx text-addr text-end acc = case syms of
     else collect-macho-text-syms rest text-sect-idx text-addr text-end acc
 
 -- | Audit a Mach-O binary or object file against register-spill and cold-path budgets.
-audit-macho-binary: Bytes -> List BinarySpillBudget -> Result BinaryAuditError BinaryAuditReport
-audit-macho-binary buf budgets = case macho-parse buf of
+macho-binary: Bytes -> List BinarySpillBudget -> Result BinaryAuditError BinaryAuditReport
+macho-binary buf budgets = case macho-parse buf of
   Err e -> Err (BinMachOError e)
   Ok mf ->
     let arch = (case macho-cpu (macho-header mf) of
-      CpuArm64 -> ArchArm64
-      CpuAmd64 -> ArchX8664
-      _ -> ArchOther) in
+      CpuArm64 -> Arm64
+      CpuAmd64 -> X8664
+      _ -> Other) in
     case arch of
-      ArchOther -> Err BinUnsupportedArch
+      Other -> Err BinUnsupportedArch
       _ -> case find-macho-text-section (macho-sections mf) 1 of
         None -> Err BinMissingTextSection
         Some pair -> case pair of
@@ -1661,20 +1670,20 @@ audit-macho-binary buf budgets = case macho-parse buf of
               let raw-syms = collect-macho-text-syms (macho-symbols mf) text-idx text-addr text-end Nil in
               let sorted = sort-text-syms raw-syms in
               let audited = audit-sorted-syms arch text-bytes text-addr text-end sorted budgets Nil in
-              Ok (summarize-binary-report FormatMachO arch (list-len-u64 sorted 0) budgets audited)
+              Ok (summarize-binary-report MachO arch (list-len-u64 sorted 0) budgets audited)
 
 -- | Report whether an ELF section is a non-empty executable PROGBITS code section.
-is-elf-exec-section: ElfSectionHeader -> Bool
+is-elf-exec-section: SectionHeader -> Bool
 is-elf-exec-section s =
-  let is-progbits = (case elf-section-type s of
+  let is-progbits = (case section-type s of
     ShtProgbits -> True
     _ -> False) in
-  let is-exec = ne-u64 (bit-and-u64 (elf-section-flags s) shf-execinstr) 0 in
-  let non-empty = gt-u64 (elf-section-size s) 0 in
+  let is-exec = ne-u64 (bit-and-u64 (section-flags s) shf-execinstr) 0 in
+  let non-empty = gt-u64 (section-size s) 0 in
   is-progbits && is-exec && non-empty
 
 -- | Collect all non-empty executable PROGBITS sections with their 0-based section indices.
-collect-elf-exec-sections: List ElfSectionHeader -> U64 -> List (U64, ElfSectionHeader) -> List (U64, ElfSectionHeader)
+collect-elf-exec-sections: List SectionHeader -> U64 -> List (U64, SectionHeader) -> List (U64, SectionHeader)
 collect-elf-exec-sections secs idx acc = case secs of
   Nil -> reverse acc
   Cons s rest ->
@@ -1686,10 +1695,10 @@ collect-elf-exec-sections secs idx acc = case secs of
 -- | Compute the address base for symbols inside an ELF executable section.
 -- In relocatable objects (`ET_REL`), `st_value` is section-relative (`0..sh_size`).
 -- In linked executables/shared objects (`ET_EXEC`/`ET_DYN`), `st_value` is a virtual address (`sh_addr..sh_addr+sh_size`).
-elf-exec-section-base: ElfType -> ElfSectionHeader -> U64
+elf-exec-section-base: ElfType -> SectionHeader -> U64
 elf-exec-section-base etype sec = case etype of
   ElfTypeRel -> 0
-  _ -> elf-section-addr sec
+  _ -> section-addr sec
 
 -- | Report whether an ELF symbol name is an ARM/AArch64 mapping symbol
 -- (`$x`, `$d`, `$a`, `$t`, `$x.*`, `$d.*`, `$a.*`, `$t.*`) or a local
@@ -1722,12 +1731,12 @@ collect-elf-text-syms: List ElfSymbol -> U64 -> U64 -> U64 -> List TextSym -> Li
 collect-elf-text-syms syms text-sect-idx text-addr text-end acc = case syms of
   Nil -> acc
   Cons s rest ->
-    let sec = u32-to-u64 (elf-sym-section s) in
-    let val = elf-sym-value s in
-    let sz = elf-sym-size s in
-    let name = elf-sym-name s in
+    let sec = u32-to-u64 (sym-section s) in
+    let val = sym-value s in
+    let sz = sym-size s in
+    let name = elf/sym-name s in
     if eq-u64 sec text-sect-idx
-       && is-elf-code-sym-type (elf-sym-type s)
+       && is-elf-code-sym-type (sym-type s)
        && gt-i64 (len-i64 (to-bytes name)) 0
        && not (is-elf-ignored-symbol name)
        && ge-u64 val text-addr && lt-u64 val text-end then
@@ -1744,18 +1753,18 @@ any-sym-matches-budget syms budgets = case syms of
 
 -- | Audit every executable ELF section in order, accumulating total text symbol
 -- count and per-function audit records.
-audit-elf-exec-sections: ElfFile -> ElfType -> BinaryArch -> List ElfSymbol -> List (U64, ElfSectionHeader) -> List BinarySpillBudget -> U64 -> List BinaryFnAudit -> Result BinaryAuditError (U64, List BinaryFnAudit)
+audit-elf-exec-sections: elf/File -> ElfType -> BinaryArch -> List ElfSymbol -> List (U64, SectionHeader) -> List BinarySpillBudget -> U64 -> List BinaryFnAudit -> Result BinaryAuditError (U64, List BinaryFnAudit)
 audit-elf-exec-sections ef etype arch syms secs budgets total-syms rev-acc = case secs of
   Nil -> Ok (total-syms, reverse rev-acc)
   Cons pair rest -> case pair of
     (sec-idx, sec) ->
       let sec-base = elf-exec-section-base etype sec in
-      let sec-end = wrapping-add-u64 sec-base (elf-section-size sec) in
+      let sec-end = wrapping-add-u64 sec-base (section-size sec) in
       let raw-syms = collect-elf-text-syms syms sec-idx sec-base sec-end Nil in
       let sorted = sort-text-syms raw-syms in
       let next-total = wrapping-add-u64 total-syms (list-len-u64 sorted 0) in
       if any-sym-matches-budget sorted budgets then
-        case elf-section-data ef sec of
+        case section-data ef sec of
           Err e -> Err (BinElfError e)
           Ok sec-bytes ->
             let sec-audited = audit-sorted-syms arch sec-bytes sec-base sec-end sorted budgets Nil in
@@ -1764,25 +1773,25 @@ audit-elf-exec-sections ef etype arch syms secs budgets total-syms rev-acc = cas
         audit-elf-exec-sections ef etype arch syms rest budgets next-total rev-acc
 
 -- | Audit an ELF binary or object file against register-spill and cold-path budgets.
-audit-elf-binary: Bytes -> List BinarySpillBudget -> Result BinaryAuditError BinaryAuditReport
-audit-elf-binary buf budgets = case elf-parse buf of
+elf-binary: Bytes -> List BinarySpillBudget -> Result BinaryAuditError BinaryAuditReport
+elf-binary buf budgets = case parse buf of
   Err e -> Err (BinElfError e)
   Ok ef ->
-    let hdr = elf-file-header ef in
-    let arch = (case elf-machine hdr of
-      ElfMachineAarch64 -> ArchArm64
-      ElfMachineX8664 -> ArchX8664
-      _ -> ArchOther) in
+    let hdr = file-header ef in
+    let arch = (case machine hdr of
+      ElfMachineAarch64 -> Arm64
+      ElfMachineX8664 -> X8664
+      _ -> Other) in
     case arch of
-      ArchOther -> Err BinUnsupportedArch
+      Other -> Err BinUnsupportedArch
       _ ->
-        let exec-secs = collect-elf-exec-sections (elf-sections ef) 0 Nil in
+        let exec-secs = collect-elf-exec-sections (sections ef) 0 Nil in
         case exec-secs of
           Nil -> Err BinMissingTextSection
           _ ->
-            let syms-res = (case elf-symbols ef of
+            let syms-res = (case symbols ef of
               Ok ss -> Ok ss
-              Err _ -> elf-dynamic-symbols ef) in
+              Err _ -> dynamic-symbols ef) in
             case syms-res of
               Err e -> Err (BinElfError e)
               Ok syms ->
@@ -1790,11 +1799,11 @@ audit-elf-binary buf budgets = case elf-parse buf of
                   Err e -> Err e
                   Ok res -> case res of
                     (total-syms, audited) ->
-                      Ok (summarize-binary-report FormatElf arch total-syms budgets audited)
+                      Ok (summarize-binary-report Elf arch total-syms budgets audited)
 
 -- | Auto-detect Mach-O vs ELF container magic and audit native machine code against budgets.
-audit-native-binary: Bytes -> List BinarySpillBudget -> Result BinaryAuditError BinaryAuditReport
-audit-native-binary buf budgets =
+native-binary: Bytes -> List BinarySpillBudget -> Result BinaryAuditError BinaryAuditReport
+native-binary buf budgets =
   if lt-i64 (len-i64 buf) 4 then Err BinUnknownFormat
   else
     let b0 = byte-at buf 0 in
@@ -1802,10 +1811,10 @@ audit-native-binary buf budgets =
     let b2 = byte-at buf 2 in
     let b3 = byte-at buf 3 in
     if eq-u8 b0 0x7F && eq-u8 b1 69 && eq-u8 b2 76 && eq-u8 b3 70 then
-      audit-elf-binary buf budgets
+      elf-binary buf budgets
     else if (eq-u8 b0 0xFE && eq-u8 b1 0xED && eq-u8 b2 0xFA && (eq-u8 b3 0xCE || eq-u8 b3 0xCF))
          || ((eq-u8 b0 0xCE || eq-u8 b0 0xCF) && eq-u8 b1 0xFA && eq-u8 b2 0xED && eq-u8 b3 0xFE) then
-      audit-macho-binary buf budgets
+      macho-binary buf budgets
     else Err BinUnknownFormat
 
 -- =========================================================================
@@ -1824,7 +1833,7 @@ engine-default-spill-budgets-for arch =
     (Cons (BinarySpillBudget "Net.Http.V1.Conn" "h1-serialize-request-head-dma" 0 32 8 True)
       Nil)))))) in
   case arch of
-    ArchArm64 ->
+    Arm64 ->
       append-list common (
         Cons (BinarySpillBudget "Net.Tls.Fast" "gcm-seal128-x16-loop-eor3$mv_hw_11" 0 0 0 True)
         (Cons (BinarySpillBudget "Net.Tls.Fast" "gcm-open128-x16-loop-eor3$mv_hw_11" 0 0 0 True)
@@ -1834,19 +1843,19 @@ engine-default-spill-budgets-for arch =
 
 -- | Default ARM64 verified zero-vector-spill budgets for the compiled `-O3` engine binary.
 engine-default-spill-budgets: List BinarySpillBudget
-engine-default-spill-budgets = engine-default-spill-budgets-for ArchArm64
+engine-default-spill-budgets = engine-default-spill-budgets-for Arm64
 
 -- | Convert a `BinaryAuditReport` into `Effect.Test.Check` assertions.
-binary-report-to-checks: BinaryAuditReport -> List Check
-binary-report-to-checks rep =
+from-binary-report: BinaryAuditReport -> List Check
+from-binary-report rep =
   let fn-chks = bin-fns-to-checks (bin-report-fns rep) Nil in
   let miss-chks = missing-budgets-to-checks (bin-report-missing-budgets rep) Nil in
   let overall = Cons (assert "binary-audit: overall spill & cold-path audit passed" (bin-report-passed rep)) Nil in
   append-list fn-chks (append-list miss-chks overall)
 
 -- | Alias for `binary-report-to-checks`.
-audit-report-to-checks: BinaryAuditReport -> List Check
-audit-report-to-checks rep = binary-report-to-checks rep
+from-audit-report: BinaryAuditReport -> List Check
+from-audit-report rep = from-binary-report rep
 
 bin-fns-to-checks: List BinaryFnAudit -> List Check -> List Check
 bin-fns-to-checks fns acc = case fns of
@@ -1874,15 +1883,15 @@ missing-budgets-to-checks missing acc = case missing of
     missing-budgets-to-checks rest (Cons (Fail (string/concat "binary-audit budget " m) "matched 0 symbols in binary") acc)
 
 -- | Render a concise human-readable summary of a native binary spill audit report.
-render-binary-audit-report: BinaryAuditReport -> String
-render-binary-audit-report rep =
+render-binary-report: BinaryAuditReport -> String
+render-binary-report rep =
   let fmt-s = (case bin-report-format rep of
-    FormatMachO -> "Mach-O"
-    FormatElf -> "ELF") in
+    MachO -> "Mach-O"
+    Elf -> "ELF") in
   let arch-s = (case bin-report-arch rep of
-    ArchArm64 -> "arm64"
-    ArchX8664 -> "x86_64"
-    ArchOther -> "other") in
+    Arm64 -> "arm64"
+    X8664 -> "x86_64"
+    Other -> "other") in
   let hdr = concat-all (
     Cons "Cinch Native Binary Spill & Cold-Path Audit (" (
     Cons fmt-s (

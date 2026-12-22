@@ -42,14 +42,14 @@ import data/core
 import data/list hiding (Nil, Cons, List, sum)
 import data/option hiding (map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, length, concat)
-import data/reflect hiding (List, text, name)
+import data/string hiding (sb-is-empty, length, concat)
+import data/reflect hiding (List, type-expr-text, module-path-name)
 import relation/eq ((==))
 import meta/compiler (diag)
 
 export Casing, Identity, SnakeCase, CamelCase, KebabCase
 export SumMode, TaggedObject, Untagged, ObjectWithSingleField, TwoElemArray
-export JsonOptions (..), json-options, field-label, constructor-tag
+export Options (..), options, field-label, constructor-tag
 
 
 -- On a type, the options its derived instances encode it with; on a
@@ -71,7 +71,7 @@ data SumMode
   | ObjectWithSingleField: SumMode
   | TwoElemArray: SumMode
 
-data JsonOptions = {
+data Options = {
   field_label: Casing,
   drop_prefix: String,
   constructor_tag: Casing,
@@ -101,11 +101,11 @@ data OptionError
 
 -- The options the `#[json(...)]` attributes among `attrs` set, read in
 -- order over the defaults.
-json-options: list/List Attr -> Result OptionError JsonOptions
-json-options attrs = apply-attrs defaults attrs
+options: list/List Attr -> Result OptionError Options
+options attrs = apply-attrs defaults attrs
 
-defaults: JsonOptions
-defaults = JsonOptions {
+defaults: Options
+defaults = Options {
   field_label = Identity,
   drop_prefix = "",
   constructor_tag = Identity,
@@ -120,7 +120,7 @@ defaults = JsonOptions {
   all_nullary_to_string_tag = True,
 }
 
-apply-attrs: JsonOptions -> list/List Attr -> Result OptionError JsonOptions
+apply-attrs: Options -> list/List Attr -> Result OptionError Options
 apply-attrs opts attrs = case attrs of
   list/Nil -> Ok opts
   list/Cons a rest | a.name == "json" -> case a.args of
@@ -130,7 +130,7 @@ apply-attrs opts attrs = case attrs of
       Err e -> Err e
   list/Cons _ rest -> apply-attrs opts rest
 
-apply-args: JsonOptions -> list/List AttrArg -> Result OptionError JsonOptions
+apply-args: Options -> list/List AttrArg -> Result OptionError Options
 apply-args opts args = case args of
   list/Nil -> Ok opts
   list/Cons arg rest -> case apply-arg opts arg of
@@ -138,26 +138,26 @@ apply-args opts args = case args of
     Err e -> Err e
 
 -- One option: `name` or `name = value`.
-apply-arg: JsonOptions -> AttrArg -> Result OptionError JsonOptions
+apply-arg: Options -> AttrArg -> Result OptionError Options
 apply-arg opts arg = case arg of
-  Flag key -> apply-option opts key None
-  Keyed key value -> apply-option opts key (Some value)
+  AttrFlag key -> apply-option opts key None
+  AttrKeyed key value -> apply-option opts key (Some value)
   other -> Err (UnknownOption (arg-text other))
 
-apply-option: JsonOptions -> String -> Option AttrArg -> Result OptionError JsonOptions
+apply-option: Options -> String -> Option AttrArg -> Result OptionError Options
 apply-option opts key value = case key of
-  "field_label" -> result/map (\c -> JsonOptions { ..opts, field_label = c }) (casing-value key value)
-  "drop_prefix" -> result/map (\s -> JsonOptions { ..opts, drop_prefix = s }) (string-value key value)
-  "constructor_tag" -> result/map (\c -> JsonOptions { ..opts, constructor_tag = c }) (casing-value key value)
-  "sum" -> result/map (\m -> JsonOptions { ..opts, sum = m }) (sum-value key value)
-  "tag_field" -> result/map (\s -> JsonOptions { ..opts, tag_field = s }) (string-value key value)
-  "contents_field" -> result/map (\s -> JsonOptions { ..opts, contents_field = s }) (string-value key value)
-  "omit_nothing" -> result/map (\b -> JsonOptions { ..opts, omit_nothing = b }) (bool-value key value)
-  "allow_omitted_fields" -> result/map (\b -> JsonOptions { ..opts, allow_omitted_fields = b }) (bool-value key value)
-  "reject_unknown" -> result/map (\b -> JsonOptions { ..opts, reject_unknown = b }) (bool-value key value)
-  "unwrap_unary_records" -> result/map (\b -> JsonOptions { ..opts, unwrap_unary_records = b }) (bool-value key value)
-  "tag_single_constructors" -> result/map (\b -> JsonOptions { ..opts, tag_single_constructors = b }) (bool-value key value)
-  "all_nullary_to_string_tag" -> result/map (\b -> JsonOptions { ..opts, all_nullary_to_string_tag = b }) (bool-value key value)
+  "field_label" -> result/map (\c -> Options { ..opts, field_label = c }) (casing-value key value)
+  "drop_prefix" -> result/map (\s -> Options { ..opts, drop_prefix = s }) (string-value key value)
+  "constructor_tag" -> result/map (\c -> Options { ..opts, constructor_tag = c }) (casing-value key value)
+  "sum" -> result/map (\m -> Options { ..opts, sum = m }) (sum-value key value)
+  "tag_field" -> result/map (\s -> Options { ..opts, tag_field = s }) (string-value key value)
+  "contents_field" -> result/map (\s -> Options { ..opts, contents_field = s }) (string-value key value)
+  "omit_nothing" -> result/map (\b -> Options { ..opts, omit_nothing = b }) (bool-value key value)
+  "allow_omitted_fields" -> result/map (\b -> Options { ..opts, allow_omitted_fields = b }) (bool-value key value)
+  "reject_unknown" -> result/map (\b -> Options { ..opts, reject_unknown = b }) (bool-value key value)
+  "unwrap_unary_records" -> result/map (\b -> Options { ..opts, unwrap_unary_records = b }) (bool-value key value)
+  "tag_single_constructors" -> result/map (\b -> Options { ..opts, tag_single_constructors = b }) (bool-value key value)
+  "all_nullary_to_string_tag" -> result/map (\b -> Options { ..opts, all_nullary_to_string_tag = b }) (bool-value key value)
   _ -> Err (UnknownOption key)
 
 -- The quoted string `key = "..."` gives.
@@ -208,7 +208,7 @@ attr-error field args = case field of
 
 not-flatten: AttrArg -> Option OptionError
 not-flatten arg = case arg of
-  Flag "flatten" -> None
+  AttrFlag "flatten" -> None
   other -> Some (UnknownFieldOption (arg-text other))
 
 find-map: (a -> Option b) -> list/List a -> Option b
@@ -221,13 +221,13 @@ find-map f xs = case xs of
 -- An attribute argument as the source spells it.
 arg-text: AttrArg -> String
 arg-text arg = case arg of
-  Flag name -> name
-  Keyed key value -> concat-all [key, " = ", arg-text value]
+  AttrFlag name -> name
+  AttrKeyed key value -> concat-all [key, " = ", arg-text value]
   AttrString s -> concat-all ["\"", s, "\""]
   AttrInt i -> from-int i
   AttrBool b -> if b then "true" else "false"
-  Call name args -> concat-all [name, "(", join (map arg-text args) ", ", ")"]
-  Text text -> text
+  AttrCall name args -> concat-all [name, "(", join (map arg-text args) ", ", ")"]
+  AttrText text -> text
 
 message: OptionError -> String
 message e = case e of
@@ -256,7 +256,7 @@ scoped meta rule refuse-json-options = do
 
 -- A field label: `drop_prefix` cut from the field's name, then spelled
 -- as `field_label` says.
-field-label: JsonOptions -> String -> String
+field-label: Options -> String -> String
 field-label opts name = spell opts.field_label (without-prefix opts.drop_prefix name)
 
 without-prefix: String -> String -> String
@@ -267,7 +267,7 @@ without-prefix prefix name =
 
 -- A constructor tag: the constructor's name spelled as `constructor_tag`
 -- says.
-constructor-tag: JsonOptions -> String -> String
+constructor-tag: Options -> String -> String
 constructor-tag opts name = spell opts.constructor_tag name
 
 spell: Casing -> String -> String

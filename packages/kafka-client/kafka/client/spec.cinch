@@ -21,14 +21,22 @@
 -- `CINCH_MODEL_FAIL_ON_CAPPED=1`) across safety, stability, deadlock-freedom,
 -- weak-fairness `leads_to` liveness, and stuttering refinement.
 
+import kafka/client/kernel as kernel
 import data/bool
 import data/machine
 import data/nat
 import data/option
-import kafka/client/kernel
+import kafka/client/kernel (
+  ok, txn-phase-uninit, txn-phase-ready, txn-phase-in-txn, txn-phase-fenced, txn-phase-closed,
+  txn-evt-init, txn-evt-begin, txn-evt-add-part, txn-evt-produce, txn-evt-commit, txn-evt-abort,
+  txn-evt-fenced, txn-evt-close, txn-evt-reinit, txn-step, owner-none, owner-c0, owner-c1, owner-both,
+  rebal-transfer, idem-accept-commit, idem-duplicate-dedup, idem-broker-check, idem-client-result,
+  st-phase-created, st-phase-restoring, st-phase-running, st-phase-committing, st-phase-closed,
+  st-evt-start-restore, st-evt-restore-done, st-evt-process, st-evt-begin-commit, st-evt-finish-commit,
+  st-evt-crash, st-evt-close, StreamsRecovery, streams-recovery-step, st-evt-replay)
 
 export TxnSpecPhase, TSUninit, TSReady, TSInTxn, TSFenced, TSClosed
-export KafkaTxnState (..), ktxn-init, ktxn-safety-ok, ktxn-view, ktxn-measure
+export TxnState (..), ktxn-init, ktxn-safety-ok, ktxn-view, ktxn-measure
 export AbsTxnPhase, ATUninit, ATReady, ATInTxn, ATTerm
 export AbsTxnState (..)
 
@@ -90,7 +98,7 @@ txn-phase-from-u8 c =
 txn-phase-eq: TxnSpecPhase -> TxnSpecPhase -> Bool
 txn-phase-eq a b = eq-u8 (txn-phase-to-u8 a) (txn-phase-to-u8 b)
 
-data KafkaTxnState = {
+data TxnState = {
   phase: TxnSpecPhase,
   epoch: Nat,
   coord-epoch: Nat,
@@ -104,8 +112,8 @@ data KafkaTxnState = {
   unreg-write: Bool,
 
 }
-ktxn-init: KafkaTxnState
-ktxn-init = KafkaTxnState {
+ktxn-init: TxnState
+ktxn-init = TxnState {
   phase = TSUninit,
   epoch = 0,
   coord-epoch = 0,
@@ -120,12 +128,12 @@ ktxn-init = KafkaTxnState {
 }
 
 -- | InitProducerId handshake authorized by `Kafka.Client.Kernel.txn-kernel-step`.
-ktxn-init-pid: KafkaTxnState -> Option KafkaTxnState
+ktxn-init-pid: TxnState -> Option TxnState
 ktxn-init-pid s =
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) 0 1 txn-evt-init in
-  if eq-u8 (kernel-ok res) 1 then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) 0 1 txn-evt-init in
+  if eq-u8 (ok res) 1 then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.coord-epoch,
       coord-epoch = s.coord-epoch,
       part-added = False,
@@ -140,13 +148,13 @@ ktxn-init-pid s =
   else None
 
 -- | Begin a new transaction authorized by `Kafka.Client.Kernel.txn-kernel-step`.
-ktxn-begin: KafkaTxnState -> Option KafkaTxnState
+ktxn-begin: TxnState -> Option TxnState
 ktxn-begin s =
   let ep-ok = bool-to-u8 (s.epoch == s.coord-epoch) in
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) 0 ep-ok txn-evt-begin in
-  if eq-u8 (kernel-ok res) 1 && s.committed-txns + s.aborted-txns < 2 then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) 0 ep-ok txn-evt-begin in
+  if eq-u8 (ok res) 1 && s.committed-txns + s.aborted-txns < 2 then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.epoch,
       coord-epoch = s.coord-epoch,
       part-added = False,
@@ -161,13 +169,13 @@ ktxn-begin s =
   else None
 
 -- | Register topic-partition (`AddPartitionsToTxn`) authorized by `txn-kernel-step`.
-ktxn-add-part: KafkaTxnState -> Option KafkaTxnState
+ktxn-add-part: TxnState -> Option TxnState
 ktxn-add-part s =
   let ep-ok = bool-to-u8 (s.epoch == s.coord-epoch) in
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-add-part in
-  if eq-u8 (kernel-ok res) 1 && not s.part-added && not s.transient-err then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-add-part in
+  if eq-u8 (ok res) 1 && not s.part-added && not s.transient-err then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.epoch,
       coord-epoch = s.coord-epoch,
       part-added = True,
@@ -182,13 +190,13 @@ ktxn-add-part s =
   else None
 
 -- | Produce a record authorized by `Kafka.Client.Kernel.txn-kernel-step` (`txn-evt-produce`).
-ktxn-produce: KafkaTxnState -> Option KafkaTxnState
+ktxn-produce: TxnState -> Option TxnState
 ktxn-produce s =
   let ep-ok = bool-to-u8 (s.epoch == s.coord-epoch) in
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-produce in
-  if eq-u8 (kernel-ok res) 1 && not s.transient-err && s.pending-recs < 2 then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-produce in
+  if eq-u8 (ok res) 1 && not s.transient-err && s.pending-recs < 2 then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.epoch,
       coord-epoch = s.coord-epoch,
       part-added = s.part-added,
@@ -203,11 +211,11 @@ ktxn-produce s =
   else None
 
 -- | Transient retriable coordinator error (`COORDINATOR_NOT_AVAILABLE`).
-ktxn-transient-err: KafkaTxnState -> Option KafkaTxnState
+ktxn-transient-err: TxnState -> Option TxnState
 ktxn-transient-err s = case s.phase of
   TSInTxn ->
     if not s.transient-err && s.errs-rem > 0 then
-      Some (KafkaTxnState {
+      Some (TxnState {
         phase = TSInTxn,
         epoch = s.epoch,
         coord-epoch = s.coord-epoch,
@@ -224,11 +232,11 @@ ktxn-transient-err s = case s.phase of
   _ -> None
 
 -- | Retry backoff recovers from transient coordinator error.
-ktxn-retry-clear: KafkaTxnState -> Option KafkaTxnState
+ktxn-retry-clear: TxnState -> Option TxnState
 ktxn-retry-clear s = case s.phase of
   TSInTxn ->
     if s.transient-err && s.errs-rem > 0 then
-      Some (KafkaTxnState {
+      Some (TxnState {
         phase = TSInTxn,
         epoch = s.epoch,
         coord-epoch = s.coord-epoch,
@@ -245,11 +253,11 @@ ktxn-retry-clear s = case s.phase of
   _ -> None
 
 -- | Another producer with the same `transactional.id` bumps the coordinator epoch.
-ktxn-coord-bump: KafkaTxnState -> Option KafkaTxnState
+ktxn-coord-bump: TxnState -> Option TxnState
 ktxn-coord-bump s = case s.phase of
   TSInTxn ->
     if s.coord-epoch < 2 && s.epoch == s.coord-epoch then
-      Some (KafkaTxnState {
+      Some (TxnState {
         phase = TSInTxn,
         epoch = s.epoch,
         coord-epoch = s.coord-epoch + 1,
@@ -266,12 +274,12 @@ ktxn-coord-bump s = case s.phase of
   _ -> None
 
 -- | Coordinator rejects stale epoch (`PRODUCER_FENCED`) -> stepped via `txn-kernel-step`.
-ktxn-fence-detect: KafkaTxnState -> Option KafkaTxnState
+ktxn-fence-detect: TxnState -> Option TxnState
 ktxn-fence-detect s =
   if txn-phase-eq s.phase TSInTxn && s.epoch < s.coord-epoch then
-    let res = txn-kernel-step (txn-phase-to-u8 s.phase) 0 0 txn-evt-fenced in
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+    let res = txn-step (txn-phase-to-u8 s.phase) 0 0 txn-evt-fenced in
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.epoch,
       coord-epoch = s.coord-epoch,
       part-added = False,
@@ -286,13 +294,13 @@ ktxn-fence-detect s =
   else None
 
 -- | EndTxn(Commit) authorized by `Kafka.Client.Kernel.txn-kernel-step`.
-ktxn-commit: KafkaTxnState -> Option KafkaTxnState
+ktxn-commit: TxnState -> Option TxnState
 ktxn-commit s =
   let ep-ok = bool-to-u8 (s.epoch == s.coord-epoch) in
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-commit in
-  if eq-u8 (kernel-ok res) 1 && not s.transient-err then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-commit in
+  if eq-u8 (ok res) 1 && not s.transient-err then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.epoch,
       coord-epoch = s.coord-epoch,
       part-added = False,
@@ -307,13 +315,13 @@ ktxn-commit s =
   else None
 
 -- | EndTxn(Abort) authorized by `Kafka.Client.Kernel.txn-kernel-step`.
-ktxn-abort: KafkaTxnState -> Option KafkaTxnState
+ktxn-abort: TxnState -> Option TxnState
 ktxn-abort s =
   let ep-ok = bool-to-u8 (s.epoch == s.coord-epoch) in
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-abort in
-  if eq-u8 (kernel-ok res) 1 && not s.transient-err then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) (bool-to-u8 s.part-added) ep-ok txn-evt-abort in
+  if eq-u8 (ok res) 1 && not s.transient-err then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.epoch,
       coord-epoch = s.coord-epoch,
       part-added = False,
@@ -331,12 +339,12 @@ ktxn-abort s =
 -- phase reset. In this model EndTxn and its ACK form one action, so a still
 -- pending transaction resolves by abort. Lost-ACK committed recovery is
 -- exercised by the real Streams wire test and durable checkpoint marker.
-ktxn-reinitialize: KafkaTxnState -> Option KafkaTxnState
+ktxn-reinitialize: TxnState -> Option TxnState
 ktxn-reinitialize s =
-  let res = txn-kernel-step (txn-phase-to-u8 s.phase) 0 (bool-to-u8 (s.epoch == s.coord-epoch)) txn-evt-reinit in
-  if eq-u8 (kernel-ok res) 1 && s.coord-epoch < 2 then
-    Some (KafkaTxnState {
-      phase = txn-phase-from-u8 (kernel-next res),
+  let res = txn-step (txn-phase-to-u8 s.phase) 0 (bool-to-u8 (s.epoch == s.coord-epoch)) txn-evt-reinit in
+  if eq-u8 (ok res) 1 && s.coord-epoch < 2 then
+    Some (TxnState {
+      phase = txn-phase-from-u8 (kernel/next res),
       epoch = s.coord-epoch + 1, coord-epoch = s.coord-epoch + 1,
       part-added = False, pending-recs = 0,
       committed-txns = s.committed-txns,
@@ -347,13 +355,13 @@ ktxn-reinitialize s =
   else None
 
 -- | Graceful producer close from `TSReady`, stepped via `txn-kernel-step`.
-ktxn-close: KafkaTxnState -> Option KafkaTxnState
+ktxn-close: TxnState -> Option TxnState
 ktxn-close s =
   if txn-phase-eq s.phase TSReady then
-    let res = txn-kernel-step (txn-phase-to-u8 s.phase) 0 1 txn-evt-close in
-    if eq-u8 (kernel-ok res) 1 then
-      Some (KafkaTxnState {
-        phase = txn-phase-from-u8 (kernel-next res),
+    let res = txn-step (txn-phase-to-u8 s.phase) 0 1 txn-evt-close in
+    if eq-u8 (ok res) 1 then
+      Some (TxnState {
+        phase = txn-phase-from-u8 (kernel/next res),
         epoch = s.epoch,
         coord-epoch = s.coord-epoch,
         part-added = False,
@@ -368,13 +376,13 @@ ktxn-close s =
     else None
   else None
 
-ktxn-terminal: KafkaTxnState -> Option KafkaTxnState
+ktxn-terminal: TxnState -> Option TxnState
 ktxn-terminal s = case s.phase of
   TSFenced -> Some s
   TSClosed -> Some s
   _ -> None
 
-ktxn-safety-ok: KafkaTxnState -> Bool
+ktxn-safety-ok: TxnState -> Bool
 ktxn-safety-ok s =
   not s.fence-violation
     && not s.unreg-write
@@ -432,7 +440,7 @@ machine AbstractAtomicTxn
   actions = [at-init-step, at-begin-step, at-commit-step, at-abort-step, at-term-step]
   max_states = 256
 
-ktxn-view: KafkaTxnState -> AbsTxnState
+ktxn-view: TxnState -> AbsTxnState
 ktxn-view s = AbsTxnState {
   at-phase = (case s.phase of
     TSUninit -> ATUninit
@@ -444,7 +452,7 @@ ktxn-view s = AbsTxnState {
   at-aborted = s.aborted-txns
 }
 
-ktxn-measure: KafkaTxnState -> Nat
+ktxn-measure: TxnState -> Nat
 ktxn-measure s =
   let m-coord = nat-sub 2 s.coord-epoch in
   let m-part = if s.part-added then 0 else 1 in
@@ -453,26 +461,26 @@ ktxn-measure s =
   m-coord * 100 + m-part * 30 + m-recs * 10 + m-err
 
 machine KafkaTxnMachine
-  state = KafkaTxnState
+  state = TxnState
   init = ktxn-init
   actions = [ktxn-init-pid, ktxn-begin, ktxn-add-part, ktxn-produce, ktxn-transient-err, ktxn-retry-clear, ktxn-coord-bump, ktxn-fence-detect, ktxn-commit, ktxn-abort, ktxn-reinitialize, ktxn-close, ktxn-terminal]
   fair = [ktxn-retry-clear, ktxn-commit, ktxn-abort, ktxn-fence-detect]
   max_states = 4096
 
 #[invariant(KafkaTxnMachine)]
-ktxnSafety: KafkaTxnState -> Bool
+ktxnSafety: TxnState -> Bool
 ktxnSafety = (\s -> ktxn-safety-ok s)
 
 #[stable(KafkaTxnMachine)]
-ktxnTerminalAbsorbing: KafkaTxnState -> Bool
+ktxnTerminalAbsorbing: TxnState -> Bool
 ktxnTerminalAbsorbing = (\s -> txn-phase-eq s.phase TSFenced || txn-phase-eq s.phase TSClosed)
 
 #[invariant(KafkaTxnMachine)]
-ktxnDeadlockFree: KafkaTxnState -> Bool
+ktxnDeadlockFree: TxnState -> Bool
 ktxnDeadlockFree = (\s -> True)
 
 #[liveness(KafkaTxnMachine, to = (\s -> txn-phase-eq s.phase TSReady || txn-phase-eq s.phase TSFenced || txn-phase-eq s.phase TSClosed))]
-ktxnEventuallyResolves: KafkaTxnState -> Bool
+ktxnEventuallyResolves: TxnState -> Bool
 ktxnEventuallyResolves = (\s -> txn-phase-eq s.phase TSInTxn)
 
 #[refines(AbstractAtomicTxn)]
@@ -557,9 +565,9 @@ rebal-c1-join s =
 rebal-c0-revoke-p1: RebalState -> Option RebalState
 rebal-c0-revoke-p1 s =
   if member-phase-eq s.c0 CMRevoking then
-    let tr = rebal-kernel-transfer (owner-to-u8 s.p1) owner-none in
-    if eq-u8 (kernel-ok tr) 1 then
-      let np1 = owner-from-u8 (kernel-next tr) in
+    let tr = rebal-transfer (owner-to-u8 s.p1) owner-none in
+    if eq-u8 (ok tr) 1 then
+      let np1 = owner-from-u8 (kernel/next tr) in
       Some (RebalState {
         c0 = CMStable,
         c1 = s.c1,
@@ -575,9 +583,9 @@ rebal-c0-revoke-p1 s =
 rebal-c1-sync-p1: RebalState -> Option RebalState
 rebal-c1-sync-p1 s =
   if member-phase-eq s.c0 CMStable && member-phase-eq s.c1 CMJoining then
-    let tr = rebal-kernel-transfer (owner-to-u8 s.p1) owner-c1 in
-    if eq-u8 (kernel-ok tr) 1 then
-      let np1 = owner-from-u8 (kernel-next tr) in
+    let tr = rebal-transfer (owner-to-u8 s.p1) owner-c1 in
+    if eq-u8 (ok tr) 1 then
+      let np1 = owner-from-u8 (kernel/next tr) in
       Some (RebalState {
         c0 = CMStable,
         c1 = CMStable,
@@ -593,13 +601,13 @@ rebal-c1-sync-p1 s =
 rebal-c1-leave: RebalState -> Option RebalState
 rebal-c1-leave s =
   if member-phase-eq s.c0 CMStable && member-phase-eq s.c1 CMStable && s.rebal-left > 0 then
-    let tr = rebal-kernel-transfer (owner-to-u8 s.p1) owner-none in
-    if eq-u8 (kernel-ok tr) 1 then
+    let tr = rebal-transfer (owner-to-u8 s.p1) owner-none in
+    if eq-u8 (ok tr) 1 then
       Some (RebalState {
         c0 = CMJoining,
         c1 = CMDown,
         p0 = s.p0,
-        p1 = owner-from-u8 (kernel-next tr),
+        p1 = owner-from-u8 (kernel/next tr),
         rebal-left = nat-sub s.rebal-left 1,
         split-brain = s.split-brain
       })
@@ -610,9 +618,9 @@ rebal-c1-leave s =
 rebal-c0-reclaim-p1: RebalState -> Option RebalState
 rebal-c0-reclaim-p1 s =
   if member-phase-eq s.c0 CMJoining && member-phase-eq s.c1 CMDown then
-    let tr = rebal-kernel-transfer (owner-to-u8 s.p1) owner-c0 in
-    if eq-u8 (kernel-ok tr) 1 then
-      let np1 = owner-from-u8 (kernel-next tr) in
+    let tr = rebal-transfer (owner-to-u8 s.p1) owner-c0 in
+    if eq-u8 (ok tr) 1 then
+      let np1 = owner-from-u8 (kernel/next tr) in
       Some (RebalState {
         c0 = CMStable,
         c1 = CMDown,
@@ -718,7 +726,7 @@ idem-phase-eq a b = case (a, b) of
 
 data IdemState = {
   phase: IdemPhase,
-  client-seq: Nat,
+  seq: Nat,
   broker-seq: Nat,
   in-flight: Bool,
   ack-lost: Bool,
@@ -732,7 +740,7 @@ data IdemState = {
 ip-init: IdemState
 ip-init = IdemState {
   phase = IPActive,
-  client-seq = 0,
+  seq = 0,
   broker-seq = 0,
   in-flight = False,
   ack-lost = False,
@@ -747,16 +755,16 @@ ip-init = IdemState {
 -- exploration. Bit-vector proofs separately cover wraparound.
 ip-client-next: Nat -> U8 -> Nat
 ip-client-next seq acknowledged =
-  let next = idem-kernel-client-result (wrapping-u32-to-i32 (small-nat-to-u32 seq)) 1 acknowledged in
+  let next = idem-client-result (wrapping-u32-to-i32 (small-nat-to-u32 seq)) 1 acknowledged in
   if eq-i32 next 0 then 0 else if eq-i32 next 1 then 1 else if eq-i32 next 2 then 2 else 3
 
 ip-send: IdemState -> Option IdemState
 ip-send s = case s.phase of
   IPActive ->
-    if not s.in-flight && not s.meta-stale && s.client-seq < 3 then
+    if not s.in-flight && not s.meta-stale && s.seq < 3 then
       Some (IdemState {
         phase = IPActive,
-        client-seq = s.client-seq,
+        seq = s.seq,
         broker-seq = s.broker-seq,
         in-flight = True,
         ack-lost = False,
@@ -773,19 +781,19 @@ ip-send s = case s.phase of
 ip-commit-ack: IdemState -> Option IdemState
 ip-commit-ack s = case s.phase of
   IPActive ->
-    let chk = idem-kernel-broker-check (small-nat-to-u32 s.client-seq) (small-nat-to-u32 s.broker-seq) in
+    let chk = idem-broker-check (small-nat-to-u32 s.seq) (small-nat-to-u32 s.broker-seq) in
     if s.in-flight && not s.ack-lost && not s.req-lost && not s.meta-stale && eq-u8 chk idem-accept-commit then
       Some (IdemState {
         phase = IPActive,
-        client-seq = ip-client-next s.client-seq 1,
+        seq = ip-client-next s.seq 1,
         broker-seq = s.broker-seq + 1,
         in-flight = False,
         ack-lost = False,
         req-lost = False,
         meta-stale = False,
         faults-left = s.faults-left,
-        dup-accepted = s.dup-accepted || (s.client-seq < s.broker-seq),
-        gap-accepted = s.gap-accepted || (s.client-seq > s.broker-seq)
+        dup-accepted = s.dup-accepted || (s.seq < s.broker-seq),
+        gap-accepted = s.gap-accepted || (s.seq > s.broker-seq)
       })
     else None
   IPClosed -> None
@@ -794,11 +802,11 @@ ip-commit-ack s = case s.phase of
 ip-drop-ack: IdemState -> Option IdemState
 ip-drop-ack s = case s.phase of
   IPActive ->
-    let chk = idem-kernel-broker-check (small-nat-to-u32 s.client-seq) (small-nat-to-u32 s.broker-seq) in
+    let chk = idem-broker-check (small-nat-to-u32 s.seq) (small-nat-to-u32 s.broker-seq) in
     if s.in-flight && not s.ack-lost && not s.req-lost && not s.meta-stale && s.faults-left > 0 && eq-u8 chk idem-accept-commit then
       Some (IdemState {
         phase = IPActive,
-        client-seq = ip-client-next s.client-seq 0,
+        seq = ip-client-next s.seq 0,
         broker-seq = s.broker-seq + 1,
         in-flight = True,
         ack-lost = True,
@@ -815,11 +823,11 @@ ip-drop-ack s = case s.phase of
 ip-retry-dedup: IdemState -> Option IdemState
 ip-retry-dedup s = case s.phase of
   IPActive ->
-    let chk = idem-kernel-broker-check (small-nat-to-u32 s.client-seq) (small-nat-to-u32 s.broker-seq) in
+    let chk = idem-broker-check (small-nat-to-u32 s.seq) (small-nat-to-u32 s.broker-seq) in
     if s.in-flight && s.ack-lost && not s.meta-stale && eq-u8 chk idem-duplicate-dedup then
       Some (IdemState {
         phase = IPActive,
-        client-seq = ip-client-next s.client-seq 1,
+        seq = ip-client-next s.seq 1,
         broker-seq = s.broker-seq,
         in-flight = False,
         ack-lost = False,
@@ -838,7 +846,7 @@ ip-drop-req s = case s.phase of
     if s.in-flight && not s.req-lost && not s.ack-lost && not s.meta-stale && s.faults-left > 0 then
       Some (IdemState {
         phase = IPActive,
-        client-seq = s.client-seq,
+        seq = s.seq,
         broker-seq = s.broker-seq,
         in-flight = True,
         ack-lost = False,
@@ -857,7 +865,7 @@ ip-retry-req s = case s.phase of
     if s.in-flight && s.req-lost && not s.meta-stale then
       Some (IdemState {
         phase = IPActive,
-        client-seq = s.client-seq,
+        seq = s.seq,
         broker-seq = s.broker-seq,
         in-flight = True,
         ack-lost = False,
@@ -876,7 +884,7 @@ ip-leader-failover s = case s.phase of
     if not s.meta-stale && s.faults-left > 0 then
       Some (IdemState {
         phase = IPActive,
-        client-seq = s.client-seq,
+        seq = s.seq,
         broker-seq = s.broker-seq,
         in-flight = s.in-flight,
         ack-lost = s.ack-lost,
@@ -895,7 +903,7 @@ ip-refresh-metadata s = case s.phase of
     if s.meta-stale then
       Some (IdemState {
         phase = IPActive,
-        client-seq = s.client-seq,
+        seq = s.seq,
         broker-seq = s.broker-seq,
         in-flight = s.in-flight,
         ack-lost = s.ack-lost,
@@ -914,7 +922,7 @@ ip-close s = case s.phase of
     if not s.in-flight && not s.meta-stale then
       Some (IdemState {
         phase = IPClosed,
-        client-seq = s.client-seq,
+        seq = s.seq,
         broker-seq = s.broker-seq,
         in-flight = False,
         ack-lost = False,
@@ -935,7 +943,7 @@ ip-abandon s = case s.phase of
   IPActive ->
     if s.in-flight && s.faults-left == 0 then
       Some (IdemState {
-        phase = IPClosed, client-seq = s.client-seq, broker-seq = s.broker-seq,
+        phase = IPClosed, seq = s.seq, broker-seq = s.broker-seq,
         in-flight = False, ack-lost = False, req-lost = False,
         meta-stale = False, faults-left = 0,
         dup-accepted = s.dup-accepted, gap-accepted = s.gap-accepted
@@ -951,10 +959,10 @@ ip-safety-ok: IdemState -> Bool
 ip-safety-ok s =
   not s.dup-accepted
     && not s.gap-accepted
-    && s.client-seq <= s.broker-seq
-    && s.broker-seq <= s.client-seq + 1
+    && s.seq <= s.broker-seq
+    && s.broker-seq <= s.seq + 1
     && s.broker-seq <= 3
-    && (not s.ack-lost || s.broker-seq == s.client-seq + 1)
+    && (not s.ack-lost || s.broker-seq == s.seq + 1)
 
 data AbsQueueState = {
   aq-open: Bool,

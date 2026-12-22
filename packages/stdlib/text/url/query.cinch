@@ -5,9 +5,11 @@
 -- precedence. The default limit counts raw ampersand-separated fields, including
 -- empty fields; a zero explicit limit disables it. All external byte buffers are
 -- copied. A balanced tree bounds lookup and updates even for sorted input.
-import text/url/codec
-import text/url/error
-import text/url/scan
+import text/url/scan as scan
+import text/url/error as error
+import text/url/codec (query-escape, query-unescape)
+import text/url/error (QuerySemicolon, TooManyParameters, Failure, failure-kind, failure-shift)
+import text/url/scan (copy, find-byte, count-byte)
 import data/bool
 import data/bytes
 import data/list
@@ -15,12 +17,12 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
-export UrlValues, url-values-empty, url-values-size, url-values-clone
-export url-values-add, url-values-set, url-values-set-all, url-values-delete
-export url-values-has, url-values-get, url-values-get-all, url-values-pairs, url-values-from-pairs
-export url-values-encode, url-parse-query, url-parse-query-limit
+export Values, values-empty, values-size, values-clone
+export values-add, values-set, values-set-all, values-delete
+export values-has, values-get, values-get-all, values-pairs, values-from-pairs
+export values-encode, parse-query, parse-query-limit
 
 -- | An owned key, cached first value and reverse insertion-order values.
 data Entry
@@ -35,9 +37,9 @@ data Tree
   | Node: Nat -> Nat -> Entry -> Tree -> Tree -> Tree
 
 -- | An immutable query multimap with present-but-empty lists represented explicitly.
-data UrlValues
+data Values
   -- | Private root; sharing it is safe because no external mutable alias escapes.
-  | Values: Tree -> UrlValues
+  | Values: Tree -> Values
 
 -- | Read one cached subtree height.
 height: Tree -> Nat
@@ -113,59 +115,59 @@ remove bytes tree = case tree of
 
 -- | Copy a list of values while reversing it with constant traversal stack.
 copy-reverse: List Bytes -> List Bytes -> List Bytes
-copy-reverse values out = case values of Nil -> out; Cons value rest -> copy-reverse rest (Cons (url-copy value) out)
+copy-reverse values out = case values of Nil -> out; Cons value rest -> copy-reverse rest (Cons (copy value) out)
 
 -- | Snapshot a forward value list, preserving explicit empty-list presence.
 own-entry: Bytes -> List Bytes -> Entry
 own-entry bytes values = let owned = copy-reverse values Nil in
-  Entry (url-copy bytes) (case values of Nil -> None; Cons value rest -> Some (url-copy value)) owned
+  Entry (copy bytes) (case values of Nil -> None; Cons value rest -> Some (copy value)) owned
 
 -- | Construct an empty immutable query multimap.
-url-values-empty: UrlValues
-url-values-empty = Values Empty
+values-empty: Values
+values-empty = Values Empty
 
 -- | Count distinct keys, including keys with an empty value list.
-url-values-size: UrlValues -> Nat
-url-values-size values = case values of Values tree -> size tree
+values-size: Values -> Nat
+values-size values = case values of Values tree -> size tree
 
 -- | Retain an independent immutable version with no externally mutable aliases.
-url-values-clone: UrlValues -> UrlValues
-url-values-clone values = values
+values-clone: Values -> Values
+values-clone values = values
 
 -- | Append a copied value to a key and return a new multimap version.
-url-values-add: Bytes -> Bytes -> UrlValues -> UrlValues
-url-values-add bytes value values = case values of
+values-add: Bytes -> Bytes -> Values -> Values
+values-add bytes value values = case values of
   Values tree ->
-    let owned = url-copy value in Values (put (Entry (url-copy bytes) (Some owned) (Cons owned Nil)) True tree)
+    let owned = copy value in Values (put (Entry (copy bytes) (Some owned) (Cons owned Nil)) True tree)
 
 -- | Replace a key's values with one copied value.
-url-values-set: Bytes -> Bytes -> UrlValues -> UrlValues
-url-values-set bytes value values = case values of
+values-set: Bytes -> Bytes -> Values -> Values
+values-set bytes value values = case values of
   Values tree ->
-    let owned = url-copy value in Values (put (Entry (url-copy bytes) (Some owned) (Cons owned Nil)) False tree)
+    let owned = copy value in Values (put (Entry (copy bytes) (Some owned) (Cons owned Nil)) False tree)
 
 -- | Replace a key with a copied list; an empty list keeps the key present but emits no encoded pair.
-url-values-set-all: Bytes -> List Bytes -> UrlValues -> UrlValues
-url-values-set-all bytes entries values = case values of Values tree -> Values (put (own-entry bytes entries) False tree)
+values-set-all: Bytes -> List Bytes -> Values -> Values
+values-set-all bytes entries values = case values of Values tree -> Values (put (own-entry bytes entries) False tree)
 
 -- | Remove a key and all its values while retaining earlier versions unchanged.
-url-values-delete: Bytes -> UrlValues -> UrlValues
-url-values-delete bytes values = case values of Values tree -> Values (remove bytes tree)
+values-delete: Bytes -> Values -> Values
+values-delete bytes values = case values of Values tree -> Values (remove bytes tree)
 
 -- | Test key presence independently of whether its value list is empty.
-url-values-has: Bytes -> UrlValues -> Bool
-url-values-has bytes values = case values of Values tree -> case find bytes tree of None -> False; Some entry -> True
+values-has: Bytes -> Values -> Bool
+values-has bytes values = case values of Values tree -> case find bytes tree of None -> False; Some entry -> True
 
 -- | Return a fresh first value, or fresh empty bytes for absent or empty-list keys.
-url-values-get: Bytes -> UrlValues -> Bytes
-url-values-get bytes values = case values of
+values-get: Bytes -> Values -> Bytes
+values-get bytes values = case values of
   Values tree -> case find bytes tree of
     None -> new 0
-    Some entry -> case entry of Entry k first reversed -> case first of None -> new 0; Some value -> url-copy value
+    Some entry -> case entry of Entry k first reversed -> case first of None -> new 0; Some value -> copy value
 
 -- | Return fresh value buffers in insertion order; absent and empty-list keys return an empty list.
-url-values-get-all: Bytes -> UrlValues -> List Bytes
-url-values-get-all bytes values = case values of
+values-get-all: Bytes -> Values -> List Bytes
+values-get-all bytes values = case values of
   Values tree -> case find bytes tree of
     None -> Nil
     Some entry -> case entry of Entry k first reversed -> copy-reverse reversed Nil
@@ -176,28 +178,28 @@ pairs tree out = case tree of
   Empty -> out
   Node h n entry left right -> case entry of
     Entry bytes first reversed ->
-      pairs left (Cons (url-copy bytes, copy-reverse reversed Nil) (pairs right out))
+      pairs left (Cons (copy bytes, copy-reverse reversed Nil) (pairs right out))
 
 -- | Return keys in raw-byte order and copied value lists in insertion order.
-url-values-pairs: UrlValues -> List (Bytes, List Bytes)
-url-values-pairs values = case values of Values tree -> pairs tree Nil
+values-pairs: Values -> List (Bytes, List Bytes)
+values-pairs values = case values of Values tree -> pairs tree Nil
 
 -- | Snapshot pairs in order, replacing earlier lists when a key is repeated.
-url-values-from-pairs: List (Bytes, List Bytes) -> UrlValues
-url-values-from-pairs entries = from-pairs entries url-values-empty
+values-from-pairs: List (Bytes, List Bytes) -> Values
+values-from-pairs entries = from-pairs entries values-empty
 
 -- | Tail-recursively apply copied pair snapshots.
-from-pairs: List (Bytes, List Bytes) -> UrlValues -> UrlValues
+from-pairs: List (Bytes, List Bytes) -> Values -> Values
 from-pairs entries values = case entries of
   Nil -> values
-  Cons pair rest -> case pair of (bytes, items) -> from-pairs rest (url-values-set-all bytes items values)
+  Cons pair rest -> case pair of (bytes, items) -> from-pairs rest (values-set-all bytes items values)
 
 -- | Prepend one key's escaped pairs to a reverse chunk list, preserving value order.
 encode-values: Bytes -> List Bytes -> List Bytes -> Bool -> (List Bytes, Bool)
 encode-values escaped values chunks started = case values of
   Nil -> (chunks, started)
   Cons value rest -> let prefix = if started then Cons (to-bytes "&") chunks else chunks in
-    let next = Cons (url-query-escape value) (Cons (to-bytes "=") (Cons escaped prefix)) in
+    let next = Cons (query-escape value) (Cons (to-bytes "=") (Cons escaped prefix)) in
     encode-values escaped rest next True
 
 -- | Traverse sorted keys and accumulate encoded chunks without quadratic concatenation.
@@ -206,38 +208,38 @@ encode-pairs entries chunks started = case entries of
   Nil -> reverse chunks
   Cons pair rest -> case pair of
     (bytes, values) ->
-      case encode-values (url-query-escape bytes) values chunks started of (next, present) -> encode-pairs rest next present
+      case encode-values (query-escape bytes) values chunks started of (next, present) -> encode-pairs rest next present
 
 -- | Render sorted keys and insertion-ordered values as ASCII query bytes, omitting empty lists.
-url-values-encode: UrlValues -> Bytes
-url-values-encode values = url-concat (encode-pairs (url-values-pairs values) Nil False)
+values-encode: Values -> Bytes
+values-encode values = scan/concat (encode-pairs (values-pairs values) Nil False)
 
 -- | Retain the first escape error unless a raw-semicolon failure takes priority.
-choose-error: Option UrlFailure -> UrlFailure -> Option UrlFailure
+choose-error: Option Failure -> Failure -> Option Failure
 choose-error previous next = case previous of
   None -> Some next
-  Some old -> case url-failure-kind next of
-    UrlQuerySemicolon -> case url-failure-kind old of UrlQuerySemicolon -> previous; other -> Some next
+  Some old -> case failure-kind next of
+    QuerySemicolon -> case failure-kind old of QuerySemicolon -> previous; other -> Some next
     other -> previous
 
 -- | Decode one raw setting and transfer fresh decoded buffers into the immutable tree.
-parse-field: Bytes -> Nat -> Nat -> Tree -> Option UrlFailure -> (Tree, Option UrlFailure)
+parse-field: Bytes -> Nat -> Nat -> Tree -> Option Failure -> (Tree, Option Failure)
 parse-field input start end tree error =
-  let semicolon = url-find-byte input start end 59 in
-  if semicolon < end then (tree, choose-error error (url-failure UrlQuerySemicolon semicolon (url-slice input semicolon (semicolon + 1))))
-  else let equal = url-find-byte input start end 61 in
+  let semicolon = find-byte input start end 59 in
+  if semicolon < end then (tree, choose-error error (error/failure QuerySemicolon semicolon (scan/slice input semicolon (semicolon + 1))))
+  else let equal = find-byte input start end 61 in
     let value-start = if equal < end then equal + 1 else end in
-    case url-query-unescape (url-slice input start equal) of
-      Err failure -> (tree, choose-error error (url-failure-shift start failure))
-      Ok bytes -> case url-query-unescape (url-slice input value-start end) of
-        Err failure -> (tree, choose-error error (url-failure-shift value-start failure))
+    case query-unescape (scan/slice input start equal) of
+      Err failure -> (tree, choose-error error (failure-shift start failure))
+      Ok bytes -> case query-unescape (scan/slice input value-start end) of
+        Err failure -> (tree, choose-error error (failure-shift value-start failure))
         Ok value -> (put (Entry bytes (Some value) (Cons value Nil)) True tree, error)
 
 -- | Walk bounded fields while preserving all independently valid settings.
 #[diverges]
-parse-fields: Bytes -> Nat -> Tree -> Option UrlFailure -> (UrlValues, Option UrlFailure)
+parse-fields: Bytes -> Nat -> Tree -> Option Failure -> (Values, Option Failure)
 parse-fields input start tree error = if start < len input then
-  let end = url-find-byte input start (len input) 38 in
+  let end = find-byte input start (len input) 38 in
   let parsed = if start == end then (tree, error) else parse-field input start end tree error in
   case parsed of (next, failure) -> if end < len input then parse-fields input (end + 1) next failure else (Values next, failure)
   else (Values tree, error)
@@ -245,12 +247,12 @@ parse-fields input start tree error = if start < len input then
 -- | Parse query bytes with an inclusive field limit; zero disables the bound.
 -- Valid fields survive malformed escapes and raw-semicolon fields. Excess raw
 -- fields reject the complete query before decoding; offsets address original bytes.
-url-parse-query-limit: Nat -> Bytes -> (UrlValues, Option UrlFailure)
-url-parse-query-limit limit input =
-  let fields = 1 + url-count-byte input 0 (len input) 38 in
-  if limit > 0 && fields > limit then (url-values-empty, Some (url-failure UrlTooManyParameters 0 input))
+parse-query-limit: Nat -> Bytes -> (Values, Option Failure)
+parse-query-limit limit input =
+  let fields = 1 + count-byte input 0 (len input) 38 in
+  if limit > 0 && fields > limit then (values-empty, Some (error/failure TooManyParameters 0 input))
   else parse-fields input 0 Empty None
 
 -- | Parse a query with a maximum of ten thousand raw ampersand-separated fields.
-url-parse-query: Bytes -> (UrlValues, Option UrlFailure)
-url-parse-query input = url-parse-query-limit 10000 input
+parse-query: Bytes -> (Values, Option Failure)
+parse-query input = parse-query-limit 10000 input

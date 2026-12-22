@@ -18,6 +18,7 @@
 --     cleanly fall back to a fresh `PureDb` — never crashing and never
 --     weakening proofs, refinements, or contracts.
 
+import data/hash-map as hash-map
 import data/list as list
 import algebra/semigroup
 import category/foldable (foldr)
@@ -29,16 +30,16 @@ import cinch/parse (parse-program)
 import cinch/query/item-tree (ModuleProjection, project-module, item-tree-hash, body-map-hash-of)
 import cinch/query/types (CompilerDbSnapshot, QueryDbSnapshot, QueryKey, QSourceFile, QItemTree, QItemBodyAst, QItemBodyCore, QItemLlvmIr, query-key-id, Durability, DurLow, DurMedium, DurHigh, MemoMeta)
 import data/bool (not)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/int (from-i64)
 import data/list (map)
 import data/machine (wrapping-add-u64, wrapping-u64-to-i64, wrapping-i64-to-u64)
 import data/nat (from-int, to-i64)
 import data/option (Option, Some, None)
-import data/path (path-from-string)
+import data/path (from-string)
 import data/result (Result, Ok, Err)
 import data/string (from-bytes, to-bytes)
-import effect/fs (fs-read, fs-write, fs-rename)
+import effect/fs (read, write, rename)
 import text/parse (Parsed)
 import text/scan (string-starts-with, string-drop)
 
@@ -172,7 +173,7 @@ data PureDb = {
 
 pure-db-empty: PureDb
 pure-db-empty =
-  PureDb (1: U64) (1: U64) (1: U64) (1: U64) False hash-map-empty hash-map-empty hash-map-empty hash-map-empty
+  PureDb (1: U64) (1: U64) (1: U64) (1: U64) False empty empty empty empty
 
 restore-pure-entries:
   list/List (String, MemoMeta, Option String) ->
@@ -182,17 +183,17 @@ restore-pure-entries:
 restore-pure-entries entries metas payloads = case entries of
   [] -> (metas, payloads)
   (k, metadata, opt-val) : rest ->
-    let metas1 = hash-map-insert k metadata metas
+    let metas1 = hash-map/insert k metadata metas
         payloads1 = case opt-val of
-          Some v -> hash-map-insert k v payloads
+          Some v -> hash-map/insert k v payloads
           None -> payloads
     in restore-pure-entries rest metas1 payloads1
 
 pure-db-from-snapshot: CompilerDbSnapshot -> PureDb
 pure-db-from-snapshot snap =
   let q = snap.csnap-query
-      (metas, payloads) = restore-pure-entries (q.snap-entries) hash-map-empty hash-map-empty
-  in PureDb (q.snap-rev) (q.snap-dur-low) (q.snap-dur-med) (q.snap-dur-high) False metas payloads hash-map-empty hash-map-empty
+      (metas, payloads) = restore-pure-entries (q.snap-entries) empty empty
+  in PureDb (q.snap-rev) (q.snap-dur-low) (q.snap-dur-med) (q.snap-dur-high) False metas payloads empty empty
 
 collect-pure-entries:
   HashMap String String ->
@@ -202,11 +203,11 @@ collect-pure-entries:
 collect-pure-entries payloads items acc = case items of
   [] -> acc
   (k, metadata) : rest ->
-    collect-pure-entries payloads rest ((k, metadata, hash-map-lookup k payloads) : acc)
+    collect-pure-entries payloads rest ((k, metadata, hash-map/lookup k payloads) : acc)
 
 pure-db-to-snapshot: PureDb -> CompilerDbSnapshot
 pure-db-to-snapshot db =
-  let entries = collect-pure-entries (db.pdb-payloads) (hash-map-to-list (db.pdb-metas)) [] in
+  let entries = collect-pure-entries (db.pdb-payloads) (to-list (db.pdb-metas)) [] in
   CompilerDbSnapshot (QueryDbSnapshot (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) entries)
 
 hash-str: String -> String
@@ -230,22 +231,22 @@ pdb-bump-dur db dur r = case dur of
 pdb-set-file: PureDb -> String -> String -> Durability -> PureDb
 pdb-set-file db file-id src dur =
   let h = hash-str src
-      files1 = hash-map-insert file-id src (db.pdb-files)
+      files1 = hash-map/insert file-id src (db.pdb-files)
       k = query-key-id (QSourceFile file-id)
-  in case hash-map-lookup k (db.pdb-metas) of
+  in case hash-map/lookup k (db.pdb-metas) of
     Some old-meta | old-meta.meta-value-hash == h ->
       PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) files1 (db.pdb-projs)
     _ ->
       let next-rev = wrapping-add-u64 (db.pdb-rev) (1: U64)
-          metas1 = hash-map-insert k (MemoMeta h next-rev next-rev dur []) (db.pdb-metas)
-          projs1 = hash-map-delete file-id (db.pdb-projs)
+          metas1 = hash-map/insert k (MemoMeta h next-rev next-rev dur []) (db.pdb-metas)
+          projs1 = hash-map/delete file-id (db.pdb-projs)
           db1 = PureDb next-rev (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) True metas1 (db.pdb-payloads) files1 projs1
       in pdb-bump-dur db1 dur next-rev
 
 pdb-is-fresh: PureDb -> QueryKey -> Bool
 pdb-is-fresh db key =
   let k = query-key-id key in
-  case hash-map-lookup k (db.pdb-metas) of
+  case hash-map/lookup k (db.pdb-metas) of
     None -> False
     Some metadata ->
       let dur-rev = pdb-last-changed db (metadata.meta-durability) in
@@ -255,7 +256,7 @@ pdb-any-dep-changed: PureDb -> list/List String -> U64 -> Bool
 pdb-any-dep-changed db deps verified-at = case deps of
   [] -> False
   dep-key : rest ->
-    case hash-map-lookup dep-key (db.pdb-metas) of
+    case hash-map/lookup dep-key (db.pdb-metas) of
       None -> True
       Some dep-meta ->
         let dur-rev = pdb-last-changed db (dep-meta.meta-durability)
@@ -266,19 +267,19 @@ pdb-any-dep-changed db deps verified-at = case deps of
 pdb-check-hit: PureDb -> QueryKey -> Option (PureDb, String)
 pdb-check-hit db key =
   let k = query-key-id key in
-  case hash-map-lookup k (db.pdb-metas) of
+  case hash-map/lookup k (db.pdb-metas) of
     None -> None
     Some metadata ->
       let dur-rev = pdb-last-changed db (metadata.meta-durability) in
       if metadata.meta-verified-at == db.pdb-rev || dur-rev <= metadata.meta-verified-at then
-        case hash-map-lookup k (db.pdb-payloads) of
+        case hash-map/lookup k (db.pdb-payloads) of
           Some cached -> Some (db, cached)
           None -> None
       else if not (pdb-any-dep-changed db (metadata.meta-deps) (metadata.meta-verified-at)) then
-        case hash-map-lookup k (db.pdb-payloads) of
+        case hash-map/lookup k (db.pdb-payloads) of
           Some cached ->
             let updated = MemoMeta (metadata.meta-value-hash) (db.pdb-rev) (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps)
-                metas1 = hash-map-insert k updated (db.pdb-metas)
+                metas1 = hash-map/insert k updated (db.pdb-metas)
                 db1 = PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) True metas1 (db.pdb-payloads) (db.pdb-files) (db.pdb-projs)
             in Some (db1, cached)
           None -> None
@@ -287,11 +288,11 @@ pdb-check-hit db key =
 pdb-record-recomputed: PureDb -> QueryKey -> String -> String -> list/List String -> Durability -> PureDb
 pdb-record-recomputed db key val val-hash deps dur =
   let k = query-key-id key
-      changed-at = case hash-map-lookup k (db.pdb-metas) of
+      changed-at = case hash-map/lookup k (db.pdb-metas) of
         Some old -> if old.meta-value-hash == val-hash then old.meta-changed-at else db.pdb-rev
         None -> db.pdb-rev
-      metas1 = hash-map-insert k (MemoMeta val-hash (db.pdb-rev) changed-at dur deps) (db.pdb-metas)
-      payloads1 = hash-map-insert k val (db.pdb-payloads)
+      metas1 = hash-map/insert k (MemoMeta val-hash (db.pdb-rev) changed-at dur deps) (db.pdb-metas)
+      payloads1 = hash-map/insert k val (db.pdb-payloads)
   in PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) True metas1 payloads1 (db.pdb-files) (db.pdb-projs)
 
 parse-and-project-pure: String -> String -> Option ModuleProjection
@@ -305,15 +306,15 @@ parse-and-project-pure file-id src =
 
 pdb-ensure-projection: PureDb -> String -> (PureDb, Option ModuleProjection)
 pdb-ensure-projection db file-id =
-  case hash-map-lookup file-id (db.pdb-projs) of
+  case hash-map/lookup file-id (db.pdb-projs) of
     Some proj -> (db, Some proj)
     None ->
-      case hash-map-lookup file-id (db.pdb-files) of
+      case hash-map/lookup file-id (db.pdb-files) of
         None -> (db, None)
         Some src ->
           case parse-and-project-pure file-id src of
             Some proj ->
-              let projs1 = hash-map-insert file-id proj (db.pdb-projs)
+              let projs1 = hash-map/insert file-id proj (db.pdb-projs)
                   db1 = PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) projs1
               in (db1, Some proj)
             None -> (db, None)
@@ -325,12 +326,12 @@ pdb-item-tree-hash db file-id =
     Some hit -> hit
     None ->
       let deps = [query-key-id (QSourceFile file-id)] in
-      case hash-map-lookup file-id (db.pdb-projs) of
+      case hash-map/lookup file-id (db.pdb-projs) of
         Some proj ->
           let th = item-tree-hash (proj.proj-item-tree) in
           (pdb-record-recomputed db key th th deps DurLow, th)
         None ->
-          case hash-map-lookup file-id (db.pdb-files) of
+          case hash-map/lookup file-id (db.pdb-files) of
             None ->
               let v = "<missing:" <> file-id <> ">" in
               (pdb-record-recomputed db key v "<missing>" deps DurLow, v)
@@ -340,7 +341,7 @@ pdb-item-tree-hash db file-id =
                   case prog.modules of
                     m : _ ->
                       let proj = project-module m
-                          projs1 = hash-map-insert file-id proj (db.pdb-projs)
+                          projs1 = hash-map/insert file-id proj (db.pdb-projs)
                           db1 = PureDb (db.pdb-rev) (db.pdb-dur-low) (db.pdb-dur-med) (db.pdb-dur-high) (db.pdb-dirty) (db.pdb-metas) (db.pdb-payloads) (db.pdb-files) projs1
                           th = item-tree-hash (proj.proj-item-tree)
                       in (pdb-record-recomputed db1 key th th deps DurLow, th)
@@ -371,10 +372,10 @@ pdb-collect-stale-deps db deps acc = case deps of
   [] -> acc
   dep : rest ->
     if pdb-is-fresh db (QItemTree dep) then pdb-collect-stale-deps db rest acc
-    else case hash-map-lookup dep (db.pdb-projs) of
+    else case hash-map/lookup dep (db.pdb-projs) of
       Some _ -> pdb-collect-stale-deps db rest acc
       None ->
-        case hash-map-lookup dep (db.pdb-files) of
+        case hash-map/lookup dep (db.pdb-files) of
           Some src -> pdb-collect-stale-deps db rest ((dep, src) : acc)
           None -> pdb-collect-stale-deps db rest acc
 
@@ -383,7 +384,7 @@ pdb-insert-projs projs items = case items of
   [] -> projs
   (fid, opt-p) : rest ->
     let next = case opt-p of
-          Some p -> hash-map-insert fid p projs
+          Some p -> hash-map/insert fid p projs
           None -> projs
     in pdb-insert-projs next rest
 
@@ -418,7 +419,7 @@ decode-payload-result v =
 
 load-pure-db-for-epoch: String -> String -> [IO] PureDb
 load-pure-db-for-epoch expected-epoch path =
-  case fs-read (path-from-string path) of
+  case read (from-string path) of
     Err _ -> pure-db-empty
     Ok bytes ->
       case parse-json path bytes of
@@ -433,12 +434,12 @@ save-pure-db-for-epoch expected-epoch path db =
   let snap = pure-db-to-snapshot db
       doc = encode-compiler-db-snapshot expected-epoch snap
       bytes = ordered-json-bytes doc
-      tmp-path = path-from-string (path <> ".tmp." <> fnv-source-hash bytes)
-      dst-path = path-from-string path
-  in case fs-write tmp-path bytes of
+      tmp-path = from-string (path <> ".tmp." <> fnv-source-hash bytes)
+      dst-path = from-string path
+  in case write tmp-path bytes of
     Err _ -> Err ("failed to write query cache staging file: " <> path)
     Ok _ ->
-      case fs-rename tmp-path dst-path of
+      case rename tmp-path dst-path of
         Err _ -> Err ("failed to atomically install query cache: " <> path)
         Ok _ -> Ok ()
 
@@ -446,7 +447,7 @@ sync-pure-files: PureDb -> list/List String -> [IO] Result String PureDb
 sync-pure-files db paths = case paths of
   [] -> Ok db
   p : rest ->
-    case fs-read (path-from-string p) of
+    case read (from-string p) of
       Err _ -> Err ("failed to read source file: " <> p)
       Ok bytes ->
         case from-bytes bytes of
@@ -482,7 +483,7 @@ query-cache-build-module-stateful expected-epoch cache-path entry-file dep-files
             Some (dbh, cached) -> (st0, dbh, cached)
             None ->
               let deps = query-key-id (QItemTree entry-file) : (query-key-id (QItemBodyAst entry-file "$all") : dep-keys)
-                  src = case hash-map-lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
+                  src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
                   (st-next, cres) = check-fn st0 src dep-files
                   (val, vh) = case cres of
                     Ok summary -> (summary, hash-str ("ok:" <> summary))
@@ -498,7 +499,7 @@ query-cache-build-module-stateful expected-epoch cache-path entry-file dep-files
               (st2, db8, ir-payload) = case pdb-check-hit db7 ir-key of
                 Some (dbh, cached) -> (st1, dbh, cached)
                 None ->
-                  let src = case hash-map-lookup entry-file (db7.pdb-files) of Some s -> s; None -> ""
+                  let src = case hash-map/lookup entry-file (db7.pdb-files) of Some s -> s; None -> ""
                       (st-next, eres) = emit-fn st1 scope src
                       (val, vh) = case eres of
                         Ok ir -> (ir, hash-str ("ir:" <> ir))
@@ -538,7 +539,7 @@ query-cache-build-module-for-epoch expected-epoch cache-path entry-file dep-file
         Some (dbh, cached) -> (dbh, cached)
         None -> do
           let deps = query-key-id (QItemTree entry-file) : (query-key-id (QItemBodyAst entry-file "$all") : dep-keys)
-          let src = case hash-map-lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
+          let src = case hash-map/lookup entry-file (db5.pdb-files) of Some s -> s; None -> ""
           cres <- check-fn src dep-files
           let (val, vh) = case cres of
                 Ok summary -> (summary, hash-str ("ok:" <> summary))
@@ -554,7 +555,7 @@ query-cache-build-module-for-epoch expected-epoch cache-path entry-file dep-file
           (db8, ir-payload) <- case pdb-check-hit db7 ir-key of
             Some (dbh, cached) -> (dbh, cached)
             None -> do
-              let src = case hash-map-lookup entry-file (db7.pdb-files) of Some s -> s; None -> ""
+              let src = case hash-map/lookup entry-file (db7.pdb-files) of Some s -> s; None -> ""
               eres <- emit-fn scope src
               let (val, vh) = case eres of
                     Ok ir -> (ir, hash-str ("ir:" <> ir))

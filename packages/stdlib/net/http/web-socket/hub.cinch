@@ -23,33 +23,37 @@ import data/bool
 import data/core
 import data/machine
 import data/option
-import engine/mem/slab
-import engine/ring/spsc
+import engine/mem/slab (
+  RawSlab, raw-new, raw-slab-destroy, raw-slab-is-valid, raw-alloc, raw-free, raw-is-live,
+  raw-slab-slot-addr, raw-live-count)
+import engine/ring/spsc (
+  PopEnvelope, CoreMesh, pop-envelope-empty, pop-envelope-is-some, off-head, off-cached-tail, off-tail,
+  off-cached-head, off-slots)
 import engine/types
 import net/http/web-socket/frame
 import prim/atomic
 
 -- Constants & wire message / control action codes
-export ws-hub-none, ws-msg-kind-publish
-export ws-conn-open, ws-conn-closing, ws-conn-closed
-export ws-ctrl-noop, ws-ctrl-send-pong, ws-ctrl-pong-acked, ws-ctrl-send-close
+export none, msg-kind-publish
+export conn-open, conn-closing, conn-closed
+export ctrl-noop, ctrl-send-pong, ctrl-pong-acked, ctrl-send-close
 
 -- Hub handle & POD telemetry/result types
-export WsHub (..), WsPublishStats (..), WsDrainStats (..), WsCtrlAction (..), WsConnStats (..)
+export Hub (..), PublishStats (..), DrainStats (..), CtrlAction (..), ConnStats (..)
 
 -- Lifecycle
-export ws-hub-new, ws-hub-new-standalone, ws-hub-new-from-mesh-raw, ws-hub-destroy
+export new, new-standalone, new-from-mesh-raw, destroy
 
 -- O(1) Connection & Topic Subscription management (#[no-alloc])
-export ws-hub-connect, ws-hub-disconnect, ws-hub-conn-is-live, ws-hub-conn-stats
-export ws-hub-conn-count, ws-hub-conn-mark-closing
-export ws-hub-subscribe, ws-hub-unsubscribe, ws-hub-topic-sub-count, ws-hub-topic-msg-count
+export connect, disconnect, conn-is-live, conn-stats
+export conn-count, conn-mark-closing
+export subscribe, unsubscribe, topic-sub-count, topic-msg-count
 
 -- Local O(K) fanout & Cross-Core SPSC CoreMesh Pub/Sub (#[no-alloc])
-export ws-hub-fanout-local, ws-hub-publish, ws-hub-drain-remote
+export fanout-local, publish, drain-remote
 
 -- Automatic Ping/Pong & Close control-frame echo helper (#[no-alloc])
-export ws-hub-handle-control-dma
+export handle-control-dma
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean & DMA layout helpers
@@ -82,43 +86,43 @@ not-b a = if a then b-false else b-true
 
 -- | Sentinel index marking the end of an intrusive doubly-linked list.
 #[no-alloc]
-ws-hub-none: U32
-ws-hub-none = 4294967295
+none: U32
+none = 4294967295
 
 -- | `MsgEnvelope.msg-kind` tag (`0x57530001`) for cross-core WebSocket topic broadcasts.
 #[no-alloc]
-ws-msg-kind-publish: U32
-ws-msg-kind-publish = 1465057281
+msg-kind-publish: U32
+msg-kind-publish = 1465057281
 
 -- Connection lifecycle states
 #[no-alloc]
-ws-conn-open: U32
-ws-conn-open = 0
+conn-open: U32
+conn-open = 0
 
 #[no-alloc]
-ws-conn-closing: U32
-ws-conn-closing = 1
+conn-closing: U32
+conn-closing = 1
 
 #[no-alloc]
-ws-conn-closed: U32
-ws-conn-closed = 2
+conn-closed: U32
+conn-closed = 2
 
 -- Control-frame action codes
 #[no-alloc]
-ws-ctrl-noop: U8
-ws-ctrl-noop = 0
+ctrl-noop: U8
+ctrl-noop = 0
 
 #[no-alloc]
-ws-ctrl-send-pong: U8
-ws-ctrl-send-pong = 1
+ctrl-send-pong: U8
+ctrl-send-pong = 1
 
 #[no-alloc]
-ws-ctrl-pong-acked: U8
-ws-ctrl-pong-acked = 2
+ctrl-pong-acked: U8
+ctrl-pong-acked = 2
 
 #[no-alloc]
-ws-ctrl-send-close: U8
-ws-ctrl-send-close = 3
+ctrl-send-close: U8
+ctrl-send-close = 3
 
 -- DMA slab strides & offsets:
 --
@@ -186,7 +190,7 @@ align-up-page v =
 -- | Per-core share-nothing WebSocket Topic Pub/Sub Hub.
 -- Created once at worker boot (`ws-hub-new` / `ws-hub-new-standalone`) and
 -- passed to `#[no-alloc]` hot-path operations with zero heap allocations.
-data WsHub = {
+data Hub = {
   hub-core-raw: U16,
   hub-pad0: U16,
   hub-core-count: U32,
@@ -203,17 +207,17 @@ data WsHub = {
 }
 -- | Unboxed POD summary returned by `ws-hub-publish`.
 #[repr(C, value)]
-data WsPublishStats = {
-  pub-local-delivered: U32,
-  pub-remote-pushed: U32,
-  pub-remote-dropped: U32,
-  pub-pad: U32,
-  pub-seq: U64,
+data PublishStats = {
+  local-delivered: U32,
+  remote-pushed: U32,
+  remote-dropped: U32,
+  pad: U32,
+  seq: U64,
 
 }
 -- | Unboxed POD summary returned by `ws-hub-drain-remote`.
 #[repr(C, value)]
-data WsDrainStats = {
+data DrainStats = {
   drain-envelopes: U32,
   drain-delivered: U32,
   drain-last-topic: U32,
@@ -223,7 +227,7 @@ data WsDrainStats = {
 }
 -- | Unboxed POD control-frame response action returned by `ws-hub-handle-control-dma`.
 #[repr(C, value)]
-data WsCtrlAction = {
+data CtrlAction = {
   ctrl-kind: U8,
   ctrl-pad0: U8,
   ctrl-close-code: U16,
@@ -232,7 +236,7 @@ data WsCtrlAction = {
 }
 -- | Unboxed POD snapshot of a subscriber connection's delivery telemetry.
 #[repr(C, value)]
-data WsConnStats = {
+data ConnStats = {
   cs-fd: I32,
   cs-state: U32,
   cs-sub-count: U32,
@@ -245,7 +249,7 @@ data WsConnStats = {
 }
 #[inline(always)]
 #[no-alloc]
-topic-slot-addr: WsHub -> U32 -> I64
+topic-slot-addr: Hub -> U32 -> I64
 topic-slot-addr hub topic-id =
   wrapping-add-i64
     (wrapping-add-i64 hub.hub-topics-base 64)
@@ -253,7 +257,7 @@ topic-slot-addr hub topic-id =
 
 #[inline(always)]
 #[no-alloc]
-sub-node-addr: WsHub -> U32 -> I64
+sub-node-addr: Hub -> U32 -> I64
 sub-node-addr hub sub-idx =
   let off = wrapping-mul-u64 (u32-to-u64 sub-idx) (u32-to-u64 hub.hub-subs.raw-slab-stride) in
   wrapping-u64-to-i64 (wrapping-add-u64 (wrapping-add-u64 hub.hub-subs.raw-slab-base hub.hub-subs.raw-slab-data-off) off)
@@ -267,7 +271,7 @@ init-topics-loop base i max-topics =
   if ge-u32 i max-topics then ()
   else do
     let slot = wrapping-add-i64 (wrapping-add-i64 base 64) (wrapping-shl-i64 (u32-to-i64 i) 4)
-    _ <- raw-store-u32 slot ws-hub-none
+    _ <- raw-store-u32 slot none
     _ <- raw-store-u32 (wrapping-add-i64 slot 4) 0
     _ <- raw-store-u32 (wrapping-add-i64 slot 8) 0
     _ <- raw-store-u32 (wrapping-add-i64 slot 12) 0
@@ -276,15 +280,15 @@ init-topics-loop base i max-topics =
 -- | Scalar-parameter constructor backing `ws-hub-new`, `ws-hub-new-standalone`,
 -- and `ws-hub-new-from-mesh-raw`.
 #[inline(never)]
-ws-hub-new-internal: U16 -> U32 -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] Option WsHub
+ws-hub-new-internal: U16 -> U32 -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] Option Hub
 ws-hub-new-internal cid-raw core-count mesh-base mesh-cap mesh-stride max-conns max-topics max-subs =
   if eq-u32 max-conns 0 || eq-u32 max-topics 0 || eq-u32 max-subs 0 then None
   else do
-    conns <- raw-slab-new max-conns conn-slot-stride
+    conns <- raw-new max-conns conn-slot-stride
     case not (raw-slab-is-valid conns) of
       True -> None
       False -> do
-        subs <- raw-slab-new max-subs sub-node-stride
+        subs <- raw-new max-subs sub-node-stride
         case not (raw-slab-is-valid subs) of
           True -> do
             _ <- raw-slab-destroy conns
@@ -304,11 +308,11 @@ ws-hub-new-internal cid-raw core-count mesh-base mesh-cap mesh-stride max-conns 
                 _ <- raw-store-u32 (wrapping-add-i64 topics-base 8) 0
                 _ <- init-topics-loop topics-base 0 max-topics
                 let cc = if eq-u32 core-count 0 then 1 else core-count
-                Some (WsHub cid-raw 0 cc max-topics 0 conns subs topics-base total-bytes mesh-base mesh-cap mesh-stride)
+                Some (Hub cid-raw 0 cc max-topics 0 conns subs topics-base total-bytes mesh-base mesh-cap mesh-stride)
 
 -- | Create a per-core `WsHub` wired to a multi-core `Engine.Ring.Spsc.CoreMesh`.
-ws-hub-new: CoreId -> CoreMesh -> U32 -> U32 -> U32 -> [IO, MVar] Option WsHub
-ws-hub-new cid mesh max-conns max-topics max-subs =
+new: CoreId -> CoreMesh -> U32 -> U32 -> U32 -> [IO, MVar] Option Hub
+new cid mesh max-conns max-topics max-subs =
   ws-hub-new-internal
     cid.core-id-raw
     mesh.mesh-cores
@@ -320,18 +324,18 @@ ws-hub-new cid mesh max-conns max-topics max-subs =
     max-subs
 
 -- | Create a standalone single-core `WsHub` (no cross-core SPSC mesh).
-ws-hub-new-standalone: CoreId -> U32 -> U32 -> U32 -> [IO, MVar] Option WsHub
-ws-hub-new-standalone cid max-conns max-topics max-subs =
+new-standalone: CoreId -> U32 -> U32 -> U32 -> [IO, MVar] Option Hub
+new-standalone cid max-conns max-topics max-subs =
   ws-hub-new-internal cid.core-id-raw 1 0 0 0 max-conns max-topics max-subs
 
 -- | Create a per-core `WsHub` from raw `CoreMesh` DMA parameters (for pinned OS workers).
-ws-hub-new-from-mesh-raw: CoreId -> U32 -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] Option WsHub
-ws-hub-new-from-mesh-raw cid core-count mesh-base mesh-cap mesh-stride max-conns max-topics max-subs =
+new-from-mesh-raw: CoreId -> U32 -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] Option Hub
+new-from-mesh-raw cid core-count mesh-base mesh-cap mesh-stride max-conns max-topics max-subs =
   ws-hub-new-internal cid.core-id-raw core-count mesh-base mesh-cap mesh-stride max-conns max-topics max-subs
 
 -- | Unmap all DMA slabs owned by `hub` (does not destroy the shared `CoreMesh`).
-ws-hub-destroy: WsHub -> [IO, MVar] Unit
-ws-hub-destroy hub = do
+destroy: Hub -> [IO, MVar] Unit
+destroy hub = do
   _ <- case ne-i64 hub.hub-topics-base 0 of
     True -> engine-dma-free (wrapping-i64-to-u64 hub.hub-topics-base) hub.hub-topics-bytes
     False -> IoOk
@@ -346,17 +350,17 @@ ws-hub-destroy hub = do
 -- | Register a new WebSocket connection in O(1) with zero heap allocation.
 -- Returns `gen-handle-null ()` if `hub` is at connection capacity.
 #[no-alloc]
-ws-hub-connect: WsHub -> Fd -> U64 -> [MVar] GenHandle
-ws-hub-connect hub fd user-data = do
-  h <- raw-slab-alloc hub.hub-conns
+connect: Hub -> Fd -> U64 -> [MVar] GenHandle
+connect hub fd user-data = do
+  h <- raw-alloc hub.hub-conns
   case gen-handle-is-null h of
     True -> h
     False -> do
       raw-addr <- raw-slab-slot-addr hub.hub-conns h
       let addr = wrapping-u64-to-i64 raw-addr
       _ <- raw-store-u32 addr (wrapping-i32-to-u32 fd.fd-raw)
-      _ <- raw-store-u32 (wrapping-add-i64 addr 4) ws-conn-open
-      _ <- raw-store-u32 (wrapping-add-i64 addr 8) ws-hub-none
+      _ <- raw-store-u32 (wrapping-add-i64 addr 4) conn-open
+      _ <- raw-store-u32 (wrapping-add-i64 addr 8) none
       _ <- raw-store-u32 (wrapping-add-i64 addr 12) 0
       _ <- raw-store-u64 (wrapping-add-i64 addr 16) 0
       _ <- raw-store-u64 (wrapping-add-i64 addr 24) 0
@@ -369,32 +373,32 @@ ws-hub-connect hub fd user-data = do
 
 #[inline(always)]
 #[no-alloc]
-ws-hub-conn-is-live: WsHub -> GenHandle -> [MVar] Bool
-ws-hub-conn-is-live hub h = raw-slab-is-live hub.hub-conns h
+conn-is-live: Hub -> GenHandle -> [MVar] Bool
+conn-is-live hub h = raw-is-live hub.hub-conns h
 
 #[inline(always)]
 #[no-alloc]
-ws-hub-conn-count: WsHub -> [MVar] U32
-ws-hub-conn-count hub = raw-slab-live-count hub.hub-conns
+conn-count: Hub -> [MVar] U32
+conn-count hub = raw-live-count hub.hub-conns
 
 -- | Mark connection `h` as closing (stops future topic fanout deliveries to `h`).
 #[no-alloc]
-ws-hub-conn-mark-closing: WsHub -> GenHandle -> [MVar] Bool
-ws-hub-conn-mark-closing hub h = do
+conn-mark-closing: Hub -> GenHandle -> [MVar] Bool
+conn-mark-closing hub h = do
   addr-u <- raw-slab-slot-addr hub.hub-conns h
   case eq-u64 addr-u 0 of
     True -> b-false
     False -> do
-      _ <- raw-store-u32 (wrapping-add-i64 (wrapping-u64-to-i64 addr-u) 4) ws-conn-closing
+      _ <- raw-store-u32 (wrapping-add-i64 (wrapping-u64-to-i64 addr-u) 4) conn-closing
       b-true
 
 -- | Read a connection's delivery telemetry snapshot (`#[no-alloc]`).
 #[no-alloc]
-ws-hub-conn-stats: WsHub -> GenHandle -> [MVar] WsConnStats
-ws-hub-conn-stats hub h = do
+conn-stats: Hub -> GenHandle -> [MVar] ConnStats
+conn-stats hub h = do
   addr-u <- raw-slab-slot-addr hub.hub-conns h
   case eq-u64 addr-u 0 of
-    True -> WsConnStats (-1) ws-conn-closed 0 0 0 0 0 0
+    True -> ConnStats (-1) conn-closed 0 0 0 0 0 0
     False -> do
       let addr = wrapping-u64-to-i64 addr-u
       rfd <- raw-load-u32 addr
@@ -406,21 +410,21 @@ ws-hub-conn-stats hub h = do
       seq <- raw-load-u64 (wrapping-add-i64 addr 32)
       paddr <- raw-load-u64 (wrapping-add-i64 addr 40)
       plen <- raw-load-u32 (wrapping-add-i64 addr 48)
-      WsConnStats fd-raw st sc plen frames bytes seq paddr
+      ConnStats fd-raw st sc plen frames bytes seq paddr
 
 -- | Subscribe connection `conn-h` to `topic-id` in O(1) time with zero heap
 -- allocations. Returns the subscription `GenHandle`, or `gen-handle-null ()`
 -- on invalid topic, dead connection, or full subscription slab.
 #[no-alloc]
-ws-hub-subscribe: WsHub -> GenHandle -> U32 -> [MVar] GenHandle
-ws-hub-subscribe hub conn-h topic-id =
+subscribe: Hub -> GenHandle -> U32 -> [MVar] GenHandle
+subscribe hub conn-h topic-id =
   if ge-u32 topic-id hub.hub-max-topics then gen-handle-null ()
   else do
     conn-addr-u <- raw-slab-slot-addr hub.hub-conns conn-h
     case eq-u64 conn-addr-u 0 of
       True -> gen-handle-null ()
       False -> do
-        sub-h <- raw-slab-alloc hub.hub-subs
+        sub-h <- raw-alloc hub.hub-subs
         case gen-handle-is-null sub-h of
           True -> sub-h
           False -> do
@@ -430,7 +434,7 @@ ws-hub-subscribe hub conn-h topic-id =
             let c-addr = wrapping-u64-to-i64 conn-addr-u
             -- Link into topic's intrusive doubly-linked list at head
             old-thead <- raw-load-u32 t-addr
-            _ <- case ne-u32 old-thead ws-hub-none of
+            _ <- case ne-u32 old-thead none of
               True -> raw-store-u32 (wrapping-add-i64 (sub-node-addr hub old-thead) 20) sub-idx
               False -> ()
             _ <- raw-store-u32 t-addr sub-idx
@@ -438,7 +442,7 @@ ws-hub-subscribe hub conn-h topic-id =
             _ <- raw-store-u32 (wrapping-add-i64 t-addr 8) (wrapping-add-u32 t-cnt 1)
             -- Link into connection's intrusive doubly-linked list at head
             old-chead <- raw-load-u32 (wrapping-add-i64 c-addr 8)
-            _ <- case ne-u32 old-chead ws-hub-none of
+            _ <- case ne-u32 old-chead none of
               True -> raw-store-u32 (wrapping-add-i64 (sub-node-addr hub old-chead) 28) sub-idx
               False -> ()
             _ <- raw-store-u32 (wrapping-add-i64 c-addr 8) sub-idx
@@ -448,9 +452,9 @@ ws-hub-subscribe hub conn-h topic-id =
             _ <- raw-store-u64 sub-addr conn-h.gen-handle-raw
             _ <- raw-store-u64 (wrapping-add-i64 sub-addr 8) sub-h.gen-handle-raw
             _ <- raw-store-u32 (wrapping-add-i64 sub-addr 16) topic-id
-            _ <- raw-store-u32 (wrapping-add-i64 sub-addr 20) ws-hub-none
+            _ <- raw-store-u32 (wrapping-add-i64 sub-addr 20) none
             _ <- raw-store-u32 (wrapping-add-i64 sub-addr 24) old-thead
-            _ <- raw-store-u32 (wrapping-add-i64 sub-addr 28) ws-hub-none
+            _ <- raw-store-u32 (wrapping-add-i64 sub-addr 28) none
             _ <- raw-store-u32 (wrapping-add-i64 sub-addr 32) old-chead
             _ <- raw-store-u32 (wrapping-add-i64 sub-addr 36) 1
             sub-h
@@ -458,9 +462,9 @@ ws-hub-subscribe hub conn-h topic-id =
 -- | Unsubscribe `sub-h` in O(1) time, unlinking it from both the topic list
 -- and the connection list and releasing its slab slot (`#[no-alloc]`).
 #[no-alloc]
-ws-hub-unsubscribe: WsHub -> GenHandle -> [MVar] Bool
-ws-hub-unsubscribe hub sub-h =
-  if not-b (raw-slab-is-live hub.hub-subs sub-h) then b-false
+unsubscribe: Hub -> GenHandle -> [MVar] Bool
+unsubscribe hub sub-h =
+  if not-b (raw-is-live hub.hub-subs sub-h) then b-false
   else do
     let sub-idx = gen-handle-idx sub-h
     let sub-addr = sub-node-addr hub sub-idx
@@ -472,10 +476,10 @@ ws-hub-unsubscribe hub sub-h =
     c-next <- raw-load-u32 (wrapping-add-i64 sub-addr 32)
     -- Unlink from topic list
     let t-addr = topic-slot-addr hub topic-id
-    _ <- case ne-u32 t-prev ws-hub-none of
+    _ <- case ne-u32 t-prev none of
       True -> raw-store-u32 (wrapping-add-i64 (sub-node-addr hub t-prev) 24) t-next
       False -> raw-store-u32 t-addr t-next
-    _ <- case ne-u32 t-next ws-hub-none of
+    _ <- case ne-u32 t-next none of
       True -> raw-store-u32 (wrapping-add-i64 (sub-node-addr hub t-next) 20) t-prev
       False -> ()
     t-cnt <- raw-load-u32 (wrapping-add-i64 t-addr 8)
@@ -487,10 +491,10 @@ ws-hub-unsubscribe hub sub-h =
     _ <- case ne-u64 conn-addr-u 0 of
       True -> do
         let c-addr = wrapping-u64-to-i64 conn-addr-u
-        _ <- case ne-u32 c-prev ws-hub-none of
+        _ <- case ne-u32 c-prev none of
           True -> raw-store-u32 (wrapping-add-i64 (sub-node-addr hub c-prev) 32) c-next
           False -> raw-store-u32 (wrapping-add-i64 c-addr 8) c-next
-        _ <- case ne-u32 c-next ws-hub-none of
+        _ <- case ne-u32 c-next none of
           True -> raw-store-u32 (wrapping-add-i64 (sub-node-addr hub c-next) 28) c-prev
           False -> ()
         c-cnt <- raw-load-u32 (wrapping-add-i64 c-addr 12)
@@ -499,18 +503,18 @@ ws-hub-unsubscribe hub sub-h =
           False -> ()
       False -> ()
     _ <- raw-store-u32 (wrapping-add-i64 sub-addr 36) 0
-    raw-slab-free hub.hub-subs sub-h
+    raw-free hub.hub-subs sub-h
 
 #[no-alloc]
 #[diverges]
-detach-all-conn-subs: WsHub -> I64 -> [MVar] Unit
+detach-all-conn-subs: Hub -> I64 -> [MVar] Unit
 detach-all-conn-subs hub c-addr = do
   head <- raw-load-u32 (wrapping-add-i64 c-addr 8)
-  case eq-u32 head ws-hub-none of
+  case eq-u32 head none of
     True -> ()
     False -> do
       sub-raw <- raw-load-u64 (wrapping-add-i64 (sub-node-addr hub head) 8)
-      ok <- ws-hub-unsubscribe hub (GenHandle sub-raw)
+      ok <- unsubscribe hub (GenHandle sub-raw)
       case ok of
         True -> detach-all-conn-subs hub c-addr
         False -> ()
@@ -518,28 +522,28 @@ detach-all-conn-subs hub c-addr = do
 -- | Disconnect `conn-h`, detaching all of its topic subscriptions in
 -- O(deg(conn)) time and freeing its generational slab slot (`#[no-alloc]`).
 #[no-alloc]
-ws-hub-disconnect: WsHub -> GenHandle -> [MVar] Bool
-ws-hub-disconnect hub conn-h = do
+disconnect: Hub -> GenHandle -> [MVar] Bool
+disconnect hub conn-h = do
   conn-addr-u <- raw-slab-slot-addr hub.hub-conns conn-h
   case eq-u64 conn-addr-u 0 of
     True -> b-false
     False -> do
       let c-addr = wrapping-u64-to-i64 conn-addr-u
       _ <- detach-all-conn-subs hub c-addr
-      _ <- raw-store-u32 (wrapping-add-i64 c-addr 4) ws-conn-closed
-      raw-slab-free hub.hub-conns conn-h
+      _ <- raw-store-u32 (wrapping-add-i64 c-addr 4) conn-closed
+      raw-free hub.hub-conns conn-h
 
 #[inline(always)]
 #[no-alloc]
-ws-hub-topic-sub-count: WsHub -> U32 -> [MVar] U32
-ws-hub-topic-sub-count hub topic-id =
+topic-sub-count: Hub -> U32 -> [MVar] U32
+topic-sub-count hub topic-id =
   if ge-u32 topic-id hub.hub-max-topics then 0
   else raw-load-u32 (wrapping-add-i64 (topic-slot-addr hub topic-id) 8)
 
 #[inline(always)]
 #[no-alloc]
-ws-hub-topic-msg-count: WsHub -> U32 -> [MVar] U32
-ws-hub-topic-msg-count hub topic-id =
+topic-msg-count: Hub -> U32 -> [MVar] U32
+topic-msg-count hub topic-id =
   if ge-u32 topic-id hub.hub-max-topics then 0
   else raw-load-u32 (wrapping-add-i64 (topic-slot-addr hub topic-id) 12)
 
@@ -549,9 +553,9 @@ ws-hub-topic-msg-count hub topic-id =
 
 #[no-alloc]
 #[diverges]
-fanout-list-loop: WsHub -> U32 -> U8 -> U64 -> U32 -> U64 -> U32 -> [MVar] U32
+fanout-list-loop: Hub -> U32 -> U8 -> U64 -> U32 -> U64 -> U32 -> [MVar] U32
 fanout-list-loop hub idx opcode payload-addr payload-len seq acc =
-  if eq-u32 idx ws-hub-none then acc
+  if eq-u32 idx none then acc
   else do
     let s-addr = sub-node-addr hub idx
     next-idx <- raw-load-u32 (wrapping-add-i64 s-addr 24)
@@ -562,7 +566,7 @@ fanout-list-loop hub idx opcode payload-addr payload-len seq acc =
       False -> do
         let c-addr = wrapping-u64-to-i64 c-addr-u
         st <- raw-load-u32 (wrapping-add-i64 c-addr 4)
-        case ne-u32 st ws-conn-open of
+        case ne-u32 st conn-open of
           True -> acc
           False -> do
             f0 <- raw-load-u64 (wrapping-add-i64 c-addr 16)
@@ -580,8 +584,8 @@ fanout-list-loop hub idx opcode payload-addr payload-len seq acc =
 -- `topic-id` owned by this core (`#[no-alloc]`). Returns the number of local
 -- subscribers delivered.
 #[no-alloc]
-ws-hub-fanout-local: WsHub -> U32 -> U8 -> U64 -> U32 -> U64 -> [MVar] U32
-ws-hub-fanout-local hub topic-id opcode payload-addr payload-len seq =
+fanout-local: Hub -> U32 -> U8 -> U64 -> U32 -> U64 -> [MVar] U32
+fanout-local hub topic-id opcode payload-addr payload-len seq =
   if ge-u32 topic-id hub.hub-max-topics then 0
   else do
     let t-addr = topic-slot-addr hub topic-id
@@ -606,7 +610,7 @@ hub-mesh-ring-index cores src dst =
 hub-spsc-slot-addr: I64 -> I64 -> I64 -> I64
 hub-spsc-slot-addr base mask idx =
   let slot = bit-and-i64 idx mask in
-  wrapping-add-i64 base (wrapping-add-i64 spsc-off-slots (wrapping-shl-i64 slot 6))
+  wrapping-add-i64 base (wrapping-add-i64 off-slots (wrapping-shl-i64 slot 6))
 
 #[inline(always)]
 #[no-alloc]
@@ -623,7 +627,7 @@ hub-store-envelope addr msg = do
   raw-store-u64 (wrapping-add-i64 addr 56) msg.msg-w5
 
 #[no-alloc]
-hub-mesh-try-push: WsHub -> U32 -> MsgEnvelope -> [MVar] Bool
+hub-mesh-try-push: Hub -> U32 -> MsgEnvelope -> [MVar] Bool
 hub-mesh-try-push hub dst-peer msg =
   let s = u16-to-u32 hub.hub-core-raw in
   if either (eq-i64 hub.hub-mesh-base 0) (either (ge-u32 dst-peer hub.hub-core-count) (eq-u32 s dst-peer)) then
@@ -632,15 +636,15 @@ hub-mesh-try-push hub dst-peer msg =
     let idx = hub-mesh-ring-index hub.hub-core-count s dst-peer
     let base = wrapping-add-i64 hub.hub-mesh-base (wrapping-mul-i64 idx hub.hub-mesh-stride)
     let mask = wrapping-sub-i64 hub.hub-mesh-cap 1
-    let head-addr = wrapping-add-i64 base spsc-off-head
-    let ctail-addr = wrapping-add-i64 base spsc-off-cached-tail
+    let head-addr = wrapping-add-i64 base off-head
+    let ctail-addr = wrapping-add-i64 base off-cached-tail
     head <- load-relaxed-i64 head-addr
     ctail <- raw-load-i64 ctail-addr
     let used0 = wrapping-sub-i64 head ctail
     used <- case lt-i64 used0 hub.hub-mesh-cap of
       True -> used0
       False -> do
-        fresh <- load-acquire-i64 (wrapping-add-i64 base spsc-off-tail)
+        fresh <- load-acquire-i64 (wrapping-add-i64 base off-tail)
         _ <- raw-store-i64 ctail-addr fresh
         wrapping-sub-i64 head fresh
     case ge-i64 used hub.hub-mesh-cap of
@@ -652,7 +656,7 @@ hub-mesh-try-push hub dst-peer msg =
         b-true
 
 #[no-alloc]
-hub-mesh-try-pop: WsHub -> U32 -> [MVar] PopEnvelope
+hub-mesh-try-pop: Hub -> U32 -> [MVar] PopEnvelope
 hub-mesh-try-pop hub src-peer =
   let d = u16-to-u32 hub.hub-core-raw in
   if either (eq-i64 hub.hub-mesh-base 0) (either (ge-u32 src-peer hub.hub-core-count) (eq-u32 src-peer d)) then
@@ -661,14 +665,14 @@ hub-mesh-try-pop hub src-peer =
     let idx = hub-mesh-ring-index hub.hub-core-count src-peer d
     let base = wrapping-add-i64 hub.hub-mesh-base (wrapping-mul-i64 idx hub.hub-mesh-stride)
     let mask = wrapping-sub-i64 hub.hub-mesh-cap 1
-    let tail-addr = wrapping-add-i64 base spsc-off-tail
-    let chead-addr = wrapping-add-i64 base spsc-off-cached-head
+    let tail-addr = wrapping-add-i64 base off-tail
+    let chead-addr = wrapping-add-i64 base off-cached-head
     tail <- load-relaxed-i64 tail-addr
     chead <- raw-load-i64 chead-addr
     avail <- case lt-i64 tail chead of
       True -> chead
       False -> do
-        fresh <- load-acquire-i64 (wrapping-add-i64 base spsc-off-head)
+        fresh <- load-acquire-i64 (wrapping-add-i64 base off-head)
         _ <- raw-store-i64 chead-addr fresh
         fresh
     case ge-i64 tail avail of
@@ -692,15 +696,15 @@ hub-mesh-try-pop hub src-peer =
 
 #[no-alloc]
 #[diverges]
-push-peers-loop: WsHub -> U32 -> U32 -> U8 -> U64 -> U32 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> [MVar] WsPublishStats
+push-peers-loop: Hub -> U32 -> U32 -> U8 -> U64 -> U32 -> U64 -> U64 -> U64 -> U32 -> U32 -> U32 -> [MVar] PublishStats
 push-peers-loop hub peer topic-id opcode payload-addr payload-len epoch-token ts-ns seq local-del pushed dropped =
   if ge-u32 peer hub.hub-core-count then
-    WsPublishStats local-del pushed dropped 0 seq
+    PublishStats local-del pushed dropped 0 seq
   else if eq-u32 peer (u16-to-u32 hub.hub-core-raw) then
     push-peers-loop hub (wrapping-add-u32 peer 1) topic-id opcode payload-addr payload-len epoch-token ts-ns seq local-del pushed dropped
   else
     let w0 = bit-or-u64 (u32-to-u64 topic-id) (wrapping-shl-u64 (u8-to-u64 opcode) 32) in
-    let env = MsgEnvelope ws-msg-kind-publish hub.hub-core-raw (wrapping-u32-to-u16 peer) seq w0 payload-addr (u32-to-u64 payload-len) epoch-token ts-ns 0 in
+    let env = MsgEnvelope msg-kind-publish hub.hub-core-raw (wrapping-u32-to-u16 peer) seq w0 payload-addr (u32-to-u64 payload-len) epoch-token ts-ns 0 in
     if hub-mesh-try-push hub peer env then
       push-peers-loop hub (wrapping-add-u32 peer 1) topic-id opcode payload-addr payload-len epoch-token ts-ns seq local-del (wrapping-add-u32 pushed 1) dropped
     else
@@ -713,29 +717,29 @@ push-peers-loop hub peer topic-id opcode payload-addr payload-len epoch-token ts
 --      `payload-addr`/`payload-len`, `epoch-token`, and `ts-ns`).
 -- Zero heap allocations (`#[no-alloc]`).
 #[no-alloc]
-ws-hub-publish: WsHub -> U32 -> U8 -> U64 -> U32 -> U64 -> U64 -> [MVar] WsPublishStats
-ws-hub-publish hub topic-id opcode payload-addr payload-len epoch-token ts-ns =
-  if ge-u32 topic-id hub.hub-max-topics then WsPublishStats 0 0 0 0 0
+publish: Hub -> U32 -> U8 -> U64 -> U32 -> U64 -> U64 -> [MVar] PublishStats
+publish hub topic-id opcode payload-addr payload-len epoch-token ts-ns =
+  if ge-u32 topic-id hub.hub-max-topics then PublishStats 0 0 0 0 0
   else do
     prev-seq <- raw-load-u64 hub.hub-topics-base
     let seq = wrapping-add-u64 prev-seq 1
     _ <- raw-store-u64 hub.hub-topics-base seq
-    local-del <- ws-hub-fanout-local hub topic-id opcode payload-addr payload-len seq
+    local-del <- fanout-local hub topic-id opcode payload-addr payload-len seq
     case both (ne-i64 hub.hub-mesh-base 0) (gt-u32 hub.hub-core-count 1) of
       True -> push-peers-loop hub 0 topic-id opcode payload-addr payload-len epoch-token ts-ns seq local-del 0 0
-      False -> WsPublishStats local-del 0 0 0 seq
+      False -> PublishStats local-del 0 0 0 seq
 
 #[no-alloc]
 #[diverges]
-drain-peer-loop: WsHub -> U32 -> U32 -> U64 -> U32 -> U32 -> U32 -> U64 -> [MVar] WsDrainStats
+drain-peer-loop: Hub -> U32 -> U32 -> U64 -> U32 -> U32 -> U32 -> U64 -> [MVar] DrainStats
 drain-peer-loop hub peer budget now-ns envs delivered last-topic max-lat =
-  if eq-u32 budget 0 then WsDrainStats envs delivered last-topic 0 max-lat
+  if eq-u32 budget 0 then DrainStats envs delivered last-topic 0 max-lat
   else do
     pop <- hub-mesh-try-pop hub peer
     case not-b (pop-envelope-is-some pop) of
-      True -> WsDrainStats envs delivered last-topic 0 max-lat
+      True -> DrainStats envs delivered last-topic 0 max-lat
       False ->
-        if eq-u32 pop.pop-kind ws-msg-kind-publish then do
+        if eq-u32 pop.pop-kind msg-kind-publish then do
           let topic-id = wrapping-u64-to-u32 pop.pop-w0
           let opcode = wrapping-u64-to-u8 (wrapping-shr-u64 pop.pop-w0 32)
           let payload-addr = pop.pop-w1
@@ -743,7 +747,7 @@ drain-peer-loop hub peer budget now-ns envs delivered last-topic max-lat =
           let ts-ns = pop.pop-w4
           let lat = if both (ne-u64 ts-ns 0) (gt-u64 now-ns ts-ns) then wrapping-sub-u64 now-ns ts-ns else 0
           let next-max-lat = if gt-u64 lat max-lat then lat else max-lat
-          d <- ws-hub-fanout-local hub topic-id opcode payload-addr payload-len pop.pop-seq
+          d <- fanout-local hub topic-id opcode payload-addr payload-len pop.pop-seq
           drain-peer-loop hub peer (wrapping-sub-u32 budget 1) now-ns
             (wrapping-add-u32 envs 1)
             (wrapping-add-u32 delivered d)
@@ -758,10 +762,10 @@ drain-peer-loop hub peer budget now-ns envs delivered last-topic max-lat =
 
 #[no-alloc]
 #[diverges]
-drain-all-peers-loop: WsHub -> U32 -> U32 -> U32 -> U64 -> U32 -> U32 -> U32 -> U64 -> [MVar] WsDrainStats
+drain-all-peers-loop: Hub -> U32 -> U32 -> U32 -> U64 -> U32 -> U32 -> U32 -> U64 -> [MVar] DrainStats
 drain-all-peers-loop hub start-peer step budget now-ns envs delivered last-topic max-lat =
   if either (ge-u32 step hub.hub-core-count) (eq-u32 budget 0) then
-    WsDrainStats envs delivered last-topic 0 max-lat
+    DrainStats envs delivered last-topic 0 max-lat
   else
     let raw-peer = wrapping-add-u32 start-peer step in
     let peer = if ge-u32 raw-peer hub.hub-core-count then wrapping-sub-u32 raw-peer hub.hub-core-count else raw-peer in
@@ -778,10 +782,10 @@ drain-all-peers-loop hub start-peer step budget now-ns envs delivered last-topic
 -- all peer SPSC rings in round-robin order and fan each out locally to all
 -- subscribers on this core (`#[no-alloc]`).
 #[no-alloc]
-ws-hub-drain-remote: WsHub -> U32 -> U64 -> [MVar] WsDrainStats
-ws-hub-drain-remote hub max-batch now-ns =
+drain-remote: Hub -> U32 -> U64 -> [MVar] DrainStats
+drain-remote hub max-batch now-ns =
   if either (eq-i64 hub.hub-mesh-base 0) (either (le-u32 hub.hub-core-count 1) (eq-u32 max-batch 0)) then
-    WsDrainStats 0 0 0 0 0
+    DrainStats 0 0 0 0 0
   else do
     let rr-addr = wrapping-add-i64 hub.hub-topics-base 8
     rr0 <- raw-load-u32 rr-addr
@@ -799,28 +803,28 @@ ws-hub-drain-remote hub max-batch now-ns =
 -- or `Close`) for `conn-h`, writing any required server `Pong` or `Close`
 -- echo frame directly into `tx-buf[0..tx-cap)` with zero heap allocations.
 #[no-alloc]
-ws-hub-handle-control-dma: WsHub -> GenHandle -> WsFrameResult -> I64 -> I64 -> U32 -> [MVar] WsCtrlAction
-ws-hub-handle-control-dma hub conn-h frame rx-base tx-buf tx-cap =
-  if ne-u8 frame.wfr-status ws-parse-ok then do
+handle-control-dma: Hub -> GenHandle -> WsFrameResult -> I64 -> I64 -> U32 -> [MVar] CtrlAction
+handle-control-dma hub conn-h frame rx-base tx-buf tx-cap =
+  if ne-u8 frame.status parse-ok then do
     let code =
-          if eq-u8 frame.wfr-status ws-parse-err-invalid-utf8 then ws-close-invalid-payload
-          else if eq-u8 frame.wfr-status ws-parse-err-too-big then ws-close-message-too-big
-          else ws-close-protocol-error
-    _ <- ws-hub-conn-mark-closing hub conn-h
-    n <- ws-encode-close-dma tx-buf tx-cap code 0 0
-    WsCtrlAction ws-ctrl-send-close 0 code n
+          if eq-u8 frame.status parse-err-invalid-utf8 then close-invalid-payload
+          else if eq-u8 frame.status parse-err-too-big then close-message-too-big
+          else close-protocol-error
+    _ <- conn-mark-closing hub conn-h
+    n <- encode-close-dma tx-buf tx-cap code 0 0
+    CtrlAction ctrl-send-close 0 code n
   else
-    let op = frame.wfr-opcode in
-    let payload-addr = wrapping-add-i64 rx-base (u32-to-i64 frame.wfr-payload-off) in
-    if eq-u8 op ws-op-ping then do
-      n <- ws-encode-pong-dma tx-buf tx-cap payload-addr frame.wfr-payload-len
-      WsCtrlAction ws-ctrl-send-pong 0 0 n
-    else if eq-u8 op ws-op-pong then
-      WsCtrlAction ws-ctrl-pong-acked 0 0 0
-    else if eq-u8 op ws-op-close then do
-      _ <- ws-hub-conn-mark-closing hub conn-h
-      let echo-code = if eq-u16 frame.wfr-close-code 0 then ws-close-normal else frame.wfr-close-code
-      n <- ws-encode-close-dma tx-buf tx-cap echo-code 0 0
-      WsCtrlAction ws-ctrl-send-close 0 echo-code n
+    let op = frame.opcode in
+    let payload-addr = wrapping-add-i64 rx-base (u32-to-i64 frame.payload-off) in
+    if eq-u8 op op-ping then do
+      n <- encode-pong-dma tx-buf tx-cap payload-addr frame.payload-len
+      CtrlAction ctrl-send-pong 0 0 n
+    else if eq-u8 op op-pong then
+      CtrlAction ctrl-pong-acked 0 0 0
+    else if eq-u8 op op-close then do
+      _ <- conn-mark-closing hub conn-h
+      let echo-code = if eq-u16 frame.close-code 0 then close-normal else frame.close-code
+      n <- encode-close-dma tx-buf tx-cap echo-code 0 0
+      CtrlAction ctrl-send-close 0 echo-code n
     else
-      WsCtrlAction ws-ctrl-noop 0 0 0
+      CtrlAction ctrl-noop 0 0 0

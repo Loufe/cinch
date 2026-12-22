@@ -1,7 +1,7 @@
 -- | Signed events, retained transfer callbacks, authoritative continuations and managed-cell reclamation.
 import data/nat as nat
-import effect/buffered/core
-import effect/stream
+import effect/buffered/core hiding (ShortWrite)
+import effect/stream (ByteReader, ByteWriter, Closed, reader, writer, reader-from-string, writer-discard)
 import effect/io
 import data/bytes
 import data/bool
@@ -10,7 +10,7 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
 -- | Compare complete arbitrary byte observations without a text conversion.
 same: Bytes -> Bytes -> Bool
@@ -34,9 +34,9 @@ memory-read input at wanted = if at <= len input then
   let count = case checked-u64-to-i64 wanted of
         Some w-i -> if 0 <= w-i && nat/from-i64 w-i < remaining then nat/from-i64 w-i else remaining
         None -> remaining in
-  let output = part input at count in let terminal = if gt-u64 wanted 0 && count == 0 then Some BufferEnd else None in
+  let output = part input at count in let terminal = if gt-u64 wanted 0 && count == 0 then Some End else None in
   (ReadEvent (len-i64 output) output terminal, memory-source input (at + count))
-  else (ReadEvent 0 (new 0) (Some BufferEnd), memory-source input at)
+  else (ReadEvent 0 (new 0) (Some End), memory-source input at)
 
 -- | Keep a sink's logical cursor in its continuation rather than an externally shared counter.
 memory-sink: forall r. (io: Io r) => Bytes -> Nat -> BufferSink
@@ -49,7 +49,7 @@ memory-write output at input = let size = len input in
   if at + size <= len output then
     let copied = copy-range output input at 0 size in
     (WriteEvent (len-i64 input) None, memory-sink output (at + size))
-  else (WriteEvent 0 (Some (BufferCustomError "fixture capacity")), memory-sink output at)
+  else (WriteEvent 0 (Some (CustomError "fixture capacity")), memory-sink output at)
 
 -- | Check accepted read bytes while keeping data-plus-error events distinguishable from failures without data.
 read-is: ReadEvent -> String -> Bool
@@ -63,18 +63,18 @@ write-is event expected = case event of WriteEvent count status -> eq-i64 count 
 -- | A negative source report retains all malformed-count metadata instead of reaching an index conversion.
 negative-read-count: Bytes -> Bool
 negative-read-count payload = case buffer-read-accepted 8 (ReadEvent (-1) payload None) of
-  Err (BufferInvalidReadCount wanted actual supplied) -> eq-u64 wanted 8 && eq-i64 actual (-1) && eq-u64 supplied 3
+  Err (InvalidReadCount wanted actual supplied) -> eq-u64 wanted 8 && eq-i64 actual (-1) && eq-u64 supplied 3
   other -> False
 
 -- | Validate all signed count boundaries before any count becomes a byte index.
 counts: Unit -> Bool
 counts unit = let payload = to-bytes "ABC" in
-  let good-read = case buffer-read-accepted 8 (ReadEvent 2 payload (Some BufferEnd)) of Ok count -> eq-u64 count 2; Err error -> False in
+  let good-read = case buffer-read-accepted 8 (ReadEvent 2 payload (Some End)) of Ok count -> eq-u64 count 2; Err error -> False in
   let negative-read = negative-read-count payload in
   let excess-read = case buffer-read-accepted 2 (ReadEvent 3 payload None) of Err error -> True; Ok count -> False in
   let missing-read = case buffer-read-accepted 8 (ReadEvent 4 payload None) of Err error -> True; Ok count -> False in
   let huge-read = case buffer-read-accepted 8 (ReadEvent 9223372036854775807 payload None) of Err error -> True; Ok count -> False in
-  let good-write = case buffer-write-accepted 3 (WriteEvent 2 (Some BufferEnd)) of Ok count -> eq-u64 count 2; Err error -> False in
+  let good-write = case buffer-write-accepted 3 (WriteEvent 2 (Some End)) of Ok count -> eq-u64 count 2; Err error -> False in
   let negative-write = case buffer-write-accepted 3 (WriteEvent (-1) None) of Err error -> True; Ok count -> False in
   let excess-write = case buffer-write-accepted 3 (WriteEvent 4 None) of Err error -> True; Ok count -> False in
   good-read && negative-read && excess-read && missing-read && huge-read && good-write && negative-write && excess-write
@@ -124,7 +124,7 @@ retained-read-step read output input = case read 1 of
     if len payload == 1 && len output == 1 then
       let copied = copy-range output payload 0 0 1 in
       (WriteEvent (len-i64 input) None, memory-sink (new 0) 0)
-    else (WriteEvent 0 (Some (BufferCustomError "missing retained byte")), memory-sink (new 0) 0)
+    else (WriteEvent 0 (Some (CustomError "missing retained byte")), memory-sink (new 0) 0)
 
 -- | A sink transfer reads a prefix and retains its reader in the returned advanced sink.
 transferring-sink: forall r. (io: Io r) => Bytes -> BufferSink
@@ -165,11 +165,11 @@ absent-transfer-control unit = let output = new 4 in
 
 -- | Produce an existing stream failure followed by an independently usable next reader.
 failing-reader: forall r. (io: Io r) => ByteReader
-failing-reader = stream-reader (\wanted -> (Err (StreamClosed "reader-once"), reader-from-string "Q"))
+failing-reader = reader (\wanted -> (Err (Closed "reader-once"), reader-from-string "Q"))
 
 -- | Produce an existing stream failure followed by an independently usable next sink.
 failing-writer: forall r. (io: Io r) => ByteWriter
-failing-writer = stream-writer (\input -> (Err (StreamClosed "writer-once"), writer-discard))
+failing-writer = writer (\input -> (Err (Closed "writer-once"), writer-discard))
 
 -- | Stream adapters preserve structured failures, zero-request semantics and authoritative next handles.
 stream-adapters: forall r. (io: Io r) => [IO] Bool
@@ -178,16 +178,16 @@ stream-adapters unit = let source = buffer-source-from-stream (reader-from-strin
     (zero, next) -> let nonterminal = case zero of ReadEvent count payload status -> eq-i64 count 0 && (case status of None -> True; Some error -> False) in
       case buffer-source-read next 1 of
         (first, after) -> case buffer-source-read after 1 of
-          (last, final) -> let ended = case last of ReadEvent count payload status -> eq-i64 count 0 && (case status of Some BufferEnd -> True; other -> False) in
+          (last, final) -> let ended = case last of ReadEvent count payload status -> eq-i64 count 0 && (case status of Some End -> True; other -> False) in
             nonterminal && read-is first "A" && ended && stream-failures ()
 
 -- | Original reader/writer failure tags survive adaptation without replaying an obsolete callback.
 stream-failures: forall r. (io: Io r) => [IO] Bool
 stream-failures unit = case buffer-source-read (buffer-source-from-stream failing-reader) 1 of
-  (event, next) -> let original-read = case event of ReadEvent count payload status -> case status of Some (BufferSourceError (StreamClosed name)) -> name == "reader-once"; other -> False in
+  (event, next) -> let original-read = case event of ReadEvent count payload status -> case status of Some (SourceError (Closed name)) -> name == "reader-once"; other -> False in
     case buffer-source-read next 1 of
       (data-event, after) -> case buffer-sink-write (buffer-sink-from-stream failing-writer) (to-bytes "X") of
-        (failed, next-sink) -> let original-write = case failed of WriteEvent count status -> eq-i64 count 0 && (case status of Some (BufferSinkError (StreamClosed name)) -> name == "writer-once"; other -> False) in
+        (failed, next-sink) -> let original-write = case failed of WriteEvent count status -> eq-i64 count 0 && (case status of Some (SinkError (Closed name)) -> name == "writer-once"; other -> False) in
           case buffer-sink-write next-sink (to-bytes "YZ") of
             (written, after-sink) -> original-read && original-write && read-is data-event "Q" && write-is written 2
 
@@ -202,7 +202,7 @@ text-sink-write output at allowed input = let count = len input in
   if at + count <= len output then
     let copied = copy-range output input at 0 count in
     (WriteEvent (len-i64 input) None, text-sink output (at + count) allowed)
-  else (WriteEvent 0 (Some (BufferCustomError "text fixture capacity")), text-sink output at allowed)
+  else (WriteEvent 0 (Some (CustomError "text fixture capacity")), text-sink output at allowed)
 
 -- | Interleave direct transfer, raw-text forwarding and a retained byte callback through one authoritative sink proxy.
 text-proxy-control: forall r. (io: Io r) => [IO] Bool
@@ -234,15 +234,15 @@ flush-sink-write output at allowed failing input = let count = len input in
   if at + count <= len output then
     let copied = copy-range output input at 0 count in
     (WriteEvent (len-i64 input) None, flush-sink output (at + count) allowed failing)
-  else (WriteEvent 0 (Some (BufferCustomError "flush fixture capacity")), flush-sink output at allowed failing)
+  else (WriteEvent 0 (Some (CustomError "flush fixture capacity")), flush-sink output at allowed failing)
 
 -- | A flush confirms one transport marker before returning either success or a structured failure and its advanced sink.
 flush-sink-step: forall r. (io: Io r) => Bytes -> Nat -> Bool -> [IO] (Option BufferError, BufferSink)
 flush-sink-step output at failing = if at < len output then
   let written = set output at 70 in
-  let status = if failing then Some (BufferCustomError "flush-once") else None in
+  let status = if failing then Some (CustomError "flush-once") else None in
   (status, flush-sink output (at + 1) False False)
-  else (Some (BufferCustomError "flush fixture capacity"), flush-sink output at False False)
+  else (Some (CustomError "flush fixture capacity"), flush-sink output at False False)
 
 -- | Flush through an aliased transfer proxy, then interleave its retained write callback and returned sink on success and failure.
 flush-proxy-control: forall r. (io: Io r) => Bool -> [IO] Bool
@@ -255,7 +255,7 @@ flush-proxy-control failing = let output = new 5 in
       case buffer-sink-flush attached of
         (None, next) -> False
         (Some status, next) ->
-          let correct-status = case status of None -> not failing; Some (BufferCustomError message) -> failing && message == "flush-once"; Some other -> False in
+          let correct-status = case status of None -> not failing; Some (CustomError message) -> failing && message == "flush-once"; Some other -> False in
           let dropped = not (buffer-sink-has-flush sink) && not (buffer-sink-has-flush next) in
           case buffer-source-read source 1 of
             (read, next-source) -> case buffer-sink-write next (to-bytes "E") of

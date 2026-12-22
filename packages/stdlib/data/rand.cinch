@@ -21,11 +21,12 @@
 -- PCG draw on amd64, where the reference's mutable generator takes about 2 ns. The arithmetic itself is one
 -- 128-bit multiply-add and the DXSM fold.
 
+import data/chacha8 as chacha8
 import data/bool as bool
 import data/bytes
 import data/bytes/word
-import data/array
-import data/chacha8
+import data/array as array
+import data/chacha8 (ChaCha8)
 import data/float
 import data/list
 import data/nat
@@ -34,9 +35,9 @@ import data/result hiding (from, map)
 import data/wide (u64-to-u128, wrapping-u128-to-u64, wrapping-shl-u128, wrapping-shr-u128, bit-or-u128, wrapping-mul-u128, wrapping-add-u128)
 
 export Source, source-uint64
-export Pcg (..), PcgError, PcgBadEncoding, pcg-error-message, pcg-new, pcg-seed, pcg-uint64, pcg-marshal, pcg-unmarshal
-export rand-uint64, rand-int64, rand-uint32, rand-int32, rand-uint64-n, rand-int64-n, rand-uint32-n, rand-int32-n
-export rand-float64, rand-float32, rand-perm, rand-shuffle, rand-norm-float64, rand-exp-float64
+export Pcg (..), PcgError, BadEncoding, pcg-error-message, pcg-new, pcg-seed, pcg-uint64, pcg-marshal, pcg-unmarshal
+export uint64, int64, uint32, int32, uint64-n, int64-n, uint32-n, int32-n
+export float64, float32, perm, shuffle, norm-float64, exp-float64
 export Zipf (..), zipf-new, zipf-uint64
 
 -- ---------------------------------------------------------------------
@@ -56,11 +57,11 @@ data Pcg
 -- | Why a PCG encoding was refused.
 data PcgError
   -- | Not 20 bytes beginning "pcg:".
-  | PcgBadEncoding: PcgError
+  | BadEncoding: PcgError
 
 -- | A readable description of an error.
 pcg-error-message: PcgError -> String
-pcg-error-message e = case e of PcgBadEncoding -> "invalid PCG encoding"
+pcg-error-message e = case e of BadEncoding -> "invalid PCG encoding"
 
 -- | Two words as a 128-bit value, the first high.
 pack128: U64 -> U64 -> U128
@@ -109,8 +110,8 @@ pcg-marshal p = case p of
   Pcg s ->
     let out = new 20 in
     let a = put-tag out in
-    let b = (if 12 <= len out then bytes-write-le64 out 4 (swap-bytes-u64 (high64 s)) else ()) in
-    let c = (if 20 <= len out then bytes-write-le64 out 12 (swap-bytes-u64 (low64 s)) else ()) in
+    let b = (if 12 <= len out then write-le64 out 4 (swap-bytes-u64 (high64 s)) else ()) in
+    let c = (if 20 <= len out then write-le64 out 12 (swap-bytes-u64 (low64 s)) else ()) in
     out
 
 -- | Write the "pcg:" tag.
@@ -120,9 +121,9 @@ put-tag out = if 4 <= len out then (let a = set out 0 112 in let b = set out 1 9
 -- | A generator from its encoding.
 pcg-unmarshal: Bytes -> Result PcgError Pcg
 pcg-unmarshal b =
-  if bool/not (len b == 20) then Err PcgBadEncoding
-  else if bool/not (get b 0 == 112 && get b 1 == 99 && get b 2 == 103 && get b 3 == 58) then Err PcgBadEncoding
-  else Ok (Pcg (pack128 (swap-bytes-u64 (bytes-read-le64 b 4)) (swap-bytes-u64 (bytes-read-le64 b 12))))
+  if bool/not (len b == 20) then Err BadEncoding
+  else if bool/not (get b 0 == 112 && get b 1 == 99 && get b 2 == 103 && get b 3 == 58) then Err BadEncoding
+  else Ok (Pcg (pack128 (swap-bytes-u64 (read-le64 b 4)) (swap-bytes-u64 (read-le64 b 12))))
 
 -- | PCG as a source.
 instance Source_Pcg: Source Pcg
@@ -130,27 +131,27 @@ instance Source_Pcg: Source Pcg
 
 -- | ChaCha8 as a source.
 instance Source_ChaCha8: Source ChaCha8
-  source-uint64 g = chacha8-uint64 g
+  source-uint64 g = chacha8/uint64 g
 
 -- ---------------------------------------------------------------------
 -- Integers.
 -- ---------------------------------------------------------------------
 
 -- | A uniform 64-bit value.
-rand-uint64: forall s. (src: Source s) => s -> (U64, s)
-rand-uint64 g = source-uint64 g
+uint64: forall s. (src: Source s) => s -> (U64, s)
+uint64 g = source-uint64 g
 
 -- | A uniform non-negative 64-bit integer (63 random bits).
-rand-int64: forall s. (src: Source s) => s -> (I64, s)
-rand-int64 g = case source-uint64 g of (x, h) -> (wrapping-u64-to-i64 (wrapping-shr-u64 (wrapping-shl-u64 x 1) 1), h)
+int64: forall s. (src: Source s) => s -> (I64, s)
+int64 g = case source-uint64 g of (x, h) -> (wrapping-u64-to-i64 (wrapping-shr-u64 (wrapping-shl-u64 x 1) 1), h)
 
 -- | A uniform 32-bit value (the draw's high half).
-rand-uint32: forall s. (src: Source s) => s -> (U32, s)
-rand-uint32 g = case source-uint64 g of (x, h) -> (wrapping-u64-to-u32 (wrapping-shr-u64 x 32), h)
+uint32: forall s. (src: Source s) => s -> (U32, s)
+uint32 g = case source-uint64 g of (x, h) -> (wrapping-u64-to-u32 (wrapping-shr-u64 x 32), h)
 
 -- | A uniform non-negative 32-bit integer (31 random bits).
-rand-int32: forall s. (src: Source s) => s -> (I32, s)
-rand-int32 g = case source-uint64 g of (x, h) -> (wrapping-u64-to-i32 (wrapping-shr-u64 x 33), h)
+int32: forall s. (src: Source s) => s -> (I32, s)
+int32 g = case source-uint64 g of (x, h) -> (wrapping-u64-to-i32 (wrapping-shr-u64 x 33), h)
 
 -- | The high word of a 64 by 64-bit product.
 mul-high: U64 -> U64 -> U64
@@ -179,32 +180,32 @@ lemire-retry g n hi lo thresh =
   else (hi, g)
 
 -- | A uniform value in [0, n), or None when n is 0.
-rand-uint64-n: forall s. (src: Source s) => s -> U64 -> Option (U64, s)
-rand-uint64-n g n = if eq-u64 n 0 then None else Some (uint64n g n)
+uint64-n: forall s. (src: Source s) => s -> U64 -> Option (U64, s)
+uint64-n g n = if eq-u64 n 0 then None else Some (uint64n g n)
 
 -- | A uniform integer in [0, n), or None when n is not positive.
-rand-int64-n: forall s. (src: Source s) => s -> I64 -> Option (I64, s)
-rand-int64-n g n = if le-i64 n 0 then None else (case uint64n g (wrapping-i64-to-u64 n) of (x, h) -> Some (wrapping-u64-to-i64 x, h))
+int64-n: forall s. (src: Source s) => s -> I64 -> Option (I64, s)
+int64-n g n = if le-i64 n 0 then None else (case uint64n g (wrapping-i64-to-u64 n) of (x, h) -> Some (wrapping-u64-to-i64 x, h))
 
 -- | A uniform 32-bit value in [0, n), or None when n is 0.
-rand-uint32-n: forall s. (src: Source s) => s -> U32 -> Option (U32, s)
-rand-uint32-n g n = if eq-u32 n 0 then None else (case uint64n g (u32-to-u64 n) of (x, h) -> Some (wrapping-u64-to-u32 x, h))
+uint32-n: forall s. (src: Source s) => s -> U32 -> Option (U32, s)
+uint32-n g n = if eq-u32 n 0 then None else (case uint64n g (u32-to-u64 n) of (x, h) -> Some (wrapping-u64-to-u32 x, h))
 
 -- | A uniform 32-bit integer in [0, n), or None when n is not positive.
-rand-int32-n: forall s. (src: Source s) => s -> I32 -> Option (I32, s)
-rand-int32-n g n = if le-i32 n 0 then None else (case uint64n g (wrapping-i32-to-u64 n) of (x, h) -> Some (wrapping-u64-to-i32 x, h))
+int32-n: forall s. (src: Source s) => s -> I32 -> Option (I32, s)
+int32-n g n = if le-i32 n 0 then None else (case uint64n g (wrapping-i32-to-u64 n) of (x, h) -> Some (wrapping-u64-to-i32 x, h))
 
 -- ---------------------------------------------------------------------
 -- Floats.
 -- ---------------------------------------------------------------------
 
 -- | A uniform value in [0, 1) with 53 random bits.
-rand-float64: forall s. (src: Source s) => s -> (F64, s)
-rand-float64 g = case source-uint64 g of (x, h) -> (mul-f64 (u64-to-f64 (wrapping-shr-u64 (wrapping-shl-u64 x 11) 11)) (f64-from-bits 0x3CA0000000000000), h)
+float64: forall s. (src: Source s) => s -> (F64, s)
+float64 g = case source-uint64 g of (x, h) -> (mul-f64 (u64-to-f64 (wrapping-shr-u64 (wrapping-shl-u64 x 11) 11)) (f64-from-bits 0x3CA0000000000000), h)
 
 -- | A uniform binary32 value in [0, 1) with 24 random bits.
-rand-float32: forall s. (src: Source s) => s -> (F32, s)
-rand-float32 g = case rand-uint32 g of (x, h) -> (mul-f32 (u32-to-f32 (wrapping-shr-u32 (wrapping-shl-u32 x 8) 8)) (f32-from-bits 0x33800000), h)
+float32: forall s. (src: Source s) => s -> (F32, s)
+float32 g = case uint32 g of (x, h) -> (mul-f32 (u32-to-f32 (wrapping-shr-u32 (wrapping-shl-u32 x 8) 8)) (f32-from-bits 0x33800000), h)
 
 -- ---------------------------------------------------------------------
 -- Permutations.
@@ -227,13 +228,13 @@ bytes-len-u64: Bytes -> U64
 bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
 
 -- | A random permutation of 0 .. n-1.
-rand-perm: forall s. (src: Source s) => s -> U64 -> (List I64, s)
-rand-perm g n = case shuffled g n of (buf, h) -> (perm-list buf 0 n Nil, h)
+perm: forall s. (src: Source s) => s -> U64 -> (List I64, s)
+perm g n = case shuffled g n of (buf, h) -> (perm-list buf 0 n Nil, h)
 
 -- | The list's elements in a uniformly random order (the same order rand-perm's indices give).
-rand-shuffle: forall a s. (src: Source s) => s -> List a -> (List a, s)
-rand-shuffle g xs =
-  let items = array-from-list xs in
+shuffle: forall a s. (src: Source s) => s -> List a -> (List a, s)
+shuffle g xs =
+  let items = array/from-list xs in
   let n = case checked-to-i64 (length-nat xs) of Some ni -> wrapping-i64-to-u64 ni; None -> 0 in
   case shuffled g n of (buf, h) -> (gather items buf 0 n, h)
 
@@ -293,7 +294,7 @@ slot buf i =
 
 -- | The elements in slot order.
 gather: forall a. Array a -> Bytes -> U64 -> U64 -> List a
-gather items buf i n = if ge-u64 i n then Nil else (case array-get items (index (wrapping-i64-to-u64 (slot buf i))) of
+gather items buf i n = if ge-u64 i n then Nil else (case array/get items (index (wrapping-i64-to-u64 (slot buf i))) of
   Some x -> Cons x (gather items buf (wrapping-add-u64 i 1) n)
   None -> gather items buf (wrapping-add-u64 i 1) n)
 
@@ -315,8 +316,8 @@ exp-edge = f64-from-bits 0x401EC9D9297EBB83
 
 -- | A standard normal variate (mean 0, standard deviation 1).
 #[diverges]
-rand-norm-float64: forall s. (src: Source s) => s -> (F64, s)
-rand-norm-float64 g = case source-uint64 g of (u, h) -> normal-try u h
+norm-float64: forall s. (src: Source s) => s -> (F64, s)
+norm-float64 g = case source-uint64 g of (u, h) -> normal-try u h
 
 -- | One ziggurat attempt from a draw: strip i from bits 32-38, a signed 32-bit position from the low bits.
 #[diverges]
@@ -336,14 +337,14 @@ abs-u32 j = wrapping-i32-to-u32 (if lt-i32 j 0 then wrapping-neg-i32 j else j)
 -- | The wedge test under the density for strips above the base.
 #[diverges]
 normal-wedge: forall s. (src: Source s) => U64 -> F64 -> s -> (F64, s)
-normal-wedge i x h = case rand-float64 h of
-  (r, h2) -> if flt-f32 (add-f32 (normal-f i) (mul-f32 (f64-to-f32 r) (sub-f32 (normal-f (wrapping-sub-u64 i 1)) (normal-f i)))) (f64-to-f32 (exp-f64 (mul-f64 (mul-f64 (f64-from-bits 0xBFE0000000000000) x) x))) then (x, h2) else rand-norm-float64 h2
+normal-wedge i x h = case float64 h of
+  (r, h2) -> if flt-f32 (add-f32 (normal-f i) (mul-f32 (f64-to-f32 r) (sub-f32 (normal-f (wrapping-sub-u64 i 1)) (normal-f i)))) (f64-to-f32 (exp-f64 (mul-f64 (mul-f64 (f64-from-bits 0xBFE0000000000000) x) x))) then (x, h2) else norm-float64 h2
 
 -- | The tail beyond the base strip, by Marsaglia's exponential rejection.
 #[diverges]
 normal-base: forall s. (src: Source s) => Bool -> s -> (F64, s)
-normal-base positive h = case rand-float64 h of
-  (r1, h1) -> (case rand-float64 h1 of
+normal-base positive h = case float64 h of
+  (r1, h1) -> (case float64 h1 of
     (r2, h2) -> normal-tail positive (mul-f64 (neg-f64 (log-f64 r1)) normal-edge-inverse) (neg-f64 (log-f64 r2)) h2)
 
 -- | Accept the tail point when 2y >= x^2.
@@ -355,8 +356,8 @@ normal-tail positive x y h =
 
 -- | A standard exponential variate (rate 1).
 #[diverges]
-rand-exp-float64: forall s. (src: Source s) => s -> (F64, s)
-rand-exp-float64 g = case source-uint64 g of (u, h) -> exp-try u h
+exp-float64: forall s. (src: Source s) => s -> (F64, s)
+exp-float64 g = case source-uint64 g of (u, h) -> exp-try u h
 
 -- | One ziggurat attempt: strip i from bits 32-39, an unsigned 32-bit position from the low bits.
 #[diverges]
@@ -366,14 +367,14 @@ exp-try u h =
   let i = bit-and-u64 (wrapping-shr-u64 u 32) 255 in
   let x = mul-f64 (u32-to-f64 j) (f32-to-f64 (exp-w i)) in
   if lt-u32 j (exp-k i) then (x, h)
-  else if eq-u64 i 0 then (case rand-float64 h of (r, h2) -> (sub-f64 exp-edge (log-f64 r), h2))
+  else if eq-u64 i 0 then (case float64 h of (r, h2) -> (sub-f64 exp-edge (log-f64 r), h2))
   else exp-wedge i x h
 
 -- | The wedge test under the density for strips above the base.
 #[diverges]
 exp-wedge: forall s. (src: Source s) => U64 -> F64 -> s -> (F64, s)
-exp-wedge i x h = case rand-float64 h of
-  (r, h2) -> if flt-f32 (add-f32 (exp-f i) (mul-f32 (f64-to-f32 r) (sub-f32 (exp-f (wrapping-sub-u64 i 1)) (exp-f i)))) (f64-to-f32 (exp-f64 (neg-f64 x))) then (x, h2) else rand-exp-float64 h2
+exp-wedge i x h = case float64 h of
+  (r, h2) -> if flt-f32 (add-f32 (exp-f i) (mul-f32 (f64-to-f32 r) (sub-f32 (exp-f (wrapping-sub-u64 i 1)) (exp-f i)))) (f64-to-f32 (exp-f64 (neg-f64 x))) then (x, h2) else exp-float64 h2
 
 -- ---------------------------------------------------------------------
 -- Zipf variates.
@@ -410,7 +411,7 @@ zipf-build imax v q omq =
 -- | A Zipf-distributed integer, by rejection-inversion.
 #[diverges]
 zipf-uint64: forall s. (src: Source s) => Zipf -> s -> (U64, s)
-zipf-uint64 z g = case rand-float64 g of
+zipf-uint64 z g = case float64 g of
   (r, h) -> (case z of
     Zipf imax v q slack omq omqi hxm hx0 ->
       let ur = add-f64 hxm (mul-f64 r hx0) in

@@ -18,11 +18,11 @@ import data/list
 import data/machine
 import data/nat hiding (rem, sub, add)
 import data/result hiding (map)
-import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import data/wide (WrappingAddU128, WrappingMulU128, bit-or-u128, bit-xor-u128, simd-u32x4-add, simd-u32x4-pack, simd-u32x4-rotl, simd-u32x4-splat, simd-u64x2-add, simd-u64x2-pack, simd-u64x2-shl, simd-u64x2-shr, u64-to-u128, u8-to-u128, wrapping-shl-u128, wrapping-shr-u128, wrapping-u128-to-u32, wrapping-u128-to-u64)
-import crypto/constant-time (constant-bytes-equal)
+import crypto/constant-time (bytes-equal)
 
-export ChaChaError, ChaChaKeySize, ChaChaNonceSize, ChaChaTooLarge, ChaChaAuthentication, chacha-error-message
+export ChaChaError, ChaKeySize, ChaNonceSize, ChaTooLarge, ChaAuthentication, chacha-error-message
 export chacha20-xor, xchacha20-xor, hchacha20, poly1305-mac, poly1305-verify
 export chacha20poly1305-seal, chacha20poly1305-open, xchacha20poly1305-seal, xchacha20poly1305-open
 export chacha-key-size, chacha-nonce-size, xchacha-nonce-size, poly1305-tag-size
@@ -30,21 +30,21 @@ export chacha-key-size, chacha-nonce-size, xchacha-nonce-size, poly1305-tag-size
 -- | Why a ChaCha20 or Poly1305 operation was refused.
 data ChaChaError
   -- | The key is not 32 bytes (its length is given).
-  | ChaChaKeySize: Nat -> ChaChaError
+  | ChaKeySize: Nat -> ChaChaError
   -- | The nonce has the wrong length (its length is given).
-  | ChaChaNonceSize: Nat -> ChaChaError
+  | ChaNonceSize: Nat -> ChaChaError
   -- | The message would run the 32-bit block counter past its end.
-  | ChaChaTooLarge: ChaChaError
+  | ChaTooLarge: ChaChaError
   -- | The tag does not authenticate the ciphertext and additional data.
-  | ChaChaAuthentication: ChaChaError
+  | ChaAuthentication: ChaChaError
 
 -- | A readable description of an error.
 chacha-error-message: ChaChaError -> String
 chacha-error-message e = case e of
-  ChaChaKeySize n -> "chacha20: key must be 32 bytes"
-  ChaChaNonceSize n -> "chacha20: wrong nonce size"
-  ChaChaTooLarge -> "chacha20: message too large for the block counter"
-  ChaChaAuthentication -> "chacha20poly1305: message authentication failed"
+  ChaKeySize n -> "chacha20: key must be 32 bytes"
+  ChaNonceSize n -> "chacha20: wrong nonce size"
+  ChaTooLarge -> "chacha20: message too large for the block counter"
+  ChaAuthentication -> "chacha20poly1305: message authentication failed"
 
 -- | Key bytes.
 chacha-key-size: Nat
@@ -227,9 +227,9 @@ bump row = simd-u32x4-add row (simd-u32x4-pack 1 0 0 0)
 -- | XOR a message with the ChaCha20 keystream for a 32-byte key and 12-byte nonce, starting at a block counter.
 chacha20-xor: Bytes -> Bytes -> Nat -> Bytes -> Result ChaChaError Bytes
 chacha20-xor key nonce counter input =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bool/not (bytes/len nonce == 12) then Err (ChaChaNonceSize (bytes/len nonce))
-  else if counter + div (bytes/len input + 63) 64 > 4294967296 then Err ChaChaTooLarge
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 12) then Err (ChaNonceSize (bytes/len nonce))
+  else if counter + div (bytes/len input + 63) 64 > 4294967296 then Err ChaTooLarge
   else Ok (keystream-xor (get128 key 0) (get128 key 16) nonce 0 counter input)
 
 -- | XOR with the keystream of the key halves and the nonce at an offset, from a block counter.
@@ -653,8 +653,8 @@ xor-row-i64 input out o end ks i =
 -- rounds without the final addition, as a 32-byte subkey.
 hchacha20: Bytes -> Bytes -> Result ChaChaError Bytes
 hchacha20 key nonce =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bytes/len nonce < 16 then Err (ChaChaNonceSize (bytes/len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bytes/len nonce < 16 then Err (ChaNonceSize (bytes/len nonce))
   else Ok (subkey key nonce)
 
 -- | The HChaCha20 subkey for a valid key and nonce.
@@ -701,8 +701,8 @@ hchacha-rounds rem a b c d out =
 -- the first sixteen nonce bytes, with four zero bytes and the last eight nonce bytes as its nonce.
 xchacha20-xor: Bytes -> Bytes -> Nat -> Bytes -> Result ChaChaError Bytes
 xchacha20-xor key nonce counter input =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bool/not (bytes/len nonce == 24) then Err (ChaChaNonceSize (bytes/len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 24) then Err (ChaNonceSize (bytes/len nonce))
   else chacha20-xor (subkey key nonce) (short-nonce nonce) counter input
 
 -- | Four zero bytes then the last eight bytes of an extended nonce.
@@ -719,12 +719,12 @@ short-nonce nonce = do
 -- | The Poly1305 tag of a message under a 32-byte one-time key.
 poly1305-mac: Bytes -> Bytes -> Result ChaChaError Bytes
 poly1305-mac key message =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
   else Ok (bytes-of128 (mac key message))
 
 -- | Whether a tag authenticates a message under a one-time key, compared in constant time.
 poly1305-verify: Bytes -> Bytes -> Bytes -> Bool
-poly1305-verify key message tag = bytes/len key == 32 && bytes/len tag == 16 && constant-bytes-equal (bytes-of128 (mac key message)) tag
+poly1305-verify key message tag = bytes/len key == 32 && bytes/len tag == 16 && bytes-equal (bytes-of128 (mac key message)) tag
 
 -- | Clamped low 64-bit limb of Poly1305 r (mask 0x0ffffffc0fffffff).
 clamp-r0: U128 -> U64
@@ -1202,9 +1202,9 @@ u64-of n = if n < 9223372036854775808 then wrapping-i64-to-u64 (to-i64 n) else 0
 -- | Encrypt and authenticate: the ciphertext followed by the sixteen-byte tag.
 chacha20poly1305-seal: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 chacha20poly1305-seal key nonce plaintext aad =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bool/not (bytes/len nonce == 12) then Err (ChaChaNonceSize (bytes/len nonce))
-  else if bytes/len plaintext > 274877906880 then Err ChaChaTooLarge
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 12) then Err (ChaNonceSize (bytes/len nonce))
+  else if bytes/len plaintext > 274877906880 then Err ChaTooLarge
   else Ok (seal-with (get128 key 0) (get128 key 16) nonce 0 plaintext aad)
 
 -- | Seal under key halves and the nonce at an offset in one allocation (no ciphertext copy).
@@ -1220,9 +1220,9 @@ seal-with k0 k1 nonce no plaintext aad = do
 -- | Verify and decrypt a sealed message; nothing is decrypted unless the tag verifies.
 chacha20poly1305-open: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 chacha20poly1305-open key nonce sealed aad =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bool/not (bytes/len nonce == 12) then Err (ChaChaNonceSize (bytes/len nonce))
-  else if bytes/len sealed < 16 then Err ChaChaAuthentication
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 12) then Err (ChaNonceSize (bytes/len nonce))
+  else if bytes/len sealed < 16 then Err ChaAuthentication
   else open-with (get128 key 0) (get128 key 16) nonce 0 sealed aad
 
 -- | Open under key halves and the nonce at an offset in one allocation (no ciphertext copy).
@@ -1233,18 +1233,18 @@ open-with k0 k1 nonce no sealed aad =
     let out = new n
     keystream-xor-prefix-into k0 k1 nonce no 1 sealed n out
     Ok out
-  else Err ChaChaAuthentication
+  else Err ChaAuthentication
 
 -- | XChaCha20-Poly1305 sealing with a 24-byte nonce.
 xchacha20poly1305-seal: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 xchacha20poly1305-seal key nonce plaintext aad =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bool/not (bytes/len nonce == 24) then Err (ChaChaNonceSize (bytes/len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 24) then Err (ChaNonceSize (bytes/len nonce))
   else chacha20poly1305-seal (subkey key nonce) (short-nonce nonce) plaintext aad
 
 -- | XChaCha20-Poly1305 opening with a 24-byte nonce.
 xchacha20poly1305-open: Bytes -> Bytes -> Bytes -> Bytes -> Result ChaChaError Bytes
 xchacha20poly1305-open key nonce sealed aad =
-  if bool/not (bytes/len key == 32) then Err (ChaChaKeySize (bytes/len key))
-  else if bool/not (bytes/len nonce == 24) then Err (ChaChaNonceSize (bytes/len nonce))
+  if bool/not (bytes/len key == 32) then Err (ChaKeySize (bytes/len key))
+  else if bool/not (bytes/len nonce == 24) then Err (ChaNonceSize (bytes/len nonce))
   else chacha20poly1305-open (subkey key nonce) (short-nonce nonce) sealed aad

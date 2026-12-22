@@ -19,9 +19,9 @@ import data/nat
 import data/option
 
 export AbsQueueState (..), abs-enqueue, abs-dequeue
-export RingState (..), ring-init, ring-dist, ring-bounds-ok
-export ring-step-claim, ring-step-publish, ring-step-park, ring-step-wake, ring-step-consume
-export ring-view, ring-measure
+export State (..), init, dist, bounds-ok
+export step-claim, step-publish, step-park, step-wake, step-consume
+export view, measure
 
 -- =========================================================================
 -- 1. Cyclic ring arithmetic (cap = 4, sequence domain = 0..7 mod 8)
@@ -40,8 +40,8 @@ inc-mod8: Nat -> Nat
 inc-mod8 x = if x == 7 then 0 else x + 1
 
 -- | Cyclic forward distance `(a - b) mod 8` (`0 <= result <= 7`).
-ring-dist: Nat -> Nat -> Nat
-ring-dist a b =
+dist: Nat -> Nat -> Nat
+dist a b =
   if a >= b then saturating-sub a b
   else saturating-sub (a + 8) b
 
@@ -61,7 +61,7 @@ data AbsQueueState = {
 }
 abs-enqueue: AbsQueueState -> Option AbsQueueState
 abs-enqueue s =
-  if ring-dist s.abs-prod s.abs-cons < ring-cap then
+  if dist s.abs-prod s.abs-cons < ring-cap then
     Some (AbsQueueState { abs-prod = inc-mod8 s.abs-prod, abs-cons = s.abs-cons })
   else None
 
@@ -81,7 +81,7 @@ machine AbstractFifoQueue
 -- 3. Concrete implementation model: `RingSyncMachine` (`M2`)
 -- =========================================================================
 
-data RingState = {
+data State = {
   prod-claim: Nat,     -- 0..7: next sequence to claim
   prod-pub: Nat,       -- 0..7: next sequence to publish
   barrier: Nat,        -- 0..7: SequenceBarrier observed upstream cursor
@@ -95,8 +95,8 @@ data RingState = {
   s3: Nat,             -- Slot 3 sequence tag
 
 }
-ring-init: RingState
-ring-init = RingState {
+init: State
+init = State {
   prod-claim = 0,
   prod-pub = 0,
   barrier = 0,
@@ -110,16 +110,16 @@ ring-init = RingState {
   s3 = slot-empty
 }
 
-get-slot: RingState -> Nat -> Nat
+get-slot: State -> Nat -> Nat
 get-slot s idx =
   if idx == 0 then s.s0
   else if idx == 1 then s.s1
   else if idx == 2 then s.s2
   else s.s3
 
-set-slot: RingState -> Nat -> Nat -> RingState
+set-slot: State -> Nat -> Nat -> State
 set-slot s idx v =
-  RingState {
+  State {
     prod-claim = s.prod-claim,
     prod-pub = s.prod-pub,
     barrier = s.barrier,
@@ -135,10 +135,10 @@ set-slot s idx v =
 
 -- | Producer acquires a `%1 ClaimToken` when no claim is in flight and the
 -- ring has free capacity (`0 <= prod-claim - cons < cap`).
-ring-step-claim: RingState -> Option RingState
-ring-step-claim s =
-  if not s.inflight && ring-dist s.prod-claim s.cons < ring-cap then
-    Some (RingState {
+step-claim: State -> Option State
+step-claim s =
+  if not s.inflight && dist s.prod-claim s.cons < ring-cap then
+    Some (State {
       prod-claim = inc-mod8 s.prod-claim,
       prod-pub = s.prod-pub,
       barrier = s.barrier,
@@ -156,13 +156,13 @@ ring-step-claim s =
 -- | Producer writes the slot payload (exact sequence tag `s.prod-pub`),
 -- linearly consumes the `%1 ClaimToken`, advances `prod-pub` with release
 -- semantics, and performs the SeqCst Dekker wake check on `cons-parked`.
-ring-step-publish: RingState -> Option RingState
-ring-step-publish s =
+step-publish: State -> Option State
+step-publish s =
   if s.inflight then
     let idx = slot-idx s.prod-pub in
     let s-written = set-slot s idx s.prod-pub in
     let next-wake = if s.cons-parked >= 1 then True else s.wake-flag in
-    Some (RingState {
+    Some (State {
       prod-claim = s-written.prod-claim,
       prod-pub = inc-mod8 s.prod-pub,
       barrier = s-written.barrier,
@@ -180,10 +180,10 @@ ring-step-publish s =
 -- | Consumer `WaitAdaptivePark` SeqCst Dekker park protocol:
 --   * Phase 0 -> 1: store `cons-parked = 1` + SeqCst fence when ring looks empty
 --   * Phase 1 -> 2: re-check `prod-pub == cons` after fence; commit park iff still empty
-ring-step-park: RingState -> Option RingState
-ring-step-park s =
+step-park: State -> Option State
+step-park s =
   if s.cons-parked == 0 && s.barrier == s.cons && s.prod-pub == s.cons && not s.wake-flag then
-    Some (RingState {
+    Some (State {
       prod-claim = s.prod-claim,
       prod-pub = s.prod-pub,
       barrier = s.barrier,
@@ -197,7 +197,7 @@ ring-step-park s =
       s3 = s.s3
     })
   else if s.cons-parked == 1 && s.prod-pub == s.cons then
-    Some (RingState {
+    Some (State {
       prod-claim = s.prod-claim,
       prod-pub = s.prod-pub,
       barrier = s.barrier,
@@ -215,10 +215,10 @@ ring-step-park s =
 -- | Consumer `WaitAdaptivePark` wakeup / Dekker park-abort:
 --   * Phase 1 with `prod-pub /= cons`: Dekker re-check observes concurrent publish -> abort park
 --   * Phase 2 with `wake-flag`: producer signaled wake -> resume active polling
-ring-step-wake: RingState -> Option RingState
-ring-step-wake s =
+step-wake: State -> Option State
+step-wake s =
   if s.cons-parked == 1 && s.prod-pub /= s.cons then
-    Some (RingState {
+    Some (State {
       prod-claim = s.prod-claim,
       prod-pub = s.prod-pub,
       barrier = s.barrier,
@@ -232,7 +232,7 @@ ring-step-wake s =
       s3 = s.s3
     })
   else if s.cons-parked == 2 && s.wake-flag then
-    Some (RingState {
+    Some (State {
       prod-claim = s.prod-claim,
       prod-pub = s.prod-pub,
       barrier = s.barrier,
@@ -251,11 +251,11 @@ ring-step-wake s =
 --   * If `barrier == cons` and `prod-pub /= cons`: refresh `barrier` from `prod-pub`
 --   * Else (`cons < barrier <= prod-pub`): read slot `cons % 4` (verifying exact
 --     published sequence tag `s.cons`), clear slot, and advance `cons` by 1.
-ring-step-consume: RingState -> Option RingState
-ring-step-consume s =
+step-consume: State -> Option State
+step-consume s =
   if s.cons-parked == 0 && s.prod-pub /= s.cons then
     if s.barrier == s.cons then
-      Some (RingState {
+      Some (State {
         prod-claim = s.prod-claim,
         prod-pub = s.prod-pub,
         barrier = s.prod-pub,
@@ -271,7 +271,7 @@ ring-step-consume s =
     else
       let idx = slot-idx s.cons in
       let s-cleared = set-slot s idx slot-empty in
-      Some (RingState {
+      Some (State {
         prod-claim = s-cleared.prod-claim,
         prod-pub = s-cleared.prod-pub,
         barrier = s-cleared.barrier,
@@ -292,9 +292,9 @@ ring-step-consume s =
 
 -- Check that physical slot `k` (`0..3`) contains the exact expected sequence
 -- tag iff an unread published item occupies it, and `slot-empty` otherwise.
-slot-matches-model: RingState -> Nat -> Bool
+slot-matches-model: State -> Nat -> Bool
 slot-matches-model s k =
-  let pub-len = ring-dist s.prod-pub s.cons in
+  let pub-len = dist s.prod-pub s.cons in
   let c0 = s.cons in
   let c1 = inc-mod8 c0 in
   let c2 = inc-mod8 c1 in
@@ -314,12 +314,12 @@ slot-matches-model s k =
 --   5. Every physical slot `0..3` holds exact FIFO sequence tag or `slot-empty`
 --   6. SeqCst Dekker invariant: parked consumer with pending item ALWAYS has
 --      `wake-flag == True` (no lost wakeup possible)
-ring-bounds-ok: RingState -> Bool
-ring-bounds-ok s =
-  let claimed = ring-dist s.prod-claim s.cons in
-  let published = ring-dist s.prod-pub s.cons in
-  let bar-avail = ring-dist s.barrier s.cons in
-  let claim-gap = ring-dist s.prod-claim s.prod-pub in
+bounds-ok: State -> Bool
+bounds-ok s =
+  let claimed = dist s.prod-claim s.cons in
+  let published = dist s.prod-pub s.cons in
+  let bar-avail = dist s.barrier s.cons in
+  let claim-gap = dist s.prod-claim s.prod-pub in
   let inflight-ok = if s.inflight then claim-gap == 1 else claim-gap == 0 in
   let bounds-ok = claimed <= ring-cap && published <= claimed && bar-avail <= published in
   let slots-ok = slot-matches-model s 0 && slot-matches-model s 1 && slot-matches-model s 2 && slot-matches-model s 3 in
@@ -331,39 +331,39 @@ ring-bounds-ok s =
 -- =========================================================================
 
 machine RingSyncMachine
-  state = RingState
-  init = ring-init
-  actions = [ring-step-claim, ring-step-publish, ring-step-park, ring-step-wake, ring-step-consume]
+  state = State
+  init = init
+  actions = [step-claim, step-publish, step-park, step-wake, step-consume]
   max_states = 65536
 
-  fair = [ring-step-consume, ring-step-publish, ring-step-wake]
+  fair = [step-consume, step-publish, step-wake]
 #[invariant(RingSyncMachine)]
-ringBoundsAndOrder: RingState -> Bool
-ringBoundsAndOrder = (\s -> ring-bounds-ok s)
+ringBoundsAndOrder: State -> Bool
+ringBoundsAndOrder = (\s -> bounds-ok s)
 -- | `deadlock_free (True)`: every reachable state has an enabled action.
 #[deadlock-free(RingSyncMachine)]
-noLostWakeup: RingState -> Bool
+noLostWakeup: State -> Bool
 noLostWakeup = (\s -> True)
 -- | `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(RingSyncMachine, to = (\s -> s.cons == 1), fair = [ring-step-consume, ring-step-publish, ring-step-wake])]
-ringDelivery: RingState -> Bool
+#[liveness(RingSyncMachine, to = (\s -> s.cons == 1), fair = [step-consume, step-publish, step-wake])]
+ringDelivery: State -> Bool
 ringDelivery = (\s -> s.cons == 0 && (s.inflight || s.prod-pub /= 0))
 -- | `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(RingSyncMachine, to = (\s -> s.cons == 5), fair = [ring-step-consume, ring-step-publish, ring-step-wake])]
-ringWrapDelivery: RingState -> Bool
+#[liveness(RingSyncMachine, to = (\s -> s.cons == 5), fair = [step-consume, step-publish, step-wake])]
+ringWrapDelivery: State -> Bool
 ringWrapDelivery = (\s -> s.cons == 4 && (s.inflight || s.prod-pub /= 4))
 -- | Abstraction map from concrete `RingSyncMachine` to `AbstractFifoQueue`.
 #[refines(AbstractFifoQueue)]
-#[measure(ring-measure)]
-ring-view: RingState -> AbsQueueState
-ring-view s = AbsQueueState { abs-prod = s.prod-pub, abs-cons = s.cons }
+#[measure(measure)]
+view: State -> AbsQueueState
+view s = AbsQueueState { abs-prod = s.prod-pub, abs-cons = s.cons }
 
 -- | Strictly decreasing stuttering measure certifying every internal step
 -- (`claim`, `park`, `wake`, `barrier-poll`) makes progress toward an abstract
 -- `enqueue` or `dequeue` step with zero infinite stuttering.
-ring-measure: RingState -> Nat
-ring-measure s =
+measure: State -> Nat
+measure s =
   let m-claim = if s.inflight then 0 else 1 in
-  let m-barrier = ring-dist s.prod-pub s.barrier in
+  let m-barrier = dist s.prod-pub s.barrier in
   let m-park = if s.prod-pub == s.cons then (if s.cons-parked == 0 then 2 else if s.cons-parked == 1 then 1 else 0) else s.cons-parked in
   m-claim + m-barrier + m-park

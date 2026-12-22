@@ -2,6 +2,8 @@
 -- (`ByteReader` and `ByteWriter`), providing streaming reader
 -- and `NewWriter` so archives larger than memory stream entry by entry.
 
+import text/tar as tar
+import effect/stream as stream
 import data/string as string
 import data/nat as nat
 import data/bool
@@ -12,44 +14,46 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/stream
-import text/tar
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/stream (ByteReader, ByteWriter, StreamError, UnexpectedEnd, InvalidCount, read-exact, write-all)
+import text/tar (
+  Header, Error, Truncated, BadPax, error-message, is-zero-block, parse-header-block,
+  parse-pax-records, tar-apply-pax, tar-apply-long, entry-has-data, encode-header-blocks)
 
-export TarStreamError, TarStreamIo, TarStreamFormat, TarStreamWriteTooLong, TarStreamIncompleteEntry, TarStreamClosed, tar-stream-error-message
-export TarStreamReader (..), tar-stream-reader, tar-stream-next, tar-stream-read, tar-stream-read-all
-export TarStreamWriter (..), tar-stream-writer, tar-stream-writer-sink, tar-stream-write-header, tar-stream-write, tar-stream-write-entry, tar-stream-close
+export StreamError, StreamIo, StreamFormat, StreamWriteTooLong, StreamIncompleteEntry, StreamClosed, stream-error-message
+export StreamReader (..), stream-reader, stream-next, stream-read, stream-read-all
+export StreamWriter (..), stream-writer, stream-writer-sink, stream-write-header, stream-write, stream-write-entry, stream-close
 
 -- | Errors produced by streaming tar reading or writing.
-data TarStreamError
+data StreamError
   -- | Underlying `ByteReader` or `ByteWriter` failed.
-  | TarStreamIo: StreamError -> TarStreamError
+  | StreamIo: stream/StreamError -> StreamError
   -- | Archive format or header verification error.
-  | TarStreamFormat: TarError -> TarStreamError
+  | StreamFormat: Error -> StreamError
   -- | Attempted to write more bytes than declared in the current entry header.
-  | TarStreamWriteTooLong: TarStreamError
+  | StreamWriteTooLong: StreamError
   -- | Attempted to start a new entry or close the archive before writing all declared bytes of the current entry.
-  | TarStreamIncompleteEntry: Nat -> TarStreamError
+  | StreamIncompleteEntry: Nat -> StreamError
   -- | Attempted to write after `tar-stream-close`.
-  | TarStreamClosed: TarStreamError
+  | StreamClosed: StreamError
 
 -- | Render a streaming tar error as text.
-tar-stream-error-message: TarStreamError -> String
-tar-stream-error-message err = case err of
-  TarStreamIo _ -> "tar stream: I/O error"
-  TarStreamFormat te -> tar-error-message te
-  TarStreamWriteTooLong -> "tar stream: write too long"
-  TarStreamIncompleteEntry rem -> string/concat "tar stream: incomplete entry, missing bytes: " (nat-to-string rem)
-  TarStreamClosed -> "tar stream: writer already closed"
+stream-error-message: StreamError -> String
+stream-error-message err = case err of
+  StreamIo _ -> "tar stream: I/O error"
+  StreamFormat te -> error-message te
+  StreamWriteTooLong -> "tar stream: write too long"
+  StreamIncompleteEntry rem -> string/concat "tar stream: incomplete entry, missing bytes: " (nat-to-string rem)
+  StreamClosed -> "tar stream: writer already closed"
 
 -- | Streaming tar reader over a `ByteReader`.
-data TarStreamReader
+data StreamReader
   -- | Source reader, current absolute stream offset, unread entry bytes remaining, trailing padding bytes remaining, active PAX global records, and EOF flag.
-  | TarStreamReader: ByteReader -> Nat -> Nat -> Nat -> List (Bytes, Bytes) -> Bool -> TarStreamReader
+  | StreamReader: ByteReader -> Nat -> Nat -> Nat -> List (Bytes, Bytes) -> Bool -> StreamReader
 
 -- | Create a streaming tar reader positioned at the beginning of `reader`.
-tar-stream-reader: ByteReader -> TarStreamReader
-tar-stream-reader reader = TarStreamReader reader 0 0 0 Nil False
+stream-reader: ByteReader -> StreamReader
+stream-reader reader = StreamReader reader 0 0 0 Nil False
 
 -- | Compute the padding needed after `n` bytes to reach a 512-byte boundary.
 pad-for: Nat -> Nat
@@ -67,23 +71,23 @@ nat-to-u64-clamped n = case nat/checked-to-i64 n of
 
 -- | Discard exactly `count` bytes from `reader` in bounded chunks.
 #[diverges]
-discard-exact: ByteReader -> Nat -> Nat -> [IO] (Result TarStreamError Unit, ByteReader, Nat)
+discard-exact: ByteReader -> Nat -> Nat -> [IO] (Result StreamError Unit, ByteReader, Nat)
 discard-exact reader offset count =
   if count == 0 then (Ok (), reader, offset)
   else
     let step = if count < 4096 then count else (4096: Nat) in
-    case stream-read-exact reader (nat-to-u64-clamped step) of
-      (Err (StreamUnexpectedEnd _ _), next-r) -> (Err (TarStreamFormat (TarTruncated offset)), next-r, offset)
-      (Err se, next-r) -> (Err (TarStreamIo se), next-r, offset)
+    case read-exact reader (nat-to-u64-clamped step) of
+      (Err (UnexpectedEnd _ _), next-r) -> (Err (StreamFormat (Truncated offset)), next-r, offset)
+      (Err se, next-r) -> (Err (StreamIo se), next-r, offset)
       (Ok _, next-r) -> discard-exact next-r (offset + step) (if step <= count then count - step else 0)
 
 -- | Read exactly `count` bytes from `reader`, mapping EOF truncation to `TarTruncated`.
-read-exact-tar: ByteReader -> Nat -> Nat -> [IO] (Result TarStreamError Bytes, ByteReader, Nat)
+read-exact-tar: ByteReader -> Nat -> Nat -> [IO] (Result StreamError Bytes, ByteReader, Nat)
 read-exact-tar reader offset count =
   if count == 0 then (Ok (new 0), reader, offset)
-  else case stream-read-exact reader (nat-to-u64-clamped count) of
-    (Err (StreamUnexpectedEnd _ _), next-r) -> (Err (TarStreamFormat (TarTruncated offset)), next-r, offset)
-    (Err se, next-r) -> (Err (TarStreamIo se), next-r, offset)
+  else case read-exact reader (nat-to-u64-clamped count) of
+    (Err (UnexpectedEnd _ _), next-r) -> (Err (StreamFormat (Truncated offset)), next-r, offset)
+    (Err se, next-r) -> (Err (StreamIo se), next-r, offset)
     (Ok b, next-r) -> (Ok b, next-r, offset + count)
 
 -- | Trim trailing NUL byte(s) from a GNU long name/link payload.
@@ -112,94 +116,94 @@ append-pairs a b = case a of
 
 -- | Advance to the next entry header, skipping any unread body and block padding of the previous entry.
 -- Returns `Ok (None, reader)` cleanly at the end-of-archive zero blocks or EOF.
-tar-stream-next: TarStreamReader -> [IO] (Result TarStreamError (Option TarHeader), TarStreamReader)
-tar-stream-next tr = case tr of
-  TarStreamReader reader offset rem pad global eof ->
+stream-next: StreamReader -> [IO] (Result StreamError (Option Header), StreamReader)
+stream-next tr = case tr of
+  StreamReader reader offset rem pad global eof ->
     if eof then (Ok None, tr)
     else case discard-exact reader offset (rem + pad) of
-      (Err e, r1, off1) -> (Err e, TarStreamReader r1 off1 0 0 global eof)
+      (Err e, r1, off1) -> (Err e, StreamReader r1 off1 0 0 global eof)
       (Ok _, r1, off1) -> next-header-loop r1 off1 global Nil Nil Nil
 
 -- | Read 512-byte header blocks, consuming PAX (`x`/`g`) and GNU (`L`/`K`) metadata blocks until a real entry header is found.
 #[diverges]
-next-header-loop: ByteReader -> Nat -> List (Bytes, Bytes) -> List (Bytes, Bytes) -> List Bytes -> List Bytes -> [IO] (Result TarStreamError (Option TarHeader), TarStreamReader)
+next-header-loop: ByteReader -> Nat -> List (Bytes, Bytes) -> List (Bytes, Bytes) -> List Bytes -> List Bytes -> [IO] (Result StreamError (Option Header), StreamReader)
 next-header-loop reader offset global pax-local long-names long-links =
-  case stream-read-exact reader 512 of
-    (Err (StreamUnexpectedEnd _ got), r1) ->
-      if eq-u64 got 0 then (Ok None, TarStreamReader r1 offset 0 0 global True)
-      else (Err (TarStreamFormat (TarTruncated offset)), TarStreamReader r1 offset 0 0 global True)
-    (Err se, r1) -> (Err (TarStreamIo se), TarStreamReader r1 offset 0 0 global False)
+  case read-exact reader 512 of
+    (Err (UnexpectedEnd _ got), r1) ->
+      if eq-u64 got 0 then (Ok None, StreamReader r1 offset 0 0 global True)
+      else (Err (StreamFormat (Truncated offset)), StreamReader r1 offset 0 0 global True)
+    (Err se, r1) -> (Err (StreamIo se), StreamReader r1 offset 0 0 global False)
     (Ok blk, r1) ->
       let off1 = offset + 512 in
-      if tar-is-zero-block blk then (Ok None, TarStreamReader r1 off1 0 0 global True)
-      else case tar-parse-header-block blk offset of
-        Err te -> (Err (TarStreamFormat te), TarStreamReader r1 off1 0 0 global False)
+      if is-zero-block blk then (Ok None, StreamReader r1 off1 0 0 global True)
+      else case parse-header-block blk offset of
+        Err te -> (Err (StreamFormat te), StreamReader r1 off1 0 0 global False)
         Ok raw-hdr ->
-          let kind = tar-kind raw-hdr in
-          let sz = tar-size raw-hdr in
+          let kind = tar/kind raw-hdr in
+          let sz = tar/size raw-hdr in
           if kind == 120 then
             -- PAX extended header for the next entry ('x')
             case read-exact-tar r1 off1 sz of
-              (Err e, r2, off2) -> (Err e, TarStreamReader r2 off2 0 0 global False)
+              (Err e, r2, off2) -> (Err e, StreamReader r2 off2 0 0 global False)
               (Ok body, r2, off2) -> case discard-exact r2 off2 (pad-for sz) of
-                (Err e, r3, off3) -> (Err e, TarStreamReader r3 off3 0 0 global False)
-                (Ok _, r3, off3) -> case tar-parse-pax-records body of
-                  None -> (Err (TarStreamFormat (TarBadPax offset)), TarStreamReader r3 off3 0 0 global False)
+                (Err e, r3, off3) -> (Err e, StreamReader r3 off3 0 0 global False)
+                (Ok _, r3, off3) -> case parse-pax-records body of
+                  None -> (Err (StreamFormat (BadPax offset)), StreamReader r3 off3 0 0 global False)
                   Some recs -> next-header-loop r3 off3 global (append-pairs pax-local recs) long-names long-links
           else if kind == 103 then
             -- PAX global header ('g')
             case read-exact-tar r1 off1 sz of
-              (Err e, r2, off2) -> (Err e, TarStreamReader r2 off2 0 0 global False)
+              (Err e, r2, off2) -> (Err e, StreamReader r2 off2 0 0 global False)
               (Ok body, r2, off2) -> case discard-exact r2 off2 (pad-for sz) of
-                (Err e, r3, off3) -> (Err e, TarStreamReader r3 off3 0 0 global False)
-                (Ok _, r3, off3) -> case tar-parse-pax-records body of
-                  None -> (Err (TarStreamFormat (TarBadPax offset)), TarStreamReader r3 off3 0 0 global False)
+                (Err e, r3, off3) -> (Err e, StreamReader r3 off3 0 0 global False)
+                (Ok _, r3, off3) -> case parse-pax-records body of
+                  None -> (Err (StreamFormat (BadPax offset)), StreamReader r3 off3 0 0 global False)
                   Some recs -> next-header-loop r3 off3 (append-pairs global recs) pax-local long-names long-links
           else if kind == 76 then
             -- GNU long name ('L')
             case read-exact-tar r1 off1 sz of
-              (Err e, r2, off2) -> (Err e, TarStreamReader r2 off2 0 0 global False)
+              (Err e, r2, off2) -> (Err e, StreamReader r2 off2 0 0 global False)
               (Ok body, r2, off2) -> case discard-exact r2 off2 (pad-for sz) of
-                (Err e, r3, off3) -> (Err e, TarStreamReader r3 off3 0 0 global False)
+                (Err e, r3, off3) -> (Err e, StreamReader r3 off3 0 0 global False)
                 (Ok _, r3, off3) -> next-header-loop r3 off3 global pax-local (Cons (trim-gnu-nul body) long-names) long-links
           else if kind == 75 then
             -- GNU long link ('K')
             case read-exact-tar r1 off1 sz of
-              (Err e, r2, off2) -> (Err e, TarStreamReader r2 off2 0 0 global False)
+              (Err e, r2, off2) -> (Err e, StreamReader r2 off2 0 0 global False)
               (Ok body, r2, off2) -> case discard-exact r2 off2 (pad-for sz) of
-                (Err e, r3, off3) -> (Err e, TarStreamReader r3 off3 0 0 global False)
+                (Err e, r3, off3) -> (Err e, StreamReader r3 off3 0 0 global False)
                 (Ok _, r3, off3) -> next-header-loop r3 off3 global pax-local long-names (Cons (trim-gnu-nul body) long-links)
           else
             let h1 = tar-apply-long raw-hdr long-names long-links in
             let h2 = tar-apply-pax h1 (merge-pax global pax-local) in
-            let entry-sz = if tar-entry-has-data (tar-kind h2) then tar-size h2 else (0: Nat) in
+            let entry-sz = if entry-has-data (tar/kind h2) then tar/size h2 else (0: Nat) in
             let entry-pad = pad-for entry-sz in
-            (Ok (Some h2), TarStreamReader r1 off1 entry-sz entry-pad global False)
+            (Ok (Some h2), StreamReader r1 off1 entry-sz entry-pad global False)
 
 -- | Read up to `max-bytes` from the current entry's body without crossing into padding or the next entry.
 -- Returns an empty `Bytes` buffer when the current entry is exhausted.
-tar-stream-read: TarStreamReader -> Nat -> [IO] (Result TarStreamError Bytes, TarStreamReader)
-tar-stream-read tr max-bytes = case tr of
-  TarStreamReader reader offset rem pad global eof ->
+stream-read: StreamReader -> Nat -> [IO] (Result StreamError Bytes, StreamReader)
+stream-read tr max-bytes = case tr of
+  StreamReader reader offset rem pad global eof ->
     if rem == 0 || max-bytes == 0 then (Ok (new 0), tr)
     else
       let want = if max-bytes < rem then max-bytes else rem in
-      case stream-read reader (nat-to-u64-clamped want) of
-        (Err se, r1) -> (Err (TarStreamIo se), TarStreamReader r1 offset rem pad global eof)
+      case stream/read reader (nat-to-u64-clamped want) of
+        (Err se, r1) -> (Err (StreamIo se), StreamReader r1 offset rem pad global eof)
         (Ok chunk, r1) ->
           let got = len chunk in
-          if got == 0 then (Err (TarStreamFormat (TarTruncated offset)), TarStreamReader r1 offset rem pad global True)
-          else if got > rem then (Err (TarStreamIo (StreamInvalidCount (nat-to-u64-clamped rem) (nat-to-u64-clamped got))), TarStreamReader r1 offset rem pad global eof)
-          else (Ok chunk, TarStreamReader r1 (offset + got) (rem - got) pad global eof)
+          if got == 0 then (Err (StreamFormat (Truncated offset)), StreamReader r1 offset rem pad global True)
+          else if got > rem then (Err (StreamIo (InvalidCount (nat-to-u64-clamped rem) (nat-to-u64-clamped got))), StreamReader r1 offset rem pad global eof)
+          else (Ok chunk, StreamReader r1 (offset + got) (rem - got) pad global eof)
 
 -- | Read all remaining bytes of the current entry into one `Bytes` buffer.
-tar-stream-read-all: TarStreamReader -> [IO] (Result TarStreamError Bytes, TarStreamReader)
-tar-stream-read-all tr = read-all-entry-loop tr Nil
+stream-read-all: StreamReader -> [IO] (Result StreamError Bytes, StreamReader)
+stream-read-all tr = read-all-entry-loop tr Nil
 
 -- | Accumulate chunks of the current entry until it reaches EOF.
 #[diverges]
-read-all-entry-loop: TarStreamReader -> List Bytes -> [IO] (Result TarStreamError Bytes, TarStreamReader)
-read-all-entry-loop tr acc = case tar-stream-read tr 4096 of
+read-all-entry-loop: StreamReader -> List Bytes -> [IO] (Result StreamError Bytes, StreamReader)
+read-all-entry-loop tr acc = case stream-read tr 4096 of
   (Err e, tr1) -> (Err e, tr1)
   (Ok chunk, tr1) ->
     if len chunk == 0 then (Ok (concat-list (reverse acc)), tr1)
@@ -231,68 +235,68 @@ copy-list out xs pos = case xs of
 -- ---------------------------------------------------------------------
 
 -- | Streaming tar writer over a `ByteWriter`.
-data TarStreamWriter
+data StreamWriter
   -- | Destination writer, remaining bytes expected for current entry, padding bytes due after current entry, and closed flag.
-  | TarStreamWriter: ByteWriter -> Nat -> Nat -> Bool -> TarStreamWriter
+  | StreamWriter: ByteWriter -> Nat -> Nat -> Bool -> StreamWriter
 
 -- | Create a streaming tar writer targeting `writer`.
-tar-stream-writer: ByteWriter -> TarStreamWriter
-tar-stream-writer writer = TarStreamWriter writer 0 0 False
+stream-writer: ByteWriter -> StreamWriter
+stream-writer writer = StreamWriter writer 0 0 False
 
 -- | Recover the underlying `ByteWriter` from a `TarStreamWriter`.
-tar-stream-writer-sink: TarStreamWriter -> ByteWriter
-tar-stream-writer-sink tw = case tw of TarStreamWriter w _ _ _ -> w
+stream-writer-sink: StreamWriter -> ByteWriter
+stream-writer-sink tw = case tw of StreamWriter w _ _ _ -> w
 
 -- | Write the header blocks for a new entry of `entry-size` bytes (the previous entry must be fully written).
-tar-stream-write-header: TarStreamWriter -> TarHeader -> Nat -> [IO] (Result TarStreamError Unit, TarStreamWriter)
-tar-stream-write-header tw hdr entry-size = case tw of
-  TarStreamWriter w rem pad closed ->
-    if closed then (Err TarStreamClosed, tw)
-    else if rem > 0 then (Err (TarStreamIncompleteEntry rem), tw)
-    else case tar-encode-header-blocks hdr entry-size of
-      Err te -> (Err (TarStreamFormat te), tw)
+stream-write-header: StreamWriter -> Header -> Nat -> [IO] (Result StreamError Unit, StreamWriter)
+stream-write-header tw hdr entry-size = case tw of
+  StreamWriter w rem pad closed ->
+    if closed then (Err StreamClosed, tw)
+    else if rem > 0 then (Err (StreamIncompleteEntry rem), tw)
+    else case encode-header-blocks hdr entry-size of
+      Err te -> (Err (StreamFormat te), tw)
       Ok hdr-bytes ->
-        let actual-size = if tar-entry-has-data (tar-kind hdr) then entry-size else (0: Nat) in
-        case stream-write-all w hdr-bytes of
-          (Err se, w1) -> (Err (TarStreamIo se), TarStreamWriter w1 0 0 False)
-          (Ok _, w1) -> (Ok (), TarStreamWriter w1 actual-size (pad-for actual-size) False)
+        let actual-size = if entry-has-data (tar/kind hdr) then entry-size else (0: Nat) in
+        case write-all w hdr-bytes of
+          (Err se, w1) -> (Err (StreamIo se), StreamWriter w1 0 0 False)
+          (Ok _, w1) -> (Ok (), StreamWriter w1 actual-size (pad-for actual-size) False)
 
 -- | Write a chunk of the current entry's body; automatically emits 512-byte padding once the declared size is reached.
-tar-stream-write: TarStreamWriter -> Bytes -> [IO] (Result TarStreamError Nat, TarStreamWriter)
-tar-stream-write tw chunk = case tw of
-  TarStreamWriter w rem pad closed ->
-    if closed then (Err TarStreamClosed, tw)
+stream-write: StreamWriter -> Bytes -> [IO] (Result StreamError Nat, StreamWriter)
+stream-write tw chunk = case tw of
+  StreamWriter w rem pad closed ->
+    if closed then (Err StreamClosed, tw)
     else
       let n = len chunk in
-      if n > rem then (Err TarStreamWriteTooLong, tw)
+      if n > rem then (Err StreamWriteTooLong, tw)
       else if n == 0 then (Ok 0, tw)
-      else case stream-write-all w chunk of
-        (Err se, w1) -> (Err (TarStreamIo se), TarStreamWriter w1 rem pad False)
+      else case write-all w chunk of
+        (Err se, w1) -> (Err (StreamIo se), StreamWriter w1 rem pad False)
         (Ok _, w1) ->
           let rem1 = rem - n in
           if rem1 == 0 && pad > 0 then
-            case stream-write-all w1 (new pad) of
-              (Err se, w2) -> (Err (TarStreamIo se), TarStreamWriter w2 0 pad False)
-              (Ok _, w2) -> (Ok n, TarStreamWriter w2 0 0 False)
-          else (Ok n, TarStreamWriter w1 rem1 pad False)
+            case write-all w1 (new pad) of
+              (Err se, w2) -> (Err (StreamIo se), StreamWriter w2 0 pad False)
+              (Ok _, w2) -> (Ok n, StreamWriter w2 0 0 False)
+          else (Ok n, StreamWriter w1 rem1 pad False)
 
 -- | Convenience helper to write a complete `(TarHeader, Bytes)` entry in one step.
-tar-stream-write-entry: TarStreamWriter -> TarHeader -> Bytes -> [IO] (Result TarStreamError Unit, TarStreamWriter)
-tar-stream-write-entry tw hdr payload =
-  case tar-stream-write-header tw hdr (len payload) of
+stream-write-entry: StreamWriter -> Header -> Bytes -> [IO] (Result StreamError Unit, StreamWriter)
+stream-write-entry tw hdr payload =
+  case stream-write-header tw hdr (len payload) of
     (Err e, tw1) -> (Err e, tw1)
     (Ok _, tw1) ->
       if len payload == 0 then (Ok (), tw1)
-      else case tar-stream-write tw1 payload of
+      else case stream-write tw1 payload of
         (Err e, tw2) -> (Err e, tw2)
         (Ok _, tw2) -> (Ok (), tw2)
 
 -- | Finish the tar archive by writing the two 512-byte zero trailer blocks.
-tar-stream-close: TarStreamWriter -> [IO] (Result TarStreamError Unit, TarStreamWriter)
-tar-stream-close tw = case tw of
-  TarStreamWriter w rem pad closed ->
+stream-close: StreamWriter -> [IO] (Result StreamError Unit, StreamWriter)
+stream-close tw = case tw of
+  StreamWriter w rem pad closed ->
     if closed then (Ok (), tw)
-    else if rem > 0 then (Err (TarStreamIncompleteEntry rem), tw)
-    else case stream-write-all w (new 1024) of
-      (Err se, w1) -> (Err (TarStreamIo se), TarStreamWriter w1 0 0 False)
-      (Ok _, w1) -> (Ok (), TarStreamWriter w1 0 0 True)
+    else if rem > 0 then (Err (StreamIncompleteEntry rem), tw)
+    else case write-all w (new 1024) of
+      (Err se, w1) -> (Err (StreamIo se), StreamWriter w1 0 0 False)
+      (Ok _, w1) -> (Ok (), StreamWriter w1 0 0 True)

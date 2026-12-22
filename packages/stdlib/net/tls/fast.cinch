@@ -18,8 +18,17 @@
 --     `tls-server-feed`) and hands off established traffic keys into a zero-copy
 --     `TlsFastConn`.
 
+import crypto/tls as tls
 import data/bytes as bytes
-import crypto/tls
+import crypto/tls (
+  Version, Tls12, Tls13, CipherSuite, Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256,
+  EcdheEcdsaWithAes128GcmSha256, EcdheRsaWithAes128GcmSha256, EcdheEcdsaWithAes256GcmSha384,
+  EcdheRsaWithAes256GcmSha384, EcdheEcdsaWithChacha20Poly1305Sha256,
+  EcdheRsaWithChacha20Poly1305Sha256, cipher-suite-key-bits, AlertInternalError, Error, ProtocolError,
+  max-record-seq, ConnectionState, state-cipher-suite, TrafficKeyMaterial, tkm-version, tkm-suite,
+  tkm-tx-key, tkm-tx-iv, tkm-tx-seq, tkm-rx-key, tkm-rx-iv, tkm-rx-seq, out-state, out-wire, out-data,
+  out-eof, Client, client-traffic-keys, Server, server-new, server-feed, server-state,
+  server-handshake-complete, server-export-keying-material, server-traffic-keys)
 import crypto/tls/kernel
 import data/bool
 import data/bytes hiding (len)
@@ -30,51 +39,51 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 import engine/types
 import prim/atomic
 import prim/wide
 
 -- Key & connection types
-export TlsAeadKey (..), tls-aead-key-empty, tls-aead-key-is-valid, tls-aead-key-suite
-export tls-aead-key-new, tls-aead-key-new-at, tls-aead-key-bytes, tls-aead-key-destroy, tls-aead-key-seq, tls-aead-key-set-seq
-export tls-aead-key-phase, tls-aead-key-epoch
-export tls-aead-key-iv-addr, tls-aead-key-scratch-addr
-export tls-suite-code-aes128-gcm, tls-suite-code-aes256-gcm, tls-suite-code-chacha20
-export tls-fast-max-seq
+export AeadKey (..), aead-key-empty, aead-key-is-valid, aead-key-suite
+export aead-key-new, aead-key-new-at, aead-key-bytes, aead-key-destroy, aead-key-seq, aead-key-set-seq
+export aead-key-phase, aead-key-epoch
+export aead-key-iv-addr, aead-key-scratch-addr
+export suite-code-aes128-gcm, suite-code-aes256-gcm, suite-code-chacha20
+export fast-max-seq
 
 -- Zero-alloc in-place nonce & AEAD primitives
-export tls-fast-nonce
-export tls-fast-aes128-gcm-seal-in-place, tls-fast-aes128-gcm-open-in-place
-export tls-fast-aes256-gcm-seal-in-place, tls-fast-aes256-gcm-open-in-place
-export tls-fast-chacha20-poly1305-seal-in-place, tls-fast-chacha20-poly1305-open-in-place
-export tls-fast-aead-seal-in-place, tls-fast-aead-open-in-place
+export fast-nonce
+export fast-aes128-gcm-seal-in-place, fast-aes128-gcm-open-in-place
+export fast-aes256-gcm-seal-in-place, fast-aes256-gcm-open-in-place
+export fast-chacha20-poly1305-seal-in-place, fast-chacha20-poly1305-open-in-place
+export fast-aead-seal-in-place, fast-aead-open-in-place
 
 -- Zero-copy TLS 1.3 & safe-subset TLS 1.2 record framing
-export TlsFastRecord (..), tls-fast-record-ok, tls-fast-record-addr, tls-fast-record-len, tls-fast-record-type
-export tls-fast-record-seal-in-place, tls-fast-record-open-in-place
-export tls-fast-tls12-header-len, tls-fast-record-seal-in-place-tls12, tls-fast-record-open-in-place-tls12
+export Record (..), record-ok, record-addr, record-len, tls-fast-record-type
+export fast-record-seal-in-place, fast-record-open-in-place
+export fast-tls12-header-len, fast-record-seal-in-place-tls12, fast-record-open-in-place-tls12
 
 -- Zero-copy connection & Crypto.Tls client/server handshake handoff
-export TlsFastConn (..), tls-fast-conn-empty, tls-fast-conn-from-keys, tls-fast-conn-from-keys-at
-export tls-fast-conn-from-tkm, tls-fast-conn-from-tkm-at, tls-fast-conn-destroy, tls-fast-conn-is-valid
-export tls-fast-conn-tx-key, tls-fast-conn-rx-key, tls-fast-conn-tls-version
-export tls-fast-conn-seal-in-place, tls-fast-conn-seal-from, tls-fast-conn-open-in-place
-export tls-fast-conn-seal-in-place-tls12, tls-fast-conn-open-in-place-tls12
-export tls-fast-conn-update-tx-key, tls-fast-conn-update-rx-key
-export TlsFastHandshake, tls-fast-server-new, tls-fast-server-feed
-export tls-fast-server-handshake-complete, tls-fast-server-state
-export tls-fast-server-handoff, tls-fast-server-handoff-at, tls-fast-server-handoff-keys, tls-fast-server-handoff-exported
-export TlsFastClientHandshake, tls-fast-client-start, tls-fast-client-feed
-export tls-fast-client-handshake-complete, tls-fast-client-state, tls-fast-client-handoff
+export Conn (..), fast-conn-empty, conn-from-keys, conn-from-keys-at
+export conn-from-tkm, conn-from-tkm-at, fast-conn-destroy, fast-conn-is-valid
+export conn-tx-key, conn-rx-key, conn-tls-version
+export fast-conn-seal-in-place, conn-seal-from, fast-conn-open-in-place
+export fast-conn-seal-in-place-tls12, fast-conn-open-in-place-tls12
+export conn-update-tx-key, conn-update-rx-key
+export Handshake, fast-server-new, fast-server-feed
+export fast-server-handshake-complete, fast-server-state
+export fast-server-handoff, fast-server-handoff-at, fast-server-handoff-keys, fast-server-handoff-exported
+export ClientHandshake, client-start, client-feed
+export client-handshake-complete, client-state, client-handoff
 
 -- Phase-indexed compile-time-safe TLS 1.3 channel handles (rigid-index GADT)
-export TlsTypedChannel, TlsChanHandshaking, TlsChanEstablished, TlsChanClosed
-export tls-typed-client-start, tls-typed-client-feed, tls-typed-client-establish
-export tls-typed-from-established, tls-typed-conn, tls-typed-phase
-export tls-typed-seal-in-place, tls-typed-open-in-place
-export tls-typed-update-tx-key, tls-typed-update-rx-key, tls-typed-close
+export TypedChannel, ChanHandshaking, ChanEstablished, ChanClosed
+export typed-client-start, typed-client-feed, typed-client-establish
+export typed-from-established, typed-conn, typed-phase
+export typed-seal-in-place, typed-open-in-place
+export typed-update-tx-key, typed-update-rx-key, typed-close
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] helpers & DMA slab layout constants
@@ -317,25 +326,25 @@ off-poly-base = 768
 
 #[inline(always)]
 #[no-alloc]
-tls-suite-code-aes128-gcm: U8
-tls-suite-code-aes128-gcm = 1
+suite-code-aes128-gcm: U8
+suite-code-aes128-gcm = 1
 
 #[inline(always)]
 #[no-alloc]
-tls-suite-code-aes256-gcm: U8
-tls-suite-code-aes256-gcm = 2
+suite-code-aes256-gcm: U8
+suite-code-aes256-gcm = 2
 
 #[inline(always)]
 #[no-alloc]
-tls-suite-code-chacha20: U8
-tls-suite-code-chacha20 = 3
+suite-code-chacha20: U8
+suite-code-chacha20 = 3
 
 -- | RFC 8446 section 5.3 exclusive upper bound on 64-bit sequence numbers (`2^64 - 1`).
 -- Attempting to seal or open at `tls-fast-max-seq` fails closed instead of wrapping.
 #[inline(always)]
 #[no-alloc]
-tls-fast-max-seq: U64
-tls-fast-max-seq = 0xFFFFFFFFFFFFFFFF
+fast-max-seq: U64
+fast-max-seq = 0xFFFFFFFFFFFFFFFF
 
 #[inline(always)]
 #[no-alloc]
@@ -364,7 +373,7 @@ na-or a b = if a then na-true else b
 -- | Pre-expanded TLS 1.3 AEAD traffic key stored in a page-aligned DMA slab.
 -- 16-byte `#[repr(C, value)]` POD record: zero heap allocs & zero RC traffic.
 #[repr(C, value)]
-data TlsAeadKey = {
+data AeadKey = {
   aead-dma-base: U64,
   aead-suite: U8,
   aead-hw-aes: U8,
@@ -375,54 +384,54 @@ data TlsAeadKey = {
 }
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-empty: Unit -> TlsAeadKey
-tls-aead-key-empty _ = TlsAeadKey 0 0 0 0 0 0
+aead-key-empty: Unit -> AeadKey
+aead-key-empty _ = AeadKey 0 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-is-valid: TlsAeadKey -> Bool
-tls-aead-key-is-valid k = ne-u64 k.aead-dma-base 0
+aead-key-is-valid: AeadKey -> Bool
+aead-key-is-valid k = ne-u64 k.aead-dma-base 0
 
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-suite: TlsAeadKey -> U8
-tls-aead-key-suite k = k.aead-suite
+aead-key-suite: AeadKey -> U8
+aead-key-suite k = k.aead-suite
 
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-iv-addr: TlsAeadKey -> I64
-tls-aead-key-iv-addr k = wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-static-iv
+aead-key-iv-addr: AeadKey -> I64
+aead-key-iv-addr k = wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-static-iv
 
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-scratch-addr: TlsAeadKey -> I64
-tls-aead-key-scratch-addr k = wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-scratch-nonce
+aead-key-scratch-addr: AeadKey -> I64
+aead-key-scratch-addr k = wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-scratch-nonce
 
 #[inline(never)]
 #[no-alloc]
-tls-aead-key-seq: TlsAeadKey -> [MVar] U64
-tls-aead-key-seq k =
+aead-key-seq: AeadKey -> [MVar] U64
+aead-key-seq k =
   if eq-u64 k.aead-dma-base 0 then 0
   else raw-load-u64 (wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-seq)
 
 #[inline(never)]
 #[no-alloc]
-tls-aead-key-set-seq: TlsAeadKey -> U64 -> [MVar] Unit
-tls-aead-key-set-seq k seq =
+aead-key-set-seq: AeadKey -> U64 -> [MVar] Unit
+aead-key-set-seq k seq =
   if eq-u64 k.aead-dma-base 0 then ()
   else raw-store-u64 (wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-seq) seq
 
 -- | Read the live `Crypto.Tls.Kernel` record-layer phase from a `TlsAeadKey` DMA slab.
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-phase: TlsAeadKey -> [MVar] U8
-tls-aead-key-phase k =
-  if eq-u64 k.aead-dma-base 0 then tls-rec-phase-closed
+aead-key-phase: AeadKey -> [MVar] U8
+aead-key-phase k =
+  if eq-u64 k.aead-dma-base 0 then rec-phase-closed
   else raw-load-u8 (wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-kernel-phase)
 
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-set-phase: TlsAeadKey -> U8 -> [MVar] Unit
+tls-aead-key-set-phase: AeadKey -> U8 -> [MVar] Unit
 tls-aead-key-set-phase k ph =
   if eq-u64 k.aead-dma-base 0 then ()
   else raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-kernel-phase) ph
@@ -430,69 +439,69 @@ tls-aead-key-set-phase k ph =
 -- | Read the live `Crypto.Tls.Kernel` KeyUpdate epoch from a `TlsAeadKey` DMA slab.
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-epoch: TlsAeadKey -> [MVar] U32
-tls-aead-key-epoch k =
+aead-key-epoch: AeadKey -> [MVar] U32
+aead-key-epoch k =
   if eq-u64 k.aead-dma-base 0 then 0
   else raw-load-u32 (wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-kernel-epoch)
 
 #[inline(always)]
 #[no-alloc]
-tls-aead-key-set-epoch: TlsAeadKey -> U32 -> [MVar] Unit
+tls-aead-key-set-epoch: AeadKey -> U32 -> [MVar] Unit
 tls-aead-key-set-epoch k ep =
   if eq-u64 k.aead-dma-base 0 then ()
   else raw-store-u32 (wrapping-add-i64 (wrapping-u64-to-i64 k.aead-dma-base) off-kernel-epoch) ep
 
 -- | Result of zero-copy in-place TLS 1.3 record opening (16-byte POD).
 #[repr(C, value)]
-data TlsFastRecord = {
-  rec-addr: I64,
-  rec-payload-len: U32,
-  rec-inner-type: U8,
-  rec-ok: U8,
-  rec-pad: U16,
+data Record = {
+  addr: I64,
+  payload-len: U32,
+  inner-type: U8,
+  ok: U8,
+  pad: U16,
 
 }
 -- | Native compile-time ABI verification of the zero-alloc 16-byte TLS 1.3 POD handles.
 proof tls-fast-pod-abi:
-  Eq (SizeOf TlsAeadKey) 16
-  && Eq (AlignOf TlsAeadKey) 8
-  && Eq (OffsetOf TlsAeadKey aead-suite) 8
-  && Eq (OffsetOf TlsAeadKey aead-slab-size) 12
-  && Eq (SizeOf TlsFastRecord) 16
-  && Eq (AlignOf TlsFastRecord) 8
-  && Eq (OffsetOf TlsFastRecord rec-payload-len) 8
-  && Eq (OffsetOf TlsFastRecord rec-inner-type) 12
-  && Eq (OffsetOf TlsFastRecord rec-ok) 13
+  Eq (SizeOf AeadKey) 16
+  && Eq (AlignOf AeadKey) 8
+  && Eq (OffsetOf AeadKey aead-suite) 8
+  && Eq (OffsetOf AeadKey aead-slab-size) 12
+  && Eq (SizeOf Record) 16
+  && Eq (AlignOf Record) 8
+  && Eq (OffsetOf Record payload-len) 8
+  && Eq (OffsetOf Record inner-type) 12
+  && Eq (OffsetOf Record ok) 13
 tls-fast-pod-abi = by decide
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-record-err: Unit -> TlsFastRecord
-tls-fast-record-err _ = TlsFastRecord 0 0 0 0 0
+tls-fast-record-err: Unit -> Record
+tls-fast-record-err _ = Record 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-record-ok: TlsFastRecord -> Bool
-tls-fast-record-ok r = ne-u8 r.rec-ok 0
+record-ok: Record -> Bool
+record-ok r = ne-u8 r.ok 0
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-record-addr: TlsFastRecord -> I64
-tls-fast-record-addr r = r.rec-addr
+record-addr: Record -> I64
+record-addr r = r.addr
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-record-len: TlsFastRecord -> U32
-tls-fast-record-len r = r.rec-payload-len
+record-len: Record -> U32
+record-len r = r.payload-len
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-record-type: TlsFastRecord -> U8
-tls-fast-record-type r = r.rec-inner-type
+tls-fast-record-type: Record -> U8
+tls-fast-record-type r = r.inner-type
 
 -- | Bidirectional zero-copy TLS 1.3 connection holding TX and RX DMA slabs (24-byte flat POD).
 #[repr(C, value)]
-data TlsFastConn = {
+data Conn = {
   conn-tx-base: U64,
   conn-rx-base: U64,
   conn-suite: U8,
@@ -504,61 +513,61 @@ data TlsFastConn = {
 }
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-empty: Unit -> TlsFastConn
-tls-fast-conn-empty _ = TlsFastConn 0 0 0 0 0 0 0
+fast-conn-empty: Unit -> Conn
+fast-conn-empty _ = Conn 0 0 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-is-valid: TlsFastConn -> Bool
-tls-fast-conn-is-valid c = na-and (ne-u64 c.conn-tx-base 0) (ne-u64 c.conn-rx-base 0)
+fast-conn-is-valid: Conn -> Bool
+fast-conn-is-valid c = na-and (ne-u64 c.conn-tx-base 0) (ne-u64 c.conn-rx-base 0)
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-tx-key: TlsFastConn -> TlsAeadKey
-tls-fast-conn-tx-key c =
-  TlsAeadKey c.conn-tx-base c.conn-suite c.conn-hw-aes c.conn-hw-clmul c.conn-pad c.conn-slab-size
+conn-tx-key: Conn -> AeadKey
+conn-tx-key c =
+  AeadKey c.conn-tx-base c.conn-suite c.conn-hw-aes c.conn-hw-clmul c.conn-pad c.conn-slab-size
 
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-rx-key: TlsFastConn -> TlsAeadKey
-tls-fast-conn-rx-key c =
-  TlsAeadKey c.conn-rx-base c.conn-suite c.conn-hw-aes c.conn-hw-clmul c.conn-pad c.conn-slab-size
+conn-rx-key: Conn -> AeadKey
+conn-rx-key c =
+  AeadKey c.conn-rx-base c.conn-suite c.conn-hw-aes c.conn-hw-clmul c.conn-pad c.conn-slab-size
 
 -- | Load the live `Crypto.Tls.Kernel.TlsRecordState` from the connection's TX/RX DMA slabs.
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-load-kernel-state: TlsFastConn -> [MVar] TlsRecordState
+tls-fast-conn-load-kernel-state: Conn -> [MVar] RecordState
 tls-fast-conn-load-kernel-state c =
   if na-and (ne-u64 c.conn-tx-base 0) (ne-u64 c.conn-rx-base 0) then
-    let tx = tls-fast-conn-tx-key c in
-    let rx = tls-fast-conn-rx-key c in
-    TlsRecordState
-      (tls-aead-key-phase tx)
+    let tx = conn-tx-key c in
+    let rx = conn-rx-key c in
+    RecordState
+      (aead-key-phase tx)
       1
       0
-      (tls-aead-key-epoch tx)
-      (tls-aead-key-epoch rx)
+      (aead-key-epoch tx)
+      (aead-key-epoch rx)
       0
-      (tls-aead-key-seq tx)
-      (tls-aead-key-seq rx)
+      (aead-key-seq tx)
+      (aead-key-seq rx)
   else
-    TlsRecordState tls-rec-phase-closed 0 0 0 0 0 0 0
+    RecordState rec-phase-closed 0 0 0 0 0 0 0
 
 -- | Commit a `Crypto.Tls.Kernel.TlsRecordState` back to the connection's TX/RX DMA slabs.
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-store-kernel-state: TlsFastConn -> TlsRecordState -> [MVar] Unit
+tls-fast-conn-store-kernel-state: Conn -> RecordState -> [MVar] Unit
 tls-fast-conn-store-kernel-state c st =
   if na-and (ne-u64 c.conn-tx-base 0) (ne-u64 c.conn-rx-base 0) then do
     let
-      tx = tls-fast-conn-tx-key c
-      rx = tls-fast-conn-rx-key c
+      tx = conn-tx-key c
+      rx = conn-rx-key c
     tls-aead-key-set-phase tx st.rs-phase
     tls-aead-key-set-phase rx st.rs-phase
     tls-aead-key-set-epoch tx st.rs-tx-epoch
     tls-aead-key-set-epoch rx st.rs-rx-epoch
-    tls-aead-key-set-seq tx st.rs-tx-seq
-    tls-aead-key-set-seq rx st.rs-rx-seq
+    aead-key-set-seq tx st.rs-tx-seq
+    aead-key-set-seq rx st.rs-rx-seq
   else ()
 
 -- =========================================================================
@@ -887,7 +896,7 @@ aes-enc14-loop base hw-aes r st = do
 aes-encrypt-block-dma: I64 -> U8 -> U8 -> U128 -> [MVar] U128
 aes-encrypt-block-dma base suite hw-aes block = do
   st0 <- bit-xor-u128 block (raw-load-u128 base)
-  if eq-u8 suite tls-suite-code-aes256-gcm then aes-enc14-loop base hw-aes 1 st0
+  if eq-u8 suite suite-code-aes256-gcm then aes-enc14-loop base hw-aes 1 st0
     else aes-enc10-loop base hw-aes 1 st0
 
 -- =========================================================================
@@ -1687,8 +1696,8 @@ tls-fast-nonce-injective iv-hi s1 s2 h = by bv_decide
 -- `out-nonce-addr` with zero heap allocations.
 #[inline(always)]
 #[no-alloc]
-tls-fast-nonce: I64 -> U64 -> I64 -> [MVar] Unit
-tls-fast-nonce iv-addr seq out-nonce-addr = do
+fast-nonce: I64 -> U64 -> I64 -> [MVar] Unit
+fast-nonce iv-addr seq out-nonce-addr = do
   w0 <- raw-load-u32 iv-addr
   w1 <- raw-load-u64 (wrapping-add-i64 iv-addr 4)
   let x1 = tls-fast-nonce-xor-seq w1 seq
@@ -1722,7 +1731,7 @@ gcm-iv96-from-base base seq = do
 -- | Build AES-GCM J0 block (`nonce[0..12] || 0x00000001`) directly in registers.
 #[inline(always)]
 #[no-alloc]
-gcm-j0-from-key: TlsAeadKey -> U64 -> [MVar] U128
+gcm-j0-from-key: AeadKey -> U64 -> [MVar] U128
 gcm-j0-from-key key seq = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   iv96 <- gcm-iv96-from-base base seq
@@ -1769,7 +1778,7 @@ aes-enc14-portable-loop base r st = do
 aes-encrypt-block-portable-dma: I64 -> U8 -> U128 -> [MVar] U128
 aes-encrypt-block-portable-dma base suite block = do
   st0 <- bit-xor-u128 block (raw-load-u128 base)
-  if eq-u8 suite tls-suite-code-aes256-gcm then aes-enc14-portable-loop base 1 st0
+  if eq-u8 suite suite-code-aes256-gcm then aes-enc14-portable-loop base 1 st0
     else aes-enc10-portable-loop base 1 st0
 
 -- | Absorb a raw DMA buffer `[addr .. addr + len)` into GHASH accumulator `y` (portable).
@@ -1838,7 +1847,7 @@ gctr-dma-in-place-portable key-base suite ctr buf-addr off len =
 
 -- | Pure portable GCM authentication tag over `(aad, ct)` under `j0`.
 #[no-alloc]
-gcm-tag-dma-portable: TlsAeadKey -> U128 -> I64 -> U32 -> I64 -> U32 -> [MVar] U128
+gcm-tag-dma-portable: AeadKey -> U128 -> I64 -> U32 -> I64 -> U32 -> [MVar] U128
 gcm-tag-dma-portable key j0 ct-addr ct-len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   h <- raw-load-u128 (wrapping-add-i64 base off-ghash-h)
@@ -1849,7 +1858,7 @@ gcm-tag-dma-portable key j0 ct-addr ct-len aad-addr aad-len = do
 
 -- | Pure portable AES-GCM seal (SIGILL-safe baseline fallback).
 #[no-alloc]
-gcm-seal-portable-core: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-seal-portable-core: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-seal-portable-core key seq buf-addr len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   j0 <- gcm-j0-from-key key seq
@@ -1860,7 +1869,7 @@ gcm-seal-portable-core key seq buf-addr len aad-addr aad-len = do
 
 -- | Pure portable AES-GCM open (SIGILL-safe baseline fallback).
 #[no-alloc]
-gcm-open-portable-core: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-open-portable-core: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-open-portable-core key seq buf-addr len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   j0 <- gcm-j0-from-key key seq
@@ -4452,7 +4461,7 @@ prim copy-plaintext: I64 -> I64 -> U32 -> [MVar] Unit
 -- Only full 256-byte groups can come from src. The remainder (including
 -- the TLS inner type) is always in the destination.
 #[no-alloc]
-gcm-seal-aes128-hw: TlsAeadKey -> U64 -> I64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-seal-aes128-hw: AeadKey -> U64 -> I64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-seal-aes128-hw key seq src buf-addr len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   rk0 <- raw-load-u128 base
@@ -4492,7 +4501,7 @@ gcm-seal-aes128-hw key seq src buf-addr len aad-addr aad-len = do
   na-true
 
 #[no-alloc]
-gcm-open-aes128-hw: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-open-aes128-hw: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-open-aes128-hw key seq buf-addr len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   rk0 <- raw-load-u128 base
@@ -4529,7 +4538,7 @@ gcm-open-aes128-hw key seq buf-addr len aad-addr aad-len = do
       na-false
 
 #[no-alloc]
-gcm-seal-aes256-hw: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-seal-aes256-hw: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-seal-aes256-hw key seq buf-addr len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   rk0 <- raw-load-u128 base
@@ -4562,7 +4571,7 @@ gcm-seal-aes256-hw key seq buf-addr len aad-addr aad-len = do
   na-true
 
 #[no-alloc]
-gcm-open-aes256-hw: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-open-aes256-hw: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-open-aes256-hw key seq buf-addr len aad-addr aad-len = do
   let base = wrapping-u64-to-i64 key.aead-dma-base
   rk0 <- raw-load-u128 base
@@ -4601,7 +4610,7 @@ gcm-open-aes256-hw key seq buf-addr len aad-addr aad-len = do
 -- | Multi-versioned AES-128-GCM seal dispatcher.
 #[no-alloc]
 #[multiversion]
-gcm-seal-aes128-dispatch: TlsAeadKey -> U64 -> I64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-seal-aes128-dispatch: AeadKey -> U64 -> I64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-seal-aes128-dispatch key seq src buf-addr len aad-addr aad-len =
   if na-and (ne-u32 (cpu-has-aes 0) 0) (ne-u32 (cpu-has-clmul 0) 0) then
     gcm-seal-aes128-hw key seq src buf-addr len aad-addr aad-len
@@ -4612,7 +4621,7 @@ gcm-seal-aes128-dispatch key seq src buf-addr len aad-addr aad-len =
 -- | Multi-versioned AES-128-GCM open dispatcher.
 #[no-alloc]
 #[multiversion]
-gcm-open-aes128-dispatch: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-open-aes128-dispatch: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-open-aes128-dispatch key seq buf-addr len aad-addr aad-len =
   if na-and (ne-u32 (cpu-has-aes 0) 0) (ne-u32 (cpu-has-clmul 0) 0) then
     gcm-open-aes128-hw key seq buf-addr len aad-addr aad-len
@@ -4622,7 +4631,7 @@ gcm-open-aes128-dispatch key seq buf-addr len aad-addr aad-len =
 -- | Multi-versioned AES-256-GCM seal dispatcher.
 #[no-alloc]
 #[multiversion]
-gcm-seal-aes256-dispatch: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-seal-aes256-dispatch: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-seal-aes256-dispatch key seq buf-addr len aad-addr aad-len =
   if na-and (ne-u32 (cpu-has-aes 0) 0) (ne-u32 (cpu-has-clmul 0) 0) then
     gcm-seal-aes256-hw key seq buf-addr len aad-addr aad-len
@@ -4632,7 +4641,7 @@ gcm-seal-aes256-dispatch key seq buf-addr len aad-addr aad-len =
 -- | Multi-versioned AES-256-GCM open dispatcher.
 #[no-alloc]
 #[multiversion]
-gcm-open-aes256-dispatch: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+gcm-open-aes256-dispatch: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
 gcm-open-aes256-dispatch key seq buf-addr len aad-addr aad-len =
   if na-and (ne-u32 (cpu-has-aes 0) 0) (ne-u32 (cpu-has-clmul 0) 0) then
     gcm-open-aes256-hw key seq buf-addr len aad-addr aad-len
@@ -4642,36 +4651,36 @@ gcm-open-aes256-dispatch key seq buf-addr len aad-addr aad-len =
 -- | Encrypt `len` bytes in-place at `buf-addr` with AES-128-GCM and write the
 -- 16-byte authentication tag immediately at `buf-addr + len`. Zero heap allocs.
 #[no-alloc]
-tls-fast-aes128-gcm-seal-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-aes128-gcm-seal-in-place key seq buf-addr len aad-addr aad-len =
-  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite tls-suite-code-aes128-gcm) then
+fast-aes128-gcm-seal-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-aes128-gcm-seal-in-place key seq buf-addr len aad-addr aad-len =
+  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite suite-code-aes128-gcm) then
     gcm-seal-aes128-dispatch key seq buf-addr buf-addr len aad-addr aad-len
   else na-false
 
 -- | Verify 16-byte AES-128-GCM tag at `buf-addr + len` in constant time and
 -- decrypt `len` bytes in-place at `buf-addr`. Zeroes buffer on auth failure.
 #[no-alloc]
-tls-fast-aes128-gcm-open-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-aes128-gcm-open-in-place key seq buf-addr len aad-addr aad-len =
-  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite tls-suite-code-aes128-gcm) then
+fast-aes128-gcm-open-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-aes128-gcm-open-in-place key seq buf-addr len aad-addr aad-len =
+  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite suite-code-aes128-gcm) then
     gcm-open-aes128-dispatch key seq buf-addr len aad-addr aad-len
   else na-false
 
 -- | Encrypt `len` bytes in-place at `buf-addr` with AES-256-GCM and write the
 -- 16-byte authentication tag immediately at `buf-addr + len`. Zero heap allocs.
 #[no-alloc]
-tls-fast-aes256-gcm-seal-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-aes256-gcm-seal-in-place key seq buf-addr len aad-addr aad-len =
-  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite tls-suite-code-aes256-gcm) then
+fast-aes256-gcm-seal-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-aes256-gcm-seal-in-place key seq buf-addr len aad-addr aad-len =
+  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite suite-code-aes256-gcm) then
     gcm-seal-aes256-dispatch key seq buf-addr len aad-addr aad-len
   else na-false
 
 -- | Verify 16-byte AES-256-GCM tag at `buf-addr + len` in constant time and
 -- decrypt `len` bytes in-place at `buf-addr`. Zeroes buffer on auth failure.
 #[no-alloc]
-tls-fast-aes256-gcm-open-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-aes256-gcm-open-in-place key seq buf-addr len aad-addr aad-len =
-  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite tls-suite-code-aes256-gcm) then
+fast-aes256-gcm-open-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-aes256-gcm-open-in-place key seq buf-addr len aad-addr aad-len =
+  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite suite-code-aes256-gcm) then
     gcm-open-aes256-dispatch key seq buf-addr len aad-addr aad-len
   else na-false
 
@@ -5520,11 +5529,11 @@ chacha8-poly64-stitched-loop base chacha-p poly-p rem512 ctr h0 h1 h2 =
 -- `tls-fast-aead-*` / `quic-packet-*` (which would evict `ArmAes` / `AesNi+Clmul`
 -- from the 4-tier multiversion cap).
 #[no-alloc]
-tls-fast-chacha20-poly1305-seal-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-chacha20-poly1305-seal-in-place key seq buf-addr len aad-addr aad-len =
-  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite tls-suite-code-chacha20) then do
+fast-chacha20-poly1305-seal-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-chacha20-poly1305-seal-in-place key seq buf-addr len aad-addr aad-len =
+  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite suite-code-chacha20) then do
     let base = wrapping-u64-to-i64 key.aead-dma-base
-    tls-fast-nonce (wrapping-add-i64 base off-static-iv) seq (wrapping-add-i64 base off-scratch-nonce)
+    fast-nonce (wrapping-add-i64 base off-static-iv) seq (wrapping-add-i64 base off-scratch-nonce)
     s <- chacha-init-poly64-from-block0 base
     pa <- poly64-absorb-aad base aad-addr aad-len
     let end512 = bit-and-u32 len 4294966784
@@ -5556,11 +5565,11 @@ tls-fast-chacha20-poly1305-seal-in-place key seq buf-addr len aad-addr aad-len =
 -- | Verify 16-byte ChaCha20-Poly1305 tag at `buf-addr + len` in constant time
 -- and decrypt `len` bytes in-place at `buf-addr`. Zeroes buffer on auth failure.
 #[no-alloc]
-tls-fast-chacha20-poly1305-open-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-chacha20-poly1305-open-in-place key seq buf-addr len aad-addr aad-len =
-  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite tls-suite-code-chacha20) then do
+fast-chacha20-poly1305-open-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-chacha20-poly1305-open-in-place key seq buf-addr len aad-addr aad-len =
+  if na-and (ne-u64 key.aead-dma-base 0) (eq-u8 key.aead-suite suite-code-chacha20) then do
     let base = wrapping-u64-to-i64 key.aead-dma-base
-    tls-fast-nonce (wrapping-add-i64 base off-static-iv) seq (wrapping-add-i64 base off-scratch-nonce)
+    fast-nonce (wrapping-add-i64 base off-static-iv) seq (wrapping-add-i64 base off-scratch-nonce)
     s <- chacha-init-poly64-from-block0 base
     pa <- poly64-absorb-aad base aad-addr aad-len
     let end512 = bit-and-u32 len 4294966784
@@ -5596,26 +5605,26 @@ tls-fast-chacha20-poly1305-open-in-place key seq buf-addr len aad-addr aad-len =
 
 -- | Dispatch in-place AEAD seal according to `key.aead-suite`.
 #[no-alloc]
-tls-fast-aead-seal-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-aead-seal-in-place key seq buf-addr len aad-addr aad-len =
-  if eq-u8 key.aead-suite tls-suite-code-aes128-gcm then
-    tls-fast-aes128-gcm-seal-in-place key seq buf-addr len aad-addr aad-len
-  else if eq-u8 key.aead-suite tls-suite-code-aes256-gcm then
-    tls-fast-aes256-gcm-seal-in-place key seq buf-addr len aad-addr aad-len
-  else if eq-u8 key.aead-suite tls-suite-code-chacha20 then
-    tls-fast-chacha20-poly1305-seal-in-place key seq buf-addr len aad-addr aad-len
+fast-aead-seal-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-aead-seal-in-place key seq buf-addr len aad-addr aad-len =
+  if eq-u8 key.aead-suite suite-code-aes128-gcm then
+    fast-aes128-gcm-seal-in-place key seq buf-addr len aad-addr aad-len
+  else if eq-u8 key.aead-suite suite-code-aes256-gcm then
+    fast-aes256-gcm-seal-in-place key seq buf-addr len aad-addr aad-len
+  else if eq-u8 key.aead-suite suite-code-chacha20 then
+    fast-chacha20-poly1305-seal-in-place key seq buf-addr len aad-addr aad-len
   else na-false
 
 -- | Dispatch in-place AEAD open according to `key.aead-suite`.
 #[no-alloc]
-tls-fast-aead-open-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
-tls-fast-aead-open-in-place key seq buf-addr len aad-addr aad-len =
-  if eq-u8 key.aead-suite tls-suite-code-aes128-gcm then
-    tls-fast-aes128-gcm-open-in-place key seq buf-addr len aad-addr aad-len
-  else if eq-u8 key.aead-suite tls-suite-code-aes256-gcm then
-    tls-fast-aes256-gcm-open-in-place key seq buf-addr len aad-addr aad-len
-  else if eq-u8 key.aead-suite tls-suite-code-chacha20 then
-    tls-fast-chacha20-poly1305-open-in-place key seq buf-addr len aad-addr aad-len
+fast-aead-open-in-place: AeadKey -> U64 -> I64 -> U32 -> I64 -> U32 -> [MVar] Bool
+fast-aead-open-in-place key seq buf-addr len aad-addr aad-len =
+  if eq-u8 key.aead-suite suite-code-aes128-gcm then
+    fast-aes128-gcm-open-in-place key seq buf-addr len aad-addr aad-len
+  else if eq-u8 key.aead-suite suite-code-aes256-gcm then
+    fast-aes256-gcm-open-in-place key seq buf-addr len aad-addr aad-len
+  else if eq-u8 key.aead-suite suite-code-chacha20 then
+    fast-chacha20-poly1305-open-in-place key seq buf-addr len aad-addr aad-len
   else na-false
 
 -- =========================================================================
@@ -5627,33 +5636,33 @@ tls-fast-aead-open-in-place key seq buf-addr len aad-addr aad-len =
 -- (`0x17 0x03 0x03 len_hi len_lo ... inner_type ... tag16`) without copying.
 -- Returns total wire length (`plaintext-len + 22`) on success, or `0` on error.
 #[no-alloc]
-tls-fast-record-seal-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> U8 -> [MVar] U32
-tls-fast-record-seal-in-place key seq rec-addr plaintext-len inner-type =
+fast-record-seal-in-place: AeadKey -> U64 -> I64 -> U32 -> U8 -> [MVar] U32
+fast-record-seal-in-place key seq rec-addr plaintext-len inner-type =
   record-seal-from key seq rec-addr (wrapping-add-i64 rec-addr 5) plaintext-len inner-type
 
 #[no-alloc]
-record-seal-from: TlsAeadKey -> U64 -> I64 -> I64 -> U32 -> U8 -> [MVar] U32
+record-seal-from: AeadKey -> U64 -> I64 -> I64 -> U32 -> U8 -> [MVar] U32
 record-seal-from key seq rec-addr src plaintext-len inner-type =
   if gt-u32 plaintext-len 16384 then 0
   else if eq-u8 inner-type 0 then 0
-  else if eq-u64 seq tls-fast-max-seq then 0
+  else if eq-u64 seq fast-max-seq then 0
   else if eq-u64 key.aead-dma-base 0 then 0
   else do
     let
       inner-len = wrapping-add-u32 plaintext-len 1
       ct-len = wrapping-add-u32 inner-len 16
-      hdr40 = tls-record-header-pack-u64 plaintext-len
+      hdr40 = record-header-pack-u64 plaintext-len
     raw-store-u32 rec-addr (wrapping-u64-to-u32 hdr40)
     raw-store-u8 (wrapping-add-i64 rec-addr 4) (wrapping-u64-to-u8 (wrapping-shr-u64 hdr40 32))
     let body-addr = wrapping-add-i64 rec-addr 5
     raw-store-u8 (wrapping-add-i64 body-addr (u32-to-i64 plaintext-len)) inner-type
     -- The AES kernel reads only complete groups. Never include the extra
     -- inner-type byte in a load from the caller's plaintext.
-    ok <- if ne-i64 src body-addr && eq-u8 key.aead-suite tls-suite-code-aes128-gcm && eq-u32 (bit-and-u32 plaintext-len 255) 0 then
+    ok <- if ne-i64 src body-addr && eq-u8 key.aead-suite suite-code-aes128-gcm && eq-u32 (bit-and-u32 plaintext-len 255) 0 then
         gcm-seal-aes128-dispatch key seq src body-addr inner-len rec-addr 5
       else do
         if ne-i64 src body-addr then copy-plaintext body-addr src plaintext-len else ()
-        tls-fast-aead-seal-in-place key seq body-addr inner-len rec-addr 5
+        fast-aead-seal-in-place key seq body-addr inner-len rec-addr 5
     if ok then wrapping-add-u32 ct-len 5 else 0
 
 -- | Scan backward past RFC 8446 section 5.4 trailing zero padding bytes to locate
@@ -5684,33 +5693,33 @@ record-header-inner-len rec-addr wire-len =
     lo32 <- u32-to-u64 (raw-load-u32 rec-addr)
     b4 <- u8-to-u64 (raw-load-u8 (wrapping-add-i64 rec-addr 4))
     let hdr40 = bit-or-u64 lo32 (wrapping-shl-u64 b4 32)
-    tls-record-header-decode-inner-len hdr40 wire-len
+    record-header-decode-inner-len hdr40 wire-len
 
 -- | Verify and decrypt a wire TLS 1.3 `application_data` record sitting at
 -- `[rec-addr .. rec-addr + wire-len)` in-place. On success returns
 -- `TlsFastRecord` pointing to `rec-addr + 5` with `rec-payload-len` and
 -- `rec-inner-type`; on failure zeroes payload and returns `rec-ok == 0`.
 #[no-alloc]
-tls-fast-record-open-in-place: TlsAeadKey -> U64 -> I64 -> U32 -> [MVar] TlsFastRecord
-tls-fast-record-open-in-place key seq rec-addr wire-len =
+fast-record-open-in-place: AeadKey -> U64 -> I64 -> U32 -> [MVar] Record
+fast-record-open-in-place key seq rec-addr wire-len =
   if eq-u64 key.aead-dma-base 0 then tls-fast-record-err ()
   else do
     inner-len <- record-header-inner-len rec-addr wire-len
     if eq-u32 inner-len 0 then tls-fast-record-err ()
       else
         let body-addr = wrapping-add-i64 rec-addr 5 in
-        if tls-fast-aead-open-in-place key seq body-addr inner-len rec-addr 5 then do
+        if fast-aead-open-in-place key seq body-addr inner-len rec-addr 5 then do
           let last-idx = wrapping-sub-u32 inner-len 1
           last-b <- raw-load-u8 (wrapping-add-i64 body-addr (u32-to-i64 last-idx))
           if na-and (ne-u8 last-b 0) (le-u32 last-idx 16384) then
-              TlsFastRecord body-addr last-idx last-b 1 0
+              Record body-addr last-idx last-b 1 0
             else do
               packed <- unpad-inner-dma body-addr last-idx
               if lt-i64 packed 0 then tls-fast-record-err ()
                 else
                   let plen = wrapping-i64-to-u32 (wrapping-shr-i64 packed 8) in
                   let itype = wrapping-i64-to-u8 (bit-and-i64 packed 255) in
-                  TlsFastRecord body-addr plen itype 1 0
+                  Record body-addr plen itype 1 0
         else tls-fast-record-err ()
 
 -- =========================================================================
@@ -5722,9 +5731,9 @@ tls-fast-record-open-in-place key seq rec-addr wire-len =
 -- or `5` bytes for ChaCha20-Poly1305 (`5B record header`, RFC 7905).
 #[inline(always)]
 #[no-alloc]
-tls-fast-tls12-header-len: TlsAeadKey -> U32
-tls-fast-tls12-header-len key =
-  if eq-u8 key.aead-suite tls-suite-code-chacha20 then 5 else 13
+fast-tls12-header-len: AeadKey -> U32
+fast-tls12-header-len key =
+  if eq-u8 key.aead-suite suite-code-chacha20 then 5 else 13
 
 -- | Write the 13-byte TLS 1.2 AEAD AAD (`seq_be(8B) || content_type(1B) || 0x03 0x03 || pt_len_be(2B)`)
 -- into the key slab's 16-byte aligned scratch slot (`base + off-tls12-aad`).
@@ -5749,16 +5758,16 @@ write-tls12-aad-scratch base seq ctype pt-len = do
 --   * For ChaCha20-Poly1305: plaintext sits at `rec-addr + 5` (5B hdr headroom,
 --     16B tag tailroom); returns total wire length `plaintext-len + 21` (or `0` on error).
 #[no-alloc]
-tls-fast-record-seal-in-place-tls12: TlsAeadKey -> U64 -> I64 -> U32 -> U8 -> [MVar] U32
-tls-fast-record-seal-in-place-tls12 key seq rec-addr plaintext-len content-type =
+fast-record-seal-in-place-tls12: AeadKey -> U64 -> I64 -> U32 -> U8 -> [MVar] U32
+fast-record-seal-in-place-tls12 key seq rec-addr plaintext-len content-type =
   if gt-u32 plaintext-len 16384 then 0
   else if eq-u8 content-type 0 then 0
-  else if eq-u64 seq tls-fast-max-seq then 0
+  else if eq-u64 seq fast-max-seq then 0
   else if eq-u64 key.aead-dma-base 0 then 0
   else do
     let base = wrapping-u64-to-i64 key.aead-dma-base
     aad-addr <- write-tls12-aad-scratch base seq content-type plaintext-len
-    if eq-u8 key.aead-suite tls-suite-code-chacha20 then do
+    if eq-u8 key.aead-suite suite-code-chacha20 then do
         let body-len = wrapping-add-u32 plaintext-len 16
         raw-store-u8 rec-addr content-type
         raw-store-u8 (wrapping-add-i64 rec-addr 1) 3
@@ -5766,7 +5775,7 @@ tls-fast-record-seal-in-place-tls12 key seq rec-addr plaintext-len content-type 
         raw-store-u8 (wrapping-add-i64 rec-addr 3) (wrapping-u32-to-u8 (wrapping-shr-u32 body-len 8))
         raw-store-u8 (wrapping-add-i64 rec-addr 4) (wrapping-u32-to-u8 body-len)
         let body-addr = wrapping-add-i64 rec-addr 5
-        if tls-fast-aead-seal-in-place key seq body-addr plaintext-len aad-addr 13 then
+        if fast-aead-seal-in-place key seq body-addr plaintext-len aad-addr 13 then
             wrapping-add-u32 body-len 5
           else 0
       else do
@@ -5778,7 +5787,7 @@ tls-fast-record-seal-in-place-tls12 key seq rec-addr plaintext-len content-type 
         raw-store-u8 (wrapping-add-i64 rec-addr 4) (wrapping-u32-to-u8 body-len)
         raw-store-u64 (wrapping-add-i64 rec-addr 5) (swap-bytes-u64 seq)
         let pt-addr = wrapping-add-i64 rec-addr 13
-        if tls-fast-aead-seal-in-place key seq pt-addr plaintext-len aad-addr 13 then
+        if fast-aead-seal-in-place key seq pt-addr plaintext-len aad-addr 13 then
             wrapping-add-u32 body-len 5
           else 0
 
@@ -5787,10 +5796,10 @@ tls-fast-record-seal-in-place-tls12 key seq rec-addr plaintext-len content-type 
 -- and ChaCha20-Poly1305 engines. Returns `TlsFastRecord` pointing directly at decrypted
 -- plaintext (`rec-addr + 13` for AES-GCM, `rec-addr + 5` for ChaCha20), or `rec-ok == 0` on error.
 #[no-alloc]
-tls-fast-record-open-in-place-tls12: TlsAeadKey -> U64 -> I64 -> U32 -> [MVar] TlsFastRecord
-tls-fast-record-open-in-place-tls12 key seq rec-addr wire-len =
+fast-record-open-in-place-tls12: AeadKey -> U64 -> I64 -> U32 -> [MVar] Record
+fast-record-open-in-place-tls12 key seq rec-addr wire-len =
   if eq-u64 key.aead-dma-base 0 then tls-fast-record-err ()
-  else if eq-u64 seq tls-fast-max-seq then tls-fast-record-err ()
+  else if eq-u64 seq fast-max-seq then tls-fast-record-err ()
   else if lt-u32 wire-len 21 then tls-fast-record-err ()
   else do
     ctype <- raw-load-u8 rec-addr
@@ -5803,7 +5812,7 @@ tls-fast-record-open-in-place-tls12 key seq rec-addr wire-len =
       body-len = wrapping-sub-u32 wire-len 5
     if na-and (eq-u8 v0 3) (na-and (eq-u8 v1 3) (eq-u32 declared body-len)) then
         let base = wrapping-u64-to-i64 key.aead-dma-base in
-        if eq-u8 key.aead-suite tls-suite-code-chacha20 then
+        if eq-u8 key.aead-suite suite-code-chacha20 then
           if lt-u32 body-len 16 then tls-fast-record-err ()
           else
             let pt-len = wrapping-sub-u32 body-len 16 in
@@ -5811,8 +5820,8 @@ tls-fast-record-open-in-place-tls12 key seq rec-addr wire-len =
             else do
               aad-addr <- write-tls12-aad-scratch base seq ctype pt-len
               let body-addr = wrapping-add-i64 rec-addr 5
-              if tls-fast-aead-open-in-place key seq body-addr pt-len aad-addr 13 then
-                  TlsFastRecord body-addr pt-len ctype 1 0
+              if fast-aead-open-in-place key seq body-addr pt-len aad-addr 13 then
+                  Record body-addr pt-len ctype 1 0
                 else tls-fast-record-err ()
         else
           if lt-u32 body-len 24 then tls-fast-record-err ()
@@ -5823,8 +5832,8 @@ tls-fast-record-open-in-place-tls12 key seq rec-addr wire-len =
               aad-addr <- write-tls12-aad-scratch base seq ctype pt-len
               exp-nonce <- swap-bytes-u64 (raw-load-u64 (wrapping-add-i64 rec-addr 5))
               let ct-addr = wrapping-add-i64 rec-addr 13
-              if tls-fast-aead-open-in-place key exp-nonce ct-addr pt-len aad-addr 13 then
-                  TlsFastRecord ct-addr pt-len ctype 1 0
+              if fast-aead-open-in-place key exp-nonce ct-addr pt-len aad-addr 13 then
+                  Record ct-addr pt-len ctype 1 0
                 else tls-fast-record-err ()
       else tls-fast-record-err ()
 
@@ -5849,22 +5858,22 @@ clear-key-blocks addr blocks =
     clear-key-blocks (wrapping-add-i64 addr 128) (wrapping-sub-u32 blocks 1)
 
 #[inline(never)]
-suite-to-code: TlsCipherSuite -> U8
+suite-to-code: CipherSuite -> U8
 suite-to-code suite = case suite of
-  TlsAes128GcmSha256 -> tls-suite-code-aes128-gcm
-  TlsAes256GcmSha384 -> tls-suite-code-aes256-gcm
-  TlsChacha20Poly1305Sha256 -> tls-suite-code-chacha20
-  TlsEcdheEcdsaWithAes128GcmSha256 -> tls-suite-code-aes128-gcm
-  TlsEcdheRsaWithAes128GcmSha256 -> tls-suite-code-aes128-gcm
-  TlsEcdheEcdsaWithAes256GcmSha384 -> tls-suite-code-aes256-gcm
-  TlsEcdheRsaWithAes256GcmSha384 -> tls-suite-code-aes256-gcm
-  TlsEcdheEcdsaWithChacha20Poly1305Sha256 -> tls-suite-code-chacha20
-  TlsEcdheRsaWithChacha20Poly1305Sha256 -> tls-suite-code-chacha20
+  Aes128GcmSha256 -> suite-code-aes128-gcm
+  Aes256GcmSha384 -> suite-code-aes256-gcm
+  Chacha20Poly1305Sha256 -> suite-code-chacha20
+  EcdheEcdsaWithAes128GcmSha256 -> suite-code-aes128-gcm
+  EcdheRsaWithAes128GcmSha256 -> suite-code-aes128-gcm
+  EcdheEcdsaWithAes256GcmSha384 -> suite-code-aes256-gcm
+  EcdheRsaWithAes256GcmSha384 -> suite-code-aes256-gcm
+  EcdheEcdsaWithChacha20Poly1305Sha256 -> suite-code-chacha20
+  EcdheRsaWithChacha20Poly1305Sha256 -> suite-code-chacha20
 
 #[inline(never)]
 suite-expected-key-len: U8 -> Nat
 suite-expected-key-len code =
-  if eq-u8 code tls-suite-code-aes128-gcm then 16 else 32
+  if eq-u8 code suite-code-aes128-gcm then 16 else 32
 
 #[inline(never)]
 detect-hw-aes: Unit -> U8
@@ -5877,25 +5886,25 @@ detect-hw-clmul _ = if ne-u32 (cpu-has-clmul 0) 0 then 1 else 0
 #[inline(never)]
 key-lengths-valid: U8 -> Bytes -> Bytes -> Bool
 key-lengths-valid code key iv =
-  let iv-ok = (if eq-u8 code tls-suite-code-chacha20 then bytes/len iv == 12 else bytes/len iv == 12 || bytes/len iv == 4) in
+  let iv-ok = (if eq-u8 code suite-code-chacha20 then bytes/len iv == 12 else bytes/len iv == 12 || bytes/len iv == 4) in
   bytes/len key == suite-expected-key-len code && iv-ok
 
 #[inline(never)]
 init-aead-dma-slab: U8 -> U8 -> U8 -> I64 -> Bytes -> Bytes -> [MVar] Unit
 init-aead-dma-slab code hw-aes hw-clmul base key iv = do
   let
-    first = if bytes/len iv >= 4 then u32-to-u128 (bytes-read-le32 iv 0) else 0
-    rest = if bytes/len iv == 12 then u64-to-u128 (bytes-read-le64 iv 4) else 0
+    first = if bytes/len iv >= 4 then u32-to-u128 (read-le32 iv 0) else 0
+    rest = if bytes/len iv == 12 then u64-to-u128 (read-le64 iv 4) else 0
     k0 = if bytes/len key >= 16 then load-u128 key 0 else 0
     k1 = if bytes/len key == 32 then load-u128 key 16 else 0
   raw-store-u128 (wrapping-add-i64 base off-static-iv) (bit-or-u128 first (wrapping-shl-u128 rest 32))
   raw-store-u64 (wrapping-add-i64 base off-seq) 0
-  if eq-u8 code tls-suite-code-chacha20 then do
+  if eq-u8 code suite-code-chacha20 then do
       raw-store-u128 (wrapping-add-i64 base off-chacha-k0) k0
       raw-store-u128 (wrapping-add-i64 base (wrapping-add-i64 off-chacha-k0 16)) k1
     else do
       raw-store-u128 base k0
-      if eq-u8 code tls-suite-code-aes128-gcm then
+      if eq-u8 code suite-code-aes128-gcm then
           expand-aes128-dma (wrapping-add-i64 base 16) hw-aes k0 1 10
         else do
           raw-store-u128 (wrapping-add-i64 base 16) k1
@@ -5906,16 +5915,16 @@ init-aead-dma-slab code hw-aes hw-clmul base key iv = do
 -- | Allocate and pre-expand a DMA-backed `TlsAeadKey` for `suite`, `key`, and 12-byte `iv`.
 -- Returns an invalid handle (`tls-aead-key-is-valid k == False`) if key/IV lengths
 -- are wrong or DMA allocation fails.
-tls-aead-key-new: TlsCipherSuite -> Bytes -> Bytes -> [IO, MVar] TlsAeadKey
-tls-aead-key-new suite key iv =
+aead-key-new: CipherSuite -> Bytes -> Bytes -> [IO, MVar] AeadKey
+aead-key-new suite key iv =
   let code = suite-to-code suite in
   if key-lengths-valid code key iv then do
     dma <- engine-dma-alloc slab-bytes 4096
     if eq-u64 dma 0 then
-        tls-aead-key-empty ()
+        aead-key-empty ()
       else
         key-in-slab code dma 4096 key iv
-  else tls-aead-key-empty ()
+  else aead-key-empty ()
 
 -- | A key pre-expanded into storage the caller owns: `tls-aead-key-bytes`
 -- bytes at `base`, aligned to a page, which the key overwrites. A server that
@@ -5924,22 +5933,22 @@ tls-aead-key-new suite key iv =
 -- every key. `tls-aead-key-destroy` clears the key and leaves the storage
 -- to the caller. Returns an invalid handle if the key or IV length is wrong or
 -- `base` is zero.
-tls-aead-key-new-at: TlsCipherSuite -> Bytes -> Bytes -> U64 -> [MVar] TlsAeadKey
-tls-aead-key-new-at suite key iv base =
+aead-key-new-at: CipherSuite -> Bytes -> Bytes -> U64 -> [MVar] AeadKey
+aead-key-new-at suite key iv base =
   let code = suite-to-code suite in
   if key-lengths-valid code key iv && ne-u64 base 0 then do
     clear-key-blocks (wrapping-u64-to-i64 base) 32
     key-in-slab code base 0 key iv
-  else tls-aead-key-empty ()
+  else aead-key-empty ()
 
 -- | Bytes of storage a key occupies.
 #[no-alloc]
-tls-aead-key-bytes: U64
-tls-aead-key-bytes = slab-bytes
+aead-key-bytes: U64
+aead-key-bytes = slab-bytes
 
 -- | Expand a key into a zeroed slab. `owned` is the size to unmap when the
 -- key is destroyed, zero for storage the caller owns.
-key-in-slab: U8 -> U64 -> U32 -> Bytes -> Bytes -> [MVar] TlsAeadKey
+key-in-slab: U8 -> U64 -> U32 -> Bytes -> Bytes -> [MVar] AeadKey
 key-in-slab code dma owned key iv = do
   let
     base = wrapping-u64-to-i64 dma
@@ -5947,13 +5956,13 @@ key-in-slab code dma owned key iv = do
     hw-clmul = detect-hw-clmul ()
     hw-eor3 = wrapping-u32-to-u8 (gcm-has-eor3-probe 0)
   init-aead-dma-slab code hw-aes hw-clmul base key iv
-  raw-store-u8 (wrapping-add-i64 base off-kernel-phase) tls-rec-phase-established
+  raw-store-u8 (wrapping-add-i64 base off-kernel-phase) rec-phase-established
   raw-store-u32 (wrapping-add-i64 base off-kernel-epoch) 0
-  TlsAeadKey dma code hw-aes hw-clmul hw-eor3 owned
+  AeadKey dma code hw-aes hw-clmul hw-eor3 owned
 
 -- | Zero sensitive key material in the slab, and unmap the slab if the key owns it.
-tls-aead-key-destroy: TlsAeadKey -> [IO, MVar] IoError
-tls-aead-key-destroy k =
+aead-key-destroy: AeadKey -> [IO, MVar] IoError
+aead-key-destroy k =
   if eq-u64 k.aead-dma-base 0 then IoOk
   else do
     clear-key-blocks (wrapping-u64-to-i64 k.aead-dma-base) 8
@@ -5962,55 +5971,55 @@ tls-aead-key-destroy k =
 
 -- | Construct a bidirectional zero-copy `TlsFastConn` from TX and RX key/IV pairs.
 -- Returns an invalid handle (`tls-fast-conn-is-valid c == False`) on invalid inputs.
-tls-fast-conn-from-keys: TlsCipherSuite -> Bytes -> Bytes -> Bytes -> Bytes -> [IO, MVar] TlsFastConn
-tls-fast-conn-from-keys suite tx-key tx-iv rx-key rx-iv = do
-  tk <- tls-aead-key-new suite tx-key tx-iv
-  if not (tls-aead-key-is-valid tk) then tls-fast-conn-empty ()
+conn-from-keys: CipherSuite -> Bytes -> Bytes -> Bytes -> Bytes -> [IO, MVar] Conn
+conn-from-keys suite tx-key tx-iv rx-key rx-iv = do
+  tk <- aead-key-new suite tx-key tx-iv
+  if not (aead-key-is-valid tk) then fast-conn-empty ()
     else do
-      rk <- tls-aead-key-new suite rx-key rx-iv
-      if not (tls-aead-key-is-valid rk) then do
-          tls-aead-key-destroy tk
-          tls-fast-conn-empty ()
+      rk <- aead-key-new suite rx-key rx-iv
+      if not (aead-key-is-valid rk) then do
+          aead-key-destroy tk
+          fast-conn-empty ()
         else
-          TlsFastConn tk.aead-dma-base rk.aead-dma-base tk.aead-suite tk.aead-hw-aes tk.aead-hw-clmul tk.aead-pad tk.aead-slab-size
+          Conn tk.aead-dma-base rk.aead-dma-base tk.aead-suite tk.aead-hw-aes tk.aead-hw-clmul tk.aead-pad tk.aead-slab-size
 
 -- | `tls-fast-conn-from-keys` with both keys in storage the caller owns: two
 -- regions of `tls-aead-key-bytes` bytes, each aligned to a page.
-tls-fast-conn-from-keys-at: TlsCipherSuite -> Bytes -> Bytes -> Bytes -> Bytes -> U64 -> U64 -> [MVar] TlsFastConn
-tls-fast-conn-from-keys-at suite tx-key tx-iv rx-key rx-iv tx-base rx-base = do
-  tk <- tls-aead-key-new-at suite tx-key tx-iv tx-base
-  rk <- tls-aead-key-new-at suite rx-key rx-iv rx-base
-  if tls-aead-key-is-valid tk && tls-aead-key-is-valid rk then
-      TlsFastConn tk.aead-dma-base rk.aead-dma-base tk.aead-suite tk.aead-hw-aes tk.aead-hw-clmul tk.aead-pad 0
-    else tls-fast-conn-empty ()
+conn-from-keys-at: CipherSuite -> Bytes -> Bytes -> Bytes -> Bytes -> U64 -> U64 -> [MVar] Conn
+conn-from-keys-at suite tx-key tx-iv rx-key rx-iv tx-base rx-base = do
+  tk <- aead-key-new-at suite tx-key tx-iv tx-base
+  rk <- aead-key-new-at suite rx-key rx-iv rx-base
+  if aead-key-is-valid tk && aead-key-is-valid rk then
+      Conn tk.aead-dma-base rk.aead-dma-base tk.aead-suite tk.aead-hw-aes tk.aead-hw-clmul tk.aead-pad 0
+    else fast-conn-empty ()
 
 -- | Transition through the verified `Crypto.Tls.Kernel` close state, then zero and free both DMA slabs.
-tls-fast-conn-destroy: TlsFastConn -> [IO, MVar] IoError
-tls-fast-conn-destroy conn = do
-  closed <- tls-kernel-step-record (tls-fast-conn-load-kernel-state conn) tls-evt-close
+fast-conn-destroy: Conn -> [IO, MVar] IoError
+fast-conn-destroy conn = do
+  closed <- kernel-step-record (tls-fast-conn-load-kernel-state conn) evt-close
   tls-fast-conn-store-kernel-state conn closed
-  e1 <- tls-aead-key-destroy (tls-fast-conn-tx-key conn)
-  e2 <- tls-aead-key-destroy (tls-fast-conn-rx-key conn)
+  e1 <- aead-key-destroy (conn-tx-key conn)
+  e2 <- aead-key-destroy (conn-rx-key conn)
   if io-error-is-ok e1 then e2 else e1
 
 -- | Seal an outbound TLS 1.3 record in-place on `conn`, authorizing the state/sequence
 -- transition through the `by bv_decide`-verified `Crypto.Tls.Kernel.tls-kernel-step-record`.
 -- Fails closed (`0`) outside `Established` or at `seq == 2^64 - 1` to prevent nonce reuse.
 #[no-alloc]
-tls-fast-conn-seal-in-place: TlsFastConn -> I64 -> U32 -> U8 -> [MVar] U32
-tls-fast-conn-seal-in-place conn rec-addr plaintext-len inner-type =
-  tls-fast-conn-seal-from conn rec-addr (wrapping-add-i64 rec-addr 5) plaintext-len inner-type
+fast-conn-seal-in-place: Conn -> I64 -> U32 -> U8 -> [MVar] U32
+fast-conn-seal-in-place conn rec-addr plaintext-len inner-type =
+  conn-seal-from conn rec-addr (wrapping-add-i64 rec-addr 5) plaintext-len inner-type
 
 -- | Seal a TLS 1.3 record from `plaintext-len` bytes at `src`. The caller
 -- provides `plaintext-len + 22` writable bytes at `rec-addr`. `src` must be
 -- disjoint from that record or exactly `rec-addr + 5` for in-place sealing.
 -- Returns the wire length on success and zero without advancing on failure.
 #[no-alloc]
-tls-fast-conn-seal-from: TlsFastConn -> I64 -> I64 -> U32 -> U8 -> [MVar] U32
-tls-fast-conn-seal-from conn rec-addr src plaintext-len inner-type = do
-  let tx = tls-fast-conn-tx-key conn
+conn-seal-from: Conn -> I64 -> I64 -> U32 -> U8 -> [MVar] U32
+conn-seal-from conn rec-addr src plaintext-len inner-type = do
+  let tx = conn-tx-key conn
   st <- tls-fast-conn-load-kernel-state conn
-  let next = tls-kernel-step-record st tls-evt-seal
+  let next = kernel-step-record st evt-seal
   if eq-u8 next.rs-last-ok 0 then 0
     else do
       wire-len <- record-seal-from tx st.rs-tx-seq rec-addr src plaintext-len inner-type
@@ -6023,15 +6032,15 @@ tls-fast-conn-seal-from conn rec-addr src plaintext-len inner-type = do
 -- transition through the `by bv_decide`-verified `Crypto.Tls.Kernel.tls-kernel-step-record`.
 -- Fails closed (`rec-ok == 0`) outside `Established` or at `seq == 2^64 - 1`.
 #[no-alloc]
-tls-fast-conn-open-in-place: TlsFastConn -> I64 -> U32 -> [MVar] TlsFastRecord
-tls-fast-conn-open-in-place conn rec-addr wire-len = do
-  let rx = tls-fast-conn-rx-key conn
+fast-conn-open-in-place: Conn -> I64 -> U32 -> [MVar] Record
+fast-conn-open-in-place conn rec-addr wire-len = do
+  let rx = conn-rx-key conn
   st <- tls-fast-conn-load-kernel-state conn
-  let next = tls-kernel-step-record st tls-evt-open
+  let next = kernel-step-record st evt-open
   if eq-u8 next.rs-last-ok 0 then tls-fast-record-err ()
     else do
-      res <- tls-fast-record-open-in-place rx st.rs-rx-seq rec-addr wire-len
-      if ne-u8 res.rec-ok 0 then do
+      res <- fast-record-open-in-place rx st.rs-rx-seq rec-addr wire-len
+      if ne-u8 res.ok 0 then do
           tls-fast-conn-store-kernel-state conn next
           res
         else res
@@ -6039,21 +6048,21 @@ tls-fast-conn-open-in-place conn rec-addr wire-len = do
 -- | Read the negotiated TLS version flag stored in `conn` (`0` = TLS 1.3, `1` = TLS 1.2).
 #[inline(always)]
 #[no-alloc]
-tls-fast-conn-tls-version: TlsFastConn -> [MVar] U8
-tls-fast-conn-tls-version conn =
+conn-tls-version: Conn -> [MVar] U8
+conn-tls-version conn =
   if eq-u64 conn.conn-tx-base 0 then 0
   else raw-load-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-tx-base) off-tls-version)
 
 -- | Seal an outbound TLS 1.2 record in-place on `conn`, advancing the verified sequence counter.
 #[no-alloc]
-tls-fast-conn-seal-in-place-tls12: TlsFastConn -> I64 -> U32 -> U8 -> [MVar] U32
-tls-fast-conn-seal-in-place-tls12 conn rec-addr plaintext-len content-type = do
-  let tx = tls-fast-conn-tx-key conn
+fast-conn-seal-in-place-tls12: Conn -> I64 -> U32 -> U8 -> [MVar] U32
+fast-conn-seal-in-place-tls12 conn rec-addr plaintext-len content-type = do
+  let tx = conn-tx-key conn
   st <- tls-fast-conn-load-kernel-state conn
-  let next = tls-kernel-step-record st tls-evt-seal
+  let next = kernel-step-record st evt-seal
   if eq-u8 next.rs-last-ok 0 then 0
     else do
-      wire-len <- tls-fast-record-seal-in-place-tls12 tx st.rs-tx-seq rec-addr plaintext-len content-type
+      wire-len <- fast-record-seal-in-place-tls12 tx st.rs-tx-seq rec-addr plaintext-len content-type
       if gt-u32 wire-len 0 then do
           tls-fast-conn-store-kernel-state conn next
           wire-len
@@ -6061,22 +6070,22 @@ tls-fast-conn-seal-in-place-tls12 conn rec-addr plaintext-len content-type = do
 
 -- | Open an inbound TLS 1.2 record in-place on `conn`, advancing the verified sequence counter.
 #[no-alloc]
-tls-fast-conn-open-in-place-tls12: TlsFastConn -> I64 -> U32 -> [MVar] TlsFastRecord
-tls-fast-conn-open-in-place-tls12 conn rec-addr wire-len = do
-  let rx = tls-fast-conn-rx-key conn
+fast-conn-open-in-place-tls12: Conn -> I64 -> U32 -> [MVar] Record
+fast-conn-open-in-place-tls12 conn rec-addr wire-len = do
+  let rx = conn-rx-key conn
   st <- tls-fast-conn-load-kernel-state conn
-  let next = tls-kernel-step-record st tls-evt-open
+  let next = kernel-step-record st evt-open
   if eq-u8 next.rs-last-ok 0 then tls-fast-record-err ()
     else do
-      res <- tls-fast-record-open-in-place-tls12 rx st.rs-rx-seq rec-addr wire-len
-      if ne-u8 res.rec-ok 0 then do
+      res <- fast-record-open-in-place-tls12 rx st.rs-rx-seq rec-addr wire-len
+      if ne-u8 res.ok 0 then do
           tls-fast-conn-store-kernel-state conn next
           res
         else res
 
 -- | Re-key an existing DMA `TlsAeadKey` slab in place (zero new DMA allocations):
 -- zeroes previous round keys, expands `(new-key, new-iv)`, and resets sequence to `0`.
-rekey-aead-slab-in-place: TlsAeadKey -> Bytes -> Bytes -> [MVar] Bool
+rekey-aead-slab-in-place: AeadKey -> Bytes -> Bytes -> [MVar] Bool
 rekey-aead-slab-in-place k new-key new-iv =
   if eq-u64 k.aead-dma-base 0 then False
   else if not (key-lengths-valid k.aead-suite new-key new-iv) then False
@@ -6088,82 +6097,82 @@ rekey-aead-slab-in-place k new-key new-iv =
 
 -- | Rotate the TX traffic key/IV of `conn` in place (RFC 8446 section 7.2 KeyUpdate),
 -- advancing `tx-epoch` and resetting `tx-seq = 0` via `Crypto.Tls.Kernel.tls-kernel-step-record`.
-tls-fast-conn-update-tx-key: TlsFastConn -> Bytes -> Bytes -> [MVar] Bool
-tls-fast-conn-update-tx-key conn new-key new-iv = do
+conn-update-tx-key: Conn -> Bytes -> Bytes -> [MVar] Bool
+conn-update-tx-key conn new-key new-iv = do
   st <- tls-fast-conn-load-kernel-state conn
-  let next = tls-kernel-step-record st tls-evt-tx-key-update
+  let next = kernel-step-record st evt-tx-key-update
   if eq-u8 next.rs-last-ok 0 then do
       tls-fast-conn-store-kernel-state conn next
       False
-    else if rekey-aead-slab-in-place (tls-fast-conn-tx-key conn) new-key new-iv then do
+    else if rekey-aead-slab-in-place (conn-tx-key conn) new-key new-iv then do
       tls-fast-conn-store-kernel-state conn next
       True
     else False
 
 -- | Rotate the RX traffic key/IV of `conn` in place (RFC 8446 section 7.2 KeyUpdate),
 -- advancing `rx-epoch` and resetting `rx-seq = 0` via `Crypto.Tls.Kernel.tls-kernel-step-record`.
-tls-fast-conn-update-rx-key: TlsFastConn -> Bytes -> Bytes -> [MVar] Bool
-tls-fast-conn-update-rx-key conn new-key new-iv = do
+conn-update-rx-key: Conn -> Bytes -> Bytes -> [MVar] Bool
+conn-update-rx-key conn new-key new-iv = do
   st <- tls-fast-conn-load-kernel-state conn
-  let next = tls-kernel-step-record st tls-evt-rx-key-update
+  let next = kernel-step-record st evt-rx-key-update
   if eq-u8 next.rs-last-ok 0 then do
       tls-fast-conn-store-kernel-state conn next
       False
-    else if rekey-aead-slab-in-place (tls-fast-conn-rx-key conn) new-key new-iv then do
+    else if rekey-aead-slab-in-place (conn-rx-key conn) new-key new-iv then do
       tls-fast-conn-store-kernel-state conn next
       True
     else False
 
 nat-seq-to-u64: Nat -> Option U64
 nat-seq-to-u64 n =
-  if n >= tls-max-record-seq then None
+  if n >= max-record-seq then None
   else case checked-to-i64 n of
     Some s -> Some (wrapping-i64-to-u64 s)
     None -> None
 
 -- | Construct a bidirectional zero-copy `TlsFastConn` directly from `Crypto.Tls.TlsTrafficKeyMaterial`,
 -- installing both traffic keys/IVs and synchronizing exact active TX/RX sequence numbers.
-tls-fast-conn-from-tkm: TlsTrafficKeyMaterial -> [IO, MVar] TlsFastConn
-tls-fast-conn-from-tkm tkm =
-  case (nat-seq-to-u64 (tls-tkm-tx-seq tkm), nat-seq-to-u64 (tls-tkm-rx-seq tkm)) of
+conn-from-tkm: TrafficKeyMaterial -> [IO, MVar] Conn
+conn-from-tkm tkm =
+  case (nat-seq-to-u64 (tkm-tx-seq tkm), nat-seq-to-u64 (tkm-rx-seq tkm)) of
     (Some tx-seq, Some rx-seq) -> do
-      conn <- tls-fast-conn-from-keys
-            (tls-tkm-suite tkm)
-            (tls-tkm-tx-key tkm)
-            (tls-tkm-tx-iv tkm)
-            (tls-tkm-rx-key tkm)
-            (tls-tkm-rx-iv tkm)
-      conn-at-sequence conn (tls-tkm-version tkm) tx-seq rx-seq
-    _ -> tls-fast-conn-empty ()
+      conn <- conn-from-keys
+            (tkm-suite tkm)
+            (tkm-tx-key tkm)
+            (tkm-tx-iv tkm)
+            (tkm-rx-key tkm)
+            (tkm-rx-iv tkm)
+      conn-at-sequence conn (tkm-version tkm) tx-seq rx-seq
+    _ -> fast-conn-empty ()
 
 -- | `tls-fast-conn-from-tkm` with both keys in storage the caller owns: two
 -- regions of `tls-aead-key-bytes` bytes, each aligned to a page.
-tls-fast-conn-from-tkm-at: TlsTrafficKeyMaterial -> U64 -> U64 -> [MVar] TlsFastConn
-tls-fast-conn-from-tkm-at tkm tx-base rx-base =
-  case (nat-seq-to-u64 (tls-tkm-tx-seq tkm), nat-seq-to-u64 (tls-tkm-rx-seq tkm)) of
+conn-from-tkm-at: TrafficKeyMaterial -> U64 -> U64 -> [MVar] Conn
+conn-from-tkm-at tkm tx-base rx-base =
+  case (nat-seq-to-u64 (tkm-tx-seq tkm), nat-seq-to-u64 (tkm-rx-seq tkm)) of
     (Some tx-seq, Some rx-seq) -> do
-      conn <- tls-fast-conn-from-keys-at
-            (tls-tkm-suite tkm)
-            (tls-tkm-tx-key tkm)
-            (tls-tkm-tx-iv tkm)
-            (tls-tkm-rx-key tkm)
-            (tls-tkm-rx-iv tkm)
+      conn <- conn-from-keys-at
+            (tkm-suite tkm)
+            (tkm-tx-key tkm)
+            (tkm-tx-iv tkm)
+            (tkm-rx-key tkm)
+            (tkm-rx-iv tkm)
             tx-base
             rx-base
-      conn-at-sequence conn (tls-tkm-version tkm) tx-seq rx-seq
-    _ -> tls-fast-conn-empty ()
+      conn-at-sequence conn (tkm-version tkm) tx-seq rx-seq
+    _ -> fast-conn-empty ()
 
 -- | Record the protocol version and the sequence numbers the handshake reached.
-conn-at-sequence: TlsFastConn -> TlsVersion -> U64 -> U64 -> [MVar] TlsFastConn
+conn-at-sequence: Conn -> Version -> U64 -> U64 -> [MVar] Conn
 conn-at-sequence conn version tx-seq rx-seq =
-  if tls-fast-conn-is-valid conn then do
+  if fast-conn-is-valid conn then do
       let ver-flag = (case version of Tls12 -> (1: U8); Tls13 -> (0: U8))
       raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-tx-base) off-tls-version) ver-flag
       raw-store-u8 (wrapping-add-i64 (wrapping-u64-to-i64 conn.conn-rx-base) off-tls-version) ver-flag
-      tls-aead-key-set-seq (tls-fast-conn-tx-key conn) tx-seq
-      tls-aead-key-set-seq (tls-fast-conn-rx-key conn) rx-seq
+      aead-key-set-seq (conn-tx-key conn) tx-seq
+      aead-key-set-seq (conn-rx-key conn) rx-seq
       conn
-    else tls-fast-conn-empty ()
+    else fast-conn-empty ()
 
 -- =========================================================================
 -- 10. `Crypto.Tls` Server & Client Handshake Wrappers & Traffic-Key Handoff
@@ -6171,116 +6180,116 @@ conn-at-sequence conn version tx-seq rx-seq =
 
 -- | Wrapper driving a `Crypto.Tls.TlsServer` handshake before handing off
 -- traffic keys to the zero-copy `TlsFastConn` record layer.
-data TlsFastHandshake
-  | MkTlsFastHandshake: TlsServer -> TlsFastHandshake
+data Handshake
+  | MkTlsFastHandshake: Server -> Handshake
 
 -- | Start a TLS 1.3 server handshake via `Crypto.Tls.tls-server-new`.
-tls-fast-server-new: TlsConfig -> Bytes -> Result TlsError TlsFastHandshake
-tls-fast-server-new cfg entropy = case tls-server-new cfg entropy of
+fast-server-new: tls/Config -> Bytes -> Result Error Handshake
+fast-server-new cfg entropy = case server-new cfg entropy of
   Err e -> Err e
   Ok srv -> Ok (MkTlsFastHandshake srv)
 
 -- | Feed incoming handshake wire bytes via `Crypto.Tls.tls-server-feed`.
 -- Returns `(next-hs, outbound-wire, decrypted-app-data, peer-eof)`.
-tls-fast-server-feed: TlsFastHandshake -> Bytes -> Result TlsError (TlsFastHandshake, Bytes, Bytes, Bool)
-tls-fast-server-feed hs incoming = case hs of
-  MkTlsFastHandshake srv -> case tls-server-feed srv incoming of
+fast-server-feed: Handshake -> Bytes -> Result Error (Handshake, Bytes, Bytes, Bool)
+fast-server-feed hs incoming = case hs of
+  MkTlsFastHandshake srv -> case server-feed srv incoming of
     Err e -> Err e
     Ok out ->
-      Ok (MkTlsFastHandshake (tls-out-state out), tls-out-wire out, tls-out-data out, tls-out-eof out)
+      Ok (MkTlsFastHandshake (out-state out), out-wire out, out-data out, out-eof out)
 
 -- | Return `True` once the underlying `Crypto.Tls.TlsServer` handshake is complete.
-tls-fast-server-handshake-complete: TlsFastHandshake -> Bool
-tls-fast-server-handshake-complete hs = case hs of
-  MkTlsFastHandshake srv -> tls-server-handshake-complete srv
+fast-server-handshake-complete: Handshake -> Bool
+fast-server-handshake-complete hs = case hs of
+  MkTlsFastHandshake srv -> server-handshake-complete srv
 
 -- | Inspect the negotiated `TlsConnectionState` of the underlying server.
-tls-fast-server-state: TlsFastHandshake -> TlsConnectionState
-tls-fast-server-state hs = case hs of
-  MkTlsFastHandshake srv -> tls-server-state srv
+fast-server-state: Handshake -> ConnectionState
+fast-server-state hs = case hs of
+  MkTlsFastHandshake srv -> server-state srv
 
 -- | Hand off the actual negotiated RFC 8446 1-RTT server traffic keys and sequence
 -- numbers directly into a zero-copy `TlsFastConn` once the handshake is complete.
-tls-fast-server-handoff: TlsFastHandshake -> [IO, MVar] TlsFastConn
-tls-fast-server-handoff hs = case hs of
-  MkTlsFastHandshake srv -> case tls-server-traffic-keys srv of
-    Err _ -> tls-fast-conn-empty ()
-    Ok tkm -> tls-fast-conn-from-tkm tkm
+fast-server-handoff: Handshake -> [IO, MVar] Conn
+fast-server-handoff hs = case hs of
+  MkTlsFastHandshake srv -> case server-traffic-keys srv of
+    Err _ -> fast-conn-empty ()
+    Ok tkm -> conn-from-tkm tkm
 
 -- | `tls-fast-server-handoff` with both keys in storage the caller owns: two
 -- regions of `tls-aead-key-bytes` bytes, each aligned to a page.
-tls-fast-server-handoff-at: TlsFastHandshake -> U64 -> U64 -> [MVar] TlsFastConn
-tls-fast-server-handoff-at hs tx-base rx-base = case hs of
-  MkTlsFastHandshake srv -> case tls-server-traffic-keys srv of
-    Err _ -> tls-fast-conn-empty ()
-    Ok tkm -> tls-fast-conn-from-tkm-at tkm tx-base rx-base
+fast-server-handoff-at: Handshake -> U64 -> U64 -> [MVar] Conn
+fast-server-handoff-at hs tx-base rx-base = case hs of
+  MkTlsFastHandshake srv -> case server-traffic-keys srv of
+    Err _ -> fast-conn-empty ()
+    Ok tkm -> conn-from-tkm-at tkm tx-base rx-base
 
 -- | Hand off negotiated cipher suite and traffic secrets/keys into a zero-copy
 -- `TlsFastConn` once `tls-fast-server-handshake-complete` is `True`.
 -- Returns an invalid `TlsFastConn` if handshake is incomplete or keys invalid.
-tls-fast-server-handoff-keys: TlsFastHandshake -> Bytes -> Bytes -> Bytes -> Bytes -> [IO, MVar] TlsFastConn
-tls-fast-server-handoff-keys hs tx-key tx-iv rx-key rx-iv = case hs of
+fast-server-handoff-keys: Handshake -> Bytes -> Bytes -> Bytes -> Bytes -> [IO, MVar] Conn
+fast-server-handoff-keys hs tx-key tx-iv rx-key rx-iv = case hs of
   MkTlsFastHandshake srv ->
-    if not (tls-server-handshake-complete srv) then tls-fast-conn-empty ()
+    if not (server-handshake-complete srv) then fast-conn-empty ()
     else
-      let suite = tls-state-cipher-suite (tls-server-state srv) in
-      tls-fast-conn-from-keys suite tx-key tx-iv rx-key rx-iv
+      let suite = state-cipher-suite (server-state srv) in
+      conn-from-keys suite tx-key tx-iv rx-key rx-iv
 
 -- | Derive bidirectional zero-copy fast-path traffic keys directly from a
 -- completed `TlsServer` handshake via RFC 8446 section 7.5 key export.
-tls-fast-server-handoff-exported: TlsFastHandshake -> Bytes -> [IO, MVar] TlsFastConn
-tls-fast-server-handoff-exported hs context = case hs of
+fast-server-handoff-exported: Handshake -> Bytes -> [IO, MVar] Conn
+fast-server-handoff-exported hs context = case hs of
   MkTlsFastHandshake srv ->
-    if not (tls-server-handshake-complete srv) then tls-fast-conn-empty ()
+    if not (server-handshake-complete srv) then fast-conn-empty ()
     else
-      let suite = tls-state-cipher-suite (tls-server-state srv) in
-      let klen = if tls-cipher-suite-key-bits suite == 128 then 16 else 32 in
-      case tls-server-export-keying-material srv "EXPORTER-cinch-fast-s2c" context klen of
-        Err _ -> tls-fast-conn-empty ()
-        Ok tx-key -> case tls-server-export-keying-material srv "EXPORTER-cinch-fast-s2c-iv" context 12 of
-          Err _ -> tls-fast-conn-empty ()
-          Ok tx-iv -> case tls-server-export-keying-material srv "EXPORTER-cinch-fast-c2s" context klen of
-            Err _ -> tls-fast-conn-empty ()
-            Ok rx-key -> case tls-server-export-keying-material srv "EXPORTER-cinch-fast-c2s-iv" context 12 of
-              Err _ -> tls-fast-conn-empty ()
-              Ok rx-iv -> tls-fast-conn-from-keys suite tx-key tx-iv rx-key rx-iv
+      let suite = state-cipher-suite (server-state srv) in
+      let klen = if cipher-suite-key-bits suite == 128 then 16 else 32 in
+      case server-export-keying-material srv "EXPORTER-cinch-fast-s2c" context klen of
+        Err _ -> fast-conn-empty ()
+        Ok tx-key -> case server-export-keying-material srv "EXPORTER-cinch-fast-s2c-iv" context 12 of
+          Err _ -> fast-conn-empty ()
+          Ok tx-iv -> case server-export-keying-material srv "EXPORTER-cinch-fast-c2s" context klen of
+            Err _ -> fast-conn-empty ()
+            Ok rx-key -> case server-export-keying-material srv "EXPORTER-cinch-fast-c2s-iv" context 12 of
+              Err _ -> fast-conn-empty ()
+              Ok rx-iv -> conn-from-keys suite tx-key tx-iv rx-key rx-iv
 
 -- | Wrapper driving a `Crypto.Tls.TlsClient` handshake before handing off
 -- real 1-RTT traffic keys to the zero-copy `TlsFastConn` record layer.
-data TlsFastClientHandshake
-  | MkTlsFastClientHandshake: TlsClient -> TlsFastClientHandshake
+data ClientHandshake
+  | MkTlsFastClientHandshake: Client -> ClientHandshake
 
 -- | Start a TLS 1.3 client handshake via `Crypto.Tls.tls-client-start`.
-tls-fast-client-start: TlsConfig -> Bytes -> Result TlsError (TlsFastClientHandshake, Bytes)
-tls-fast-client-start cfg entropy = case tls-client-start cfg entropy of
+client-start: tls/Config -> Bytes -> Result Error (ClientHandshake, Bytes)
+client-start cfg entropy = case tls/client-start cfg entropy of
   Err e -> Err e
   Ok (cli, wire) -> Ok (MkTlsFastClientHandshake cli, wire)
 
 -- | Feed incoming handshake wire bytes into `TlsFastClientHandshake`.
-tls-fast-client-feed: TlsFastClientHandshake -> Bytes -> Result TlsError (TlsFastClientHandshake, Bytes, Bytes, Bool)
-tls-fast-client-feed hs incoming = case hs of
-  MkTlsFastClientHandshake cli -> case tls-client-feed cli incoming of
+client-feed: ClientHandshake -> Bytes -> Result Error (ClientHandshake, Bytes, Bytes, Bool)
+client-feed hs incoming = case hs of
+  MkTlsFastClientHandshake cli -> case tls/client-feed cli incoming of
     Err e -> Err e
     Ok out ->
-      Ok (MkTlsFastClientHandshake (tls-out-state out), tls-out-wire out, tls-out-data out, tls-out-eof out)
+      Ok (MkTlsFastClientHandshake (out-state out), out-wire out, out-data out, out-eof out)
 
 -- | Return `True` once the underlying `Crypto.Tls.TlsClient` handshake is complete.
-tls-fast-client-handshake-complete: TlsFastClientHandshake -> Bool
-tls-fast-client-handshake-complete hs = case hs of
-  MkTlsFastClientHandshake cli -> tls-client-handshake-complete cli
+client-handshake-complete: ClientHandshake -> Bool
+client-handshake-complete hs = case hs of
+  MkTlsFastClientHandshake cli -> tls/client-handshake-complete cli
 
 -- | Inspect the negotiated `TlsConnectionState` of the underlying client.
-tls-fast-client-state: TlsFastClientHandshake -> TlsConnectionState
-tls-fast-client-state hs = case hs of
-  MkTlsFastClientHandshake cli -> tls-client-state cli
+client-state: ClientHandshake -> ConnectionState
+client-state hs = case hs of
+  MkTlsFastClientHandshake cli -> tls/client-state cli
 
 -- | Hand off the actual negotiated RFC 8446 1-RTT client traffic keys and sequence
 -- numbers directly into a zero-copy `TlsFastConn` once the handshake is complete.
-tls-fast-client-handoff: TlsFastClientHandshake -> [IO, MVar] TlsFastConn
-tls-fast-client-handoff hs = case hs of
-  MkTlsFastClientHandshake cli -> case tls-client-traffic-keys cli of
-    Err _ -> tls-fast-conn-empty ()
-    Ok tkm -> tls-fast-conn-from-tkm tkm
+client-handoff: ClientHandshake -> [IO, MVar] Conn
+client-handoff hs = case hs of
+  MkTlsFastClientHandshake cli -> case client-traffic-keys cli of
+    Err _ -> fast-conn-empty ()
+    Ok tkm -> conn-from-tkm tkm
 
 -- =========================================================================
 -- 11. Phase-Indexed Compile-Time-Safe TLS 1.3 Channel Handles (GADT)
@@ -6289,82 +6298,82 @@ tls-fast-client-handoff hs = case hs of
 -- | Phase-indexed TLS 1.3 channel handle (`0 = Handshaking`, `1 = Established 1-RTT`,
 -- `2 = Closed`). Rigid-index GADT refinement makes calling 1-RTT seal, open, or
 -- KeyUpdate on a handshaking or closed channel a compile-time type error.
-data TlsTypedChannel (phase: Nat)
-  | TlsChanHandshaking: TlsClient -> TlsTypedChannel 0
-  | TlsChanEstablished: TlsFastConn -> TlsTypedChannel 1
-  | TlsChanClosed: TlsTypedChannel 2
+data TypedChannel (phase: Nat)
+  | ChanHandshaking: Client -> TypedChannel 0
+  | ChanEstablished: Conn -> TypedChannel 1
+  | ChanClosed: TypedChannel 2
 
 -- | Begin a TLS 1.3 client handshake in phase `0` (`Handshaking`).
-tls-typed-client-start: TlsConfig -> Bytes -> Result TlsError (TlsTypedChannel 0, Bytes)
-tls-typed-client-start cfg entropy = case tls-client-start cfg entropy of
+typed-client-start: tls/Config -> Bytes -> Result Error (TypedChannel 0, Bytes)
+typed-client-start cfg entropy = case tls/client-start cfg entropy of
   Err e -> Err e
-  Ok (cli, wire) -> Ok (TlsChanHandshaking cli, wire)
+  Ok (cli, wire) -> Ok (ChanHandshaking cli, wire)
 
 -- | Feed incoming handshake wire bytes into a phase-`0` handshaking client channel.
-tls-typed-client-feed: TlsTypedChannel 0 -> Bytes -> Result TlsError (TlsTypedChannel 0, Bytes, Bytes, Bool)
-tls-typed-client-feed ch incoming = case ch of
-  TlsChanHandshaking cli -> case tls-client-feed cli incoming of
+typed-client-feed: TypedChannel 0 -> Bytes -> Result Error (TypedChannel 0, Bytes, Bytes, Bool)
+typed-client-feed ch incoming = case ch of
+  ChanHandshaking cli -> case tls/client-feed cli incoming of
     Err e -> Err e
     Ok out ->
-      Ok (TlsChanHandshaking (tls-out-state out), tls-out-wire out, tls-out-data out, tls-out-eof out)
+      Ok (ChanHandshaking (out-state out), out-wire out, out-data out, out-eof out)
 
 -- | Promote a completed phase-`0` handshake into a phase-`1` established 1-RTT channel
 -- by handing off the negotiated RFC 8446 traffic keys to a zero-copy `TlsFastConn`.
 -- Fails closed with `Err` if the handshake has not reached `TlsEstablished`.
-tls-typed-client-establish: TlsTypedChannel 0 -> [IO, MVar] Result TlsError (TlsTypedChannel 1)
-tls-typed-client-establish ch = case ch of
-  TlsChanHandshaking cli -> case tls-client-traffic-keys cli of
+typed-client-establish: TypedChannel 0 -> [IO, MVar] Result Error (TypedChannel 1)
+typed-client-establish ch = case ch of
+  ChanHandshaking cli -> case client-traffic-keys cli of
     Err e -> Err e
     Ok tkm -> do
-      conn <- tls-fast-conn-from-tkm tkm
-      if tls-fast-conn-is-valid conn then Ok (TlsChanEstablished conn)
-        else Err (TlsProtocolError AlertInternalError "failed to allocate zero-copy TLS 1.3 key slab")
+      conn <- conn-from-tkm tkm
+      if fast-conn-is-valid conn then Ok (ChanEstablished conn)
+        else Err (ProtocolError AlertInternalError "failed to allocate zero-copy TLS 1.3 key slab")
 
 -- | Wrap an already-established `TlsFastConn` in a phase-`1` typed channel.
-tls-typed-from-established: TlsFastConn -> TlsTypedChannel 1
-tls-typed-from-established conn = TlsChanEstablished conn
+typed-from-established: Conn -> TypedChannel 1
+typed-from-established conn = ChanEstablished conn
 
 -- | Extract the live 1-RTT `TlsFastConn` exclusively from an established (`phase == 1`)
 -- channel. Handshaking (`0`) and closed (`2`) channels are statically refuted.
-tls-typed-conn: TlsTypedChannel 1 -> TlsFastConn
-tls-typed-conn ch = case ch of
-  TlsChanEstablished conn -> conn
+typed-conn: TypedChannel 1 -> Conn
+typed-conn ch = case ch of
+  ChanEstablished conn -> conn
 
 -- | Seal an outbound 1-RTT record in place exclusively on an established (`phase == 1`) channel.
 #[no-alloc]
-tls-typed-seal-in-place: TlsTypedChannel 1 -> I64 -> U32 -> U8 -> [MVar] U32
-tls-typed-seal-in-place ch rec-addr plaintext-len inner-type = case ch of
-  TlsChanEstablished conn -> tls-fast-conn-seal-in-place conn rec-addr plaintext-len inner-type
+typed-seal-in-place: TypedChannel 1 -> I64 -> U32 -> U8 -> [MVar] U32
+typed-seal-in-place ch rec-addr plaintext-len inner-type = case ch of
+  ChanEstablished conn -> fast-conn-seal-in-place conn rec-addr plaintext-len inner-type
 
 -- | Open an inbound 1-RTT record in place exclusively on an established (`phase == 1`) channel.
 #[no-alloc]
-tls-typed-open-in-place: TlsTypedChannel 1 -> I64 -> U32 -> [MVar] TlsFastRecord
-tls-typed-open-in-place ch rec-addr wire-len = case ch of
-  TlsChanEstablished conn -> tls-fast-conn-open-in-place conn rec-addr wire-len
+typed-open-in-place: TypedChannel 1 -> I64 -> U32 -> [MVar] Record
+typed-open-in-place ch rec-addr wire-len = case ch of
+  ChanEstablished conn -> fast-conn-open-in-place conn rec-addr wire-len
 
 -- | Rotate TX 1-RTT traffic keys exclusively on an established (`phase == 1`) channel.
-tls-typed-update-tx-key: TlsTypedChannel 1 -> Bytes -> Bytes -> [MVar] Bool
-tls-typed-update-tx-key ch new-key new-iv = case ch of
-  TlsChanEstablished conn -> tls-fast-conn-update-tx-key conn new-key new-iv
+typed-update-tx-key: TypedChannel 1 -> Bytes -> Bytes -> [MVar] Bool
+typed-update-tx-key ch new-key new-iv = case ch of
+  ChanEstablished conn -> conn-update-tx-key conn new-key new-iv
 
 -- | Rotate RX 1-RTT traffic keys exclusively on an established (`phase == 1`) channel.
-tls-typed-update-rx-key: TlsTypedChannel 1 -> Bytes -> Bytes -> [MVar] Bool
-tls-typed-update-rx-key ch new-key new-iv = case ch of
-  TlsChanEstablished conn -> tls-fast-conn-update-rx-key conn new-key new-iv
+typed-update-rx-key: TypedChannel 1 -> Bytes -> Bytes -> [MVar] Bool
+typed-update-rx-key ch new-key new-iv = case ch of
+  ChanEstablished conn -> conn-update-rx-key conn new-key new-iv
 
 -- | Inspect the protocol phase tag across any `TlsTypedChannel ph`.
-tls-typed-phase: forall (ph: Nat). TlsTypedChannel ph -> Nat
-tls-typed-phase ch = case ch of
-  TlsChanHandshaking _ -> 0
-  TlsChanEstablished _ -> 1
-  TlsChanClosed -> 2
+typed-phase: forall (ph: Nat). TypedChannel ph -> Nat
+typed-phase ch = case ch of
+  ChanHandshaking _ -> 0
+  ChanEstablished _ -> 1
+  ChanClosed -> 2
 
 -- | Close any phase-indexed TLS channel, zeroing/releasing established DMA slabs
 -- and transitioning into the absorbing closed phase (`2`).
-tls-typed-close: forall (ph: Nat). TlsTypedChannel ph -> [IO, MVar] TlsTypedChannel 2
-tls-typed-close ch = case ch of
-  TlsChanHandshaking _ -> TlsChanClosed
-  TlsChanEstablished conn -> do
-    tls-fast-conn-destroy conn
-    TlsChanClosed
-  TlsChanClosed -> TlsChanClosed
+typed-close: forall (ph: Nat). TypedChannel ph -> [IO, MVar] TypedChannel 2
+typed-close ch = case ch of
+  ChanHandshaking _ -> ChanClosed
+  ChanEstablished conn -> do
+    fast-conn-destroy conn
+    ChanClosed
+  ChanClosed -> ChanClosed

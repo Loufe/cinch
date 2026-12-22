@@ -1,24 +1,26 @@
 -- Streaming binary records. A one-byte token precedes each scalar or
 -- boundary. Counts, tags and UTF-8 byte lengths are little-endian I64s.
 -- Fields are named so an optional lookup can leave the next field unread.
+import data/mutable/var as var
+import data/bytes-builder as bytes-builder
 import algebra/arithmetic
 import data/bool
 import data/bytes as bytes
 import data/bytes
-import data/bytes-builder
+import data/bytes-builder (BytesBuilder, push-u8, push-u64-le, push-bytes, finish)
 import data/mutable (run-mut)
-import data/mutable/var
+import data/mutable/var (Var, read, write, modify)
 import data/nat (checked-from-i64)
 import data/option (Some, None)
 import data/result (Result)
 import data/serde
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import effect/throw (Throw, throw, try-result)
 import prim/machine (eq-u8, wrapping-i64-to-u64, wrapping-u64-to-i64)
 import relation/eq
 import relation/ord
 
-export encode-binary, decode-binary-with, decode-binary, binary-sink, binary-source
+export encode, decode-with, decode, sink, source
 
 unit-tag: U8
 unit-tag = 0
@@ -42,37 +44,37 @@ end-record-tag: U8
 end-record-tag = 9
 
 write-number: BytesBuilder %1 -> U8 -> I64 -> BytesBuilder
-write-number b tag n = bb-push-u64-le (bb-push-u8 b tag) (wrapping-i64-to-u64 n)
+write-number b tag n = push-u64-le (push-u8 b tag) (wrapping-i64-to-u64 n)
 
 write-text: BytesBuilder %1 -> U8 -> String -> BytesBuilder
-write-text b tag s = bb-push-bytes (write-number b tag (byte-length-i64 s)) (to-bytes s)
+write-text b tag s = push-bytes (write-number b tag (byte-length-i64 s)) (to-bytes s)
 
-binary-sink: forall (r: Region). Var r BytesBuilder -> SerSink r String
-binary-sink out = SerSink {
+sink: forall (r: Region). Var r BytesBuilder -> SerSink r String
+sink out = SerSink {
   ser-error = \message -> throw message,
-  ser-unit = \_ -> var-modify out (\b -> bb-push-u8 b unit-tag),
-  ser-bool = \x -> var-modify out (\b -> bb-push-u8 b (if x then true-tag else false-tag)),
-  ser-i64 = \n -> var-modify out (\b -> write-number b int-tag n),
-  ser-string = \s -> var-modify out (\b -> write-text b string-tag s),
-  ser-list-begin = \n -> var-modify out (\b -> write-number b list-tag n),
-  ser-list-end = \_ -> var-modify out (\b -> bb-push-u8 b end-list-tag),
-  ser-record-begin = \tag -> var-modify out (\b -> write-number b record-tag tag),
-  ser-field = \s -> var-modify out (\b -> write-text b field-tag s),
-  ser-record-end = \_ -> var-modify out (\b -> bb-push-u8 b end-record-tag),
+  ser-unit = \_ -> modify out (\b -> push-u8 b unit-tag),
+  ser-bool = \x -> modify out (\b -> push-u8 b (if x then true-tag else false-tag)),
+  ser-i64 = \n -> modify out (\b -> write-number b int-tag n),
+  ser-string = \s -> modify out (\b -> write-text b string-tag s),
+  ser-list-begin = \n -> modify out (\b -> write-number b list-tag n),
+  ser-list-end = \_ -> modify out (\b -> push-u8 b end-list-tag),
+  ser-record-begin = \tag -> modify out (\b -> write-number b record-tag tag),
+  ser-field = \s -> modify out (\b -> write-text b field-tag s),
+  ser-record-end = \_ -> modify out (\b -> push-u8 b end-record-tag),
 }
 
-encode-binary: forall a. Serialize a => a -> Result String Bytes
-encode-binary value = run-mut (try-result (do
-  out <- var-new (bb-new ())
-  serialize-into (binary-sink out) value
-  buf <- var-read out
-  pure (bb-finish buf)))
+encode: forall a. Serialize a => a -> Result String Bytes
+encode value = run-mut (try-result (do
+  out <- var/new (bytes-builder/new ())
+  serialize-into (sink out) value
+  buf <- read out
+  pure (finish buf)))
 
 read-tag: forall (r: Region). Bytes -> Var r Nat -> [Mut r, Throw String] U8
 read-tag bytes pos = do
-  i <- var-read pos
+  i <- read pos
   if i < len bytes then (do
-    var-write pos (i + 1)
+    write pos (i + 1)
     pure (get-u8 bytes i)) else throw "truncated token"
 
 expect: forall (r: Region). Bytes -> Var r Nat -> U8 -> [Mut r, Throw String] Unit
@@ -90,19 +92,19 @@ read-bool bytes pos = do
 read-number: forall (r: Region). Bytes -> Var r Nat -> U8 -> [Mut r, Throw String] I64
 read-number bytes pos tag = do
   expect bytes pos tag
-  i <- var-read pos
+  i <- read pos
   if i + 8 <= len bytes then (do
-    var-write pos (i + 8)
+    write pos (i + 8)
     pure (wrapping-u64-to-i64 (load-le64 bytes i))) else throw "truncated integer"
 
 read-text: forall (r: Region). Bytes -> Var r Nat -> U8 -> [Mut r, Throw String] String
 read-text bytes pos tag = do
   len <- read-number bytes pos tag
-  i <- var-read pos
+  i <- read pos
   case checked-from-i64 len of
     None -> throw "negative string length"
     Some n -> if i + n <= bytes/len bytes then (do
-      var-write pos (i + n)
+      write pos (i + n)
       let buf = new n
           copied = copy-range buf bytes 0 i n
       case from-bytes buf of
@@ -111,15 +113,15 @@ read-text bytes pos tag = do
 
 read-field: forall (r: Region). Bytes -> Var r Nat -> String -> [Mut r, Throw String] Bool
 read-field bytes pos name = do
-  start <- var-read pos
+  start <- read pos
   if start < len bytes && eq-u8 (get-u8 bytes start) field-tag then (do
     actual <- read-text bytes pos field-tag
     if actual == name then pure True else (do
-      var-write pos start
+      write pos start
       pure False)) else pure False
 
-binary-source: forall (r: Region). Bytes -> Var r Nat -> DeSource r String
-binary-source bytes pos = DeSource {
+source: forall (r: Region). Bytes -> Var r Nat -> DeSource r String
+source bytes pos = DeSource {
   de-unit = \_ -> expect bytes pos unit-tag,
   de-bool = \_ -> read-bool bytes pos,
   de-i64 = \_ -> read-number bytes pos int-tag,
@@ -133,12 +135,12 @@ binary-source bytes pos = DeSource {
   de-attachment = \_ -> throw "unregistered trace payload",
 }
 
-decode-binary: forall a. Deserialize a => Bytes -> Result String a
-decode-binary bytes = decode-binary-with empty-registry bytes
+decode: forall a. Deserialize a => Bytes -> Result String a
+decode bytes = decode-with empty-registry bytes
 
-decode-binary-with: forall a. Deserialize a => TypeRegistry -> Bytes -> Result String a
-decode-binary-with registry bytes = run-mut (try-result (do
-  pos <- var-new (0: Nat)
-  value <- deserialize-from (with-registry registry (binary-source bytes pos))
-  end <- var-read pos
+decode-with: forall a. Deserialize a => TypeRegistry -> Bytes -> Result String a
+decode-with registry bytes = run-mut (try-result (do
+  pos <- var/new (0: Nat)
+  value <- deserialize-from (with-registry registry (source bytes pos))
+  end <- read pos
   if end == len bytes then pure value else throw "trailing binary input"))

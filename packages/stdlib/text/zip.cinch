@@ -13,132 +13,132 @@ import data/string as string
 import data/nat as nat
 import data/bool as bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/bytes/word
 import data/int
 import data/list
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice, empty)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice, empty)
 import text/checksum
-import text/flate
-import text/zlib
+import text/flate (Compression, DefaultCompression, compress)
+import text/zlib (inflate-raw-at, deflate-raw-stored)
 
-export ZipArchive, ZipEntry, ZipFile, ZipError, ZipNotFound, ZipBadEntry, ZipTruncated, ZipUnsupportedMethod, ZipChecksumMismatch, ZipSizeMismatch, ZipBadDeflate, zip-error-message
-export zip-read, zip-entries, zip-comment, zip-open
-export zip-entry-name, zip-entry-comment, zip-entry-method, zip-entry-flags, zip-entry-crc32, zip-entry-compressed-size, zip-entry-size
-export zip-entry-modified, zip-entry-mode, zip-entry-external-attrs, zip-entry-creator, zip-entry-extra, zip-entry-is-directory, zip-entry-local-offset
-export zip-store, zip-deflate, zip-file, zip-file-with-level, zip-file-with-mode, zip-file-with-modified, zip-file-with-comment, zip-write
-export zip-encode-entry, zip-encode-end-record, zip-parse-directory, zip-decompress-payload
+export Archive, Entry, File, Error, NotFound, BadEntry, Truncated, UnsupportedMethod, ChecksumMismatch, SizeMismatch, BadDeflate, error-message
+export read, entries, comment, open
+export entry-name, entry-comment, entry-method, entry-flags, entry-crc32, entry-compressed-size, entry-size
+export entry-modified, entry-mode, entry-external-attrs, entry-creator, entry-extra, entry-is-directory, entry-local-offset
+export store, deflate, file, file-with-level, file-with-mode, file-with-modified, file-with-comment, write
+export encode-entry, encode-end-record, parse-directory, decompress-payload
 
 -- | Method code for uncompressed data.
-zip-store: Nat
-zip-store = 0
+store: Nat
+store = 0
 
 -- | Method code for DEFLATE data.
-zip-deflate: Nat
-zip-deflate = 8
+deflate: Nat
+deflate = 8
 
 -- | A malformed archive, an unsupported entry or corrupted data.
-data ZipError
+data Error
   -- | No end-of-central-directory record was found.
-  | ZipNotFound: ZipError
+  | NotFound: Error
   -- | A directory or local header at this offset is malformed.
-  | ZipBadEntry: Nat -> ZipError
+  | BadEntry: Nat -> Error
   -- | The archive ends inside the record at this offset.
-  | ZipTruncated: Nat -> ZipError
+  | Truncated: Nat -> Error
   -- | The entry uses this compression method, which is not supported.
-  | ZipUnsupportedMethod: Nat -> ZipError
+  | UnsupportedMethod: Nat -> Error
   -- | The data's CRC-32 (second) does not match the recorded value (first).
-  | ZipChecksumMismatch: U32 -> U32 -> ZipError
+  | ChecksumMismatch: U32 -> U32 -> Error
   -- | The decompressed size (second) does not match the recorded size (first).
-  | ZipSizeMismatch: Nat -> Nat -> ZipError
+  | SizeMismatch: Nat -> Nat -> Error
   -- | The DEFLATE data is malformed.
-  | ZipBadDeflate: ZipError
+  | BadDeflate: Error
 
 -- | Render a zip error.
-zip-error-message: ZipError -> String
-zip-error-message error = case error of
-  ZipNotFound -> "zip: end of central directory not found"
-  ZipBadEntry at -> string/concat "zip: malformed header at offset " (nat-to-string at)
-  ZipTruncated at -> string/concat "zip: archive truncated in the record at offset " (nat-to-string at)
-  ZipUnsupportedMethod m -> string/concat "zip: unsupported compression method " (nat-to-string m)
-  ZipChecksumMismatch expected actual -> "zip: checksum mismatch"
-  ZipSizeMismatch expected actual -> string/concat "zip: size mismatch; expected " (string/concat (nat-to-string expected) (string/concat " bytes, found " (nat-to-string actual)))
-  ZipBadDeflate -> "zip: invalid DEFLATE data"
+error-message: Error -> String
+error-message error = case error of
+  NotFound -> "zip: end of central directory not found"
+  BadEntry at -> string/concat "zip: malformed header at offset " (nat-to-string at)
+  Truncated at -> string/concat "zip: archive truncated in the record at offset " (nat-to-string at)
+  UnsupportedMethod m -> string/concat "zip: unsupported compression method " (nat-to-string m)
+  ChecksumMismatch expected actual -> "zip: checksum mismatch"
+  SizeMismatch expected actual -> string/concat "zip: size mismatch; expected " (string/concat (nat-to-string expected) (string/concat " bytes, found " (nat-to-string actual)))
+  BadDeflate -> "zip: invalid DEFLATE data"
 
 -- | A central directory entry: name, comment, extra fields, creator version, flags, method, MS-DOS time
 -- and date, CRC-32, compressed and uncompressed sizes, external attributes, local header offset and
 -- the modification time in Unix seconds.
-data ZipEntry
+data Entry
   -- | Private fields in the order listed above.
-  | Entry: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> U32 -> Nat -> Nat -> Nat -> Nat -> Int -> ZipEntry
+  | Entry: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> U32 -> Nat -> Nat -> Nat -> Nat -> Int -> Entry
 
 -- | A parsed archive: its entries in directory order and its comment.
-data ZipArchive
+data Archive
   -- | Private fields: entries and comment.
-  | Archive: List ZipEntry -> Bytes -> ZipArchive
+  | Archive: List Entry -> Bytes -> Archive
 
 -- | Entry name.
-zip-entry-name: ZipEntry -> Bytes
-zip-entry-name e = case e of Entry n c x v f m t d crc cs us ea off mt -> n
+entry-name: Entry -> Bytes
+entry-name e = case e of Entry n c x v f m t d crc cs us ea off mt -> n
 
 -- | Entry comment.
-zip-entry-comment: ZipEntry -> Bytes
-zip-entry-comment e = case e of Entry n c x v f m t d crc cs us ea off mt -> c
+entry-comment: Entry -> Bytes
+entry-comment e = case e of Entry n c x v f m t d crc cs us ea off mt -> c
 
 -- | Raw central directory extra fields.
-zip-entry-extra: ZipEntry -> Bytes
-zip-entry-extra e = case e of Entry n c x v f m t d crc cs us ea off mt -> x
+entry-extra: Entry -> Bytes
+entry-extra e = case e of Entry n c x v f m t d crc cs us ea off mt -> x
 
 -- | Version made by: the high byte names the creating system (3 is Unix).
-zip-entry-creator: ZipEntry -> Nat
-zip-entry-creator e = case e of Entry n c x v f m t d crc cs us ea off mt -> v
+entry-creator: Entry -> Nat
+entry-creator e = case e of Entry n c x v f m t d crc cs us ea off mt -> v
 
 -- | General-purpose flags (bit 3: data descriptor, bit 11: UTF-8 name).
-zip-entry-flags: ZipEntry -> Nat
-zip-entry-flags e = case e of Entry n c x v f m t d crc cs us ea off mt -> f
+entry-flags: Entry -> Nat
+entry-flags e = case e of Entry n c x v f m t d crc cs us ea off mt -> f
 
 -- | Compression method.
-zip-entry-method: ZipEntry -> Nat
-zip-entry-method e = case e of Entry n c x v f m t d crc cs us ea off mt -> m
+entry-method: Entry -> Nat
+entry-method e = case e of Entry n c x v f m t d crc cs us ea off mt -> m
 
 -- | Recorded CRC-32 of the uncompressed data.
-zip-entry-crc32: ZipEntry -> U32
-zip-entry-crc32 e = case e of Entry n c x v f m t d crc cs us ea off mt -> crc
+entry-crc32: Entry -> U32
+entry-crc32 e = case e of Entry n c x v f m t d crc cs us ea off mt -> crc
 
 -- | Compressed size in bytes.
-zip-entry-compressed-size: ZipEntry -> Nat
-zip-entry-compressed-size e = case e of Entry n c x v f m t d crc cs us ea off mt -> cs
+entry-compressed-size: Entry -> Nat
+entry-compressed-size e = case e of Entry n c x v f m t d crc cs us ea off mt -> cs
 
 -- | Uncompressed size in bytes.
-zip-entry-size: ZipEntry -> Nat
-zip-entry-size e = case e of Entry n c x v f m t d crc cs us ea off mt -> us
+entry-size: Entry -> Nat
+entry-size e = case e of Entry n c x v f m t d crc cs us ea off mt -> us
 
 -- | External attributes; for Unix creators the high sixteen bits hold the mode.
-zip-entry-external-attrs: ZipEntry -> Nat
-zip-entry-external-attrs e = case e of Entry n c x v f m t d crc cs us ea off mt -> ea
+entry-external-attrs: Entry -> Nat
+entry-external-attrs e = case e of Entry n c x v f m t d crc cs us ea off mt -> ea
 
 -- | Modification time in Unix seconds: the extended timestamp when present, otherwise the MS-DOS fields as UTC.
-zip-entry-modified: ZipEntry -> Int
-zip-entry-modified e = case e of Entry n c x v f m t d crc cs us ea off mt -> mt
+entry-modified: Entry -> Int
+entry-modified e = case e of Entry n c x v f m t d crc cs us ea off mt -> mt
 
 -- | Unix permission and type bits for Unix creators, otherwise zero.
-zip-entry-mode: ZipEntry -> Nat
-zip-entry-mode e = if nat/div (zip-entry-creator e) 256 == 3 then nat/div (zip-entry-external-attrs e) 65536 else 0
+entry-mode: Entry -> Nat
+entry-mode e = if nat/div (entry-creator e) 256 == 3 then nat/div (entry-external-attrs e) 65536 else 0
 
 -- | Whether the entry names a directory (its name ends with a slash).
-zip-entry-is-directory: ZipEntry -> Bool
-zip-entry-is-directory e = let n = zip-entry-name e in 0 < len n && at n (minus (len n) 1) == 47
+entry-is-directory: Entry -> Bool
+entry-is-directory e = let n = entry-name e in 0 < len n && at n (minus (len n) 1) == 47
 
 -- | Entries in central directory order.
-zip-entries: ZipArchive -> List ZipEntry
-zip-entries a = case a of Archive entries comment -> entries
+entries: Archive -> List Entry
+entries a = case a of Archive entries comment -> entries
 
 -- | Archive comment.
-zip-comment: ZipArchive -> Bytes
-zip-comment a = case a of Archive entries comment -> comment
+comment: Archive -> Bytes
+comment a = case a of Archive entries comment -> comment
 
 -- | A byte or zero past the end.
 at: Bytes -> Nat -> Nat
@@ -181,15 +181,15 @@ find-end input i floor =
   else None
 
 -- | Parse the central directory of a complete archive.
-zip-read: Bytes -> Result ZipError ZipArchive
-zip-read input =
-  if len input < 22 then Err ZipNotFound
+read: Bytes -> Result Error Archive
+read input =
+  if len input < 22 then Err NotFound
   else case find-end input (len input - 22) (minus (len input) 65557) of
-    None -> Err ZipNotFound
+    None -> Err NotFound
     Some end -> zip-read-at input end
 
 -- | Sequence central directory parsing once the end-of-central-directory record is located.
-zip-read-at: (seq: ResultSequencing ZipError) => Bytes -> Nat -> Result ZipError ZipArchive
+zip-read-at: (seq: ResultSequencing Error) => Bytes -> Nat -> Result Error Archive
 zip-read-at input end = do
   let
     comment = slice input (end + 22) (minus (end + 22 + u16 input (end + 20)) 0)
@@ -207,11 +207,11 @@ zip64-directory: Bytes -> Nat -> Option (Nat, Nat)
 zip64-directory input at64 = if at64 + 56 <= len input && u32 input at64 == 101075792 then Some (u64 input (at64 + 32), u64 input (at64 + 48)) else None
 
 -- | Decode count directory entries.
-read-directory: Bytes -> Nat -> Nat -> List ZipEntry -> Result ZipError (List ZipEntry)
+read-directory: Bytes -> Nat -> Nat -> List Entry -> Result Error (List Entry)
 read-directory input offset count acc =
   if count == 0 then Ok (reverse acc)
-  else if offset + 46 > len input then Err (ZipTruncated offset)
-  else if u32 input offset /= 33639248 then Err (ZipBadEntry offset)
+  else if offset + 46 > len input then Err (Truncated offset)
+  else if u32 input offset /= 33639248 then Err (BadEntry offset)
   else
     let
       name-length = u16 input (offset + 28)
@@ -221,11 +221,11 @@ read-directory input offset count acc =
       extra-start = name-start + name-length
       comment-start = extra-start + extra-length
       next = comment-start + comment-length
-    in if next > len input then Err (ZipTruncated offset)
+    in if next > len input then Err (Truncated offset)
     else read-directory input next (count - 1) (Cons (entry-at input offset name-start extra-start comment-start next) acc)
 
 -- | Assemble one entry, applying Zip64 sizes and offsets and the extended timestamp from its extra fields.
-entry-at: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> ZipEntry
+entry-at: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Entry
 entry-at input offset name-start extra-start comment-start next =
   let
     extra = slice input extra-start comment-start
@@ -301,94 +301,94 @@ days-from-civil y m d =
 
 -- | Read and verify an entry's data: stored bytes are copied, DEFLATE data is inflated, and the CRC-32
 -- and uncompressed size must match the directory.
-zip-open: Bytes -> ZipEntry -> Result ZipError Bytes
-zip-open input entry = zip-open-entry input entry
+open: Bytes -> Entry -> Result Error Bytes
+open input entry = zip-open-entry input entry
 
 -- | Sequence decompression and integrity checks for one archive entry.
-zip-open-entry: (seq: ResultSequencing ZipError) => Bytes -> ZipEntry -> Result ZipError Bytes
+zip-open-entry: (seq: ResultSequencing Error) => Bytes -> Entry -> Result Error Bytes
 zip-open-entry input entry = case entry of
   Entry name comment extra creator flags method time date crc compressed size attrs local modified ->
-    if local + 30 > len input then Err (ZipTruncated local)
-    else if u32 input local /= 67324752 then Err (ZipBadEntry local)
+    if local + 30 > len input then Err (Truncated local)
+    else if u32 input local /= 67324752 then Err (BadEntry local)
     else
       let start = local + 30 + u16 input (local + 26) + u16 input (local + 28) in
-      if start + compressed > len input then Err (ZipTruncated local)
+      if start + compressed > len input then Err (Truncated local)
       else do
         contents <- decompress input start compressed method
-        if len contents /= size then Err (ZipSizeMismatch size (len contents))
+        if len contents /= size then Err (SizeMismatch size (len contents))
           else
             let actual = crc32-sum contents in
-            if actual == crc then Ok contents else Err (ZipChecksumMismatch crc actual)
+            if actual == crc then Ok contents else Err (ChecksumMismatch crc actual)
 
 -- | Copy stored data or inflate DEFLATE data.
-decompress: Bytes -> Nat -> Nat -> Nat -> Result ZipError Bytes
+decompress: Bytes -> Nat -> Nat -> Nat -> Result Error Bytes
 decompress input start compressed method =
   if method == 0 then Ok (slice input start (start + compressed))
   else if method == 8 then inflate-entry (slice input start (start + compressed))
-  else Err (ZipUnsupportedMethod method)
+  else Err (UnsupportedMethod method)
 
 -- | Inflate a raw DEFLATE stream.
-inflate-entry: Bytes -> Result ZipError Bytes
+inflate-entry: Bytes -> Result Error Bytes
 inflate-entry packed = case inflate-raw-at packed 0 of
   Ok (contents, used) -> Ok contents
-  Err error -> Err ZipBadDeflate
+  Err error -> Err BadDeflate
 
 -- | A file to write: name, comment, method, compression level, Unix mode (zero for none), modification time and data.
-data ZipFile
+data File
   -- | Private fields in the order listed above, with a flag recording whether a time was set.
-  | File: Bytes -> Bytes -> Nat -> FlateCompression -> Nat -> Bool -> Int -> Bytes -> ZipFile
+  | File: Bytes -> Bytes -> Nat -> Compression -> Nat -> Bool -> Int -> Bytes -> File
 
 -- | A file with the given name, method and data, no mode, no comment and no modification time.
 -- Names ending in a slash are written as directories, always stored and without data.
-zip-file: Bytes -> Nat -> Bytes -> ZipFile
-zip-file name method contents = File name (new 0) method FlateDefaultCompression 0 False 0 contents
+file: Bytes -> Nat -> Bytes -> File
+file name method contents = File name (new 0) method DefaultCompression 0 False 0 contents
 
 -- | A deflated file with the given name, compression level and data, no mode, no comment and no modification time.
 -- Names ending in a slash are written as directories, always stored and without data.
-zip-file-with-level: Bytes -> FlateCompression -> Bytes -> ZipFile
-zip-file-with-level name level contents = File name (new 0) zip-deflate level 0 False 0 contents
+file-with-level: Bytes -> Compression -> Bytes -> File
+file-with-level name level contents = File name (new 0) deflate level 0 False 0 contents
 
 -- | Record Unix permission and type bits (for example 0o100644 for a regular file or 0o40755 for a directory).
-zip-file-with-mode: ZipFile -> Nat -> ZipFile
-zip-file-with-mode f mode = case f of File n c m lv o has t d -> File n c m lv mode has t d
+file-with-mode: File -> Nat -> File
+file-with-mode f mode = case f of File n c m lv o has t d -> File n c m lv mode has t d
 
 -- | Record a modification time in Unix seconds (UTC).
-zip-file-with-modified: ZipFile -> Int -> ZipFile
-zip-file-with-modified f time = case f of File n c m lv o has t d -> File n c m lv o True time d
+file-with-modified: File -> Int -> File
+file-with-modified f time = case f of File n c m lv o has t d -> File n c m lv o True time d
 
 -- | Attach a per-file comment.
-zip-file-with-comment: ZipFile -> Bytes -> ZipFile
-zip-file-with-comment f comment = case f of File n c m lv o has t d -> File n comment m lv o has t d
+file-with-comment: File -> Bytes -> File
+file-with-comment f comment = case f of File n c m lv o has t d -> File n comment m lv o has t d
 
 -- | Write files and an archive comment as a complete archive.
-zip-write: List ZipFile -> Bytes -> Result ZipError Bytes
-zip-write files comment = write-files files 0 Nil Nil comment
+write: List File -> Bytes -> Result Error Bytes
+write files comment = write-files files 0 Nil Nil comment
 
 -- | One written file: its central directory record and the archive bytes it occupies.
-write-files: (seq: ResultSequencing ZipError) => List ZipFile -> Nat -> List Bytes -> List Bytes -> Bytes -> Result ZipError Bytes
+write-files: (seq: ResultSequencing Error) => List File -> Nat -> List Bytes -> List Bytes -> Bytes -> Result Error Bytes
 write-files files offset body directory comment = case files of
   Nil ->
-    let central = bytes-concat (reverse directory) in
-    Ok (bytes-concat (reverse (Cons (end-record (length-nat directory) (len central) offset comment) (Cons central body))))
+    let central = build/concat (reverse directory) in
+    Ok (build/concat (reverse (Cons (end-record (length-nat directory) (len central) offset comment) (Cons central body))))
   Cons file rest -> do
     pieces <- encode-file file offset
     case pieces of
       (local, central) -> write-files rest (offset + len local) (Cons local body) (Cons central directory) comment
 
 -- | Compress an entry's payload with raw DEFLATE at the requested level, falling back to stored blocks on invalid levels.
-deflate-payload: FlateCompression -> Bytes -> Bytes
-deflate-payload level payload = case flate-compress level payload of
+deflate-payload: Compression -> Bytes -> Bytes
+deflate-payload level payload = case compress level payload of
   Ok compressed -> compressed
   Err _ -> deflate-raw-stored payload
 
 -- | Encode a file's local header, data and descriptor, and its central directory record.
-encode-file: ZipFile -> Nat -> Result ZipError (Bytes, Bytes)
+encode-file: File -> Nat -> Result Error (Bytes, Bytes)
 encode-file file offset = case file of
   File name comment method level mode has-time time contents ->
     let
       directory = 0 < len name && at name (minus (len name) 1) == 47
       used = if directory then (0: Nat) else method
-    in if bool/not (used == 0 || used == 8) then Err (ZipUnsupportedMethod used)
+    in if bool/not (used == 0 || used == 8) then Err (UnsupportedMethod used)
     else
       let
         payload = file-data directory contents
@@ -402,7 +402,7 @@ encode-file file offset = case file of
         creator = (if mode > 0 then (768: Nat) else 0) + version
         attrs = if mode > 0 then unix-attrs mode directory else (0: Nat)
         trailer = if directory then empty else descriptor crc (len packed) (len payload) big
-        local = bytes-concat [local-header version flags used dos name extra, packed, trailer]
+        local = build/concat [local-header version flags used dos name extra, packed, trailer]
       in Ok (local, central-record creator version flags used dos crc (len packed) (len payload) name extra comment attrs offset)
 
 -- | A file's data, or nothing for a directory.
@@ -464,7 +464,7 @@ civil-from-days z0 =
 
 -- | The extended timestamp extra field with the modification time only.
 time-extra: Int -> Bytes
-time-extra time = bytes-concat [le16 21589, le16 5, from-u8s [1], le32 (natural-word time)]
+time-extra time = build/concat [le16 21589, le16 5, from-u8s [1], le32 (natural-word time)]
 
 -- | A time as its 32-bit two's complement field (times outside the signed 32-bit range record zero).
 natural-word: Int -> Nat
@@ -483,7 +483,7 @@ unix-attrs mode directory =
 -- | The Zip64 end-of-central-directory record and its locator, which follow the central directory.
 zip64-end: Nat -> Nat -> Nat -> Bytes
 zip64-end count size offset =
-  bytes-concat [le32 101075792, le64 44, le16 45, le16 45, le32 0, le32 0, le64 count, le64 count, le64 size, le64 offset,
+  build/concat [le32 101075792, le64 44, le16 45, le16 45, le32 0, le32 0, le64 count, le64 count, le64 size, le64 offset,
     le32 117853008, le32 0, le64 (offset + size), le32 1]
 
 -- | Little-endian fields.
@@ -492,11 +492,11 @@ le16 n = from-u8s [wrapping-i64-to-u8 (nat/to-i64 (nat/rem n 256)), wrapping-i64
 
 -- | Four little-endian bytes.
 le32: Nat -> Bytes
-le32 n = bytes-concat [le16 (nat/rem n 65536), le16 (nat/rem (nat/div n 65536) 65536)]
+le32 n = build/concat [le16 (nat/rem n 65536), le16 (nat/rem (nat/div n 65536) 65536)]
 
 -- | Eight little-endian bytes.
 le64: Nat -> Bytes
-le64 n = bytes-concat [le32 (nat/rem n 4294967296), le32 (nat/rem (nat/div n 4294967296) 4294967296)]
+le64 n = build/concat [le32 (nat/rem n 4294967296), le32 (nat/rem (nat/div n 4294967296) 4294967296)]
 
 -- | A 32-bit word as a natural number.
 word-nat: U32 -> Nat
@@ -505,13 +505,13 @@ word-nat w = u32-to-nat w
 -- | The local file header; CRC and sizes follow the data in its descriptor.
 local-header: Nat -> Nat -> Nat -> (Nat, Nat) -> Bytes -> Bytes -> Bytes
 local-header version flags method dos name extra = case dos of
-  (time, date) -> bytes-concat [le32 67324752, le16 version, le16 flags, le16 method, le16 time, le16 date, le32 0, le32 0, le32 0, le16 (len name), le16 (len extra), name, extra]
+  (time, date) -> build/concat [le32 67324752, le16 version, le16 flags, le16 method, le16 time, le16 date, le32 0, le32 0, le32 0, le16 (len name), le16 (len extra), name, extra]
 
 -- | The data descriptor: signature, CRC-32 and sizes (eight bytes each for Zip64).
 descriptor: U32 -> Nat -> Nat -> Bool -> Bytes
 descriptor crc compressed size big =
-  if big then bytes-concat [le32 134695760, le32 (word-nat crc), le64 compressed, le64 size]
-  else bytes-concat [le32 134695760, le32 (word-nat crc), le32 compressed, le32 size]
+  if big then build/concat [le32 134695760, le32 (word-nat crc), le64 compressed, le64 size]
+  else build/concat [le32 134695760, le32 (word-nat crc), le32 compressed, le32 size]
 
 -- | The central directory record, with a Zip64 extra field for sizes or offsets that exceed 32 bits.
 central-record: Nat -> Nat -> Nat -> Nat -> (Nat, Nat) -> U32 -> Nat -> Nat -> Bytes -> Bytes -> Bytes -> Nat -> Nat -> Bytes
@@ -519,8 +519,8 @@ central-record creator version flags method dos crc compressed size name extra c
   (time, date) ->
     let
       big = compressed >= 4294967295 || size >= 4294967295 || offset >= 4294967295
-      all-extra = if big then bytes-concat [extra, le16 1, le16 24, le64 size, le64 compressed, le64 offset] else extra
-    in bytes-concat [le32 33639248, le16 creator, le16 version, le16 flags, le16 method, le16 time, le16 date, le32 (word-nat crc),
+      all-extra = if big then build/concat [extra, le16 1, le16 24, le64 size, le64 compressed, le64 offset] else extra
+    in build/concat [le32 33639248, le16 creator, le16 version, le16 flags, le16 method, le16 time, le16 date, le32 (word-nat crc),
       le32 (if big then 4294967295 else compressed), le32 (if big then 4294967295 else size),
       le16 (len name), le16 (len all-extra), le16 (len comment), le16 0, le16 0, le32 attrs,
       le32 (if offset >= 4294967295 then 4294967295 else offset), name, all-extra, comment]
@@ -529,33 +529,33 @@ central-record creator version flags method dos crc compressed size name extra c
 end-record: Nat -> Nat -> Nat -> Bytes -> Bytes
 end-record count size offset comment =
   let big = count >= 65535 || size >= 4294967295 || offset >= 4294967295 in
-  bytes-concat [if big then zip64-end count size offset else empty, le32 101010256, le16 0, le16 0, le16 (if big then 65535 else count), le16 (if big then 65535 else count),
+  build/concat [if big then zip64-end count size offset else empty, le32 101010256, le16 0, le16 0, le16 (if big then 65535 else count), le16 (if big then 65535 else count),
     le32 (if big then 4294967295 else size), le32 (if big then 4294967295 else offset), le16 (len comment), comment]
 
 -- | Byte offset of an entry's local file header in the archive.
-zip-entry-local-offset: ZipEntry -> Nat
-zip-entry-local-offset e = case e of Entry n c x v f m t d crc cs us ea off mt -> off
+entry-local-offset: Entry -> Nat
+entry-local-offset e = case e of Entry n c x v f m t d crc cs us ea off mt -> off
 
 -- | Encode one `ZipFile` at `offset`, returning `(local-record-bytes, central-directory-record-bytes)`.
-zip-encode-entry: ZipFile -> Nat -> Result ZipError (Bytes, Bytes)
-zip-encode-entry file offset = encode-file file offset
+encode-entry: File -> Nat -> Result Error (Bytes, Bytes)
+encode-entry file offset = encode-file file offset
 
 -- | Encode the EOCD (and Zip64 EOCD/locator when needed) for `count` entries, `dir-size`, `dir-offset`, and `comment`.
-zip-encode-end-record: Nat -> Nat -> Nat -> Bytes -> Bytes
-zip-encode-end-record count dir-size dir-offset comment = end-record count dir-size dir-offset comment
+encode-end-record: Nat -> Nat -> Nat -> Bytes -> Bytes
+encode-end-record count dir-size dir-offset comment = end-record count dir-size dir-offset comment
 
 -- | Parse `count` central directory entries starting at byte 0 of `dir-bytes`.
-zip-parse-directory: Bytes -> Nat -> Result ZipError (List ZipEntry)
-zip-parse-directory dir-bytes count = read-directory dir-bytes 0 count Nil
+parse-directory: Bytes -> Nat -> Result Error (List Entry)
+parse-directory dir-bytes count = read-directory dir-bytes 0 count Nil
 
 -- | Decompress and verify a single entry's raw compressed payload against `method`, `expected-crc`, and `expected-size`.
-zip-decompress-payload: Bytes -> Nat -> U32 -> Nat -> Result ZipError Bytes
-zip-decompress-payload payload method expected-crc expected-size =
+decompress-payload: Bytes -> Nat -> U32 -> Nat -> Result Error Bytes
+decompress-payload payload method expected-crc expected-size =
   case decompress payload 0 (len payload) method of
     Err e -> Err e
     Ok contents ->
-      if bool/not (len contents == expected-size) then Err (ZipSizeMismatch expected-size (len contents))
+      if bool/not (len contents == expected-size) then Err (SizeMismatch expected-size (len contents))
       else
         let actual = crc32-sum contents in
-        if eq-u32 actual expected-crc then Ok contents else Err (ZipChecksumMismatch expected-crc actual)
+        if eq-u32 actual expected-crc then Ok contents else Err (ChecksumMismatch expected-crc actual)
 

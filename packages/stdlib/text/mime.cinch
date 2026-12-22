@@ -2,12 +2,15 @@
 -- Wire values and parameter values preserve arbitrary bytes. String conveniences
 -- validate UTF-8 explicitly. Returned buffers and context observations are fresh;
 -- input mutation cannot change retained parameters or registered associations.
+import data/hash-map as hash-map
 import data/bool
 import data/bytes
-import data/bytes/utf8
+import data/bytes/utf8 (
+  Invalid, step-char, step-width, step-status, decode-at, last-before, rune-error, first-invalid,
+  encode-rune)
 import data/char
 import data/hash
-import data/hash-map
+import data/hash-map (HashMap)
 import data/list hiding (concat)
 import data/machine
 import data/nat hiding (sub)
@@ -16,52 +19,52 @@ import data/ordering
 import data/result hiding (from, map)
 import data/string (String, empty, concat, from-bytes, to-bytes)
 import text/show (nat-to-string)
-import data/unicode/kernel
+import data/unicode/kernel (to-lower, equal-fold, is-print, is-space)
 import data/wide
 import relation/eq
-import text/base64/encoding
+import text/base64/encoding (standard-encoding, input-error-offset, encode-bytes, decode-bytes)
 
-export MimeError, MimeNoMediaType, MimeExpectedSlash, MimeExpectedSubtype, MimeUnexpectedContent
-export MimeInvalidMediaParameter, MimeDuplicateParameter, MimeInvalidExtension
-export MimeInvalidWord, MimeInvalidHexByte, MimeBase64Corruption, MimeUnhandledCharset, MimeInvalidUtf8
-export mime-error-message
-export MimeParameters, mime-parameters-empty, mime-parameters, mime-parameter-set, mime-parameter-find, mime-parameter-pairs
-export MimeMediaResult, mime-parse-media-type, mime-media-base, mime-media-parameters, mime-media-error
-export mime-format-media-type
-export MimeWordEncoder (..), mime-b-encoding, mime-q-encoding, mime-word-encoder-byte
-export mime-word-encode-bytes, mime-word-encode-text
-export MimeWordToken, mime-word-token, mime-word-token-charset, mime-word-token-content
-export mime-convert-known-charset, mime-charset-name, mime-quote-bytes
-export MimeHeaderPart, MimeHeaderEnd, MimeHeaderWord, mime-header-step
-export MimeRegistry, mime-registry-empty, mime-registry-default, mime-registry-add
-export mime-registry-type, mime-registry-extensions, mime-registry-associations
+export Error, NoMediaType, ExpectedSlash, ExpectedSubtype, UnexpectedContent
+export InvalidMediaParameter, DuplicateParameter, InvalidExtension
+export InvalidWord, InvalidHexByte, Base64Corruption, UnhandledCharset, InvalidUtf8
+export error-message
+export Parameters, parameters-empty, parameters, parameter-set, parameter-find, parameter-pairs
+export MediaResult, parse-media-type, media-base, media-parameters, media-error
+export format-media-type
+export WordEncoder (..), b-encoding, q-encoding, word-encoder-byte
+export word-encode-bytes, word-encode-text
+export WordToken, word-token, word-token-charset, word-token-content
+export convert-known-charset, charset-name, quote-bytes
+export HeaderPart, HeaderEnd, HeaderWord, header-step
+export Registry, registry-empty, registry-default, registry-add
+export mime-registry-type, registry-extensions, registry-associations
 
 -- | A precise syntax, registration or encoded-word failure without mutable payloads.
-data MimeError
+data Error
   -- | No initial media type token was found.
-  | MimeNoMediaType: MimeError
+  | NoMediaType: Error
   -- | Content after the first token did not begin with a slash.
-  | MimeExpectedSlash: MimeError
+  | ExpectedSlash: Error
   -- | A slash was not followed by a subtype token.
-  | MimeExpectedSubtype: MimeError
+  | ExpectedSubtype: Error
   -- | Extra bytes followed a complete media subtype.
-  | MimeUnexpectedContent: MimeError
+  | UnexpectedContent: Error
   -- | Parameter syntax failed after a valid normalized base was found.
-  | MimeInvalidMediaParameter: MimeError
+  | InvalidMediaParameter: Error
   -- | Equal normalized parameter names had unequal raw values.
-  | MimeDuplicateParameter: MimeError
+  | DuplicateParameter: Error
   -- | A registration key lacked a leading dot; its quoted spelling is immutable.
-  | MimeInvalidExtension: String -> MimeError
+  | InvalidExtension: String -> Error
   -- | An encoded word or Q body has invalid structure.
-  | MimeInvalidWord: MimeError
+  | InvalidWord: Error
   -- | The exact invalid hexadecimal byte in a Q body.
-  | MimeInvalidHexByte: InRange 0 255 Nat -> MimeError
+  | InvalidHexByte: InRange 0 255 Nat -> Error
   -- | Original Base64 body offset of corruption, including ignored line endings.
-  | MimeBase64Corruption: Nat -> MimeError
+  | Base64Corruption: Nat -> Error
   -- | Original unsupported charset label, retained as an immutable quoted spelling.
-  | MimeUnhandledCharset: String -> MimeError
+  | UnhandledCharset: String -> Error
   -- | A checked String convenience found a non-UTF-8 output byte.
-  | MimeInvalidUtf8: Nat -> MimeError
+  | InvalidUtf8: Nat -> Error
 
 -- | Render one nibble as lowercase diagnostic hexadecimal.
 lower-digit: Nat -> InRange 0 255 Nat
@@ -79,20 +82,20 @@ byte-hex value = let out = new 2 in
   case from-bytes out of Some text -> text; None -> empty
 
 -- | Render exact familiar wire diagnostics without discarding their error kind.
-mime-error-message: MimeError -> String
-mime-error-message error = case error of
-  MimeNoMediaType -> "mime: no media type"
-  MimeExpectedSlash -> "mime: expected slash after first token"
-  MimeExpectedSubtype -> "mime: expected token after slash"
-  MimeUnexpectedContent -> "mime: unexpected content after media subtype"
-  MimeInvalidMediaParameter -> "mime: invalid media parameter"
-  MimeDuplicateParameter -> "mime: duplicate parameter name"
-  MimeInvalidExtension quoted -> concat "mime: extension " (concat quoted " missing leading dot")
-  MimeInvalidWord -> "mime: invalid RFC 2047 encoded-word"
-  MimeInvalidHexByte byte -> concat "mime: invalid hex byte 0x" (byte-hex byte)
-  MimeBase64Corruption at -> concat "illegal base64 data at input byte " (nat-to-string at)
-  MimeUnhandledCharset quoted -> concat "mime: unhandled charset " quoted
-  MimeInvalidUtf8 at -> concat "mime: output is not valid UTF-8 at byte " (nat-to-string at)
+error-message: Error -> String
+error-message error = case error of
+  NoMediaType -> "mime: no media type"
+  ExpectedSlash -> "mime: expected slash after first token"
+  ExpectedSubtype -> "mime: expected token after slash"
+  UnexpectedContent -> "mime: unexpected content after media subtype"
+  InvalidMediaParameter -> "mime: invalid media parameter"
+  DuplicateParameter -> "mime: duplicate parameter name"
+  InvalidExtension quoted -> concat "mime: extension " (concat quoted " missing leading dot")
+  InvalidWord -> "mime: invalid RFC 2047 encoded-word"
+  InvalidHexByte byte -> concat "mime: invalid hex byte 0x" (byte-hex byte)
+  Base64Corruption at -> concat "illegal base64 data at input byte " (nat-to-string at)
+  UnhandledCharset quoted -> concat "mime: unhandled charset " quoted
+  InvalidUtf8 at -> concat "mime: output is not valid UTF-8 at byte " (nat-to-string at)
 
 -- | Copy only a proved byte interval into fresh mutable storage.
 part: Bytes -> Nat -> Nat -> Bytes
@@ -146,34 +149,34 @@ instance Hash_MimeKey: Hash MimeKey
   hash key = case key of Key bytes -> hash bytes
 
 -- | Persistent exact-key parameter map with privately copied values.
-data MimeParameters
+data Parameters
   -- | Private hash-indexed storage; original spelling is retained until formatting.
-  | Parameters: HashMap MimeKey Bytes -> MimeParameters
+  | Parameters: HashMap MimeKey Bytes -> Parameters
 
 -- | Begin with an empty, non-null parameter context.
-mime-parameters-empty: MimeParameters
-mime-parameters-empty = Parameters hash-map-empty
+parameters-empty: Parameters
+parameters-empty = Parameters hash-map/empty
 
 -- | Insert one exact key/value snap-bytes; later equal exact keys replace earlier values.
-mime-parameter-set: Bytes -> Bytes -> MimeParameters -> MimeParameters
-mime-parameter-set key value params = case params of
-  Parameters entries -> Parameters (hash-map-insert (Key (snap-bytes key)) (snap-bytes value) entries)
+parameter-set: Bytes -> Bytes -> Parameters -> Parameters
+parameter-set key value params = case params of
+  Parameters entries -> Parameters (hash-map/insert (Key (snap-bytes key)) (snap-bytes value) entries)
 
 -- | Construct a context in source order, so the last equal exact key wins.
-mime-parameters: List (Bytes, Bytes) -> MimeParameters
-mime-parameters pairs = parameters-from pairs mime-parameters-empty
+parameters: List (Bytes, Bytes) -> Parameters
+parameters pairs = parameters-from pairs parameters-empty
 
 -- | Insert an ordered sequence without exposing the private map representation.
-parameters-from: List (Bytes, Bytes) -> MimeParameters -> MimeParameters
+parameters-from: List (Bytes, Bytes) -> Parameters -> Parameters
 parameters-from pairs params = case pairs of
   Nil -> params
   Cons pair rest -> case pair of
-    (key, value) -> parameters-from rest (mime-parameter-set key value params)
+    (key, value) -> parameters-from rest (parameter-set key value params)
 
 -- | Observe one value through a fresh copy; absence remains distinct from an empty value.
-mime-parameter-find: Bytes -> MimeParameters -> Option Bytes
-mime-parameter-find key params = case params of
-  Parameters entries -> case hash-map-lookup (Key (snap-bytes key)) entries of
+parameter-find: Bytes -> Parameters -> Option Bytes
+parameter-find key params = case params of
+  Parameters entries -> case hash-map/lookup (Key (snap-bytes key)) entries of
     None -> None
     Some value -> Some (snap-bytes value)
 
@@ -192,26 +195,26 @@ copy-pairs entries = case entries of
     (Key key, value) -> Cons (snap-bytes key, snap-bytes value) (copy-pairs rest)
 
 -- | Return fresh key/value buffers in original raw-key order, before case folding.
-mime-parameter-pairs: MimeParameters -> List (Bytes, Bytes)
-mime-parameter-pairs params = case params of
-  Parameters entries -> copy-pairs (sort-by compare-entry (hash-map-to-list entries))
+parameter-pairs: Parameters -> List (Bytes, Bytes)
+parameter-pairs params = case params of
+  Parameters entries -> copy-pairs (sort-by compare-entry (hash-map/to-list entries))
 
 -- | Media parsing observations preserve a valid base but no parameter map on parameter errors.
-data MimeMediaResult
+data MediaResult
   -- | Private normalized base, nullable parameter context and precise first failure.
-  | MediaResult: String -> Option MimeParameters -> Option MimeError -> MimeMediaResult
+  | MediaResult: String -> Option Parameters -> Option Error -> MediaResult
 
 -- | Observe the normalized base, or empty when the base/duplicate policy failed.
-mime-media-base: MimeMediaResult -> String
-mime-media-base result = case result of MediaResult base params error -> base
+media-base: MediaResult -> String
+media-base result = case result of MediaResult base params error -> base
 
 -- | Observe a non-null successful parameter context, including an empty context.
-mime-media-parameters: MimeMediaResult -> Option MimeParameters
-mime-media-parameters result = case result of MediaResult base params error -> params
+media-parameters: MediaResult -> Option Parameters
+media-parameters result = case result of MediaResult base params error -> params
 
 -- | Observe the exact parse failure without flattening it to text.
-mime-media-error: MimeMediaResult -> Option MimeError
-mime-media-error result = case result of MediaResult base params error -> error
+media-error: MediaResult -> Option Error
+media-error result = case result of MediaResult base params error -> error
 
 -- | Recognize the transport punctuation excluded from media tokens.
 special-byte: Nat -> Bool
@@ -304,7 +307,7 @@ find-byte byte input at = if at < len input then
 
 -- | Copy one scalar's shortest UTF-8 encoding into independent storage.
 scalar-bytes: Char -> Bytes
-scalar-bytes scalar = utf8-encode-rune (wrapping-u32-to-i32 (to-u32 scalar))
+scalar-bytes scalar = encode-rune (wrapping-u32-to-i32 (to-u32 scalar))
 
 -- | Lowercase every decoded scalar; each malformed byte becomes U+FFFD separately.
 #[diverges]
@@ -313,11 +316,11 @@ lower-pieces input at reversed = if at < len input then
   let end = scan-end 5 input at (len input) in
   if end > at then lower-pieces input end (Cons (lower-ascii input at (end - at)) reversed)
   else
-    let step = utf8-decode-at input at in
-    let width = utf8-step-width step in
-    let piece = scalar-bytes (unicode-to-lower (utf8-step-char step)) in
+    let step = decode-at input at in
+    let width = step-width step in
+    let piece = scalar-bytes (to-lower (step-char step)) in
     if width > 0 && at + width <= len input then lower-pieces input (at + width) (Cons piece reversed)
-    else lower-pieces input (at + 1) (Cons (scalar-bytes utf8-rune-error) reversed)
+    else lower-pieces input (at + 1) (Cons (scalar-bytes rune-error) reversed)
   else join-pieces (reverse reversed)
 
 -- | Apply simple Unicode lowercase with explicit malformed-byte replacement.
@@ -327,18 +330,18 @@ lower-bytes input = lower-pieces input 0 Nil
 -- | Skip leading Unicode whitespace while retaining original byte offsets.
 skip-space: Bytes -> Nat -> Nat
 skip-space input at = if at < len input then
-  let step = utf8-decode-at input at in
-  let width = utf8-step-width step in
-  if width > 0 && at + width <= len input && unicode-is-space (utf8-step-char step) then skip-space input (at + width)
+  let step = decode-at input at in
+  let width = step-width step in
+  if width > 0 && at + width <= len input && is-space (step-char step) then skip-space input (at + width)
   else at
   else at
 
 -- | Drop trailing Unicode whitespace, decoding malformed suffixes one byte at a time.
 trim-end: Bytes -> Nat -> Nat
 trim-end input end = if end > 0 && end <= len input then
-  let step = utf8-last-before input end in
-  let width = utf8-step-width step in
-  if width > 0 && width <= end && unicode-is-space (utf8-step-char step) then trim-end input (end - width)
+  let step = last-before input end in
+  let width = step-width step in
+  if width > 0 && width <= end && is-space (step-char step) then trim-end input (end - width)
   else end
   else end
 
@@ -410,12 +413,12 @@ consume-parameter input at = if at < len input && get input at == 59 then
   else ParameterMissing
 
 -- | Read a private stored value during a pure operation without exposing it to a caller.
-find-owned: Bytes -> MimeParameters -> Option Bytes
-find-owned key params = case params of Parameters entries -> hash-map-lookup (Key key) entries
+find-owned: Bytes -> Parameters -> Option Bytes
+find-owned key params = case params of Parameters entries -> hash-map/lookup (Key key) entries
 
 -- | Insert already private parser-owned bytes without introducing external aliases.
-insert-owned: Bytes -> Bytes -> MimeParameters -> MimeParameters
-insert-owned key value params = case params of Parameters entries -> Parameters (hash-map-insert (Key key) value entries)
+insert-owned: Bytes -> Bytes -> Parameters -> Parameters
+insert-owned key value params = case params of Parameters entries -> Parameters (hash-map/insert (Key key) value entries)
 
 -- | Decode one hexadecimal digit without consuming malformed input.
 hex-value: Nat -> Option (InRange 0 15 Nat)
@@ -456,20 +459,20 @@ decode-extended input = let first = find-byte 39 input 0 in
 -- | Retain parsed primary values and a private map of extended-value buckets.
 data ParameterStore
   -- | Updated primary and continuation maps after a non-conflicting insertion.
-  | ParameterStored: MimeParameters -> HashMap MimeKey MimeParameters -> ParameterStore
+  | ParameterStored: Parameters -> HashMap MimeKey Parameters -> ParameterStore
   -- | A repeated normalized exact key carried a different raw value.
   | ParameterDuplicate: ParameterStore
 
 -- | Check duplicates before storing, preserving distinct simple and encoded continuation keys.
-store-parameter: Bytes -> Bytes -> MimeParameters -> HashMap MimeKey MimeParameters -> ParameterStore
+store-parameter: Bytes -> Bytes -> Parameters -> HashMap MimeKey Parameters -> ParameterStore
 store-parameter key value primary continuations =
   let star = find-byte 42 key 0 in
   if star < len key then
     let base = part key 0 star in
-    let bucket = case hash-map-lookup (Key base) continuations of None -> mime-parameters-empty; Some params -> params in
+    let bucket = case hash-map/lookup (Key base) continuations of None -> parameters-empty; Some params -> params in
     case find-owned key bucket of
       Some old -> if same-bytes old value then ParameterStored primary continuations else ParameterDuplicate
-      None -> ParameterStored primary (hash-map-insert (Key base) (insert-owned key value bucket) continuations)
+      None -> ParameterStored primary (hash-map/insert (Key base) (insert-owned key value bucket) continuations)
   else case find-owned key primary of
     Some old -> if same-bytes old value then ParameterStored primary continuations else ParameterDuplicate
     None -> ParameterStored (insert-owned key value primary) continuations
@@ -481,7 +484,7 @@ numbered-key base number = join-pieces (Cons base (Cons (to-bytes "*") (Cons (to
 -- | Stitch contiguous segments, preferring a simple segment over its encoded spelling.
 -- Malformed encoded pieces contribute empty bytes; a missing first segment changes no primary value.
 #[diverges]
-stitch-pieces: Bytes -> MimeParameters -> Nat -> Bool -> List Bytes -> Option Bytes
+stitch-pieces: Bytes -> Parameters -> Nat -> Bool -> List Bytes -> Option Bytes
 stitch-pieces base bucket number valid pieces =
   let simple = numbered-key base number in
   case find-owned simple bucket of
@@ -495,7 +498,7 @@ stitch-pieces base bucket number valid pieces =
           Some bytes -> stitch-pieces base bucket (number + 1) True (Cons bytes pieces)
 
 -- | Resolve single extended parameters before numbered segments, independent of bucket iteration order.
-finish-continuations: List (MimeKey, MimeParameters) -> MimeParameters -> MimeParameters
+finish-continuations: List (MimeKey, Parameters) -> Parameters -> Parameters
 finish-continuations entries primary = case entries of
   Nil -> primary
   Cons entry rest -> case entry of
@@ -509,39 +512,39 @@ finish-continuations entries primary = case entries of
 
 -- | Parse all parameters, retaining only a normalized base on ordinary parameter syntax failure.
 #[diverges]
-parse-parameters: Bytes -> Nat -> String -> MimeParameters -> HashMap MimeKey MimeParameters -> MimeMediaResult
+parse-parameters: Bytes -> Nat -> String -> Parameters -> HashMap MimeKey Parameters -> MediaResult
 parse-parameters input at base primary continuations =
   let start = skip-space input at in
-  if start == len input then MediaResult base (Some (finish-continuations (hash-map-to-list continuations) primary)) None
+  if start == len input then MediaResult base (Some (finish-continuations (hash-map/to-list continuations) primary)) None
   else case consume-parameter input start of
-    ParameterMissing -> if trailing-semicolon input start then MediaResult base (Some (finish-continuations (hash-map-to-list continuations) primary)) None
-      else MediaResult base None (Some MimeInvalidMediaParameter)
+    ParameterMissing -> if trailing-semicolon input start then MediaResult base (Some (finish-continuations (hash-map/to-list continuations) primary)) None
+      else MediaResult base None (Some InvalidMediaParameter)
     ParameterParsed key value next -> case store-parameter key value primary continuations of
-      ParameterDuplicate -> MediaResult empty None (Some MimeDuplicateParameter)
+      ParameterDuplicate -> MediaResult empty None (Some DuplicateParameter)
       ParameterStored updated buckets -> parse-parameters input next base updated buckets
 
 -- | Validate a normalized base token or one major/subtype pair before parsing parameters.
-base-error: Bytes -> Option MimeError
+base-error: Bytes -> Option Error
 base-error base = let end = token-end base 0 in
-  if end == 0 then Some MimeNoMediaType
+  if end == 0 then Some NoMediaType
   else if end == len base then None
   else if end < len base && get base end == 47 then
     let sub = token-end base (end + 1) in
-    if sub == end + 1 then Some MimeExpectedSubtype
-    else if sub /= len base then Some MimeUnexpectedContent else None
-  else Some MimeExpectedSlash
+    if sub == end + 1 then Some ExpectedSubtype
+    else if sub /= len base then Some UnexpectedContent else None
+  else Some ExpectedSlash
 
 -- | Parse media syntax and RFC 2231 continuations. Successful parameters are non-null;
 -- parameter errors retain the valid base, while conflicting duplicates clear it.
-mime-parse-media-type: Bytes -> MimeMediaResult
-mime-parse-media-type input =
+parse-media-type: Bytes -> MediaResult
+parse-media-type input =
   let semicolon = find-byte 59 input 0 in
   let base = trim-bytes (lower-bytes (part input 0 semicolon)) in
   case base-error base of
     Some error -> MediaResult empty None (Some error)
     None -> case from-bytes base of
-      None -> MediaResult empty None (Some MimeNoMediaType)
-      Some text -> parse-parameters input semicolon text mime-parameters-empty hash-map-empty
+      None -> MediaResult empty None (Some NoMediaType)
+      Some text -> parse-parameters input semicolon text parameters-empty hash-map/empty
 
 -- | Decide whether any byte requires transfer encoding; horizontal tab remains plain.
 needs-encoding-from: Bytes -> Nat -> Bool
@@ -590,12 +593,12 @@ format-entries entries pieces = case entries of
 -- | Serialize a valid token or major/subtype pair with sorted parameter names.
 -- Invalid type/name arguments return empty; arbitrary value bytes are preserved
 -- through quoted or extended encoding, and all successful output is UTF-8 ASCII.
-mime-format-media-type: Bytes -> MimeParameters -> String
-mime-format-media-type base params =
+format-media-type: Bytes -> Parameters -> String
+format-media-type base params =
   let slash = find-byte 47 base 0 in
   let valid = if slash < len base then is-token (part base 0 slash) && is-token (part base (slash + 1) (len base - (slash + 1))) else is-token base in
   if valid then case params of
-    Parameters entries -> case format-entries (sort-by compare-entry (hash-map-to-list entries)) (Cons (lower-bytes base) Nil) of
+    Parameters entries -> case format-entries (sort-by compare-entry (hash-map/to-list entries)) (Cons (lower-bytes base) Nil) of
       None -> empty
       Some pieces -> case from-bytes (join-pieces pieces) of Some text -> text; None -> empty
   else empty
@@ -825,21 +828,21 @@ scan-ascii-tail input i bound =
 
 -- | Complete byte-valued encoded-word selector. Byte 98 selects Base64;
 -- other values select a Q body while retaining the exact supplied header byte.
-data MimeWordEncoder
+data WordEncoder
   -- | Preserve any U8 selector, including nonstandard values, without silently restricting it.
-  | MimeWordEncoder: U8 -> MimeWordEncoder
+  | WordEncoder: U8 -> WordEncoder
 
 -- | Standard Base64 encoded-word selector, with canonical byte value 98.
-mime-b-encoding: MimeWordEncoder
-mime-b-encoding = MimeWordEncoder 98
+b-encoding: WordEncoder
+b-encoding = WordEncoder 98
 
 -- | Standard Q encoded-word selector, with canonical byte value 113.
-mime-q-encoding: MimeWordEncoder
-mime-q-encoding = MimeWordEncoder 113
+q-encoding: WordEncoder
+q-encoding = WordEncoder 113
 
 -- | Observe the exact byte-valued selector used in an encoded-word header.
-mime-word-encoder-byte: MimeWordEncoder -> U8
-mime-word-encoder-byte encoder = case encoder of MimeWordEncoder byte -> byte
+word-encoder-byte: WordEncoder -> U8
+word-encoder-byte encoder = case encoder of WordEncoder byte -> byte
 
 -- | Compare complete charset labels through Unicode simple-fold equivalence.
 #[diverges]
@@ -847,11 +850,11 @@ equal-fold-from: Bytes -> Nat -> Bytes -> Nat -> Bool
 equal-fold-from first a last b =
   if a == len first then b == len last
   else if a < len first && b < len last then
-    let one = utf8-decode-at first a in
-    let two = utf8-decode-at last b in
-    let wa = utf8-step-width one in
-    let wb = utf8-step-width two in
-    if wa > 0 && wb > 0 && a + wa <= len first && b + wb <= len last && unicode-equal-fold (utf8-step-char one) (utf8-step-char two) then
+    let one = decode-at first a in
+    let two = decode-at last b in
+    let wa = step-width one in
+    let wb = step-width two in
+    if wa > 0 && wb > 0 && a + wa <= len first && b + wb <= len last && equal-fold (step-char one) (step-char two) then
       equal-fold-from first (a + wa) last (b + wb)
     else False
   else False
@@ -861,8 +864,8 @@ charset-is: Bytes -> String -> Bool
 charset-is label canonical = equal-fold-from label 0 (to-bytes canonical) 0
 
 -- | Construct a fresh encoded-word header using its exact unvalidated charset and selector byte.
-open-word: MimeWordEncoder -> Bytes -> Bytes
-open-word encoder charset = join-pieces (Cons (to-bytes "=?") (Cons charset (Cons (to-bytes "?") (Cons (one-byte (u8-to-nat (mime-word-encoder-byte encoder))) (Cons (to-bytes "?") Nil)))))
+open-word: WordEncoder -> Bytes -> Bytes
+open-word encoder charset = join-pieces (Cons (to-bytes "=?") (Cons charset (Cons (to-bytes "?") (Cons (one-byte (u8-to-nat (word-encoder-byte encoder))) (Cons (to-bytes "?") Nil)))))
 
 -- | Encode one complete Q body with underscores for spaces and uppercase hexadecimal escapes.
 q-body: Bytes -> Nat -> List Bytes -> Bytes
@@ -874,17 +877,17 @@ q-body input at pieces = if at < len input then
   else join-pieces (reverse pieces)
 
 -- | Encode a complete independent body with the selector's exact byte semantics.
-encoded-body: MimeWordEncoder -> Bytes -> Bytes
-encoded-body encoder input = if eq-u8 (mime-word-encoder-byte encoder) 98 then base64-encode-bytes base64-standard-encoding input else q-body input 0 Nil
+encoded-body: WordEncoder -> Bytes -> Bytes
+encoded-body encoder input = if eq-u8 (word-encoder-byte encoder) 98 then encode-bytes standard-encoding input else q-body input 0 Nil
 
 -- | Return one full independent encoded word, including the exact charset spelling.
-complete-word: MimeWordEncoder -> Bytes -> Bytes -> Bytes
+complete-word: WordEncoder -> Bytes -> Bytes -> Bytes
 complete-word encoder charset input = join-pieces (Cons (open-word encoder charset) (Cons (encoded-body encoder input) (Cons (to-bytes "?=") Nil)))
 
 -- | Obtain one scalar boundary while preserving each invalid source byte separately.
 scalar-width: Bytes -> Nat -> Nat
 scalar-width input at = if at < len input then
-  let width = utf8-step-width (utf8-decode-at input at) in
+  let width = step-width (decode-at input at) in
   if width > 0 && at + width <= len input then width else 1
   else 0
 
@@ -898,11 +901,11 @@ q-scalar-size input at width = if at < len input then
 -- | Split UTF-8-labelled words only at decoded scalar boundaries; malformed bytes remain one-byte units.
 -- Base64 pieces use at most 45 source bytes; Q pieces use at most 63 encoded bytes.
 #[diverges]
-split-words: MimeWordEncoder -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Bytes -> Bytes
+split-words: WordEncoder -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Bytes -> Bytes
 split-words encoder charset input start at used reversed =
   if at < len input then
     let width = scalar-width input at in
-    let base64 = eq-u8 (mime-word-encoder-byte encoder) 98 in
+    let base64 = eq-u8 (word-encoder-byte encoder) 98 in
     let size = if base64 then width else q-scalar-size input at width in
     let limit = if base64 then (45: Nat) else 63 in
     if used + size > limit && start <= at then
@@ -916,34 +919,34 @@ split-words encoder charset input start at used reversed =
 -- | Encode arbitrary source bytes. Plain ASCII including tab is returned freshly
 -- unchanged. Only UTF-8-labelled encoded words split at scalar boundaries;
 -- other labels remain unvalidated and unsplit, with no implicit transcoding.
-mime-word-encode-bytes: MimeWordEncoder -> Bytes -> Bytes -> Bytes
-mime-word-encode-bytes encoder charset input =
+word-encode-bytes: WordEncoder -> Bytes -> Bytes -> Bytes
+word-encode-bytes encoder charset input =
   if not (needs-encoding-from input 0) then snap-bytes input
   else if charset-is charset "UTF-8" then split-words encoder charset input 0 0 0 Nil
   else complete-word encoder charset input
 
 -- | Checked String convenience retaining exact byte-valued selector behavior.
 -- Use the byte API when a nonstandard selector creates non-UTF-8 header bytes.
-mime-word-encode-text: MimeWordEncoder -> String -> String -> Result MimeError String
-mime-word-encode-text encoder charset input =
-  let out = mime-word-encode-bytes encoder (to-bytes charset) (to-bytes input) in
+word-encode-text: WordEncoder -> String -> String -> Result Error String
+word-encode-text encoder charset input =
+  let out = word-encode-bytes encoder (to-bytes charset) (to-bytes input) in
   case from-bytes out of
     Some text -> Ok text
-    None -> case utf8-first-invalid out of Some at -> Err (MimeInvalidUtf8 at); None -> Err (MimeInvalidUtf8 0)
+    None -> case first-invalid out of Some at -> Err (InvalidUtf8 at); None -> Err (InvalidUtf8 0)
 
 
 -- | A parsed encoded-word charset label and decoded transfer body.
-data MimeWordToken
+data WordToken
   -- | Private independent byte snapshots; getters always return new buffers.
-  | WordToken: Bytes -> Bytes -> MimeWordToken
+  | WordToken: Bytes -> Bytes -> WordToken
 
 -- | Observe an independent copy of the exact unnormalized charset label.
-mime-word-token-charset: MimeWordToken -> Bytes
-mime-word-token-charset token = case token of WordToken charset content -> snap-bytes charset
+word-token-charset: WordToken -> Bytes
+word-token-charset token = case token of WordToken charset content -> snap-bytes charset
 
 -- | Observe independent decoded transfer bytes before any charset conversion.
-mime-word-token-content: MimeWordToken -> Bytes
-mime-word-token-content token = case token of WordToken charset content -> snap-bytes content
+word-token-content: WordToken -> Bytes
+word-token-content token = case token of WordToken charset content -> snap-bytes content
 
 -- | Test a standard Base64 alphabet digit, excluding padding and ignored line endings.
 base64-digit: Nat -> Bool
@@ -983,32 +986,32 @@ base64-body-error input at digits = if at < len input then
 
 -- | Decode complete Q content. Underscores become spaces, literal CR/LF/tab are
 -- accepted, and malformed escapes reject the complete body rather than a prefix.
-decode-q-pieces: Bytes -> Nat -> List Bytes -> Result MimeError Bytes
+decode-q-pieces: Bytes -> Nat -> List Bytes -> Result Error Bytes
 decode-q-pieces input at pieces = if at < len input then
   let byte = get input at in
   if byte == 95 then decode-q-pieces input (at + 1) (Cons (one-byte 32) pieces)
   else if byte == 61 then
     if at + 2 < len input then case hex-value (get input (at + 1)) of
-      None -> Err (MimeInvalidHexByte (get input (at + 1)))
+      None -> Err (InvalidHexByte (get input (at + 1)))
       Some high -> case hex-value (get input (at + 2)) of
-        None -> Err (MimeInvalidHexByte (get input (at + 2)))
+        None -> Err (InvalidHexByte (get input (at + 2)))
         Some low -> decode-q-pieces input (at + 3) (Cons (one-byte (((high: Nat) * 16 + (low: Nat)): Nat)) pieces)
-    else Err MimeInvalidWord
+    else Err InvalidWord
   else if (byte >= 32 && byte <= 126) || byte == 13 || byte == 10 || byte == 9 then
     decode-q-pieces input (at + 1) (Cons (one-byte byte) pieces)
-  else Err MimeInvalidWord
+  else Err InvalidWord
   else Ok (join-pieces (reverse pieces))
 
 -- | Decode one exact transfer body; header callers can retain malformed bodies literally.
-decode-word-body: Nat -> Bytes -> Result MimeError Bytes
+decode-word-body: Nat -> Bytes -> Result Error Bytes
 decode-word-body encoding body =
   if encoding == 66 || encoding == 98 then case base64-body-error body 0 0 of
-    Some at -> Err (MimeBase64Corruption at)
-    None -> case base64-decode-bytes base64-standard-encoding body of
+    Some at -> Err (Base64Corruption at)
+    None -> case decode-bytes standard-encoding body of
       Ok bytes -> Ok bytes
-      Err failure -> Err (MimeBase64Corruption (base64-input-error-offset failure))
+      Err failure -> Err (Base64Corruption (input-error-offset failure))
   else if encoding == 81 || encoding == 113 then decode-q-pieces body 0 Nil
-  else Err MimeInvalidWord
+  else Err InvalidWord
 
 -- | Count exact syntax delimiters without Unicode normalization.
 count-byte: Nat -> Bytes -> Nat -> Nat -> Nat
@@ -1018,8 +1021,8 @@ count-byte byte input at count = if at < len input then
 
 -- | Parse a complete single encoded word with exactly four question delimiters.
 -- Empty transfer bodies are accepted; charset labels remain unvalidated bytes.
-mime-word-token: Bytes -> Result MimeError MimeWordToken
-mime-word-token input = if len input >= 8 then
+word-token: Bytes -> Result Error WordToken
+word-token input = if len input >= 8 then
   let end = len input - 2 in
   if get input 0 == 61 && get input 1 == 63 && get input end == 63 && get input (end + 1) == 61 && count-byte 63 input 0 0 == 4 then
     let first = find-byte 63 input 2 in
@@ -1027,36 +1030,36 @@ mime-word-token input = if len input >= 8 then
       case decode-word-body (get input (first + 1)) (part input (first + 3) (end - (first + 3))) of
         Err error -> Err error
         Ok content -> Ok (WordToken (part input 2 (first - 2)) content)
-    else Err MimeInvalidWord
-  else Err MimeInvalidWord
-  else Err MimeInvalidWord
+    else Err InvalidWord
+  else Err InvalidWord
+  else Err InvalidWord
 
 -- | Convert each single-byte Latin-1 scalar without treating input as UTF-8 first.
 latin1-pieces: Bytes -> Nat -> List Bytes -> Bytes
 latin1-pieces input at pieces = if at < len input then
   let byte = get input at in
-  latin1-pieces input (at + 1) (Cons (utf8-encode-rune (wrapping-u32-to-i32 (wrapping-i64-to-u32 (to-i64 byte)))) pieces)
+  latin1-pieces input (at + 1) (Cons (encode-rune (wrapping-u32-to-i32 (wrapping-i64-to-u32 (to-i64 byte)))) pieces)
   else join-pieces (reverse pieces)
 
 -- | Replace each high ASCII byte separately while preserving lower bytes exactly.
 ascii-pieces: Bytes -> Nat -> List Bytes -> Bytes
 ascii-pieces input at pieces = if at < len input then
   let byte = get input at in
-  ascii-pieces input (at + 1) (Cons (if byte < 128 then one-byte byte else scalar-bytes utf8-rune-error) pieces)
+  ascii-pieces input (at + 1) (Cons (if byte < 128 then one-byte byte else scalar-bytes rune-error) pieces)
   else join-pieces (reverse pieces)
 
 -- | Convert the built-in UTF-8, Latin-1 and US-ASCII charsets. UTF-8-labelled
 -- payload bytes pass through without validation; an unknown label returns None.
-mime-convert-known-charset: Bytes -> Bytes -> Option Bytes
-mime-convert-known-charset charset content =
+convert-known-charset: Bytes -> Bytes -> Option Bytes
+convert-known-charset charset content =
   if charset-is charset "utf-8" then Some (snap-bytes content)
   else if charset-is charset "iso-8859-1" then Some (latin1-pieces content 0 Nil)
   else if charset-is charset "us-ascii" then Some (ascii-pieces content 0 Nil)
   else None
 
 -- | Produce the lowercase callback label, repairing each malformed source byte separately.
-mime-charset-name: Bytes -> String
-mime-charset-name label = case from-bytes (lower-bytes label) of Some text -> text; None -> empty
+charset-name: Bytes -> String
+charset-name label = case from-bytes (lower-bytes label) of Some text -> text; None -> empty
 
 -- | Emit a fixed-width lowercase Unicode escape without truncating scalar values.
 unicode-escape: Nat -> Nat -> String
@@ -1071,30 +1074,30 @@ quote-scalar scalar = let code = code scalar in
   else if code == 7 then "\\a" else if code == 8 then "\\b" else if code == 9 then "\\t"
   else if code == 10 then "\\n" else if code == 11 then "\\v" else if code == 12 then "\\f" else if code == 13 then "\\r"
   else if code < 32 || code == 127 then concat "\\x" (unicode-escape code 2)
-  else if unicode-is-print scalar then case from-bytes (scalar-bytes scalar) of Some text -> text; None -> empty
+  else if is-print scalar then case from-bytes (scalar-bytes scalar) of Some text -> text; None -> empty
   else if code < 65536 then concat "\\u" (unicode-escape code 4)
   else concat "\\U" (unicode-escape code 8)
 
 -- | Quote arbitrary bytes without collapsing distinct malformed byte sequences.
 quote-pieces: Bytes -> Nat -> List Bytes -> Bytes
 quote-pieces input at pieces = if at < len input then
-  let step = utf8-decode-at input at in
-  let width = utf8-step-width step in
-  let piece = case utf8-step-status step of Utf8Invalid -> concat "\\x" (byte-hex (get input at)); _ -> quote-scalar (utf8-step-char step) in
+  let step = decode-at input at in
+  let width = step-width step in
+  let piece = case step-status step of Invalid -> concat "\\x" (byte-hex (get input at)); _ -> quote-scalar (step-char step) in
   if width > 0 && at + width <= len input then quote-pieces input (at + width) (Cons (to-bytes piece) pieces)
   else quote-pieces input (at + 1) (Cons (to-bytes (concat "\\x" (byte-hex (get input at)))) pieces)
   else join-pieces (Cons (one-byte 34) (reverse (Cons (one-byte 34) pieces)))
 
 -- | Return an immutable quoted diagnostic spelling of arbitrary bytes.
-mime-quote-bytes: Bytes -> String
-mime-quote-bytes input = case from-bytes (quote-pieces input 0 Nil) of Some text -> text; None -> empty
+quote-bytes: Bytes -> String
+quote-bytes input = case from-bytes (quote-pieces input 0 Nil) of Some text -> text; None -> empty
 
 -- | A single header scan observation, preserving literal prefixes and candidate spelling.
-data MimeHeaderPart
+data HeaderPart
   -- | A fresh literal suffix; no further candidate is parsed after structural failure.
-  | MimeHeaderEnd: Bytes -> MimeHeaderPart
+  | HeaderEnd: Bytes -> HeaderPart
   -- | Fresh prefix, exact candidate bytes, next original offset and parsed transfer result.
-  | MimeHeaderWord: Bytes -> Bytes -> Nat -> Result MimeError MimeWordToken -> MimeHeaderPart
+  | HeaderWord: Bytes -> Bytes -> Nat -> Result Error WordToken -> HeaderPart
 
 -- | Find one two-byte marker without reading beyond the complete input.
 find-pair: Nat -> Nat -> Bytes -> Nat -> Nat
@@ -1104,8 +1107,8 @@ find-pair first last input at = if at + 1 < len input then
 
 -- | Parse one header candidate using permissive header rules, which differ from
 -- full-word rules: empty charsets and literal question marks in Q bodies remain observable.
-mime-header-step: Bytes -> Nat -> MimeHeaderPart
-mime-header-step input at = if at <= len input then
+header-step: Bytes -> Nat -> HeaderPart
+header-step input at = if at <= len input then
   let start = find-pair 61 63 input at in
   if start + 2 <= len input then
     let question = find-byte 63 input (start + 2) in
@@ -1116,22 +1119,22 @@ mime-header-step input at = if at <= len input then
       if body <= end && end + 2 <= len input && at <= start then
         let next = end + 2 in
         let result = case decode-word-body (get input encoding) (part input body (end - body)) of Err error -> Err error; Ok content -> Ok (WordToken (part input (start + 2) (question - (start + 2))) content) in
-        MimeHeaderWord (part input at (start - at)) (part input start (next - start)) next result
-      else MimeHeaderEnd (part input at (len input - at))
-    else MimeHeaderEnd (part input at (len input - at))
-  else MimeHeaderEnd (part input at (len input - at))
-  else MimeHeaderEnd (new 0)
+        HeaderWord (part input at (start - at)) (part input start (next - start)) next result
+      else HeaderEnd (part input at (len input - at))
+    else HeaderEnd (part input at (len input - at))
+  else HeaderEnd (part input at (len input - at))
+  else HeaderEnd (new 0)
 
 
 -- | Explicit persistent association context. Exact spellings and lowercase
 -- fallbacks are distinct; inverse lists preserve historical registered types.
-data MimeRegistry
+data Registry
   -- | Private exact lookup, lowercase fallback and normalized-type inverse index.
-  | Registry: HashMap MimeKey Bytes -> HashMap MimeKey Bytes -> HashMap MimeKey (List Bytes) -> MimeRegistry
+  | Registry: HashMap MimeKey Bytes -> HashMap MimeKey Bytes -> HashMap MimeKey (List Bytes) -> Registry
 
 -- | Begin with no hidden host or process-wide registry state.
-mime-registry-empty: MimeRegistry
-mime-registry-empty = Registry hash-map-empty hash-map-empty hash-map-empty
+registry-empty: Registry
+registry-empty = Registry hash-map/empty hash-map/empty hash-map/empty
 
 -- | Test an exact leading byte sequence without coercing arbitrary bytes to String.
 starts-with: Bytes -> Bytes -> Bool
@@ -1145,34 +1148,34 @@ contains-bytes wanted values = case values of
 
 -- | Register one exact association atomically. Text defaults apply only to a
 -- literal lowercase text/ prefix, and missing or empty charsets become utf-8.
-mime-registry-add: Bytes -> Bytes -> MimeRegistry -> Result MimeError MimeRegistry
-mime-registry-add extension supplied registry =
+registry-add: Bytes -> Bytes -> Registry -> Result Error Registry
+registry-add extension supplied registry =
   if len extension > 0 && get extension 0 == 46 then
-    let parsed = mime-parse-media-type supplied in
-    case mime-media-error parsed of
+    let parsed = parse-media-type supplied in
+    case media-error parsed of
       Some error -> Err error
-      None -> case mime-media-parameters parsed of
-        None -> Err MimeInvalidMediaParameter
+      None -> case media-parameters parsed of
+        None -> Err InvalidMediaParameter
         Some params ->
           let inject = starts-with (to-bytes "text/") supplied && (case find-owned (to-bytes "charset") params of None -> True; Some value -> len value == 0) in
-          let media = if inject then to-bytes (mime-format-media-type (to-bytes (mime-media-base parsed)) (mime-parameter-set (to-bytes "charset") (to-bytes "utf-8") params)) else snap-bytes supplied in
+          let media = if inject then to-bytes (format-media-type (to-bytes (media-base parsed)) (parameter-set (to-bytes "charset") (to-bytes "utf-8") params)) else snap-bytes supplied in
           let exact = snap-bytes extension in
           let lower = lower-bytes extension in
-          let kind = to-bytes (mime-media-base parsed) in
+          let kind = to-bytes (media-base parsed) in
           case registry of
             Registry names fallback inverse ->
-              let old = case hash-map-lookup (Key kind) inverse of None -> Nil; Some values -> values in
+              let old = case hash-map/lookup (Key kind) inverse of None -> Nil; Some values -> values in
               let updated = if contains-bytes lower old then old else Cons lower old in
-              Ok (Registry (hash-map-insert (Key exact) media names) (hash-map-insert (Key lower) media fallback) (hash-map-insert (Key kind) updated inverse))
-  else Err (MimeInvalidExtension (mime-quote-bytes extension))
+              Ok (Registry (hash-map/insert (Key exact) media names) (hash-map/insert (Key lower) media fallback) (hash-map/insert (Key kind) updated inverse))
+  else Err (InvalidExtension (quote-bytes extension))
 
 -- | Resolve the exact spelling first, then its Unicode lowercase fallback.
 -- Unknown extensions return a fresh empty buffer. Observations never alias a context.
-mime-registry-type: Bytes -> MimeRegistry -> Bytes
+mime-registry-type: Bytes -> Registry -> Bytes
 mime-registry-type extension registry = case registry of
-  Registry exact lower inverse -> case hash-map-lookup (Key extension) exact of
+  Registry exact lower inverse -> case hash-map/lookup (Key extension) exact of
     Some value -> snap-bytes value
-    None -> case hash-map-lookup (Key (lower-bytes extension)) lower of
+    None -> case hash-map/lookup (Key (lower-bytes extension)) lower of
       Some value -> snap-bytes value
       None -> new 0
 
@@ -1187,33 +1190,33 @@ snapshot-list values = case values of Nil -> Nil; Cons value rest -> Cons (snap-
 
 -- | Return sorted historical lowercase extensions after full media-type validation.
 -- Parameters do not affect the inverse lookup, but parameter errors remain visible.
-mime-registry-extensions: Bytes -> MimeRegistry -> Result MimeError (List Bytes)
-mime-registry-extensions supplied registry =
-  let parsed = mime-parse-media-type supplied in
-  case mime-media-error parsed of
+registry-extensions: Bytes -> Registry -> Result Error (List Bytes)
+registry-extensions supplied registry =
+  let parsed = parse-media-type supplied in
+  case media-error parsed of
     Some error -> Err error
     None -> case registry of
-      Registry exact lower inverse -> case hash-map-lookup (Key (to-bytes (mime-media-base parsed))) inverse of
+      Registry exact lower inverse -> case hash-map/lookup (Key (to-bytes (media-base parsed))) inverse of
         None -> Ok Nil
         Some values -> Ok (snapshot-list (sort-by compare-bytes values))
 
 -- | Import associations explicitly in order, returning the first registration
 -- error without modifying the supplied context. Host-specific data is supplied
 -- as ordinary associations rather than read through ambient initialization.
-mime-registry-associations: List (Bytes, Bytes) -> MimeRegistry -> Result MimeError MimeRegistry
-mime-registry-associations associations registry = case associations of
+registry-associations: List (Bytes, Bytes) -> Registry -> Result Error Registry
+registry-associations associations registry = case associations of
   Nil -> Ok registry
   Cons pair rest -> case pair of
-    (extension, media) -> case mime-registry-add extension media registry of
+    (extension, media) -> case registry-add extension media registry of
       Err error -> Err error
-      Ok next -> mime-registry-associations rest next
+      Ok next -> registry-associations rest next
 
 -- | Stable built-in associations. Additional host-specific records are imported
 -- through mime-registry-associations, keeping configuration explicit and reproducible.
-mime-registry-default: MimeRegistry
-mime-registry-default = case mime-registry-associations builtin-associations mime-registry-empty of
+registry-default: Registry
+registry-default = case registry-associations builtin-associations registry-empty of
   Ok registry -> registry
-  Err error -> mime-registry-empty
+  Err error -> registry-empty
 
 -- | Canonical built-in extension facts, each represented by fresh byte literals.
 builtin-associations: List (Bytes, Bytes)

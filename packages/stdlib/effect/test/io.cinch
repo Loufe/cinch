@@ -3,6 +3,7 @@
 -- progress, lookahead EOF/error bundling, simulated timeouts, fixed errors,
 -- truncated writes, and effectful read/write logging without global state.
 
+import effect/stream as stream
 import data/bool
 import data/bytes
 import data/list
@@ -10,46 +11,47 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
-import effect/stream
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import effect/stream (
+  ByteReader, ByteWriter, StreamError, InvalidCount, EncodingError, writer, read, write, write-all)
 
-export IoTestError, IoTestStreamError, IoTestContentMismatch, IoTestShortRead, IoTestExtraData, IoTestZeroReadNonEmpty
-export io-test-error-message
+export TestError, TestStreamError, TestContentMismatch, TestShortRead, TestExtraData, TestZeroReadNonEmpty
+export error-message
 export err-timeout, is-timeout-error
 export one-byte-reader, half-reader, data-err-reader, timeout-reader, err-reader
 export truncate-writer, read-logger, write-logger
-export test-reader
+export reader
 
 -- | Named failure reported by test-reader when a reader violates stream invariants.
-data IoTestError
+data TestError
   -- | The reader returned an unexpected stream error.
-  | IoTestStreamError: StreamError -> IoTestError
+  | TestStreamError: StreamError -> TestError
   -- | The full bytes read differed from the expected bytes; carries expected and actual buffers.
-  | IoTestContentMismatch: Bytes -> Bytes -> IoTestError
+  | TestContentMismatch: Bytes -> Bytes -> TestError
   -- | Input reached EOF before all expected bytes arrived; carries expected and actual lengths.
-  | IoTestShortRead: U64 -> U64 -> IoTestError
+  | TestShortRead: U64 -> U64 -> TestError
   -- | A read after EOF returned additional bytes instead of an empty buffer.
-  | IoTestExtraData: Bytes -> IoTestError
+  | TestExtraData: Bytes -> TestError
   -- | A zero-length read returned non-empty data.
-  | IoTestZeroReadNonEmpty: Bytes -> IoTestError
+  | TestZeroReadNonEmpty: Bytes -> TestError
 
 -- | Render a concise diagnostic for a reader verification failure.
-io-test-error-message: IoTestError -> String
-io-test-error-message err = case err of
-  IoTestStreamError _ -> "unexpected stream error"
-  IoTestContentMismatch _ _ -> "reader content mismatch"
-  IoTestShortRead _ _ -> "reader reached EOF before expected length"
-  IoTestExtraData _ -> "reader returned data after EOF"
-  IoTestZeroReadNonEmpty _ -> "zero-length read returned non-empty data"
+error-message: TestError -> String
+error-message err = case err of
+  TestStreamError _ -> "unexpected stream error"
+  TestContentMismatch _ _ -> "reader content mismatch"
+  TestShortRead _ _ -> "reader reached EOF before expected length"
+  TestExtraData _ -> "reader returned data after EOF"
+  TestZeroReadNonEmpty _ -> "zero-length read returned non-empty data"
 
 -- | Sentinel stream error returned by timeout-reader on its second positive read.
 err-timeout: StreamError
-err-timeout = StreamEncodingError "timeout" 0 "timeout"
+err-timeout = EncodingError "timeout" 0 "timeout"
 
 -- | Check whether a stream error is the simulated timeout sentinel.
 is-timeout-error: StreamError -> Bool
 is-timeout-error err = case err of
-  StreamEncodingError kind _ msg -> kind == "timeout" && msg == "timeout"
+  EncodingError kind _ msg -> kind == "timeout" && msg == "timeout"
   _ -> False
 
 -- | Byte buffer length as an unsigned 64-bit word.
@@ -114,20 +116,20 @@ copy-chunk-list out pos chunks = case chunks of
 -- | Limit every positive read on the wrapped reader to at most one byte.
 #[diverges]
 one-byte-reader: ByteReader -> ByteReader
-one-byte-reader source = stream-reader (\n -> one-byte-step source n)
+one-byte-reader source = stream/reader (\n -> one-byte-step source n)
 
 -- | Perform a single-byte read against the wrapped source and preserve the adapter.
 #[diverges]
 one-byte-step: ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 one-byte-step source n =
   if eq-u64 n 0 then (Ok (new 0), one-byte-reader source)
-  else case stream-read source 1 of
+  else case read source 1 of
     (res, next) -> (res, one-byte-reader next)
 
 -- | Limit every positive read to half the requested length, rounding up so at least one byte is requested.
 #[diverges]
 half-reader: ByteReader -> ByteReader
-half-reader source = stream-reader (\n -> half-step source n)
+half-reader source = stream/reader (\n -> half-step source n)
 
 -- | Request (n + 1) / 2 bytes from the underlying reader.
 #[diverges]
@@ -136,7 +138,7 @@ half-step source n =
   if eq-u64 n 0 then (Ok (new 0), half-reader source)
   else
     let req = wrapping-add-u64 (div-u64 n 2) (rem-u64 n 2) in
-    case stream-read source req of
+    case read source req of
       (res, next) -> (res, half-reader next)
 
 -- | Buffer ahead so trailing EOF or errors are observed immediately alongside the final data chunk.
@@ -147,13 +149,13 @@ data-err-reader source = data-err-state source (new 0) None False
 #[diverges]
 data-err-state: ByteReader -> Bytes -> Option StreamError -> Bool -> ByteReader
 data-err-state source unread pending eof =
-  stream-reader (\n -> data-err-step source unread pending eof n)
+  stream/reader (\n -> data-err-step source unread pending eof n)
 
 -- | Probe the underlying source once when the unread buffer has been drained so EOF or errors surface early.
 #[diverges]
 data-err-probe: ByteReader -> Bytes -> [IO] (Result StreamError Bytes, ByteReader)
 data-err-probe source chunk =
-  case stream-read source 1024 of
+  case read source 1024 of
     (Err e, next) -> (Ok chunk, data-err-state next (new 0) (Some e) True)
     (Ok ahead, next) ->
       if eq-u64 (bytes-len-u64 ahead) 0 then (Ok chunk, data-err-state next (new 0) None True)
@@ -188,7 +190,7 @@ data-err-step source unread pending eof n =
       if eof then (Ok (new 0), data-err-state source (new 0) None True)
       else
         let req = if gt-u64 n 1024 then n else 1024 in
-        case stream-read source req of
+        case read source req of
           (Err e, next) -> (Err e, data-err-state next (new 0) None True)
           (Ok got, next) ->
             if eq-u64 (bytes-len-u64 got) 0 then (Ok (new 0), data-err-state next (new 0) None True)
@@ -201,7 +203,7 @@ timeout-reader source = timeout-state source 0
 -- | Track how many positive reads have occurred on a timeout-reader.
 #[diverges]
 timeout-state: ByteReader -> U64 -> ByteReader
-timeout-state source count = stream-reader (\n -> timeout-step source count n)
+timeout-state source count = stream/reader (\n -> timeout-step source count n)
 
 -- | Fail with err-timeout on the second positive read and delegate otherwise.
 #[diverges]
@@ -210,13 +212,13 @@ timeout-step source count n =
   if eq-u64 n 0 then (Ok (new 0), timeout-state source count)
   else if eq-u64 count 1 then (Err err-timeout, timeout-state source 2)
   else
-    case stream-read source n of
+    case read source n of
       (res, next) -> (res, timeout-state next (if eq-u64 count 0 then 1 else 2))
 
 -- | Return the supplied stream error on every positive read without producing bytes.
 #[diverges]
 err-reader: StreamError -> ByteReader
-err-reader err = stream-reader (\n -> err-step err n)
+err-reader err = stream/reader (\n -> err-step err n)
 
 -- | Yield the configured error on any positive read request.
 #[diverges]
@@ -228,7 +230,7 @@ err-step err n =
 -- | Forward at most limit bytes to the underlying writer, then silently accept subsequent writes.
 #[diverges]
 truncate-writer: ByteWriter -> U64 -> ByteWriter
-truncate-writer sink limit = stream-writer (\chunk -> truncate-step sink limit chunk)
+truncate-writer sink limit = writer (\chunk -> truncate-step sink limit chunk)
 
 -- | Write the allowed prefix to the wrapped sink and report full acceptance on success.
 #[diverges]
@@ -240,7 +242,7 @@ truncate-step sink limit chunk =
   else
     let take-len = if gt-u64 total limit then limit else total in
     let prefix = slice-bytes chunk 0 take-len in
-    case stream-write-all sink prefix of
+    case write-all sink prefix of
       (Err e, next) -> (Err e, truncate-writer next limit)
       (Ok wrote, next) ->
         let remaining = if le-u64 wrote limit then wrapping-sub-u64 limit wrote else 0 in
@@ -249,13 +251,13 @@ truncate-step sink limit chunk =
 -- | Wrap a reader and invoke the supplied effectful logger with prefix and observed bytes on every read.
 #[diverges]
 read-logger: String -> (String -> Bytes -> [IO] Unit) -> ByteReader -> ByteReader
-read-logger prefix logger source = stream-reader (\n -> read-logger-step prefix logger source n)
+read-logger prefix logger source = stream/reader (\n -> read-logger-step prefix logger source n)
 
 -- | Delegate a read and notify the logger before returning the result and advanced reader.
 #[diverges]
 read-logger-step: String -> (String -> Bytes -> [IO] Unit) -> ByteReader -> U64 -> [IO] (Result StreamError Bytes, ByteReader)
 read-logger-step prefix logger source n =
-  case stream-read source n of
+  case read source n of
     (Err e, next) -> do
       _ <- logger prefix (new 0)
       (Err e, read-logger prefix logger next)
@@ -266,13 +268,13 @@ read-logger-step prefix logger source n =
 -- | Wrap a writer and invoke the supplied effectful logger with prefix and accepted bytes on every write.
 #[diverges]
 write-logger: String -> (String -> Bytes -> [IO] Unit) -> ByteWriter -> ByteWriter
-write-logger prefix logger sink = stream-writer (\chunk -> write-logger-step prefix logger sink chunk)
+write-logger prefix logger sink = writer (\chunk -> write-logger-step prefix logger sink chunk)
 
 -- | Delegate a write and log the accepted prefix before returning the result and advanced writer.
 #[diverges]
 write-logger-step: String -> (String -> Bytes -> [IO] Unit) -> ByteWriter -> Bytes -> [IO] (Result StreamError U64, ByteWriter)
 write-logger-step prefix logger sink chunk =
-  case stream-write sink chunk of
+  case write sink chunk of
     (Err e, next) -> do
       _ <- logger prefix (new 0)
       (Err e, write-logger prefix logger next)
@@ -282,12 +284,12 @@ write-logger-step prefix logger sink chunk =
       (Ok wrote, write-logger prefix logger next)
 
 -- | Verify that a reader yields the expected bytes across zero-length reads, small reads, varied chunk sizes, and repeated EOF reads.
-test-reader: ByteReader -> Bytes -> [IO] Result IoTestError Unit
-test-reader source expected =
-  case stream-read source 0 of
-    (Err e, _) -> Err (IoTestStreamError e)
+reader: ByteReader -> Bytes -> [IO] Result TestError Unit
+reader source expected =
+  case read source 0 of
+    (Err e, _) -> Err (TestStreamError e)
     (Ok z, r1) ->
-      if ne-u64 (bytes-len-u64 z) 0 then Err (IoTestZeroReadNonEmpty z)
+      if ne-u64 (bytes-len-u64 z) 0 then Err (TestZeroReadNonEmpty z)
       else
         let want-len = bytes-len-u64 expected in
         if eq-u64 want-len 0 then check-eof-idempotent r1 2
@@ -306,47 +308,47 @@ test-chunk-size step =
 
 -- | Drain the reader using varied chunk sizes, checking an interleaved zero-length read and final content match.
 #[diverges]
-test-reader-loop: ByteReader -> Bytes -> U64 -> List Bytes -> U64 -> [IO] Result IoTestError Unit
+test-reader-loop: ByteReader -> Bytes -> U64 -> List Bytes -> U64 -> [IO] Result TestError Unit
 test-reader-loop source expected total acc step =
   if eq-u64 step 2 then
-    case stream-read source 0 of
-      (Err e, _) -> Err (IoTestStreamError e)
+    case read source 0 of
+      (Err e, _) -> Err (TestStreamError e)
       (Ok z, r1) ->
-        if ne-u64 (bytes-len-u64 z) 0 then Err (IoTestZeroReadNonEmpty z)
+        if ne-u64 (bytes-len-u64 z) 0 then Err (TestZeroReadNonEmpty z)
         else test-reader-read r1 expected total acc step
   else test-reader-read source expected total acc step
 
 -- | Perform one positive read step in the verification loop.
 #[diverges]
-test-reader-read: ByteReader -> Bytes -> U64 -> List Bytes -> U64 -> [IO] Result IoTestError Unit
+test-reader-read: ByteReader -> Bytes -> U64 -> List Bytes -> U64 -> [IO] Result TestError Unit
 test-reader-read source expected total acc step =
   let req = test-chunk-size step in
-  case stream-read source req of
-    (Err e, _) -> Err (IoTestStreamError e)
+  case read source req of
+    (Err e, _) -> Err (TestStreamError e)
     (Ok chunk, next) ->
       let got = bytes-len-u64 chunk in
       if eq-u64 got 0 then
         let actual = concat-chunks total (reverse acc) in
         let want-len = bytes-len-u64 expected in
-        if lt-u64 total want-len then Err (IoTestShortRead want-len total)
+        if lt-u64 total want-len then Err (TestShortRead want-len total)
         else if content-eq actual expected then check-eof-idempotent next 2
-        else Err (IoTestContentMismatch expected actual)
+        else Err (TestContentMismatch expected actual)
       else
         case checked-add-u64 total got of
-          None -> Err (IoTestStreamError (StreamInvalidCount max-bound-u64 total))
+          None -> Err (TestStreamError (InvalidCount max-bound-u64 total))
           Some next-total -> test-reader-loop next expected next-total (Cons chunk acc) (saturating-add-u64 step 1)
 
 -- | Confirm that zero-length and positive reads after EOF consistently return empty buffers without errors.
 #[diverges]
-check-eof-idempotent: ByteReader -> U64 -> [IO] Result IoTestError Unit
+check-eof-idempotent: ByteReader -> U64 -> [IO] Result TestError Unit
 check-eof-idempotent source remaining =
   if eq-u64 remaining 0 then Ok ()
-  else case stream-read source 0 of
-    (Err e, _) -> Err (IoTestStreamError e)
+  else case read source 0 of
+    (Err e, _) -> Err (TestStreamError e)
     (Ok z, r1) ->
-      if ne-u64 (bytes-len-u64 z) 0 then Err (IoTestZeroReadNonEmpty z)
-      else case stream-read r1 (if eq-u64 remaining 2 then 1 else 10) of
-        (Err e, _) -> Err (IoTestStreamError e)
+      if ne-u64 (bytes-len-u64 z) 0 then Err (TestZeroReadNonEmpty z)
+      else case read r1 (if eq-u64 remaining 2 then 1 else 10) of
+        (Err e, _) -> Err (TestStreamError e)
         (Ok extra, r2) ->
-          if ne-u64 (bytes-len-u64 extra) 0 then Err (IoTestExtraData extra)
+          if ne-u64 (bytes-len-u64 extra) 0 then Err (TestExtraData extra)
           else check-eof-idempotent r2 (wrapping-sub-u64 remaining 1)

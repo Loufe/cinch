@@ -16,29 +16,29 @@ import data/machine
 import data/nat hiding (rem, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish)
 import text/show (nat-to-string)
 
-export Bzip2Error, Bzip2BadHeader, Bzip2BadBlock, Bzip2Truncated, Bzip2ChecksumMismatch, bzip2-error-message, bzip2-decompress
+export Error, BadHeader, BadBlock, Truncated, ChecksumMismatch, error-message, decompress
 
 -- | A malformed or corrupted bzip2 stream.
-data Bzip2Error
+data Error
   -- | A stream does not begin with "BZh" and a block size digit from 1 to 9.
-  | Bzip2BadHeader: Bzip2Error
+  | BadHeader: Error
   -- | A block's structure is invalid at this bit offset.
-  | Bzip2BadBlock: Nat -> Bzip2Error
+  | BadBlock: Nat -> Error
   -- | The input ends inside a block or before an end-of-stream marker.
-  | Bzip2Truncated: Bzip2Error
+  | Truncated: Error
   -- | A block or stream CRC does not match the decoded data.
-  | Bzip2ChecksumMismatch: Bzip2Error
+  | ChecksumMismatch: Error
 
 -- | Render a bzip2 error.
-bzip2-error-message: Bzip2Error -> String
-bzip2-error-message error = case error of
-  Bzip2BadHeader -> "bzip2: invalid stream header"
-  Bzip2BadBlock offset -> string/concat "bzip2: invalid block at bit " (nat-to-string offset)
-  Bzip2Truncated -> "bzip2: truncated stream"
-  Bzip2ChecksumMismatch -> "bzip2: checksum mismatch"
+error-message: Error -> String
+error-message error = case error of
+  BadHeader -> "bzip2: invalid stream header"
+  BadBlock offset -> string/concat "bzip2: invalid block at bit " (nat-to-string offset)
+  Truncated -> "bzip2: truncated stream"
+  ChecksumMismatch -> "bzip2: checksum mismatch"
 
 -- ---------------------------------------------------------------------
 -- Private `%1`-linear buffer mutation primitives.
@@ -450,10 +450,10 @@ crc-loop1 tab out i end crc = with (add = WrappingAddI64) in
 -- ---------------------------------------------------------------------
 
 -- | Decompress a complete input of one or more concatenated bzip2 streams.
-bzip2-decompress: Bytes -> Result Bzip2Error Bytes
-bzip2-decompress input =
+decompress: Bytes -> Result Error Bytes
+decompress input =
   let in-len = bytes/len input in
-  if in-len == 0 then Err Bzip2Truncated
+  if in-len == 0 then Err Truncated
   else
     let
       src0 = new (in-len + 8)
@@ -466,18 +466,18 @@ bzip2-decompress input =
     in streams crc-tab src size-i64 0 out0 out-cap 0
 
 -- | Decode the stream at a byte offset, then any concatenated stream following it.
-streams: Bytes -> Bytes -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error Bytes
+streams: Bytes -> Bytes -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Error Bytes
 streams crc-tab src size byte out out-cap out-len =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
   if byte >= size then Ok (trim-lin out out-len)
   else if bool/not (at-i64 src byte == 66 && at-i64 src (byte + 1) == 90 && at-i64 src (byte + 2) == 104) then do
     drop-bytes-lin out
-    Err Bzip2BadHeader
+    Err BadHeader
   else
     let level = at-i64 src (byte + 3) in
     if level < 49 || level > 57 then do
       drop-bytes-lin out
-      Err Bzip2BadHeader
+      Err BadHeader
     else
       let
         blk-mult = level - 48
@@ -495,7 +495,7 @@ data Decoded
 
 -- | Decode blocks until the end-of-stream marker, folding each block CRC into the stream CRC.
 #[diverges]
-blocks: Bytes -> Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> U32 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error Bytes
+blocks: Bytes -> Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> U32 -> Bytes %1 -> I64 -> I64 -> Result Error Bytes
 blocks crc-tab src total pos limit tt combined out out-cap out-len = with (add = WrappingAddI64) in
   case (take-bits src total pos 24, take-bits src total (pos + 24) 24) of
     (Some hi, Some lo) ->
@@ -504,7 +504,7 @@ blocks crc-tab src total pos limit tt combined out out-cap out-len = with (add =
           None -> do
             drop-bytes-lin tt
             drop-bytes-lin out
-            Err Bzip2Truncated
+            Err Truncated
           Some crc -> do
             drop-bytes-lin tt
             if crc == combined then
@@ -512,7 +512,7 @@ blocks crc-tab src total pos limit tt combined out out-cap out-len = with (add =
               streams crc-tab src (total >> 3) next-byte out out-cap out-len
               else do
                 drop-bytes-lin out
-                Err Bzip2ChecksumMismatch
+                Err ChecksumMismatch
       else if hi == 3227993 && lo == 2511705 then
         case decode-block crc-tab src total (pos + 48) limit tt out out-cap out-len of
           Err error -> Err error
@@ -522,26 +522,26 @@ blocks crc-tab src total pos limit tt combined out out-cap out-len = with (add =
       else do
         drop-bytes-lin tt
         drop-bytes-lin out
-        Err (Bzip2BadBlock (i64-to-nat pos))
+        Err (BadBlock (i64-to-nat pos))
     other -> do
       drop-bytes-lin tt
       drop-bytes-lin out
-      Err Bzip2Truncated
+      Err Truncated
 
 -- | Decode one block after its 48-bit magic: CRC, randomized flag, origin pointer, symbol map, tables and data.
-decode-block: Bytes -> Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error Decoded
+decode-block: Bytes -> Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> Result Error Decoded
 decode-block crc-tab src total pos limit tt out out-cap out-len = with (add = WrappingAddI64) in
   case (take-bits src total pos 32, take-bits src total (pos + 32) 1, take-bits src total (pos + 33) 24) of
     (Some crc, Some randomized, Some origin) ->
       if randomized == 1 then do
         drop-bytes-lin tt
         drop-bytes-lin out
-        Err (Bzip2BadBlock (i64-to-nat (pos + 32)))
+        Err (BadBlock (i64-to-nat (pos + 32)))
       else case take-bits src total (pos + 57) 16 of
         None -> do
           drop-bytes-lin tt
           drop-bytes-lin out
-          Err Bzip2Truncated
+          Err Truncated
         Some ranges ->
           let mtf0 = new 256 in
           case symbol-map src total ranges 0 (pos + 73) mtf0 0 of
@@ -554,15 +554,15 @@ decode-block crc-tab src total pos limit tt out out-cap out-len = with (add = Wr
                 drop-bytes-lin mtf1
                 drop-bytes-lin tt
                 drop-bytes-lin out
-                Err (Bzip2BadBlock (i64-to-nat (pos + 57)))
+                Err (BadBlock (i64-to-nat (pos + 57)))
               else tables crc-tab src total after mtf1 used (u32-to-i64 origin) crc limit tt out out-cap out-len
     other -> do
       drop-bytes-lin tt
       drop-bytes-lin out
-      Err Bzip2Truncated
+      Err Truncated
 
 -- | Collect the bytes in use into the linear MTF table (16 range bits + 16 member bits each).
-symbol-map: Bytes -> I64 -> U32 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Bzip2Error (Bytes, I64, I64)
+symbol-map: Bytes -> I64 -> U32 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Error (Bytes, I64, I64)
 symbol-map src total ranges r pos mtf used =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
   if r >= 16 then Ok (mtf, used, pos)
@@ -572,7 +572,7 @@ symbol-map src total ranges r pos mtf used =
       case take-bits src total pos 16 of
         None -> do
           drop-bytes-lin mtf
-          Err Bzip2Truncated
+          Err Truncated
         Some mask ->
           case members mask r 0 mtf used of
             (mtf1, used1) -> symbol-map src total ranges (r + 1) (pos + 16) mtf1 used1
@@ -601,7 +601,7 @@ table-size: I64
 table-size = 5380
 
 -- | Read table count, selectors, and canonical code tables, then decode block symbols and invert BWT.
-tables: Bytes -> Bytes -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> U32 -> I64 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error Decoded
+tables: Bytes -> Bytes -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> U32 -> I64 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> Result Error Decoded
 tables crc-tab src total pos mtf used origin crc limit tt out out-cap out-len =
   with (add = WrappingAddI64) in with (mul = WrappingMulI64) in
   case (take-bits src total pos 3, take-bits src total (pos + 3) 15) of
@@ -613,7 +613,7 @@ tables crc-tab src total pos mtf used origin crc limit tt out out-cap out-len =
         drop-bytes-lin mtf
         drop-bytes-lin tt
         drop-bytes-lin out
-        Err (Bzip2BadBlock (i64-to-nat pos))
+        Err (BadBlock (i64-to-nat pos))
       else
         let
           order0 = from-u8s [0, 1, 2, 3, 4, 5]
@@ -647,16 +647,16 @@ tables crc-tab src total pos mtf used origin crc limit tt out out-cap out-len =
                       drop-bytes-lin tt1
                       drop-bytes-lin counts1
                       drop-bytes-lin out
-                      Err (Bzip2BadBlock (i64-to-nat pos))
+                      Err (BadBlock (i64-to-nat pos))
                     else finish crc-tab tt1 counts1 size origin crc next out out-cap out-len
     other -> do
       drop-bytes-lin mtf
       drop-bytes-lin tt
       drop-bytes-lin out
-      Err Bzip2Truncated
+      Err Truncated
 
 -- | Read move-to-front coded unary selectors linearly into `sels`.
-selectors: Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Bytes %1 -> I64 -> Result Bzip2Error (Bytes, I64)
+selectors: Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Bytes %1 -> I64 -> Result Error (Bytes, I64)
 selectors src total pos groups sels sels-len order i = with (add = WrappingAddI64) in
   if i >= sels-len then do
     drop-bytes-lin order
@@ -665,7 +665,7 @@ selectors src total pos groups sels sels-len order i = with (add = WrappingAddI6
     None -> do
       drop-bytes-lin sels
       drop-bytes-lin order
-      Err (Bzip2BadBlock (i64-to-nat pos))
+      Err (BadBlock (i64-to-nat pos))
     Some (idx, next) ->
       case mtf-step-lin order idx of
         (val, order1) ->
@@ -681,14 +681,14 @@ unary src total pos n limit = with (add = WrappingAddI64) in
 
 -- | Read and index all Huffman code tables linearly into `tabs`.
 #[diverges]
-code-tables: Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error (Bytes, I64)
+code-tables: Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Error (Bytes, I64)
 code-tables src total pos alphabet tabs g groups =
   with (add = WrappingAddI64) in with (mul = WrappingMulI64) in
   if g >= groups then Ok (tabs, pos)
   else case take-bits src total pos 5 of
     None -> do
       drop-bytes-lin tabs
-      Err Bzip2Truncated
+      Err Truncated
     Some start ->
       let lengths0 = new (i64-to-nat alphabet) in
       case code-lengths src total (pos + 5) (u32-to-i64 start) lengths0 alphabet 0 of
@@ -701,20 +701,20 @@ code-tables src total pos alphabet tabs g groups =
               if ok then code-tables src total next alphabet tabs1 (g + 1) groups
               else do
                 drop-bytes-lin tabs1
-                Err (Bzip2BadBlock (i64-to-nat pos))
+                Err (BadBlock (i64-to-nat pos))
 
 -- | Delta-decode one table's code lengths linearly into `lengths`.
 #[diverges]
-code-lengths: Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error (Bytes, I64)
+code-lengths: Bytes -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Error (Bytes, I64)
 code-lengths src total pos current lengths alpha i =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
   if i >= alpha then Ok (lengths, pos)
   else if current < 1 || current > 20 then do
     drop-bytes-lin lengths
-    Err (Bzip2BadBlock (i64-to-nat pos))
+    Err (BadBlock (i64-to-nat pos))
   else if pos + 2 > total then do
     drop-bytes-lin lengths
-    Err Bzip2Truncated
+    Err Truncated
   else
     let pair = peek-i64 src pos 2 in
     if pair < 2 then
@@ -881,7 +881,7 @@ double-bytes-lin b i done total-bytes =
 
 -- | Hot symbol decoding loop: 64-bit MSB bit-buffer, unboxed zero-run accumulators, linear `mtf`/`tt`/`counts`.
 #[diverges]
-symbols: Bytes -> I64 -> Bytes -> Bytes -> I64 -> Bytes %1 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> I64 -> U64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Bzip2Error (Bytes, Bytes, I64, I64)
+symbols: Bytes -> I64 -> Bytes -> Bytes -> I64 -> Bytes %1 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> I64 -> U64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Bytes, Bytes, I64, I64)
 symbols src total tabs sels sels-len mtf tt counts eob limit pos buf nbits group left base size run-len run-weight =
   with (add = WrappingAddI64) in with (mul = WrappingMulI64) in
   if left == 0 then
@@ -890,7 +890,7 @@ symbols src total tabs sels sels-len mtf tt counts eob limit pos buf nbits group
       drop-bytes-lin mtf
       drop-bytes-lin tt
       drop-bytes-lin counts
-      Err (Bzip2BadBlock (i64-to-nat pos))
+      Err (BadBlock (i64-to-nat pos))
     else
       let next-base = table-size * at-i64 sels ng in
       symbols src total tabs sels sels-len mtf tt counts eob limit pos buf nbits ng 50 next-base size run-len run-weight
@@ -902,7 +902,7 @@ symbols src total tabs sels sels-len mtf tt counts eob limit pos buf nbits group
     symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits group left base size run-len run-weight
 
 -- | Decode one symbol from the refilled 64-bit register `buf` and update zero-runs / MTF / `tt` / `counts`.
-symbols-step: Bytes -> I64 -> Bytes -> Bytes -> I64 -> Bytes %1 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> I64 -> U64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Bzip2Error (Bytes, Bytes, I64, I64)
+symbols-step: Bytes -> I64 -> Bytes -> Bytes -> I64 -> Bytes %1 -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> I64 -> U64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Result Error (Bytes, Bytes, I64, I64)
 symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits group left base size run-len run-weight =
   with (add = WrappingAddI64) in with (sub = WrappingSubI64) in with (mul = WrappingMulI64) in
   let
@@ -912,12 +912,12 @@ symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits 
     drop-bytes-lin mtf
     drop-bytes-lin tt
     drop-bytes-lin counts
-    Err (Bzip2BadBlock (i64-to-nat pos))
+    Err (BadBlock (i64-to-nat pos))
   else if pos + l > total then do
     drop-bytes-lin mtf
     drop-bytes-lin tt
     drop-bytes-lin counts
-    Err Bzip2Truncated
+    Err Truncated
   else
     let
       sym = u32-to-i64 (code >> 5)
@@ -932,7 +932,7 @@ symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits 
         drop-bytes-lin mtf
         drop-bytes-lin tt
         drop-bytes-lin counts
-        Err (Bzip2BadBlock (i64-to-nat pos))
+        Err (BadBlock (i64-to-nat pos))
       else
         let add-len = (sym + 1) * run-weight in
         symbols src total tabs sels sels-len mtf tt counts eob limit next-pos next-buf next-nbits group next-left base size (run-len + add-len) (run-weight << 1)
@@ -942,7 +942,7 @@ symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits 
         drop-bytes-lin mtf
         drop-bytes-lin tt
         drop-bytes-lin counts
-        Err (Bzip2BadBlock (i64-to-nat pos))
+        Err (BadBlock (i64-to-nat pos))
       else
         case mtf-front-lin mtf of
           (front-b, mtf1) ->
@@ -956,7 +956,7 @@ symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits 
               drop-bytes-lin mtf1
               drop-bytes-lin tt1
               drop-bytes-lin counts1
-              Err (Bzip2BadBlock (i64-to-nat pos))
+              Err (BadBlock (i64-to-nat pos))
             else
               case mtf-step-lin mtf1 (sym - 1) of
                 (val, mtf2) ->
@@ -971,7 +971,7 @@ symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits 
       drop-bytes-lin mtf
       drop-bytes-lin tt
       drop-bytes-lin counts
-      Err (Bzip2BadBlock (i64-to-nat pos))
+      Err (BadBlock (i64-to-nat pos))
     else
       case mtf-step-lin mtf (sym - 1) of
         (val, mtf1) ->
@@ -985,7 +985,7 @@ symbols-step src total tabs sels sels-len mtf tt counts eob limit pos buf nbits 
 -- ---------------------------------------------------------------------
 
 -- | Compute prefix sums, build merged Seward `tt` links, run RLE1 into `out`, and verify block CRC.
-finish: Bytes -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> U32 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Bzip2Error Decoded
+finish: Bytes -> Bytes %1 -> Bytes %1 -> I64 -> I64 -> U32 -> I64 -> Bytes %1 -> I64 -> I64 -> Result Error Decoded
 finish crc-tab tt counts size origin crc next out out-cap out-len =
   let
     starts = prefix-sums counts 0 0
@@ -1001,7 +1001,7 @@ finish crc-tab tt counts size origin crc next out out-cap out-len =
               else do
                 drop-bytes-lin tt3
                 drop-bytes-lin out2
-                Err Bzip2ChecksumMismatch
+                Err ChecksumMismatch
 
 -- | Linearly convert 256 byte counts into exclusive prefix sums.
 prefix-sums: Bytes %1 -> I64 -> U32 -> Bytes

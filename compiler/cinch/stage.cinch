@@ -1,6 +1,7 @@
 -- Compile stage declarations in their local namespace, then check generated
 -- syntax as ordinary source. Checked scalar values and authenticated quoted
 -- declaration groups retain their original carriers, sites and lexical scope.
+import data/hash-map as hash-map
 import data/list as list
 import data/string as string
 import cinch/ast as ast
@@ -18,7 +19,7 @@ import cinch/nominal (stage-quotation-module, stage-code-type-name, global-stage
 import cinch/type/syntax (UType, UApp, UCon)
 import cinch/type (Scheme, scheme-body)
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-empty, hash-map-lookup, hash-map-insert)
+import data/hash-map (HashMap, empty)
 import data/char (is-ascii-upper)
 import cinch/document (JNull)
 import data/string (char-at, concat-all)
@@ -187,7 +188,7 @@ declarations-carrier ty = case ty of
 
 macro-call-roles: MacroSite -> String -> Option (list/List String)
 macro-call-roles (MacroSite owner fix modules names parent) path = case lookup-macro names owner path of
-  Some (home, name) -> (case hash-map-lookup home modules of
+  Some (home, name) -> (case hash-map/lookup home modules of
     Some definition -> macro-argument-roles name (module-decls definition)
     None -> None)
   None -> None
@@ -361,29 +362,29 @@ generator-references declarations = case declarations of
 
 helper-definitions: String -> list/List Decl -> HashMap String (list/List (list/List Pat, Expr))
 helper-definitions owner declarations = case declarations of
-  [] -> hash-map-empty
-  (DFun site name clauses) : rest -> hash-map-insert name clauses (hash-map-insert (concat-all [owner, ".", name]) clauses (helper-definitions owner rest))
+  [] -> empty
+  (DFun site name clauses) : rest -> hash-map/insert name clauses (hash-map/insert (concat-all [owner, ".", name]) clauses (helper-definitions owner rest))
   other : rest -> helper-definitions owner rest
 
 #[diverges]
 helper-closure: HashMap String (list/List (list/List Pat, Expr)) -> list/List String -> HashMap String Unit -> HashMap String Unit
 helper-closure nodes pending seen = case pending of
   [] -> seen
-  name : rest -> (case hash-map-lookup name seen of
+  name : rest -> (case hash-map/lookup name seen of
     Some visited -> helper-closure nodes rest seen
-    None -> let found = hash-map-insert name () seen in (case hash-map-lookup name nodes of
+    None -> let found = hash-map/insert name () seen in (case hash-map/lookup name nodes of
       Some clauses -> helper-closure nodes (clause-dependencies True clauses rest) found
       None -> helper-closure nodes rest found))
 
 generator-helpers: String -> list/List Decl -> HashMap String Unit
 generator-helpers owner declarations = case generator-references declarations of
-  [] -> hash-map-empty
-  names -> helper-closure (helper-definitions owner declarations) names hash-map-empty
+  [] -> empty
+  names -> helper-closure (helper-definitions owner declarations) names empty
 
 needed-helper: String -> String -> HashMap String Unit -> Bool
-needed-helper owner name helpers = case hash-map-lookup name helpers of
+needed-helper owner name helpers = case hash-map/lookup name helpers of
   Some found -> True
-  None -> (case hash-map-lookup (concat-all [owner, ".", name]) helpers of Some found -> True; None -> False)
+  None -> (case hash-map/lookup (concat-all [owner, ".", name]) helpers of Some found -> True; None -> False)
 
 generator-needs-header: String -> HashMap String Unit -> list/List Decl -> Bool
 generator-needs-header home helpers headers = case headers of
@@ -482,7 +483,7 @@ stage-modules owner reachable modules = case modules of
   [] -> Ok []
   first : rest | not (elem (first.name) reachable) -> stage-modules owner reachable rest
   first : rest -> let name = first.name in let body = module-decls first in
-    let helpers = if owner == name then generator-helpers name body else hash-map-empty in
+    let helpers = if owner == name then generator-helpers name body else empty in
     case (stage-declarations name helpers (owner == name) (runtime-value-names body) body body, stage-modules owner reachable rest) of
       (Ok declarations, Ok tail) -> let site = first.span in
         let visible = if owner == name then (DImport site stage-quotation-module [] None [] [] []) : declarations else declarations in
@@ -515,7 +516,7 @@ data CodeTemplate = {
 surface-template: MacroSite -> String -> Option CodeTemplate
 surface-template scope spelling = case scope of
   MacroSite owner fix modules names parent -> (case lookup-macro names owner spelling of
-    Some (home, name) -> (case hash-map-lookup home modules of
+    Some (home, name) -> (case hash-map/lookup home modules of
       Some definition -> let declarations = module-decls definition in
         (case (template-equation name declarations, stage-signature name declarations) of
           (Some (parameters, body), Some ty) -> Some (CodeTemplate home parameters ty body)
@@ -815,7 +816,7 @@ expand-call caller site path tokens fuel = if fuel == 0 || fuel > macro-budget t
   case caller of
     MacroSite owner fix modules names parent -> case lookup-macro names owner path of
       None -> expand-error site (concat-all ["`", path, "` is not a macro (only `macro` definitions take `!(...)` token-tree arguments)"])
-      Some (home, name) -> case hash-map-lookup home modules of
+      Some (home, name) -> case hash-map/lookup home modules of
         None -> expand-error site (concat-all ["unavailable macro module ", home])
         Some definition -> let declarations = module-decls definition in case syntax-template-of home (stage-operation-available names home) name declarations of
           None -> expand-error site (concat-all ["macro `", path, "` has no quotation template; only a `[| ... |]` macro body expands in this rung"])
@@ -875,7 +876,7 @@ reify-name scope operands expr fuel = if fuel == 0 then expand-error (expr-span 
             other -> expand-error site ("invalid stage operand for " <> op)))
       EMacroCall site path tokens -> (case lookup-macro namespaces owner path of
         None -> expand-error site ("macro is not in scope: " <> path)
-        Some (home, name) -> case hash-map-lookup home modules of
+        Some (home, name) -> case hash-map/lookup home modules of
           None -> expand-error site ("unavailable macro module " <> home)
           Some definition -> case name-macro name (module-decls definition) of
             None -> Ok None
@@ -904,7 +905,7 @@ expand-declaration-call: MacroSite -> Span -> String -> list/List MacroToken -> 
 expand-declaration-call caller site path tokens fuel = if fuel == 0 || fuel > macro-budget then expand-error site "macro expansion exhausted its work budget" else case caller of
   MacroSite owner fix modules names parent -> (case lookup-macro names owner path of
     None -> expand-error site (concat-all ["declaration macro is not in scope: ", path])
-    Some (home, name) -> case hash-map-lookup home modules of
+    Some (home, name) -> case hash-map/lookup home modules of
       None -> expand-error site (concat-all ["unavailable macro module ", home])
       Some definition -> case declaration-macro name (module-decls definition) of
         None -> expand-error site "emit requires a macro producing Declarations"
@@ -929,7 +930,7 @@ field-syntax scope operands argument-home expression fuel = if fuel == 0 then ex
       Some tokens -> Ok (argument-home, tokens, fuel)
       None -> expand-error at "record fields require a Syntax operand")
     (MacroSite owner fix modules namespaces parent, args, EMacroCall at path tokens) -> (case lookup-macro namespaces owner path of
-      Some (home, name) -> (case hash-map-lookup home modules of
+      Some (home, name) -> (case hash-map/lookup home modules of
         Some definition -> (case value-macro "Syntax" name (module-decls definition) of
           Some (params, body) -> (case bind-operands at params (macro-argument-groups (thaw-macro-tokens tokens) (length-nat params)) of
             Ok nested -> field-syntax (MacroSite home (indexed-module-scope-fixes home modules []) modules namespaces (CallerSite owner fix parent)) nested owner body (fuel - 1)
@@ -1106,7 +1107,7 @@ data StageDependencies = {
 dependency-node: String -> String -> String -> list/List String -> StageDependencies -> StageDependencies
 dependency-node owner key label dependencies graph = case graph of
   StageDependencies nodes roots -> let row = (label, dependencies) in
-    StageDependencies (hash-map-insert (concat-all [owner, ".", key]) row (hash-map-insert key row nodes)) roots
+    StageDependencies (hash-map/insert (concat-all [owner, ".", key]) row (hash-map/insert key row nodes)) roots
 
 #[diverges]
 generator-outputs: String -> String -> list/List Decl -> StageDependencies -> StageDependencies
@@ -1134,7 +1135,7 @@ generated-node owner key name = dependency-node owner name (concat-all ["`", nam
 
 stage-dependency-graph: String -> list/List Decl -> StageDependencies
 stage-dependency-graph owner declarations = case declarations of
-  [] -> StageDependencies hash-map-empty []
+  [] -> StageDependencies empty []
   declaration : rest -> let more = stage-dependency-graph owner rest in (case declaration of
     DFun site name clauses -> dependency-node owner name (concat-all ["`", name, "`"]) (clause-dependencies True clauses []) more
     DStage at (DFun site name clauses) -> (case dependency-node owner name (concat-all ["stage `", name, "`"]) (clause-dependencies True clauses []) more of
@@ -1149,12 +1150,12 @@ stage-dependency-graph owner declarations = case declarations of
 cycle-edges: HashMap String (String, list/List String) -> String -> list/List String -> list/List String -> HashMap String Unit -> (Option (list/List String), HashMap String Unit)
 cycle-edges nodes start path edges seen = case edges of
   [] -> (None, seen)
-  name : rest -> (case hash-map-lookup name nodes of
+  name : rest -> (case hash-map/lookup name nodes of
     None -> cycle-edges nodes start path rest seen
     Some (label, deps) -> if start == label && length-nat path > 1 then (Some (reverse (label : path)), seen)
-      else (case hash-map-lookup label seen of
+      else (case hash-map/lookup label seen of
         Some unit -> cycle-edges nodes start path rest seen
-        None -> (case cycle-edges nodes start (label : path) deps (hash-map-insert label () seen) of
+        None -> (case cycle-edges nodes start (label : path) deps (hash-map/insert label () seen) of
           (Some chain, done) -> (Some chain, done)
           (None, done) -> cycle-edges nodes start path rest done)))
 
@@ -1162,8 +1163,8 @@ cycle-edges nodes start path edges seen = case edges of
 staged-cycle: StageDependencies -> list/List Diagnostic
 staged-cycle graph = case graph of
   StageDependencies nodes [] -> []
-  StageDependencies nodes ((name, site) : rest) -> (case hash-map-lookup name nodes of
-    Some (label, dependencies) -> (case cycle-edges nodes label [label] dependencies (hash-map-insert label () hash-map-empty) of
+  StageDependencies nodes ((name, site) : rest) -> (case hash-map/lookup name nodes of
+    Some (label, dependencies) -> (case cycle-edges nodes label [label] dependencies (hash-map/insert label () empty) of
       (Some chain, seen) -> [Diagnostic "bootstrap.stage" site ("stage dependency cycle: " <> render-cycle chain)]
       (None, seen) -> staged-cycle (StageDependencies nodes rest))
     None -> staged-cycle (StageDependencies nodes rest))

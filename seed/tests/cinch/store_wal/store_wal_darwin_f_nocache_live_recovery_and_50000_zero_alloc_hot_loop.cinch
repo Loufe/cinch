@@ -1,18 +1,21 @@
 
+import store/wal/engine as engine
 import data/int as int
 import data/bool
 import data/bytes hiding (len)
 import data/machine
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
-import data/mutable/var
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/mutable/var as var
 import engine/types
-import engine/reactor/darwin
+import engine/reactor/darwin (close-fd, open-direct, pwrite-dma, fsync-fd)
 import prim/atomic
 import prim/sys/io/darwin hiding (is-err, errno)
 import store/wal/format
-import store/wal/engine
+import store/wal/engine (
+  darwin-disk-ops, Engine, init-segment, durable-chain-crc, write-offset, batch-used, batch-cap,
+  batch-addr, append-dma, stage-reset, group-commit, recover-with)
 
 -- | Fill DMA buffer with deterministic LSN-keyed pattern (`#[no-alloc]`).
 #[no-alloc]
@@ -37,20 +40,20 @@ verify-live-payload buf lsn i len =
 
 -- | Steady-state 50,000-record `#[no-alloc]` hot loop
 #[no-alloc]
-hot-stage-loop: WalEngine -> I64 -> U32 -> U64 -> [MVar] U64
+hot-stage-loop: Engine -> I64 -> U32 -> U64 -> [MVar] U64
 hot-stage-loop eng payload-buf rem acc =
   if eq-u32 rem 0 then acc
   else do
     _w <- raw-store-u64 payload-buf (u32-to-u64 rem)
-    lsn <- wal-append-dma eng wal-flag-data payload-buf 64
+    lsn <- append-dma eng flag-data payload-buf 64
     if eq-u64 lsn 0 then do
         -- Batch buffer full: format to 4 KiB boundary, reset stage, retry
-        baddr <- wal-batch-addr eng
-        bused <- wal-batch-used eng
-        bcap <- wal-batch-cap eng
-        aligned <- wal-format-block-raw baddr bused bcap
-        _r <- wal-stage-reset eng
-        lsn2 <- wal-append-dma eng wal-flag-data payload-buf 64
+        baddr <- batch-addr eng
+        bused <- batch-used eng
+        bcap <- batch-cap eng
+        aligned <- format-block-raw baddr bused bcap
+        _r <- stage-reset eng
+        lsn2 <- append-dma eng flag-data payload-buf 64
         let ok = if gt-u32 aligned 0 then gt-u64 lsn2 0 else eq-u32 0 1
         let next-acc = if ok then wrapping-add-u64 acc 1 else acc
         hot-stage-loop eng payload-buf (wrapping-sub-u32 rem 1) next-acc
@@ -64,129 +67,129 @@ test-live-darwin-wal scratch = do
   let path = to-bytes "__WAL_FILE_PATH__"
   let create-flags = wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc)
   let reopen-flags = wrapping-i64-to-i32 o-rdwr
-  ops <- wal-darwin-disk-ops (\_seg-id -> -1)
-  case darwin-open-direct path create-flags of
+  ops <- darwin-disk-ops (\_seg-id -> -1)
+  case open-direct path create-flags of
     Err _ -> 1
     Ok fd1 ->
-      case wal-engine-new fd1 131072 16384 9 of
+      case engine/new fd1 131072 16384 9 of
         None -> do
-          _ <- darwin-close-fd fd1
+          _ <- close-fd fd1
           2
         Some eng -> do
-          e-init <- wal-init-segment ops eng
+          e-init <- init-segment ops eng
           case io-error-is-ok e-init of
             False -> do
-              _ <- wal-engine-destroy eng
-              _ <- darwin-close-fd fd1
+              _ <- engine/destroy eng
+              _ <- close-fd fd1
               3
             True -> do
               -- Batch 1: 3 records (120B, 250B, 1500B -> LSNs 1..3)
               _f1 <- fill-live-payload scratch 1 0 120
-              l1 <- wal-append-dma eng wal-flag-data scratch 120
+              l1 <- append-dma eng flag-data scratch 120
               _f2 <- fill-live-payload scratch 2 0 250
-              l2 <- wal-append-dma eng wal-flag-data scratch 250
+              l2 <- append-dma eng flag-data scratch 250
               _f3 <- fill-live-payload scratch 3 0 1500
-              l3 <- wal-append-dma eng wal-flag-data scratch 1500
-              c1 <- wal-group-commit ops eng
+              l3 <- append-dma eng flag-data scratch 1500
+              c1 <- group-commit ops eng
               -- Batch 2: 2 records (80B, 300B -> LSNs 4..5)
               _f4 <- fill-live-payload scratch 4 0 80
-              l4 <- wal-append-dma eng wal-flag-data scratch 80
+              l4 <- append-dma eng flag-data scratch 80
               _f5 <- fill-live-payload scratch 5 0 300
-              l5 <- wal-append-dma eng wal-flag-data scratch 300
-              c2 <- wal-group-commit ops eng
-              committed-off <- wal-write-offset eng
+              l5 <- append-dma eng flag-data scratch 300
+              c2 <- group-commit ops eng
+              committed-off <- write-offset eng
               -- Simulate torn tail write directly on disk at `committed-off`
               _f6 <- fill-live-payload scratch 6 0 200
-              baddr <- wal-batch-addr eng
-              dcrc <- wal-durable-chain-crc eng
-              _crc6 <- wal-write-record-raw baddr wal-flag-data 6 dcrc 9 scratch 200
-              _pad <- wal-format-block-raw baddr (wal-record-total-len 200) 4096
+              baddr <- batch-addr eng
+              dcrc <- durable-chain-crc eng
+              _crc6 <- write-record-raw baddr flag-data 6 dcrc 9 scratch 200
+              _pad <- format-block-raw baddr (record-total-len 200) 4096
               -- Corrupt byte +100 of the tail block (torn write mid-record!)
               let corrupt-ptr = wrapping-add-i64 baddr 100
               orig-c <- raw-load-u8 corrupt-ptr
               _tear <- raw-store-u8 corrupt-ptr (bit-xor-u8 orig-c 0xFF)
-              nw-torn <- darwin-pwrite-dma fd1 baddr 4096 committed-off
-              _fs-torn <- darwin-fsync-fd fd1
-              _cl1 <- darwin-close-fd fd1
-              _d1 <- wal-engine-destroy eng
+              nw-torn <- pwrite-dma fd1 baddr 4096 committed-off
+              _fs-torn <- fsync-fd fd1
+              _cl1 <- close-fd fd1
+              _d1 <- engine/destroy eng
               if ne-u64 l1 1 || ne-u64 l2 2 || ne-u64 l3 3 || ne-u64 l4 4 || ne-u64 l5 5 || ne-i32 nw-torn 4096 then 4
                 else case (c1, c2) of
                   (Ok cl1, Ok cl2) ->
                     if ne-u64 cl1 3 || ne-u64 cl2 5 then 5
                       else
                         -- Reopen with F_NOCACHE and recover exact durable prefix (LSNs 1..5)!
-                        case darwin-open-direct path reopen-flags of
+                        case open-direct path reopen-flags of
                           Err _ -> 6
                           Ok fd2 ->
-                            case wal-engine-new fd2 131072 16384 9 of
+                            case engine/new fd2 131072 16384 9 of
                               None -> do
-                                _ <- darwin-close-fd fd2
+                                _ <- close-fd fd2
                                 7
                               Some eng2 -> do
-                                seen <- var-new (0: U64)
-                                bad <- var-new False
-                                case wal-recover-with ops eng2 fd2 (\hdr paddr -> do
-                                  cur <- var-read seen
+                                seen <- var/new (0: U64)
+                                bad <- var/new False
+                                case recover-with ops eng2 fd2 (\hdr paddr -> do
+                                  cur <- var/read seen
                                   let next = wrapping-add-u64 cur 1
-                                  if ne-u64 hdr.wal-lsn next then var-write bad True
-                                    else if not (verify-live-payload paddr next 0 hdr.wal-payload-len) then var-write bad True
-                                    else var-write seen next) of
+                                  if ne-u64 hdr.wal-lsn next then var/write bad True
+                                    else if not (verify-live-payload paddr next 0 hdr.wal-payload-len) then var/write bad True
+                                    else var/write seen next) of
                                   Err _ -> do
-                                    _ <- wal-engine-destroy eng2
-                                    _ <- darwin-close-fd fd2
+                                    _ <- engine/destroy eng2
+                                    _ <- close-fd fd2
                                     8
                                   Ok rep1 ->
-                                    case var-read bad || ne-u64 (var-read seen) 5 || ne-u64 rep1.rec-durable-lsn 5 || ne-u64 rep1.rec-next-write-offset committed-off || ne-u32 rep1.rec-stop-status wal-status-bad-crc of
+                                    case var/read bad || ne-u64 (var/read seen) 5 || ne-u64 rep1.durable-lsn 5 || ne-u64 rep1.next-write-offset committed-off || ne-u32 rep1.stop-status status-bad-crc of
                                       True -> do
-                                        _ <- wal-engine-destroy eng2
-                                        _ <- darwin-close-fd fd2
+                                        _ <- engine/destroy eng2
+                                        _ <- close-fd fd2
                                         9
                                       False -> do
                                         -- Resume appending LSN 6 & 7 right over the torn tail block and commit!
                                         _f6b <- fill-live-payload scratch 6 0 200
-                                        l6 <- wal-append-dma eng2 wal-flag-data scratch 200
+                                        l6 <- append-dma eng2 flag-data scratch 200
                                         _f7b <- fill-live-payload scratch 7 0 96
-                                        l7 <- wal-append-dma eng2 wal-flag-data scratch 96
-                                        case wal-group-commit ops eng2 of
+                                        l7 <- append-dma eng2 flag-data scratch 96
+                                        case group-commit ops eng2 of
                                           Err _ -> do
-                                            _ <- wal-engine-destroy eng2
-                                            _ <- darwin-close-fd fd2
+                                            _ <- engine/destroy eng2
+                                            _ <- close-fd fd2
                                             10
                                           Ok cl3 -> do
-                                            _cl2 <- darwin-close-fd fd2
-                                            _d2 <- wal-engine-destroy eng2
+                                            _cl2 <- close-fd fd2
+                                            _d2 <- engine/destroy eng2
                                             if ne-u64 l6 6 || ne-u64 l7 7 || ne-u64 cl3 7 then 11
                                               else
                                                 -- Reopen a third time and verify ALL 7 records recover cleanly with clean EOF!
-                                                case darwin-open-direct path reopen-flags of
+                                                case open-direct path reopen-flags of
                                                   Err _ -> 12
                                                   Ok fd3 ->
-                                                    case wal-engine-new fd3 131072 16384 9 of
+                                                    case engine/new fd3 131072 16384 9 of
                                                       None -> do
-                                                        _ <- darwin-close-fd fd3
+                                                        _ <- close-fd fd3
                                                         13
                                                       Some eng3 -> do
-                                                        seen3 <- var-new (0: U64)
-                                                        bad3 <- var-new False
-                                                        r3 <- wal-recover-with ops eng3 fd3 (\hdr paddr -> do
-                                                          cur3 <- var-read seen3
+                                                        seen3 <- var/new (0: U64)
+                                                        bad3 <- var/new False
+                                                        r3 <- recover-with ops eng3 fd3 (\hdr paddr -> do
+                                                          cur3 <- var/read seen3
                                                           let next = wrapping-add-u64 cur3 1
-                                                          if ne-u64 hdr.wal-lsn next then var-write bad3 True
-                                                            else if not (verify-live-payload paddr next 0 hdr.wal-payload-len) then var-write bad3 True
-                                                            else var-write seen3 next)
-                                                        _d3 <- wal-engine-destroy eng3
-                                                        _cl3 <- darwin-close-fd fd3
+                                                          if ne-u64 hdr.wal-lsn next then var/write bad3 True
+                                                            else if not (verify-live-payload paddr next 0 hdr.wal-payload-len) then var/write bad3 True
+                                                            else var/write seen3 next)
+                                                        _d3 <- engine/destroy eng3
+                                                        _cl3 <- close-fd fd3
                                                         case r3 of
                                                           Err _ -> 14
                                                           Ok rep3 ->
-                                                            if var-read bad3 || ne-u64 (var-read seen3) 7 || ne-u64 rep3.rec-durable-lsn 7 || ne-u32 rep3.rec-stop-status wal-status-eof then 15
+                                                            if var/read bad3 || ne-u64 (var/read seen3) 7 || ne-u64 rep3.durable-lsn 7 || ne-u32 rep3.stop-status status-eof then 15
                                                               else 0
                   _ -> 16
 
 -- | 50,000-record zero-allocation steady-state hot loop verification.
 test-zero-alloc50k: I64 -> [IO, MVar] U32
 test-zero-alloc50k scratch =
-  case wal-engine-new (fd-of 0) 65536 16384 1 of
+  case engine/new (fd-of 0) 65536 16384 1 of
     None -> 20
     Some eng -> do
       _f <- fill-live-payload scratch 42 0 64
@@ -194,7 +197,7 @@ test-zero-alloc50k scratch =
       done <- hot-stage-loop eng scratch 50000 0
       allocs <- engine-thread-alloc-count
       atomic-rcs <- engine-thread-atomic-rc-count
-      _d <- wal-engine-destroy eng
+      _d <- engine/destroy eng
       if ne-u64 done 50000 then 21
         else if ne-u64 allocs 0 then 22
         else if ne-u64 atomic-rcs 0 then 23

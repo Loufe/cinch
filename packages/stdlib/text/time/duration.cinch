@@ -153,42 +153,49 @@
 --     the earlier checks make unreachable, would read as
 --     `DurationTextUnitLimit 0`.
 
+import text/time/scan as scan
+import data/time/span as span
 import data/machine
 import data/wide
 import data/option
 import data/result hiding (from, map)
 import data/bytes hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import algebra/arithmetic
 import relation/eq
 import relation/ord
-import text/time/scan
-import data/time/unit
-import data/time/duration
-import data/time/span
+import text/time/scan (
+  bytes-of-string, string-of-bytes, byte-at, digit-at, count-digits, is-space, put-byte, put-digits,
+  quot, fraction-digits, fraction-head)
+import data/time/unit (
+  TimeUnit, Year, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond)
+import data/time/duration (Duration, from-i128-nanos, total-nanos)
+import data/time/span (
+  Span, Class, Clock, Calendar, from-units, clock-from-units, years, months, weeks, days, hours,
+  minutes, seconds, milliseconds, microseconds, nanoseconds)
 
-export DurationTextError
-export DurationTextEmpty, DurationTextMissingP, DurationTextLowercaseDesignator
-export DurationTextMissingComponent, DurationTextExpectedNumber, DurationTextBadDesignator
-export DurationTextUnitsOutOfOrder, DurationTextRepeatedUnit
-export DurationTextFractionNotLast, DurationTextFractionOnUnit
-export DurationTextTooManyFractionDigits, DurationTextEmptyFraction
-export DurationTextNumberTooLarge, DurationTextUnitLimit
-export DurationTextTimeWithoutComponent, DurationTextSignTwice
-export DurationTextTrailingInput, DurationTextCalendarUnit
-export DurationTextExpectedColon, DurationTextOutOfRange
-export duration-text-error-position
+export TextError
+export TextEmpty, TextMissingP, TextLowercaseDesignator
+export TextMissingComponent, TextExpectedNumber, TextBadDesignator
+export TextUnitsOutOfOrder, TextRepeatedUnit
+export TextFractionNotLast, TextFractionOnUnit
+export TextTooManyFractionDigits, TextEmptyFraction
+export TextNumberTooLarge, TextUnitLimit
+export TextTimeWithoutComponent, TextSignTwice
+export TextTrailingInput, TextCalendarUnit
+export TextExpectedColon, TextOutOfRange
+export error-position
 export span-to-iso-string, span-to-friendly-string, span-print-friendly
-export duration-to-iso-string, duration-to-friendly-string, duration-print-friendly
+export to-iso-string, to-friendly-string, print-friendly
 export span-from-iso-string, span-from-iso-string-lenient
 export span-from-friendly-string, span-from-string
 export span-clock-from-iso-string, span-clock-from-friendly-string, span-clock-from-string
-export duration-from-iso-string, duration-from-iso-string-lenient
-export duration-from-friendly-string, duration-from-string
+export from-iso-string, from-iso-string-lenient
+export from-friendly-string, from-string
 export FriendlyPrinter, friendly-printer-default
-export FriendlyDesignator, DesignatorCompact, DesignatorShort, DesignatorVerbose
+export FriendlyDesignator, Compact, Short, Verbose
 export FriendlySpacing, SpacingNone, SpacingBetweenUnits, SpacingBetweenUnitsAndDesignators
-export FriendlySign, SignAuto, SignPrefix, SignForce, SignSuffix
+export FriendlySign, Auto, Prefix, Force, Suffix
 export FriendlyFractional, FractionalNone, FractionalHour, FractionalMinute
 export FractionalSecond, FractionalMillisecond, FractionalMicrosecond
 export friendly-with-designator, friendly-with-spacing, friendly-with-comma
@@ -198,75 +205,75 @@ export friendly-with-clock-form, friendly-with-zero-unit, friendly-with-unicode-
 
 
 -- Every refusal, each with the byte position it was detected at.
-data DurationTextError
+data TextError
   -- The input is empty.
-  | DurationTextEmpty: I64 -> DurationTextError
+  | TextEmpty: I64 -> TextError
   -- An ISO duration does not begin (after its sign) with `P`.
-  | DurationTextMissingP: I64 -> DurationTextError
+  | TextMissingP: I64 -> TextError
   -- A lower case ISO designator in a strict parser.
-  | DurationTextLowercaseDesignator: I64 -> DurationTextError
+  | TextLowercaseDesignator: I64 -> TextError
   -- The input ends where a component is required: nothing after `P`,
   -- after a sign, or after a separating comma.
-  | DurationTextMissingComponent: I64 -> DurationTextError
+  | TextMissingComponent: I64 -> TextError
   -- A byte that is not a digit where a component's number must begin.
-  | DurationTextExpectedNumber: I64 -> DurationTextError
+  | TextExpectedNumber: I64 -> TextError
   -- No designator after a number, or one the format does not have at
   -- that place (`P1H`, `1 fortnight`).
-  | DurationTextBadDesignator: I64 -> DurationTextError
+  | TextBadDesignator: I64 -> TextError
   -- A unit after a smaller one (`P1M1Y`, `1h 1d`).
-  | DurationTextUnitsOutOfOrder: I64 -> DurationTextError
+  | TextUnitsOutOfOrder: I64 -> TextError
   -- The same unit twice (`P1Y1Y`, `1h 2h`).
-  | DurationTextRepeatedUnit: I64 -> DurationTextError
+  | TextRepeatedUnit: I64 -> TextError
   -- A component follows one that carries a fraction.
-  | DurationTextFractionNotLast: I64 -> DurationTextError
+  | TextFractionNotLast: I64 -> TextError
   -- A fraction on a unit that cannot take one (days or larger; in the
   -- friendly format also nanoseconds).
-  | DurationTextFractionOnUnit: I64 -> DurationTextError
+  | TextFractionOnUnit: I64 -> TextError
   -- More than nine fraction digits (six on friendly milliseconds,
   -- three on friendly microseconds).
-  | DurationTextTooManyFractionDigits: I64 -> DurationTextError
+  | TextTooManyFractionDigits: I64 -> TextError
   -- A `.` or `,` with no digit after it.
-  | DurationTextEmptyFraction: I64 -> DurationTextError
+  | TextEmptyFraction: I64 -> TextError
   -- A number of more than 38 digits.
-  | DurationTextNumberTooLarge: I64 -> DurationTextError
+  | TextNumberTooLarge: I64 -> TextError
   -- A unit's value is beyond its `Span` limit.
-  | DurationTextUnitLimit: I64 -> DurationTextError
+  | TextUnitLimit: I64 -> TextError
   -- `T` with no time component after it.
-  | DurationTextTimeWithoutComponent: I64 -> DurationTextError
+  | TextTimeWithoutComponent: I64 -> TextError
   -- A sign prefix and the suffix ` ago` together.
-  | DurationTextSignTwice: I64 -> DurationTextError
+  | TextSignTwice: I64 -> TextError
   -- Input after the end of the grammar.
-  | DurationTextTrailingInput: I64 -> DurationTextError
+  | TextTrailingInput: I64 -> TextError
   -- A component of days or larger where only hours and smaller are
   -- accepted (a `Duration` or a `Span Clock`).
-  | DurationTextCalendarUnit: I64 -> DurationTextError
+  | TextCalendarUnit: I64 -> TextError
   -- Not the `:` between the fields of the friendly clock form.
-  | DurationTextExpectedColon: I64 -> DurationTextError
+  | TextExpectedColon: I64 -> TextError
   -- The total is beyond the `Duration` range.
-  | DurationTextOutOfRange: I64 -> DurationTextError
+  | TextOutOfRange: I64 -> TextError
 
-duration-text-error-position: DurationTextError -> I64
-duration-text-error-position e = case e of
-  DurationTextEmpty p -> p
-  DurationTextMissingP p -> p
-  DurationTextLowercaseDesignator p -> p
-  DurationTextMissingComponent p -> p
-  DurationTextExpectedNumber p -> p
-  DurationTextBadDesignator p -> p
-  DurationTextUnitsOutOfOrder p -> p
-  DurationTextRepeatedUnit p -> p
-  DurationTextFractionNotLast p -> p
-  DurationTextFractionOnUnit p -> p
-  DurationTextTooManyFractionDigits p -> p
-  DurationTextEmptyFraction p -> p
-  DurationTextNumberTooLarge p -> p
-  DurationTextUnitLimit p -> p
-  DurationTextTimeWithoutComponent p -> p
-  DurationTextSignTwice p -> p
-  DurationTextTrailingInput p -> p
-  DurationTextCalendarUnit p -> p
-  DurationTextExpectedColon p -> p
-  DurationTextOutOfRange p -> p
+error-position: TextError -> I64
+error-position e = case e of
+  TextEmpty p -> p
+  TextMissingP p -> p
+  TextLowercaseDesignator p -> p
+  TextMissingComponent p -> p
+  TextExpectedNumber p -> p
+  TextBadDesignator p -> p
+  TextUnitsOutOfOrder p -> p
+  TextRepeatedUnit p -> p
+  TextFractionNotLast p -> p
+  TextFractionOnUnit p -> p
+  TextTooManyFractionDigits p -> p
+  TextEmptyFraction p -> p
+  TextNumberTooLarge p -> p
+  TextUnitLimit p -> p
+  TextTimeWithoutComponent p -> p
+  TextSignTwice p -> p
+  TextTrailingInput p -> p
+  TextCalendarUnit p -> p
+  TextExpectedColon p -> p
+  TextOutOfRange p -> p
 
 -- -----------------------------------------------------------------
 -- Private arithmetic. The `I64` uses are byte positions (below 2^62),
@@ -363,7 +370,7 @@ limit-of r =
 -- The number of decimal digits of a non-negative `I64`.
 #[diverges]
 digits64: I64 -> I64
-digits64 v = if v < 10 then 1 else plus 1 (digits64 (scan-quot v 10))
+digits64 v = if v < 10 then 1 else plus 1 (digits64 (quot v 10))
 
 -- A non-negative wide value in decimal, no padding. Values below
 -- 10^18 (every span field) take the `I64` path; a larger one (the
@@ -374,31 +381,31 @@ put-wide: Bytes -> I64 -> I128 -> I64
 put-wide b i n =
   if lt-i128 n 1000000000000000000 then
     let v = low64 n in
-    scan-put-digits b i (digits64 v) v
+    put-digits b i (digits64 v) v
   else
     let j = put-wide b i (q128 n 1000000000000000000) in
-    scan-put-digits b j 18 (low64 (r128 n 1000000000000000000))
+    put-digits b j 18 (low64 (r128 n 1000000000000000000))
 
 -- The same, padded with a zero to at least two digits.
 put-wide-pad2: Bytes -> I64 -> I128 -> I64
 put-wide-pad2 b i n =
-  if lt-i128 n 10 then put-wide b (scan-put-byte b i 48) n else put-wide b i n
+  if lt-i128 n 10 then put-wide b (put-byte b i 48) n else put-wide b i n
 
 -- `.` and the first `digits` digits of a nine-digit fraction; nothing
 -- for `digits` of 0.
 put-fraction: Bytes -> I64 -> I64 -> I64 -> I64
 put-fraction b i digits f9 =
   if digits <= 0 then i
-  else scan-put-digits b (scan-put-byte b i 46) digits (scan-fraction-head f9 digits)
+  else put-digits b (put-byte b i 46) digits (fraction-head f9 digits)
 
 -- Runs a writer twice: on an empty buffer to measure (writes outside
 -- a buffer are skipped) and on a buffer of exactly that length.
 render: (Bytes -> I64) -> String
 render f =
-  let n = f (scan-new 0) in
-  let b = scan-new n in
+  let n = f (scan/new 0) in
+  let b = scan/new n in
   let u = f b in
-  scan-string-of-bytes b
+  string-of-bytes b
 
 -- -----------------------------------------------------------------
 -- What a printer prints: the sign and ten magnitudes, wide so that a
@@ -428,31 +435,31 @@ part x r = case x of
 
 -- The magnitudes of a span's fields (each within its limit, so the
 -- negation in `mag64` is exact).
-span-parts: forall (c: SpanClass). Span c -> Parts
+span-parts: forall (c: Class). Span c -> Parts
 span-parts s =
-  MkParts (span-is-negative s)
-    (wide (mag64 (span-years s))) (wide (mag64 (span-months s)))
-    (wide (mag64 (span-weeks s))) (wide (mag64 (span-days s)))
-    (wide (mag64 (span-hours s))) (wide (mag64 (span-minutes s)))
-    (wide (mag64 (span-seconds s))) (wide (mag64 (span-milliseconds s)))
-    (wide (mag64 (span-microseconds s))) (wide (mag64 (span-nanoseconds s)))
+  MkParts (span/is-negative s)
+    (wide (mag64 (years s))) (wide (mag64 (months s)))
+    (wide (mag64 (weeks s))) (wide (mag64 (days s)))
+    (wide (mag64 (hours s))) (wide (mag64 (minutes s)))
+    (wide (mag64 (seconds s))) (wide (mag64 (milliseconds s)))
+    (wide (mag64 (microseconds s))) (wide (mag64 (nanoseconds s)))
 
 -- A duration balanced into hours and smaller. The count is never
 -- `I128`'s minimum (Data.Time.Duration's range), so the negation is
 -- exact; every remainder is below 3.6e12 and fits an `I64`.
 duration-parts: Duration -> Parts
 duration-parts x =
-  let t = duration-total-nanos x in
+  let t = total-nanos x in
   let neg = lt-i128 t 0 in
   let n = if neg then wrapping-neg-i128 t else t in
   let h = q128 n 3600000000000 in
   let r = low64 (r128 n 3600000000000) in
-  let mi = scan-quot r 60000000000 in
-  let r2 = scan-rem r 60000000000 in
-  let sc = scan-quot r2 1000000000 in
-  let f = scan-rem r2 1000000000 in
+  let mi = quot r 60000000000 in
+  let r2 = scan/rem r 60000000000 in
+  let sc = quot r2 1000000000 in
+  let f = scan/rem r2 1000000000 in
   MkParts neg 0 0 0 0 h (wide mi) (wide sc)
-    (wide (scan-quot f 1000000)) (wide (scan-rem (scan-quot f 1000) 1000)) (wide (scan-rem f 1000))
+    (wide (quot f 1000000)) (wide (scan/rem (quot f 1000) 1000)) (wide (scan/rem f 1000))
 
 -- The nanoseconds in the units of rank `r` and smaller (`r` in
 -- 4..=9). For a span this is below 2^72 (Data.Time.Span's header);
@@ -475,14 +482,14 @@ parts-all-zero x =
 -- zero.
 iso-put-unit: Bytes -> I64 -> I128 -> I64 -> I64
 iso-put-unit b i v letter =
-  if eq-i128 v 0 then i else scan-put-byte b (put-wide b i v) letter
+  if eq-i128 v 0 then i else put-byte b (put-wide b i v) letter
 
 -- The seconds component: whole seconds and the shortest exact
 -- fraction, nothing when both are zero.
 iso-put-seconds: Bytes -> I64 -> I128 -> I64 -> I64
 iso-put-seconds b i secs f9 =
   if eq-i128 secs 0 && f9 == 0 then i
-  else scan-put-byte b (put-fraction b (put-wide b i secs) (scan-fraction-digits f9) f9) 83
+  else put-byte b (put-fraction b (put-wide b i secs) (fraction-digits f9) f9) 83
 
 iso-emit: Parts -> Bytes -> I64
 iso-emit x b =
@@ -491,15 +498,15 @@ iso-emit x b =
   let f9 = low64 (r128 sub 1000000000) in
   let has-time = (eq-i128 (part x 4) 0 && eq-i128 (part x 5) 0 && eq-i128 sub 0) == False in
   let zero = parts-all-zero x in
-  let i0 = if parts-negative x && zero == False then scan-put-byte b 0 45 else 0 in
-  let i1 = scan-put-byte b i0 80 in
+  let i0 = if parts-negative x && zero == False then put-byte b 0 45 else 0 in
+  let i1 = put-byte b i0 80 in
   let i2 = iso-put-unit b i1 (part x 0) 89 in
   let i3 = iso-put-unit b i2 (part x 1) 77 in
   let i4 = iso-put-unit b i3 (part x 2) 87 in
   let i5 = iso-put-unit b i4 (part x 3) 68 in
-  if zero then scan-put-byte b (scan-put-byte b (scan-put-byte b i5 84) 48) 83
+  if zero then put-byte b (put-byte b (put-byte b i5 84) 48) 83
   else if has-time then
-    let i6 = scan-put-byte b i5 84 in
+    let i6 = put-byte b i5 84 in
     let i7 = iso-put-unit b i6 (part x 4) 72 in
     let i8 = iso-put-unit b i7 (part x 5) 77 in
     iso-put-seconds b i8 secs f9
@@ -509,15 +516,15 @@ iso-emit x b =
 -- milliseconds, microseconds and nanoseconds fold into fractional
 -- seconds (2000 milliseconds prints `PT2S`); see the header. The
 -- zero span prints `PT0S`; a negative span has a leading `-`.
-span-to-iso-string: forall (c: SpanClass). Span c -> String
+span-to-iso-string: forall (c: Class). Span c -> String
 span-to-iso-string s =
   let x = span-parts s in
   render (\b -> iso-emit x b)
 
 -- Hours, minutes and fractional seconds only (`PT5H30M`,
 -- `PT0.000000001S`, `-PT1.5S`); never days. Exact.
-duration-to-iso-string: Duration -> String
-duration-to-iso-string d =
+to-iso-string: Duration -> String
+to-iso-string d =
   let x = duration-parts d in
   render (\b -> iso-emit x b)
 
@@ -578,22 +585,22 @@ is-duration tg = case tg of
 
 -- Adds nanoseconds to a duration's running total. Checked: this is
 -- where a caller's unbounded numbers enter.
-add-total: I64 -> I128 -> Acc -> Result DurationTextError Acc
+add-total: I64 -> I128 -> Acc -> Result TextError Acc
 add-total at n acc = case checked-add-i128 (acc-total acc) n of
-  None -> Err (DurationTextOutOfRange at)
+  None -> Err (TextOutOfRange at)
   Some t -> Ok (acc-with-total t acc)
 
 -- Records the value `v` (at most 38 digits) of the unit of rank `r`,
 -- read at byte `at`. A span field is checked against its limit, after
 -- which it fits an `I64`; a duration's is multiplied out, checked.
-commit: Target -> I64 -> I64 -> I128 -> Acc -> Result DurationTextError Acc
+commit: Target -> I64 -> I64 -> I128 -> Acc -> Result TextError Acc
 commit tg at r v acc =
-  if r < 4 && takes-calendar tg == False then Err (DurationTextCalendarUnit at)
+  if r < 4 && takes-calendar tg == False then Err (TextCalendarUnit at)
   else if is-duration tg then
     (case checked-mul-i128 v (wide (unit-ns r)) of
-      None -> Err (DurationTextOutOfRange at)
+      None -> Err (TextOutOfRange at)
       Some n -> add-total at n acc)
-  else if gt-i128 v (limit-of r) then Err (DurationTextUnitLimit at)
+  else if gt-i128 v (limit-of r) then Err (TextUnitLimit at)
   else Ok (acc-put r (low64 v) acc)
 
 -- The nanoseconds a nine-digit fraction `f9` (below 10^9) of the unit
@@ -605,8 +612,8 @@ fraction-nanos r f9 =
   if r <= 4 then times f9 3600
   else if r == 5 then times f9 60
   else if r == 6 then f9
-  else if r == 7 then scan-quot f9 1000
-  else scan-quot f9 1000000
+  else if r == 7 then quot f9 1000
+  else quot f9 1000000
 
 -- Spreads `rem` nanoseconds over the units of rank `k` and smaller,
 -- largest first. Each value is below its unit's natural bound (60
@@ -621,7 +628,7 @@ spread k rem acc =
     else spread (plus k 1) (r64 rem u) (acc-put k q acc)
 
 -- Records the fraction of the component just committed.
-commit-fraction: Target -> I64 -> I64 -> I64 -> Acc -> Result DurationTextError Acc
+commit-fraction: Target -> I64 -> I64 -> I64 -> Acc -> Result TextError Acc
 commit-fraction tg at r f9 acc =
   let n = fraction-nanos r f9 in
   if is-duration tg then add-total at (wide n) acc
@@ -632,17 +639,17 @@ commit-fraction tg at r f9 acc =
 -- the `I64` reader.
 read-wide: Bytes -> I64 -> I64 -> I128
 read-wide b i n =
-  if n <= 18 then wide (scan-digits b i n)
+  if n <= 18 then wide (scan/digits b i n)
   else read-wide-loop b i n 0
 
 read-wide-loop: Bytes -> I64 -> I64 -> I128 -> I128
 read-wide-loop b i n acc =
   if n <= 0 then acc
-  else read-wide-loop b (plus i 1) (minus n 1) (add128 (mul128 acc 10) (wide (scan-digit-at b i)))
+  else read-wide-loop b (plus i 1) (minus n 1) (add128 (mul128 acc 10) (wide (digit-at b i)))
 
 -- The nine-digit value of a `k`-digit fraction (1..=9) at `i`.
 read-fraction: Bytes -> I64 -> I64 -> I64
-read-fraction b i k = times (scan-digits b i k) (scan-pow10 (minus 9 k))
+read-fraction b i k = times (scan/digits b i k) (scan/pow10 (minus 9 k))
 
 is-digit: I64 -> Bool
 is-digit c = c >= 48 && c <= 57
@@ -651,29 +658,29 @@ is-digit c = c >= 48 && c <= 57
 -- Finishing: the sign applied and the value built.
 -- -----------------------------------------------------------------
 
-finish-span: Bool -> Acc -> Result DurationTextError (Span Calendar)
+finish-span: Bool -> Acc -> Result TextError (Span Calendar)
 finish-span neg acc = case acc of
   MkAcc y mo w d h mi sc ms us ns _ _ ->
     let s = sign-factor neg in
-    case span-from-units (times s y) (times s mo) (times s w) (times s d) (times s h) (times s mi) (times s sc) (times s ms) (times s us) (times s ns) of
-      Err _ -> Err (DurationTextUnitLimit 0)
+    case from-units (times s y) (times s mo) (times s w) (times s d) (times s h) (times s mi) (times s sc) (times s ms) (times s us) (times s ns) of
+      Err _ -> Err (TextUnitLimit 0)
       Ok x -> Ok x
 
-finish-clock: Bool -> Acc -> Result DurationTextError (Span Clock)
+finish-clock: Bool -> Acc -> Result TextError (Span Clock)
 finish-clock neg acc = case acc of
   MkAcc _ _ _ _ h mi sc ms us ns _ _ ->
     let s = sign-factor neg in
-    case span-clock-from-units (times s h) (times s mi) (times s sc) (times s ms) (times s us) (times s ns) of
-      Err _ -> Err (DurationTextUnitLimit 0)
+    case clock-from-units (times s h) (times s mi) (times s sc) (times s ms) (times s us) (times s ns) of
+      Err _ -> Err (TextUnitLimit 0)
       Ok x -> Ok x
 
 -- The total is in 0..=2^127 - 1 (checked sums of non-negatives), so
 -- the negation is exact and both signs are in `Duration`'s range.
-finish-duration: Bool -> Acc -> Result DurationTextError Duration
+finish-duration: Bool -> Acc -> Result TextError Duration
 finish-duration neg acc =
   let t = acc-total acc in
-  case duration-from-i128-nanos (if neg then wrapping-neg-i128 t else t) of
-    None -> Err (DurationTextOutOfRange 0)
+  case from-i128-nanos (if neg then wrapping-neg-i128 t else t) of
+    None -> Err (TextOutOfRange 0)
     Some x -> Ok x
 
 -- -----------------------------------------------------------------
@@ -702,69 +709,69 @@ fold-upper c = if c >= 97 && c <= 122 then minus c 32 else c
 iso-rank: Bool -> I64 -> I64
 iso-rank in-time c = if in-time then iso-time-rank c else iso-date-rank c
 
-st-iso-start: Target -> Bool -> Bytes -> Result DurationTextError (Bool, Acc)
+st-iso-start: Target -> Bool -> Bytes -> Result TextError (Bool, Acc)
 st-iso-start tg lenient b =
-  if scan-length b == 0 then Err (DurationTextEmpty 0)
+  if scan/length b == 0 then Err (TextEmpty 0)
   else
-    let c = scan-byte-at b 0 in
+    let c = byte-at b 0 in
     let i = sign-width c in
-    let p = scan-byte-at b i in
+    let p = byte-at b i in
     if p == 80 || (lenient && p == 112) then
       (case st-iso-date tg lenient b (plus i 1) -1 acc-zero of
         Err e -> Err e
         Ok acc -> Ok (c == 45, acc))
-    else if p == 112 then Err (DurationTextLowercaseDesignator i)
-    else Err (DurationTextMissingP i)
+    else if p == 112 then Err (TextLowercaseDesignator i)
+    else Err (TextMissingP i)
 
 #[diverges]
-st-iso-date: Target -> Bool -> Bytes -> I64 -> I64 -> Acc -> Result DurationTextError Acc
+st-iso-date: Target -> Bool -> Bytes -> I64 -> I64 -> Acc -> Result TextError Acc
 st-iso-date tg lenient b i last acc =
-  let c = scan-byte-at b i in
-  if c < 0 then (if last < 0 then Err (DurationTextMissingComponent i) else Ok acc)
+  let c = byte-at b i in
+  if c < 0 then (if last < 0 then Err (TextMissingComponent i) else Ok acc)
   else if c == 84 || (lenient && c == 116) then st-iso-time tg lenient b (plus i 1) 3 acc
   else if is-digit c then st-iso-number tg lenient False b i last acc
-  else if c == 116 then Err (DurationTextLowercaseDesignator i)
-  else if last < 0 then Err (DurationTextExpectedNumber i)
-  else Err (DurationTextTrailingInput i)
+  else if c == 116 then Err (TextLowercaseDesignator i)
+  else if last < 0 then Err (TextExpectedNumber i)
+  else Err (TextTrailingInput i)
 
-st-iso-time: Target -> Bool -> Bytes -> I64 -> I64 -> Acc -> Result DurationTextError Acc
+st-iso-time: Target -> Bool -> Bytes -> I64 -> I64 -> Acc -> Result TextError Acc
 st-iso-time tg lenient b i last acc =
-  let c = scan-byte-at b i in
-  if c < 0 then (if last < 4 then Err (DurationTextTimeWithoutComponent i) else Ok acc)
+  let c = byte-at b i in
+  if c < 0 then (if last < 4 then Err (TextTimeWithoutComponent i) else Ok acc)
   else if is-digit c then st-iso-number tg lenient True b i last acc
-  else if last < 4 then Err (DurationTextExpectedNumber i)
-  else Err (DurationTextTrailingInput i)
+  else if last < 4 then Err (TextExpectedNumber i)
+  else Err (TextTrailingInput i)
 
 -- `i` is at the first digit.
 #[diverges]
-st-iso-number: Target -> Bool -> Bool -> Bytes -> I64 -> I64 -> Acc -> Result DurationTextError Acc
+st-iso-number: Target -> Bool -> Bool -> Bytes -> I64 -> I64 -> Acc -> Result TextError Acc
 st-iso-number tg lenient in-time b i last acc =
-  let n = scan-count-digits b i 39 in
-  if n > 38 then Err (DurationTextNumberTooLarge i)
+  let n = count-digits b i 39 in
+  if n > 38 then Err (TextNumberTooLarge i)
   else
     let v = read-wide b i n in
     let j = plus i n in
-    let c = scan-byte-at b j in
+    let c = byte-at b j in
     if c == 46 || c == 44 then
-      let k = scan-count-digits b (plus j 1) 10 in
-      if k == 0 then Err (DurationTextEmptyFraction (plus j 1))
-      else if k > 9 then Err (DurationTextTooManyFractionDigits (plus j 1))
+      let k = count-digits b (plus j 1) 10 in
+      if k == 0 then Err (TextEmptyFraction (plus j 1))
+      else if k > 9 then Err (TextTooManyFractionDigits (plus j 1))
       else st-iso-designator tg lenient v in-time b i (plus (plus j 1) k) last acc j (read-fraction b (plus j 1) k)
     else st-iso-designator tg lenient v in-time b i j last acc -1 0
 
 -- `at` is the number's first digit, `d` the designator's position,
 -- `fpos` the fraction separator's position (-1 without a fraction).
 #[diverges]
-st-iso-designator: Target -> Bool -> I128 -> Bool -> Bytes -> I64 -> I64 -> I64 -> Acc -> I64 -> I64 -> Result DurationTextError Acc
+st-iso-designator: Target -> Bool -> I128 -> Bool -> Bytes -> I64 -> I64 -> I64 -> Acc -> I64 -> I64 -> Result TextError Acc
 st-iso-designator tg lenient v in-time b at d last acc fpos f9 =
-  let c = scan-byte-at b d in
+  let c = byte-at b d in
   let r = iso-rank in-time (if lenient then fold-upper c else c) in
   if r < 0 then
-    (if c >= 97 && c <= 122 && iso-rank in-time (fold-upper c) >= 0 then Err (DurationTextLowercaseDesignator d)
-     else Err (DurationTextBadDesignator d))
-  else if r == last then Err (DurationTextRepeatedUnit d)
-  else if r < last then Err (DurationTextUnitsOutOfOrder d)
-  else if fpos >= 0 && r < 4 then Err (DurationTextFractionOnUnit fpos)
+    (if c >= 97 && c <= 122 && iso-rank in-time (fold-upper c) >= 0 then Err (TextLowercaseDesignator d)
+     else Err (TextBadDesignator d))
+  else if r == last then Err (TextRepeatedUnit d)
+  else if r < last then Err (TextUnitsOutOfOrder d)
+  else if fpos >= 0 && r < 4 then Err (TextFractionOnUnit fpos)
   else case commit tg at r v acc of
     Err e -> Err e
     Ok acc2 ->
@@ -775,26 +782,26 @@ st-iso-designator tg lenient v in-time b at d last acc fpos f9 =
       else if in-time then st-iso-time tg lenient b (plus d 1) r acc2
       else st-iso-date tg lenient b (plus d 1) r acc2
 
-st-iso-after-fraction: Bytes -> I64 -> Acc -> Result DurationTextError Acc
+st-iso-after-fraction: Bytes -> I64 -> Acc -> Result TextError Acc
 st-iso-after-fraction b i acc =
-  let c = scan-byte-at b i in
+  let c = byte-at b i in
   if c < 0 then Ok acc
-  else if is-digit c then Err (DurationTextFractionNotLast i)
-  else Err (DurationTextTrailingInput i)
+  else if is-digit c then Err (TextFractionNotLast i)
+  else Err (TextTrailingInput i)
 
-iso-span: Bool -> Bytes -> Result DurationTextError (Span Calendar)
+iso-span: Bool -> Bytes -> Result TextError (Span Calendar)
 iso-span lenient b = case st-iso-start ToSpan lenient b of
   Err e -> Err e
   Ok p -> case p of
     (neg, acc) -> finish-span neg acc
 
-iso-clock: Bool -> Bytes -> Result DurationTextError (Span Clock)
+iso-clock: Bool -> Bytes -> Result TextError (Span Clock)
 iso-clock lenient b = case st-iso-start ToClock lenient b of
   Err e -> Err e
   Ok p -> case p of
     (neg, acc) -> finish-clock neg acc
 
-iso-duration: Bool -> Bytes -> Result DurationTextError Duration
+iso-duration: Bool -> Bytes -> Result TextError Duration
 iso-duration lenient b = case st-iso-start ToDuration lenient b of
   Err e -> Err e
   Ok p -> case p of
@@ -802,28 +809,28 @@ iso-duration lenient b = case st-iso-start ToDuration lenient b of
 
 -- An ISO 8601 duration as a span, each unit as written (strict: the
 -- grammar in the header, upper case designators).
-span-from-iso-string: String -> Result DurationTextError (Span Calendar)
-span-from-iso-string s = iso-span False (scan-bytes-of-string s)
+span-from-iso-string: String -> Result TextError (Span Calendar)
+span-from-iso-string s = iso-span False (bytes-of-string s)
 
 -- Also accepts lower case designators (`p1y2m3dt4h`), as Temporal and
 -- Jiff do.
-span-from-iso-string-lenient: String -> Result DurationTextError (Span Calendar)
-span-from-iso-string-lenient s = iso-span True (scan-bytes-of-string s)
+span-from-iso-string-lenient: String -> Result TextError (Span Calendar)
+span-from-iso-string-lenient s = iso-span True (bytes-of-string s)
 
 -- The same as a clock span: a component of days or larger is refused
 -- with `DurationTextCalendarUnit`.
-span-clock-from-iso-string: String -> Result DurationTextError (Span Clock)
-span-clock-from-iso-string s = iso-clock False (scan-bytes-of-string s)
+span-clock-from-iso-string: String -> Result TextError (Span Clock)
+span-clock-from-iso-string s = iso-clock False (bytes-of-string s)
 
 -- An ISO 8601 duration of hours, minutes and seconds as an exact
 -- duration. A component of days or larger is refused with
 -- `DurationTextCalendarUnit`; a total beyond the range with
 -- `DurationTextOutOfRange`.
-duration-from-iso-string: String -> Result DurationTextError Duration
-duration-from-iso-string s = iso-duration False (scan-bytes-of-string s)
+from-iso-string: String -> Result TextError Duration
+from-iso-string s = iso-duration False (bytes-of-string s)
 
-duration-from-iso-string-lenient: String -> Result DurationTextError Duration
-duration-from-iso-string-lenient s = iso-duration True (scan-bytes-of-string s)
+from-iso-string-lenient: String -> Result TextError Duration
+from-iso-string-lenient s = iso-duration True (bytes-of-string s)
 
 -- -----------------------------------------------------------------
 -- Friendly designators. A designator is packed into two `I64` keys,
@@ -842,14 +849,14 @@ is-word-byte c = (c >= 97 && c <= 122) || c >= 128
 word-length: Bytes -> I64 -> I64 -> I64
 word-length b i k =
   if k >= 15 then k
-  else if is-word-byte (scan-byte-at b (plus i k)) then word-length b i (plus k 1)
+  else if is-word-byte (byte-at b (plus i k)) then word-length b i (plus k 1)
   else k
 
 -- The key of the `n` bytes (at most 7) at `i`; 0 for none.
 word-key: Bytes -> I64 -> I64 -> I64 -> I64
 word-key b i n acc =
   if n <= 0 then acc
-  else word-key b (plus i 1) (minus n 1) (plus (times acc 256) (scan-byte-at b i))
+  else word-key b (plus i 1) (minus n 1) (plus (times acc 256) (byte-at b i))
 
 -- The rank of the designator of length `n` at `i`, or -1.
 designator-rank: Bytes -> I64 -> I64 -> I64
@@ -863,7 +870,7 @@ designator-rank b i n =
 put-key: Bytes -> I64 -> I64 -> I64
 put-key b i k =
   if k <= 0 then i
-  else scan-put-byte b (put-key b i (scan-quot k 256)) (scan-rem k 256)
+  else put-byte b (put-key b i (quot k 256)) (scan/rem k 256)
 
 -- The rank of a designator from its two keys, -1 for none (the
 -- header's table; the two keys with a byte above 127 are `s` after
@@ -1044,57 +1051,57 @@ label-verbose-many-tail r =
 
 #[diverges]
 skip-space: Bytes -> I64 -> I64
-skip-space b i = if scan-is-space (scan-byte-at b i) then skip-space b (plus i 1) else i
+skip-space b i = if is-space (byte-at b i) then skip-space b (plus i 1) else i
 
 is-ago: Bytes -> I64 -> Bool
 is-ago b i =
-  scan-byte-at b i == 97 && scan-byte-at b (plus i 1) == 103 && scan-byte-at b (plus i 2) == 111
+  byte-at b i == 97 && byte-at b (plus i 1) == 103 && byte-at b (plus i 2) == 111
 
 -- Negative by exactly one of the prefix `-` and the suffix ` ago`
 -- (both together are refused before this is reached).
 negated: Bool -> Bool -> Bool
 negated prefix ago = if prefix then ago == False else ago
 
-fr-start: Target -> Bytes -> Result DurationTextError (Bool, Acc)
+fr-start: Target -> Bytes -> Result TextError (Bool, Acc)
 fr-start tg b =
-  if scan-length b == 0 then Err (DurationTextEmpty 0)
+  if scan/length b == 0 then Err (TextEmpty 0)
   else
-    let c = scan-byte-at b 0 in
+    let c = byte-at b 0 in
     let i = sign-width c in
     case fr-component tg b i -1 acc-zero (i == 1) of
       Err e -> Err e
       Ok acc -> Ok (negated (c == 45) (acc-ago acc), acc)
 
 -- `i` is where a number must begin.
-fr-component: Target -> Bytes -> I64 -> I64 -> Acc -> Bool -> Result DurationTextError Acc
+fr-component: Target -> Bytes -> I64 -> I64 -> Acc -> Bool -> Result TextError Acc
 fr-component tg b i last acc signed =
-  let n = scan-count-digits b i 39 in
+  let n = count-digits b i 39 in
   if n == 0 then
-    (if scan-byte-at b i < 0 then Err (DurationTextMissingComponent i) else Err (DurationTextExpectedNumber i))
-  else if n > 38 then Err (DurationTextNumberTooLarge i)
+    (if byte-at b i < 0 then Err (TextMissingComponent i) else Err (TextExpectedNumber i))
+  else if n > 38 then Err (TextNumberTooLarge i)
   else
     let v = read-wide b i n in
     let j = plus i n in
-    let c = scan-byte-at b j in
+    let c = byte-at b j in
     if c == 58 then fr-clock tg b v i j last acc signed
     else if c == 46 || c == 44 then
-      let k = scan-count-digits b (plus j 1) 10 in
-      if k == 0 then Err (DurationTextEmptyFraction (plus j 1))
-      else if k > 9 then Err (DurationTextTooManyFractionDigits (plus j 1))
+      let k = count-digits b (plus j 1) 10 in
+      if k == 0 then Err (TextEmptyFraction (plus j 1))
+      else if k > 9 then Err (TextTooManyFractionDigits (plus j 1))
       else fr-designator tg b v i (skip-space b (plus (plus j 1) k)) last acc signed j k (read-fraction b (plus j 1) k)
     else fr-designator tg b v i (skip-space b j) last acc signed -1 0 0
 
 -- `at` is the number's first digit, `d` the designator's position,
 -- `fpos` the fraction separator's (-1 without one), `k` its digits.
-fr-designator: Target -> Bytes -> I128 -> I64 -> I64 -> I64 -> Acc -> Bool -> I64 -> I64 -> I64 -> Result DurationTextError Acc
+fr-designator: Target -> Bytes -> I128 -> I64 -> I64 -> I64 -> Acc -> Bool -> I64 -> I64 -> I64 -> Result TextError Acc
 fr-designator tg b v at d last acc signed fpos k f9 =
   let n = word-length b d 0 in
   let r = designator-rank b d n in
-  if r < 0 then Err (DurationTextBadDesignator d)
-  else if r == last then Err (DurationTextRepeatedUnit at)
-  else if r < last then Err (DurationTextUnitsOutOfOrder at)
-  else if fpos >= 0 && (r < 4 || r > 8) then Err (DurationTextFractionOnUnit fpos)
-  else if fpos >= 0 && ((r == 7 && k > 6) || (r == 8 && k > 3)) then Err (DurationTextTooManyFractionDigits (plus fpos 1))
+  if r < 0 then Err (TextBadDesignator d)
+  else if r == last then Err (TextRepeatedUnit at)
+  else if r < last then Err (TextUnitsOutOfOrder at)
+  else if fpos >= 0 && (r < 4 || r > 8) then Err (TextFractionOnUnit fpos)
+  else if fpos >= 0 && ((r == 7 && k > 6) || (r == 8 && k > 3)) then Err (TextTooManyFractionDigits (plus fpos 1))
   else case commit tg at r v acc of
     Err e -> Err e
     Ok acc2 ->
@@ -1106,43 +1113,43 @@ fr-designator tg b v at d last acc signed fpos k f9 =
 
 -- `i` is just after a designator.
 #[diverges]
-fr-after: Target -> Bytes -> I64 -> I64 -> Acc -> Bool -> Bool -> Result DurationTextError Acc
+fr-after: Target -> Bytes -> I64 -> I64 -> Acc -> Bool -> Bool -> Result TextError Acc
 fr-after tg b i last acc signed fraction =
-  let c = scan-byte-at b i in
+  let c = byte-at b i in
   if c < 0 then Ok acc
   else if c == 44 then
     let j = skip-space b (plus i 1) in
-    if is-digit (scan-byte-at b j) then fr-next tg b j last acc signed fraction
-    else if scan-byte-at b j < 0 then Err (DurationTextMissingComponent j)
-    else Err (DurationTextExpectedNumber j)
+    if is-digit (byte-at b j) then fr-next tg b j last acc signed fraction
+    else if byte-at b j < 0 then Err (TextMissingComponent j)
+    else Err (TextExpectedNumber j)
   else if is-digit c then fr-next tg b i last acc signed fraction
-  else if scan-is-space c then
+  else if is-space c then
     let j = skip-space b i in
-    if is-digit (scan-byte-at b j) then fr-next tg b j last acc signed fraction
+    if is-digit (byte-at b j) then fr-next tg b j last acc signed fraction
     else if is-ago b j then fr-ago b j acc signed
-    else if scan-byte-at b j < 0 then Err (DurationTextTrailingInput i)
-    else Err (DurationTextTrailingInput j)
-  else Err (DurationTextTrailingInput i)
+    else if byte-at b j < 0 then Err (TextTrailingInput i)
+    else Err (TextTrailingInput j)
+  else Err (TextTrailingInput i)
 
 -- Another component at `j`: refused when the previous one carried a
 -- fraction.
-fr-next: Target -> Bytes -> I64 -> I64 -> Acc -> Bool -> Bool -> Result DurationTextError Acc
+fr-next: Target -> Bytes -> I64 -> I64 -> Acc -> Bool -> Bool -> Result TextError Acc
 fr-next tg b j last acc signed fraction =
-  if fraction then Err (DurationTextFractionNotLast j)
+  if fraction then Err (TextFractionNotLast j)
   else fr-component tg b j last acc signed
 
 -- `at` is the hours' first digit, `j` the first `:`; `v` the hours.
 -- The clock form stands for hours, minutes and seconds, so it is out
 -- of order after any of them.
-fr-clock: Target -> Bytes -> I128 -> I64 -> I64 -> I64 -> Acc -> Bool -> Result DurationTextError Acc
+fr-clock: Target -> Bytes -> I128 -> I64 -> I64 -> I64 -> Acc -> Bool -> Result TextError Acc
 fr-clock tg b v at j last acc signed =
-  if last >= 4 then Err (DurationTextUnitsOutOfOrder at)
+  if last >= 4 then Err (TextUnitsOutOfOrder at)
   else
     let m = plus j 1 in
-    let n = scan-count-digits b m 39 in
-    if n == 0 then Err (DurationTextExpectedNumber m)
-    else if n > 38 then Err (DurationTextNumberTooLarge m)
-    else if scan-byte-at b (plus m n) /= 58 then Err (DurationTextExpectedColon (plus m n))
+    let n = count-digits b m 39 in
+    if n == 0 then Err (TextExpectedNumber m)
+    else if n > 38 then Err (TextNumberTooLarge m)
+    else if byte-at b (plus m n) /= 58 then Err (TextExpectedColon (plus m n))
     else case commit tg at 4 v acc of
       Err e -> Err e
       Ok acc2 -> case commit tg m 5 (read-wide b m n) acc2 of
@@ -1150,20 +1157,20 @@ fr-clock tg b v at j last acc signed =
         Ok acc3 -> fr-clock-seconds tg b (plus (plus m n) 1) acc3 signed
 
 -- `i` is where the seconds must begin.
-fr-clock-seconds: Target -> Bytes -> I64 -> Acc -> Bool -> Result DurationTextError Acc
+fr-clock-seconds: Target -> Bytes -> I64 -> Acc -> Bool -> Result TextError Acc
 fr-clock-seconds tg b i acc signed =
-  let n = scan-count-digits b i 39 in
-  if n == 0 then Err (DurationTextExpectedNumber i)
-  else if n > 38 then Err (DurationTextNumberTooLarge i)
+  let n = count-digits b i 39 in
+  if n == 0 then Err (TextExpectedNumber i)
+  else if n > 38 then Err (TextNumberTooLarge i)
   else case commit tg i 6 (read-wide b i n) acc of
     Err e -> Err e
     Ok acc2 ->
       let j = plus i n in
-      let c = scan-byte-at b j in
+      let c = byte-at b j in
       if c == 46 || c == 44 then
-        let k = scan-count-digits b (plus j 1) 10 in
-        if k == 0 then Err (DurationTextEmptyFraction (plus j 1))
-        else if k > 9 then Err (DurationTextTooManyFractionDigits (plus j 1))
+        let k = count-digits b (plus j 1) 10 in
+        if k == 0 then Err (TextEmptyFraction (plus j 1))
+        else if k > 9 then Err (TextTooManyFractionDigits (plus j 1))
         else
           (case commit-fraction tg i 6 (read-fraction b (plus j 1) k) acc2 of
             Err e -> Err e
@@ -1171,40 +1178,40 @@ fr-clock-seconds tg b i acc signed =
       else fr-tail b j acc2 signed
 
 -- After the clock form: ` ago` or the end.
-fr-tail: Bytes -> I64 -> Acc -> Bool -> Result DurationTextError Acc
+fr-tail: Bytes -> I64 -> Acc -> Bool -> Result TextError Acc
 fr-tail b i acc signed =
-  let c = scan-byte-at b i in
+  let c = byte-at b i in
   if c < 0 then Ok acc
-  else if scan-is-space c && is-ago b (skip-space b i) then fr-ago b (skip-space b i) acc signed
-  else Err (DurationTextTrailingInput i)
+  else if is-space c && is-ago b (skip-space b i) then fr-ago b (skip-space b i) acc signed
+  else Err (TextTrailingInput i)
 
 -- `i` is at `ago`.
-fr-ago: Bytes -> I64 -> Acc -> Bool -> Result DurationTextError Acc
+fr-ago: Bytes -> I64 -> Acc -> Bool -> Result TextError Acc
 fr-ago b i acc signed =
-  if signed then Err (DurationTextSignTwice i)
-  else if scan-byte-at b (plus i 3) >= 0 then Err (DurationTextTrailingInput (plus i 3))
+  if signed then Err (TextSignTwice i)
+  else if byte-at b (plus i 3) >= 0 then Err (TextTrailingInput (plus i 3))
   else Ok (acc-with-ago acc)
 
 -- Whether the bytes are an ISO duration by Jiff's `FromStr` test: the
 -- first byte after an optional sign is `P` or `p`.
 looks-iso: Bytes -> Bool
 looks-iso b =
-  let p = scan-byte-at b (sign-width (scan-byte-at b 0)) in
+  let p = byte-at b (sign-width (byte-at b 0)) in
   p == 80 || p == 112
 
-friendly-span: Bytes -> Result DurationTextError (Span Calendar)
+friendly-span: Bytes -> Result TextError (Span Calendar)
 friendly-span b = case fr-start ToSpan b of
   Err e -> Err e
   Ok p -> case p of
     (neg, acc) -> finish-span neg acc
 
-friendly-clock: Bytes -> Result DurationTextError (Span Clock)
+friendly-clock: Bytes -> Result TextError (Span Clock)
 friendly-clock b = case fr-start ToClock b of
   Err e -> Err e
   Ok p -> case p of
     (neg, acc) -> finish-clock neg acc
 
-friendly-duration: Bytes -> Result DurationTextError Duration
+friendly-duration: Bytes -> Result TextError Duration
 friendly-duration b = case fr-start ToDuration b of
   Err e -> Err e
   Ok p -> case p of
@@ -1212,33 +1219,33 @@ friendly-duration b = case fr-start ToDuration b of
 
 -- A friendly duration as a span, each unit as written (`1.5h` is 1
 -- hour 30 minutes; see the header's grammar).
-span-from-friendly-string: String -> Result DurationTextError (Span Calendar)
-span-from-friendly-string s = friendly-span (scan-bytes-of-string s)
+span-from-friendly-string: String -> Result TextError (Span Calendar)
+span-from-friendly-string s = friendly-span (bytes-of-string s)
 
 -- The same as a clock span: a component of days or larger is refused
 -- with `DurationTextCalendarUnit`.
-span-clock-from-friendly-string: String -> Result DurationTextError (Span Clock)
-span-clock-from-friendly-string s = friendly-clock (scan-bytes-of-string s)
+span-clock-from-friendly-string: String -> Result TextError (Span Clock)
+span-clock-from-friendly-string s = friendly-clock (bytes-of-string s)
 
 -- A friendly duration of hours and smaller as an exact duration.
-duration-from-friendly-string: String -> Result DurationTextError Duration
-duration-from-friendly-string s = friendly-duration (scan-bytes-of-string s)
+from-friendly-string: String -> Result TextError Duration
+from-friendly-string s = friendly-duration (bytes-of-string s)
 
 -- Either format (strict ISO when the first byte after an optional
 -- sign is `P` or `p`, friendly otherwise), as Jiff's `FromStr`.
-span-from-string: String -> Result DurationTextError (Span Calendar)
+span-from-string: String -> Result TextError (Span Calendar)
 span-from-string s =
-  let b = scan-bytes-of-string s in
+  let b = bytes-of-string s in
   if looks-iso b then iso-span False b else friendly-span b
 
-span-clock-from-string: String -> Result DurationTextError (Span Clock)
+span-clock-from-string: String -> Result TextError (Span Clock)
 span-clock-from-string s =
-  let b = scan-bytes-of-string s in
+  let b = bytes-of-string s in
   if looks-iso b then iso-clock False b else friendly-clock b
 
-duration-from-string: String -> Result DurationTextError Duration
-duration-from-string s =
-  let b = scan-bytes-of-string s in
+from-string: String -> Result TextError Duration
+from-string s =
+  let b = bytes-of-string s in
   if looks-iso b then iso-duration False b else friendly-duration b
 
 -- -----------------------------------------------------------------
@@ -1251,9 +1258,9 @@ duration-from-string s =
 -- value but 1. Verbose: `year month week day hour minute second
 -- millisecond microsecond nanosecond`, likewise.
 data FriendlyDesignator
-  | DesignatorCompact: FriendlyDesignator
-  | DesignatorShort: FriendlyDesignator
-  | DesignatorVerbose: FriendlyDesignator
+  | Compact: FriendlyDesignator
+  | Short: FriendlyDesignator
+  | Verbose: FriendlyDesignator
 
 -- `1y2mo`, `1y 2mo` (the default), `1 y 2 mo`.
 data FriendlySpacing
@@ -1267,10 +1274,10 @@ data FriendlySpacing
 -- `SignForce`: `-`, and `+` on a positive value (zero is unsigned).
 -- `SignSuffix`: always ` ago`.
 data FriendlySign
-  | SignAuto: FriendlySign
-  | SignPrefix: FriendlySign
-  | SignForce: FriendlySign
-  | SignSuffix: FriendlySign
+  | Auto: FriendlySign
+  | Prefix: FriendlySign
+  | Force: FriendlySign
+  | Suffix: FriendlySign
 
 -- The unit, if any, that the smaller units fold into as a fraction.
 data FriendlyFractional
@@ -1298,9 +1305,9 @@ friendly-printer-default = MkFriendlyPrinter 0 1 False 0 -1 -1 False 6 False
 friendly-with-designator: FriendlyDesignator -> FriendlyPrinter -> FriendlyPrinter
 friendly-with-designator x p = case p of
   MkFriendlyPrinter _ sp co sg fr pr ck ze un -> case x of
-    DesignatorCompact -> MkFriendlyPrinter 0 sp co sg fr pr ck ze un
-    DesignatorShort -> MkFriendlyPrinter 1 sp co sg fr pr ck ze un
-    DesignatorVerbose -> MkFriendlyPrinter 2 sp co sg fr pr ck ze un
+    Compact -> MkFriendlyPrinter 0 sp co sg fr pr ck ze un
+    Short -> MkFriendlyPrinter 1 sp co sg fr pr ck ze un
+    Verbose -> MkFriendlyPrinter 2 sp co sg fr pr ck ze un
 
 friendly-with-spacing: FriendlySpacing -> FriendlyPrinter -> FriendlyPrinter
 friendly-with-spacing x p = case p of
@@ -1318,10 +1325,10 @@ friendly-with-comma x p = case p of
 friendly-with-sign: FriendlySign -> FriendlyPrinter -> FriendlyPrinter
 friendly-with-sign x p = case p of
   MkFriendlyPrinter de sp co _ fr pr ck ze un -> case x of
-    SignAuto -> MkFriendlyPrinter de sp co 0 fr pr ck ze un
-    SignPrefix -> MkFriendlyPrinter de sp co 1 fr pr ck ze un
-    SignForce -> MkFriendlyPrinter de sp co 2 fr pr ck ze un
-    SignSuffix -> MkFriendlyPrinter de sp co 3 fr pr ck ze un
+    Auto -> MkFriendlyPrinter de sp co 0 fr pr ck ze un
+    Prefix -> MkFriendlyPrinter de sp co 1 fr pr ck ze un
+    Force -> MkFriendlyPrinter de sp co 2 fr pr ck ze un
+    Suffix -> MkFriendlyPrinter de sp co 3 fr pr ck ze un
 
 -- With a fractional unit, that unit and every smaller one print as
 -- one number with a fraction of up to nine digits (1 hour 30 minutes
@@ -1457,7 +1464,7 @@ label-tail p r plural =
 -- `SpacingBetweenUnitsAndDesignators`.
 put-label: FriendlyPrinter -> Bytes -> I64 -> I64 -> Bool -> I64
 put-label p b i r plural =
-  let j = if opt-spacing p == 2 then scan-put-byte b i 32 else i in
+  let j = if opt-spacing p == 2 then put-byte b i 32 else i in
   put-key b (put-key b j (label-head p r plural)) (label-tail p r plural)
 
 -- What separates two items: the comma if asked for, then a space
@@ -1467,8 +1474,8 @@ put-separator: FriendlyPrinter -> Bytes -> I64 -> I64 -> I64
 put-separator p b start i =
   if i == start then i
   else
-    let j = if opt-comma p then scan-put-byte b i 44 else i in
-    if opt-spacing p == 0 then j else scan-put-byte b j 32
+    let j = if opt-comma p then put-byte b i 44 else i in
+    if opt-spacing p == 0 then j else put-byte b j 32
 
 -- One unit with a whole value; nothing for zero.
 put-unit: FriendlyPrinter -> Bytes -> I64 -> I64 -> I64 -> I128 -> I64
@@ -1488,7 +1495,7 @@ put-units p x b start i r stop =
 fraction-width: FriendlyPrinter -> I64 -> I64
 fraction-width p f9 =
   let pr = opt-precision p in
-  if pr >= 0 then pr else scan-fraction-digits f9
+  if pr >= 0 then pr else fraction-digits f9
 
 -- The fractional unit of rank `r`: it and every smaller unit as one
 -- number. `rem` is below the unit (at most 3.6e12), so `rem * 10^9`
@@ -1517,21 +1524,21 @@ put-clock p x b start i =
   if eq-i128 (nanos-from x 4) 0 && i > start then i
   else
     let j = put-wide-pad2 b (put-separator p b start i) (part x 4) in
-    let k = put-wide-pad2 b (scan-put-byte b j 58) (part x 5) in
-    let l = put-wide-pad2 b (scan-put-byte b k 58) (q128 sub 1000000000) in
+    let k = put-wide-pad2 b (put-byte b j 58) (part x 5) in
+    let l = put-wide-pad2 b (put-byte b k 58) (q128 sub 1000000000) in
     put-fraction b l (fraction-width p f9) f9
 
 -- The sign prefix, if the style has one for this value.
 put-sign: FriendlyPrinter -> Parts -> Bytes -> Bool -> I64
 put-sign p x b zero =
   if zero then 0
-  else if parts-negative x then (if uses-suffix p then 0 else scan-put-byte b 0 45)
-  else if opt-sign p == 2 then scan-put-byte b 0 43
+  else if parts-negative x then (if uses-suffix p then 0 else put-byte b 0 45)
+  else if opt-sign p == 2 then put-byte b 0 43
   else 0
 
 put-ago: Bytes -> I64 -> I64
 put-ago b i =
-  scan-put-byte b (scan-put-byte b (scan-put-byte b (scan-put-byte b i 32) 97) 103) 111
+  put-byte b (put-byte b (put-byte b (put-byte b i 32) 97) 103) 111
 
 friendly-emit: FriendlyPrinter -> Parts -> Bytes -> I64
 friendly-emit p x b =
@@ -1541,12 +1548,12 @@ friendly-emit p x b =
   let i =
         if opt-clock p then put-clock p x b start (put-units p x b start start 0 4)
         else if fr >= 0 then put-fractional p x b start (put-units p x b start start 0 fr) fr
-        else if zero then put-label p b (scan-put-byte b start 48) (opt-zero p) True
+        else if zero then put-label p b (put-byte b start 48) (opt-zero p) True
         else put-units p x b start start 0 10 in
   if zero == False && parts-negative x && uses-suffix p then put-ago b i else i
 
 -- The friendly form under the given options.
-span-print-friendly: forall (c: SpanClass). FriendlyPrinter -> Span c -> String
+span-print-friendly: forall (c: Class). FriendlyPrinter -> Span c -> String
 span-print-friendly p s =
   let x = span-parts s in
   render (\b -> friendly-emit p x b)
@@ -1555,16 +1562,16 @@ span-print-friendly p s =
 -- non-zero unit with its own compact designator, a space between
 -- units (`6y 10mo 3d 23h`, `2000ms`), `0s` for the zero span, and
 -- ` ago` after a negative one.
-span-to-friendly-string: forall (c: SpanClass). Span c -> String
+span-to-friendly-string: forall (c: Class). Span c -> String
 span-to-friendly-string s = span-print-friendly friendly-printer-default s
 
 -- A duration balanced into hours, minutes, seconds and the non-zero
 -- sub-second units (`2h 30m`, `1s 500ms`), under the given options.
-duration-print-friendly: FriendlyPrinter -> Duration -> String
-duration-print-friendly p d =
+print-friendly: FriendlyPrinter -> Duration -> String
+print-friendly p d =
   let x = duration-parts d in
   let q = clock-zero-unit p in
   render (\b -> friendly-emit q x b)
 
-duration-to-friendly-string: Duration -> String
-duration-to-friendly-string d = duration-print-friendly friendly-printer-default d
+to-friendly-string: Duration -> String
+to-friendly-string d = print-friendly friendly-printer-default d

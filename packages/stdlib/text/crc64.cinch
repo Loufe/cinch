@@ -14,22 +14,22 @@ import data/machine hiding (BigEndian, LittleEndian)
 import data/nat hiding (add)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide (ArmAes, u64-to-u128, wrapping-u128-to-u64, simd-u64x2-splat, simd-u64x2-pack, simd-u64x2-sub, simd-u64x2-shr)
 import prim/wide (cpu-has-clmul, cpu-has-sha3, cpu-has-avx512, clmul-u64, clmul-u64-hi, clmul-u64-lo-hi, simd-eor3-u128)
 import text/binary
 
-export crc64-iso, crc64-ecma, crc64-size, crc64-sum, crc64-update
-export Crc64Table, crc64-table, crc64-table-entry, crc64-table-entries
-export crc64-table-sum, crc64-table-update
-export Crc64State, crc64-state, crc64-state-update, crc64-state-reset
-export crc64-state-size, crc64-state-block-size, crc64-state-word
-export crc64-state-sum, crc64-state-append, crc64-state-save, crc64-state-append-save, crc64-state-load
-export Crc64StateError, InvalidCrc64StateIdentifier, InvalidCrc64StateSize, Crc64StateTableMismatch, crc64-state-error-message
+export iso, ecma, size, sum, update
+export Table, table, table-entry, table-entries
+export table-sum, table-update
+export State, state, state-update, state-reset
+export state-size, state-block-size, state-word
+export state-sum, state-append, state-save, state-append-save, state-load
+export StateError, InvalidCrc64StateIdentifier, InvalidCrc64StateSize, StateTableMismatch, state-error-message
 
 -- | Digest size in bytes, always eight.
-crc64-size: Nat
-crc64-size = 8
+size: Nat
+size = 8
 
 -- | Report non-zero when hardware 64x64 carry-less multiplication may execute on this target.
 prim crc64-has-clmul: U32 -> U32
@@ -532,14 +532,14 @@ copy-range-lin dst src di si n = copy-range-raw dst src di si n
 
 -- | An immutable polynomial table with eight derived slices, checkpoint fingerprint, and polynomial.
 -- Retain and reuse a prepared table across updates to amortize its construction.
-data Crc64Table
+data Table
   -- | Private 16384-byte little-endian table storage, network-order base fingerprint, and reflected polynomial.
-  | CrcTable: Bytes -> U64 -> U64 -> Crc64Table
+  | CrcTable: Bytes -> U64 -> U64 -> Table
 
 -- | Prepare all 256 polynomial entries and seven derived slices in fresh linearly owned storage.
 -- The argument is a reflected polynomial; every U64 value is supported.
-crc64-table: U64 -> Crc64Table
-crc64-table poly =
+table: U64 -> Table
+table poly =
   let
     storage0 = new 16384
     storage1 = fill-base storage0 poly 0 0
@@ -573,7 +573,7 @@ fill-slices storage pos = with (add = WrappingAddI64) in
 fingerprint: Bytes -> Nat -> U64 -> U64
 fingerprint storage pos acc =
   if pos + 8 <= 2048 && pos + 8 <= len storage then
-    fingerprint storage (pos + 8) (crc64-word acc (network-word (load-le64 storage pos)) crc64-iso)
+    fingerprint storage (pos + 8) (crc64-word acc (network-word (load-le64 storage pos)) iso)
   else acc
 
 -- | Put a numeric network-order entry into the packed little-endian input word.
@@ -581,38 +581,38 @@ network-word: U64 -> U64
 network-word word = swap-bytes-u64 word
 
 -- | Observe a base entry at an index in 0..255; other indices return None.
-crc64-table-entry: Crc64Table -> Nat -> Option U64
-crc64-table-entry table index =
+table-entry: Table -> Nat -> Option U64
+table-entry table index =
   if index < 256 then case table of
     CrcTable storage sum poly -> Some (table-word storage (index * 8))
   else None
 
 -- | Return all 256 base entries in index order without exposing the owned backing bytes.
-crc64-table-entries: Crc64Table -> list/List U64
-crc64-table-entries table = entries table 0
+table-entries: Table -> list/List U64
+table-entries table = entries table 0
 
 -- | Collect the bounded base-table view; scalar values cannot alias mutable storage.
-entries: Crc64Table -> Nat -> list/List U64
+entries: Table -> Nat -> list/List U64
 entries table index =
-  if index < 256 then case crc64-table-entry table index of
+  if index < 256 then case table-entry table index of
     Some word -> list/Cons word (entries table (index + 1))
     None -> list/Nil
   else list/Nil
 
 -- | Checksum all bytes from the initial zero state with a reusable prepared table.
-crc64-table-sum: Crc64Table -> Bytes -> U64
-crc64-table-sum table input = crc64-table-update table 0 input
+table-sum: Table -> Bytes -> U64
+table-sum table input = table-update table 0 input
 
 -- | Continue any finished checksum using a prepared polynomial table.
 -- Standard ISO and ECMA tables dispatch to 8-way hardware CLMUL + EOR3 when available.
 -- Empty input preserves every supplied bit; inputs and table storage are never modified.
 #[multiversion]
-crc64-table-update: Crc64Table -> U64 -> Bytes -> U64
-crc64-table-update table previous input = case table of
+table-update: Table -> U64 -> Bytes -> U64
+table-update table previous input = case table of
   CrcTable storage sum poly ->
     if cpu-has-clmul 0 /= 0 && 16 <= len-i64 input then
-      if poly == crc64-ecma then crc64-clmul-ecma previous input
-      else if poly == crc64-iso then crc64-clmul-iso previous input
+      if poly == ecma then crc64-clmul-ecma previous input
+      else if poly == iso then crc64-clmul-iso previous input
       else if 16384 <= len-i64 storage then
         not (word-from-blocks storage input 0 (not previous))
       else previous
@@ -651,37 +651,37 @@ word-from-tail storage input pos acc = with (add = WrappingAddI64) in
   else acc
 
 -- | An immutable checksum accumulator retaining its immutable prepared table.
-data Crc64State
+data State
   -- | Private table and complete finished checksum word.
-  | CrcState: Crc64Table -> U64 -> Crc64State
+  | CrcState: Table -> U64 -> State
 
 -- | Start an accumulator at zero with the supplied prepared table.
-crc64-state: Crc64Table -> Crc64State
-crc64-state table = CrcState table 0
+state: Table -> State
+state table = CrcState table 0
 
 -- | Consume a chunk without changing any earlier state, input buffer or table.
-crc64-state-update: Crc64State -> Bytes -> Crc64State
-crc64-state-update state input = case state of CrcState table word -> CrcState table (crc64-table-update table word input)
+state-update: State -> Bytes -> State
+state-update state input = case state of CrcState table word -> CrcState table (table-update table word input)
 
 -- | Return a zero accumulator retaining the same prepared polynomial table.
-crc64-state-reset: Crc64State -> Crc64State
-crc64-state-reset state = case state of CrcState table word -> CrcState table 0
+state-reset: State -> State
+state-reset state = case state of CrcState table word -> CrcState table 0
 
 -- | Digest size in bytes, always eight.
-crc64-state-size: Crc64State -> Nat
-crc64-state-size state = crc64-size
+state-size: State -> Nat
+state-size state = size
 
 -- | Input block size in bytes, always one; updates accept any chunk length.
-crc64-state-block-size: Crc64State -> Nat
-crc64-state-block-size state = 1
+state-block-size: State -> Nat
+state-block-size state = 1
 
 -- | Observe the complete numeric checksum without advancing or resetting.
-crc64-state-word: Crc64State -> U64
-crc64-state-word state = case state of CrcState table word -> word
+state-word: State -> U64
+state-word state = case state of CrcState table word -> word
 
 -- | Return eight fresh digest bytes in network order without changing the state.
-crc64-state-sum: Crc64State -> Bytes
-crc64-state-sum state = binary-u64 BigEndian (crc64-state-word state)
+state-sum: State -> Bytes
+state-sum state = u64 BigEndian (state-word state)
 
 -- | Join two byte intervals in fresh linearly owned storage without retaining mutable aliases.
 join: Bytes -> Bytes -> Bytes
@@ -693,78 +693,78 @@ join first last =
   in copy-range-lin out1 last n 0 (len last)
 
 -- | Append the network-order digest to a copied prefix without changing either argument.
-crc64-state-append: Bytes -> Crc64State -> Bytes
-crc64-state-append prefix state = join prefix (crc64-state-sum state)
+state-append: Bytes -> State -> Bytes
+state-append prefix state = join prefix (state-sum state)
 
 -- | Return a twenty-byte checkpoint: ASCII crc, version 2, table fingerprint and checksum.
 -- Both words use network order. The fingerprint identifies the complete base table.
-crc64-state-save: Crc64State -> Bytes
-crc64-state-save state = case state of
+state-save: State -> Bytes
+state-save state = case state of
   CrcState table word -> case table of
-    CrcTable storage sum poly -> join (from-u8s [99, 114, 99, 2]) (join (binary-u64 BigEndian sum) (binary-u64 BigEndian word))
+    CrcTable storage sum poly -> join (from-u8s [99, 114, 99, 2]) (join (u64 BigEndian sum) (u64 BigEndian word))
 
 -- | Append a complete checkpoint to a copied prefix, preserving the state.
-crc64-state-append-save: Bytes -> Crc64State -> Bytes
-crc64-state-append-save prefix state = join prefix (crc64-state-save state)
+state-append-save: Bytes -> State -> Bytes
+state-append-save prefix state = join prefix (state-save state)
 
 -- | A checkpoint's identifier, exact byte size or prepared table does not match.
-data Crc64StateError
+data StateError
   -- | The four-byte crc/version identifier is absent or does not match.
-  | InvalidCrc64StateIdentifier: Crc64StateError
+  | InvalidCrc64StateIdentifier: StateError
   -- | Expected complete checkpoint size and actual input length.
-  | InvalidCrc64StateSize: Nat -> Nat -> Crc64StateError
+  | InvalidCrc64StateSize: Nat -> Nat -> StateError
   -- | Expected table fingerprint and actual checkpoint fingerprint, in that order.
-  | Crc64StateTableMismatch: U64 -> U64 -> Crc64StateError
+  | StateTableMismatch: U64 -> U64 -> StateError
 
 -- | Render a checkpoint diagnostic, including complete expected and actual byte lengths.
-crc64-state-error-message: Crc64StateError -> String
-crc64-state-error-message error = case error of
+state-error-message: StateError -> String
+state-error-message error = case error of
   InvalidCrc64StateIdentifier -> "CRC-64 state identifier is invalid"
   InvalidCrc64StateSize expected actual -> concat "CRC-64 state requires " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
-  Crc64StateTableMismatch expected actual -> "CRC-64 state table does not match"
+  StateTableMismatch expected actual -> "CRC-64 state table does not match"
 
 -- | Restore a checkpoint against the supplied immutable table without retaining input bytes.
 -- Identifier checks precede exact-size checks, which precede table matching. Every checksum word is accepted.
-crc64-state-load: Crc64Table -> Bytes -> Result Crc64StateError Crc64State
-crc64-state-load table input =
+state-load: Table -> Bytes -> Result StateError State
+state-load table input =
   if 4 <= len input then
     if get input 0 == 99 && get input 1 == 114 && get input 2 == 99 && get input 3 == 2 then
-      if len input == 20 then case binary-read-u64 BigEndian input 4 of
+      if len input == 20 then case read-u64 BigEndian input 4 of
         Ok actual -> case table of
           CrcTable storage expected poly ->
-            if actual == expected then case binary-read-u64 BigEndian input 12 of
+            if actual == expected then case read-u64 BigEndian input 12 of
               Ok word -> Ok (CrcState table word)
               Err error -> Err (InvalidCrc64StateSize 20 (len input))
-            else Err (Crc64StateTableMismatch expected actual)
+            else Err (StateTableMismatch expected actual)
         Err error -> Err (InvalidCrc64StateSize 20 (len input))
       else Err (InvalidCrc64StateSize 20 (len input))
     else Err InvalidCrc64StateIdentifier
   else Err InvalidCrc64StateIdentifier
 
 -- | The reflected ISO CRC-64 polynomial, 0xD800000000000000.
-crc64-iso: U64
-crc64-iso = 0xD800000000000000
+iso: U64
+iso = 0xD800000000000000
 
 -- | The reflected ECMA CRC-64 polynomial, 0xC96C5795D7870F42.
-crc64-ecma: U64
-crc64-ecma = 0xC96C5795D7870F42
+ecma: U64
+ecma = 0xC96C5795D7870F42
 
 -- | Compute CRC-64 with the supplied reflected polynomial. The empty checksum is zero.
-crc64-sum: U64 -> Bytes -> U64
-crc64-sum poly b = crc64-update poly 0 b
+sum: U64 -> Bytes -> U64
+sum poly b = update poly 0 b
 
 -- | Continue a finished CRC-64 with a reflected polynomial, preserving empty updates.
 -- Standard ISO and ECMA inputs of at least 16 bytes use 8-way hardware CLMUL + EOR3 with zero
 -- table allocation; other polynomials use slicing tables for large inputs or shift registers.
 #[multiversion]
-crc64-update: U64 -> U64 -> Bytes -> U64
-crc64-update poly previous b =
+update: U64 -> U64 -> Bytes -> U64
+update poly previous b =
   if cpu-has-clmul 0 /= 0 && 16 <= len-i64 b then
-    if poly == crc64-ecma then crc64-clmul-ecma previous b
-    else if poly == crc64-iso then crc64-clmul-iso previous b
-    else if 16384 <= len b then crc64-table-update (crc64-table poly) previous b
+    if poly == ecma then crc64-clmul-ecma previous b
+    else if poly == iso then crc64-clmul-iso previous b
+    else if 16384 <= len b then table-update (table poly) previous b
     else not (crc64-blocks poly b 0 (not previous))
-  else if 16384 <= len b then crc64-table-update (crc64-table poly) previous b
+  else if 16384 <= len b then table-update (table poly) previous b
   else not (crc64-blocks poly b 0 (not previous))
 
 -- -----------------------------------------------------------------
@@ -944,12 +944,12 @@ crc64-clmul-run previous b k1024l k1024h k512l k512h k128l k128h mu-lo poly =
 -- | Hardware CLMUL CRC-64 for the reflected ECMA polynomial (0xC96C5795D7870F42).
 crc64-clmul-ecma: U64 -> Bytes -> U64
 crc64-clmul-ecma previous b =
-  crc64-clmul-run previous b 0x8757D71D4FCC1000 0xD7D86B2AF73DE740 0x6AE3EFBB9DD441F3 0x081F6054A7842DF4 0xE05DD497CA393AE4 0xDABE95AFC7875F40 0x4E1F23360B94B1EA crc64-ecma
+  crc64-clmul-run previous b 0x8757D71D4FCC1000 0xD7D86B2AF73DE740 0x6AE3EFBB9DD441F3 0x081F6054A7842DF4 0xE05DD497CA393AE4 0xDABE95AFC7875F40 0x4E1F23360B94B1EA ecma
 
 -- | Hardware CLMUL CRC-64 for the reflected ISO polynomial (0xD800000000000000).
 crc64-clmul-iso: U64 -> Bytes -> U64
 crc64-clmul-iso previous b =
-  crc64-clmul-run previous b 0xF501B0000001B000 0xB001000000010000 0x01B001B1B0000001 0xB100010100000001 0x6B70000000000001 0xF500000000000001 0xD800000000000000 crc64-iso
+  crc64-clmul-run previous b 0xF501B0000001B000 0xB001000000010000 0x01B001B1B0000001 0xB100010100000001 0x6B70000000000001 0xF500000000000001 0xD800000000000000 iso
 
 -- -----------------------------------------------------------------
 -- Portable shift-register and slice-by-eight fallback kernels.

@@ -12,55 +12,55 @@
 import data/string as string
 import data/bool as bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
-import text/base64 (base64-encode, base64-decode)
-import text/hex (hex-encode)
-import text/md5 (md5-sum)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import text/base64 (decode)
+import text/hex as hex
+import text/md5 as md5
 import text/show (nat-to-string)
 
-export SmtpError, SmtpReplyError, SmtpProtocolError, SmtpEof, SmtpNetError, SmtpBadLine, SmtpAuthRefused
-export SmtpHelloTooLate, SmtpNoAuth, SmtpBadChallenge, SmtpClosed, smtp-error-message
-export SmtpReply (..), smtp-reply-code, smtp-reply-message
-export ReplyReader, ReplyStep, NeedLine, ReplyDone, smtp-reply-reader, smtp-reply-line
-export smtp-validate-line, smtp-strip-line, smtp-dot-encode, smtp-extensions, smtp-extension-lookup, smtp-auth-mechanisms
-export SmtpAuth, SmtpPlainAuth, SmtpCramMd5Auth, smtp-auth-start, smtp-auth-next, smtp-is-localhost
+export Error, SmtpReplyError, SmtpProtocolError, SmtpEof, SmtpNetError, SmtpBadLine, SmtpAuthRefused
+export SmtpHelloTooLate, SmtpNoAuth, SmtpBadChallenge, SmtpClosed, error-message
+export Reply (..), reply-code, reply-message
+export ReplyReader, ReplyStep, NeedLine, Done, reply-reader, reply-line
+export validate-line, strip-line, dot-encode, extensions, extension-lookup, auth-mechanisms
+export Auth, PlainAuth, CramMd5Auth, auth-start, auth-next, is-localhost
 
 -- ---------------------------------------------------------------------
 -- Errors and replies.
 -- ---------------------------------------------------------------------
 
 -- | Why an SMTP exchange failed.
-data SmtpError
+data Error
   -- | The server replied with an unexpected code; the message has every line of the reply.
-  | SmtpReplyError: Nat -> String -> SmtpError
+  | SmtpReplyError: Nat -> String -> Error
   -- | The server sent a line that is not a reply ("short response: ..." or "invalid response code: ...").
-  | SmtpProtocolError: String -> SmtpError
+  | SmtpProtocolError: String -> Error
   -- | The connection ended before a complete reply.
-  | SmtpEof: SmtpError
+  | SmtpEof: Error
   -- | The socket failed; the text describes how.
-  | SmtpNetError: String -> SmtpError
+  | SmtpNetError: String -> Error
   -- | An argument contains CR or LF.
-  | SmtpBadLine: SmtpError
+  | SmtpBadLine: Error
   -- | The client refused to authenticate (an unencrypted remote server, the wrong host, or a challenge the
   -- mechanism cannot answer); the text says which.
-  | SmtpAuthRefused: String -> SmtpError
+  | SmtpAuthRefused: String -> Error
   -- | Hello was asked for after other commands had already greeted the server.
-  | SmtpHelloTooLate: SmtpError
+  | SmtpHelloTooLate: Error
   -- | The server does not offer authentication.
-  | SmtpNoAuth: SmtpError
+  | SmtpNoAuth: Error
   -- | A server challenge is not valid base64.
-  | SmtpBadChallenge: SmtpError
+  | SmtpBadChallenge: Error
   -- | The client has already quit or closed.
-  | SmtpClosed: SmtpError
+  | SmtpClosed: Error
 
 -- | The error's text: replies as "%03d message", the rest as the protocol's standard wording.
-smtp-error-message: SmtpError -> String
-smtp-error-message e = case e of
+error-message: Error -> String
+error-message e = case e of
   SmtpReplyError code message -> string/concat (code-text code) (string/concat " " message)
   SmtpProtocolError text -> text
   SmtpEof -> "EOF"
@@ -89,17 +89,17 @@ text-of b = case from-bytes b of
   None -> ""
 
 -- | A complete reply: its code and its message lines joined by newlines.
-data SmtpReply
+data Reply
   -- | Code and message.
-  | SmtpReply: Nat -> String -> SmtpReply
+  | Reply: Nat -> String -> Reply
 
 -- | The reply code.
-smtp-reply-code: SmtpReply -> Nat
-smtp-reply-code r = case r of SmtpReply c m -> c
+reply-code: Reply -> Nat
+reply-code r = case r of Reply c m -> c
 
 -- | The reply message.
-smtp-reply-message: SmtpReply -> String
-smtp-reply-message r = case r of SmtpReply c m -> m
+reply-message: Reply -> String
+reply-message r = case r of Reply c m -> m
 
 -- | Reading a reply: before its first line (with the expected code: 0 accepts any, one or two digits match a
 -- prefix), or within a multi-line reply (code, message so far, and whether the first code was unexpected).
@@ -114,11 +114,11 @@ data ReplyStep
   -- | The reply continues; feed the next line.
   | NeedLine: ReplyReader -> ReplyStep
   -- | The reply is complete, or failed.
-  | ReplyDone: Result SmtpError SmtpReply -> ReplyStep
+  | Done: Result Error Reply -> ReplyStep
 
 -- | A reader for a reply with an expected code.
-smtp-reply-reader: Nat -> ReplyReader
-smtp-reply-reader expect = First expect
+reply-reader: Nat -> ReplyReader
+reply-reader expect = First expect
 
 -- | A parsed code line: code, whether it continues, message, and whether the code was unexpected.
 data CodeLine
@@ -128,14 +128,14 @@ data CodeLine
   | BadLine: String -> CodeLine
 
 -- | Feed one line (without its line end) to a reply in progress.
-smtp-reply-line: ReplyReader -> String -> ReplyStep
-smtp-reply-line reader line = case reader of
+reply-line: ReplyReader -> String -> ReplyStep
+reply-line reader line = case reader of
   First expect -> (case code-line line expect of
-    BadLine text -> ReplyDone (Err (SmtpProtocolError text))
+    BadLine text -> Done (Err (SmtpProtocolError text))
     CodeLine code continued message unexpected ->
       if continued then NeedLine (More code message unexpected)
-      else if unexpected then ReplyDone (Err (SmtpReplyError code message))
-      else ReplyDone (Ok (SmtpReply code message)))
+      else if unexpected then Done (Err (SmtpReplyError code message))
+      else Done (Ok (Reply code message)))
   More code message unexpected -> (case code-line line 0 of
     BadLine text -> NeedLine (More code (join-line message line) unexpected)
     CodeLine code2 continued more bad ->
@@ -143,8 +143,8 @@ smtp-reply-line reader line = case reader of
       else
         let joined = join-line message more in
         if continued then NeedLine (More code joined unexpected)
-        else if unexpected then ReplyDone (Err (SmtpReplyError code joined))
-        else ReplyDone (Ok (SmtpReply code joined)))
+        else if unexpected then Done (Err (SmtpReplyError code joined))
+        else Done (Ok (Reply code joined)))
 
 -- | A message with one more line.
 join-line: String -> String -> String
@@ -178,8 +178,8 @@ slice: Bytes -> Nat -> Nat -> Bytes
 slice b o n = let out = new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
 
 -- | A received line without its LF and a CR before it.
-smtp-strip-line: Bytes -> String
-smtp-strip-line b =
+strip-line: Bytes -> String
+strip-line b =
   let n = if len b > 0 && at b (minus (len b) 1) == 10 then minus (len b) 1 else len b in
   let m = if n > 0 && at b (minus n 1) == 13 then minus n 1 else n in
   text-of (slice b 0 m)
@@ -189,8 +189,8 @@ smtp-strip-line b =
 -- ---------------------------------------------------------------------
 
 -- | Refuse a command argument that contains CR or LF.
-smtp-validate-line: String -> Result SmtpError Unit
-smtp-validate-line s = if has-break (to-bytes s) 0 then Err SmtpBadLine else Ok ()
+validate-line: String -> Result Error Unit
+validate-line s = if has-break (to-bytes s) 0 then Err SmtpBadLine else Ok ()
 
 -- | Whether bytes from i hold CR or LF.
 has-break: Bytes -> Nat -> Bool
@@ -198,8 +198,8 @@ has-break b i = if i >= len b then False else at b i == 13 || at b i == 10 || ha
 
 -- | The extensions of an EHLO reply: each line after the first as (keyword, parameters), latest first so a
 -- repeated keyword's last parameters win.
-smtp-extensions: String -> List (String, String)
-smtp-extensions message = extension-lines (drop-first (split-lines (to-bytes message) 0 0 Nil)) Nil
+extensions: String -> List (String, String)
+extensions message = extension-lines (drop-first (split-lines (to-bytes message) 0 0 Nil)) Nil
 
 -- | The lines of a message (split at newlines), in order.
 split-lines: Bytes -> Nat -> Nat -> List String -> List String
@@ -233,13 +233,13 @@ first-space: Bytes -> Nat -> Option Nat
 first-space b i = if i >= len b then None else if at b i == 32 then Some i else first-space b (i + 1)
 
 -- | The parameters of an extension keyword (compared after upper-casing the query).
-smtp-extension-lookup: List (String, String) -> String -> Option String
-smtp-extension-lookup exts name =
+extension-lookup: List (String, String) -> String -> Option String
+extension-lookup exts name =
   let key = upper name in
   case exts of
     Nil -> None
     Cons e rest -> (case e of
-      (k, v) -> if k == key then Some v else smtp-extension-lookup rest name)
+      (k, v) -> if k == key then Some v else extension-lookup rest name)
 
 -- | ASCII upper case.
 upper: String -> String
@@ -259,8 +259,8 @@ upper-from b out i = if i >= len b || i >= len out then ()
     upper-from b out (i + 1)
 
 -- | The authentication mechanisms an extension list offers (the AUTH keyword's space-separated parameters).
-smtp-auth-mechanisms: List (String, String) -> List String
-smtp-auth-mechanisms exts = case smtp-extension-lookup exts "AUTH" of
+auth-mechanisms: List (String, String) -> List String
+auth-mechanisms exts = case extension-lookup exts "AUTH" of
   Some v -> split-spaces (to-bytes v) 0 0 Nil
   None -> Nil
 
@@ -284,8 +284,8 @@ data DotState
 
 -- | The transparency encoding of a message body: a lone LF becomes CR LF, a dot that starts a line is doubled,
 -- and the end-of-data line follows (after a CR LF unless the body already ends with one).
-smtp-dot-encode: Bytes -> Bytes
-smtp-dot-encode body =
+dot-encode: Bytes -> Bytes
+dot-encode body =
   let out = new (2 * len body + 5) in
   let n = dot-from body out 0 0 AtBegin in
   slice out 0 n
@@ -343,41 +343,41 @@ write-tail out o bs = case bs of
 -- ---------------------------------------------------------------------
 
 -- | A way to authenticate.
-data SmtpAuth
+data Auth
   -- | PLAIN (RFC 4616): authorization identity, user, password, and the host the client must be connected to.
   -- It is refused over unencrypted connections except to the local machine.
-  | SmtpPlainAuth: String -> String -> String -> String -> SmtpAuth
+  | PlainAuth: String -> String -> String -> String -> Auth
   -- | CRAM-MD5 (RFC 2195): user and shared secret.
-  | SmtpCramMd5Auth: String -> String -> SmtpAuth
+  | CramMd5Auth: String -> String -> Auth
 
 -- | Whether a server name is the local machine.
-smtp-is-localhost: String -> Bool
-smtp-is-localhost name = name == "localhost" || name == "127.0.0.1" || name == "::1"
+is-localhost: String -> Bool
+is-localhost name = name == "localhost" || name == "127.0.0.1" || name == "::1"
 
 -- | Start an exchange with a server (its name and whether the connection is encrypted): the mechanism and the
 -- initial response (empty when the mechanism sends none).
-smtp-auth-start: SmtpAuth -> String -> Bool -> Result SmtpError (String, Bytes)
-smtp-auth-start auth server tls = case auth of
-  SmtpPlainAuth identity user password host ->
-    if bool/not tls && bool/not (smtp-is-localhost server) then Err (SmtpAuthRefused "unencrypted connection")
+auth-start: Auth -> String -> Bool -> Result Error (String, Bytes)
+auth-start auth server tls = case auth of
+  PlainAuth identity user password host ->
+    if bool/not tls && bool/not (is-localhost server) then Err (SmtpAuthRefused "unencrypted connection")
     else if bool/not (server == host) then Err (SmtpAuthRefused "wrong host name")
-    else Ok ("PLAIN", bytes-concat [to-bytes identity, new 1, to-bytes user, new 1, to-bytes password])
-  SmtpCramMd5Auth user secret -> Ok ("CRAM-MD5", new 0)
+    else Ok ("PLAIN", build/concat [to-bytes identity, new 1, to-bytes user, new 1, to-bytes password])
+  CramMd5Auth user secret -> Ok ("CRAM-MD5", new 0)
 
 -- | Answer a server message (decoded) that is a challenge when more is set: the next response, or None when the
 -- exchange is complete on this side.
-smtp-auth-next: SmtpAuth -> Bytes -> Bool -> Result SmtpError (Option Bytes)
-smtp-auth-next auth message more = case auth of
-  SmtpPlainAuth identity user password host -> if more then Err (SmtpAuthRefused "unexpected server challenge") else Ok None
-  SmtpCramMd5Auth user secret ->
-    if more then Ok (Some (to-bytes (string/concat user (string/concat " " (hex-encode (hmac-md5 (to-bytes secret) message))))))
+auth-next: Auth -> Bytes -> Bool -> Result Error (Option Bytes)
+auth-next auth message more = case auth of
+  PlainAuth identity user password host -> if more then Err (SmtpAuthRefused "unexpected server challenge") else Ok None
+  CramMd5Auth user secret ->
+    if more then Ok (Some (to-bytes (string/concat user (string/concat " " (hex/encode (hmac-md5 (to-bytes secret) message))))))
     else Ok None
 
 -- | HMAC-MD5 (key then message) with 64-byte blocks.
 hmac-md5: Bytes -> Bytes -> Bytes
 hmac-md5 key message =
-  let k = if len key > 64 then md5-sum key else key in
-  md5-sum (bytes-concat [pad k 92, md5-sum (bytes-concat [pad k 54, message])])
+  let k = if len key > 64 then md5/sum key else key in
+  md5/sum (build/concat [pad k 92, md5/sum (build/concat [pad k 54, message])])
 
 -- | A 64-byte block of the key (zero-padded) with every byte XORed with a constant.
 pad: Bytes -> Nat -> Bytes

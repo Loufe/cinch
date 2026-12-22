@@ -9672,7 +9672,7 @@ fn split_chain(e: &Core) -> (Vec<ChainStage>, Core) {
                 Core::Global(g, v) if is_unit(g, "data/producer.prod-map") => {
                     Some(ChainStage { map: true, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
-                Core::Global(g, v) if is_unit(g, "data/producer.prod-take") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-take-step") => {
                     Some(ChainStage { map: false, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
                 _ => None,

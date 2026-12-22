@@ -23,14 +23,14 @@ import data/machine
 import engine/types
 import prim/atomic
 
-export HpackHuffmanTable (..), HpackHuffmanResult (..)
+export Table (..), HpackHuffmanResult (..)
 export huff-ok, huff-err-invalid-table, huff-err-buf-overflow
 export huff-err-eos, huff-err-padding
-export hpack-huffman-eos-code, hpack-huffman-eos-len
-export hpack-huffman-entry, hpack-huffman-code, hpack-huffman-len
-export hpack-huffman-table-new, hpack-huffman-table-destroy, hpack-huffman-table-valid
-export hpack-huffman-encode-len, hpack-huffman-encode-len-pure
-export hpack-huffman-encode-raw, hpack-huffman-decode-raw
+export huffman-eos-code, huffman-eos-len
+export huffman-entry, huffman-code, huffman-len
+export table-new, table-destroy, table-valid
+export huffman-encode-len, huffman-encode-len-pure
+export huffman-encode-raw, huffman-decode-raw
 
 -- =========================================================================
 -- 0. Status Codes, Constants, & POD Types
@@ -78,13 +78,13 @@ huff-err-padding = 4
 
 #[inline(always)]
 #[no-alloc]
-hpack-huffman-eos-code: U32
-hpack-huffman-eos-code = 1073741823 -- 0x3fffffff
+huffman-eos-code: U32
+huffman-eos-code = 1073741823 -- 0x3fffffff
 
 #[inline(always)]
 #[no-alloc]
-hpack-huffman-eos-len: U8
-hpack-huffman-eos-len = 30
+huffman-eos-len: U8
+huffman-eos-len = 30
 
 -- DMA slab geometry (6 pages = 24,576 bytes, 4 KiB aligned):
 --   +0     : encode table (256 x 8B = 2048B)
@@ -144,9 +144,9 @@ trie-leaf-bit = 2147483648 -- 0x80000000
 
 -- | 16-byte POD handle to the precomputed 4 KiB-aligned DMA Huffman tables.
 #[repr(C, value)]
-data HpackHuffmanTable = {
-  huff-slab-addr: U64,
-  huff-slab-bytes: U64,
+data Table = {
+  slab-addr: U64,
+  slab-bytes: U64,
 
 }
 -- | 8-byte POD result from `hpack-huffman-encode-raw` / `hpack-huffman-decode-raw`.
@@ -158,9 +158,9 @@ data HpackHuffmanResult = {
 }
 #[inline(always)]
 #[no-alloc]
-hpack-huffman-table-valid: HpackHuffmanTable -> Bool
-hpack-huffman-table-valid tbl =
-  both (ne-u64 tbl.huff-slab-addr 0) (ge-u64 tbl.huff-slab-bytes huff-slab-total-bytes)
+table-valid: Table -> Bool
+table-valid tbl =
+  both (ne-u64 tbl.slab-addr 0) (ge-u64 tbl.slab-bytes huff-slab-total-bytes)
 
 -- =========================================================================
 -- 1. RFC 7541 Appendix B Exact 256-Symbol Canonical Huffman Table
@@ -463,8 +463,8 @@ huff-b7 s =
 
 -- | Return packed `(bitlen << 32) | code` for RFC 7541 Appendix B symbol `s`.
 #[no-alloc]
-hpack-huffman-entry: U8 -> U64
-hpack-huffman-entry s =
+huffman-entry: U8 -> U64
+huffman-entry s =
   if lt-u8 s 128 then
     if lt-u8 s 64 then
       if lt-u8 s 32 then huff-b0 s else huff-b1 s
@@ -479,14 +479,14 @@ hpack-huffman-entry s =
 -- | Return the canonical Huffman code (LSB-aligned, 5..30 bits) for byte `s`.
 #[inline(always)]
 #[no-alloc]
-hpack-huffman-code: U8 -> U32
-hpack-huffman-code s = wrapping-u64-to-u32 (hpack-huffman-entry s)
+huffman-code: U8 -> U32
+huffman-code s = wrapping-u64-to-u32 (huffman-entry s)
 
 -- | Return the canonical Huffman bit length (`5..30`) for byte `s`.
 #[inline(always)]
 #[no-alloc]
-hpack-huffman-len: U8 -> U8
-hpack-huffman-len s = wrapping-u64-to-u8 (wrapping-shr-u64 (hpack-huffman-entry s) 32)
+huffman-len: U8 -> U8
+huffman-len s = wrapping-u64-to-u8 (wrapping-shr-u64 (huffman-entry s) 32)
 
 -- =========================================================================
 -- 2. One-Time Flat DMA Table & 2-Level 4-Bit Nibble DFA Construction
@@ -513,7 +513,7 @@ init-encode-table: I64 -> U32 -> [MVar] Unit
 init-encode-table base i =
   if ge-u32 i 256 then ()
   else do
-    let e = hpack-huffman-entry (wrapping-u32-to-u8 i)
+    let e = huffman-entry (wrapping-u32-to-u8 i)
     let code = wrapping-u64-to-u32 e
     let bits = wrapping-u64-to-u32 (wrapping-shr-u64 e 32)
     let off = wrapping-shl-i64 (u32-to-i64 i) 3
@@ -545,7 +545,7 @@ trie-insert-all: I64 -> U32 -> U32 -> [MVar] U32
 trie-insert-all base sym node-count =
   if ge-u32 sym 256 then
     -- Insert EOS symbol 256 (0x3fffffff, 30 bits).
-    trie-insert-bits base 0 node-count 256 hpack-huffman-eos-code 29
+    trie-insert-bits base 0 node-count 256 huffman-eos-code 29
   else do
     let off = wrapping-shl-i64 (u32-to-i64 sym) 3
     code <- raw-load-u32 (wrapping-add-i64 base off)
@@ -619,11 +619,11 @@ build-dfa-states base st =
 -- | Allocate and precompute the 4 KiB-aligned DMA Huffman encode + 2-level
 -- 4-bit nibble DFA decode tables (once per worker / codec).
 -- Check validity with `hpack-huffman-table-valid`.
-hpack-huffman-table-new: [IO, MVar] HpackHuffmanTable
-hpack-huffman-table-new = do
+table-new: [IO, MVar] Table
+table-new = do
   slab-u64 <- engine-dma-alloc huff-slab-total-bytes 4096
   case eq-u64 slab-u64 0 of
-    True -> HpackHuffmanTable 0 0
+    True -> Table 0 0
     False -> do
       let base = wrapping-u64-to-i64 slab-u64
       _ <- init-encode-table base 0
@@ -631,14 +631,14 @@ hpack-huffman-table-new = do
       _ <- trie-insert-all base 0 1
       _ <- mark-accept-path base 0 7
       _ <- build-dfa-states base 0
-      HpackHuffmanTable slab-u64 huff-slab-total-bytes
+      Table slab-u64 huff-slab-total-bytes
 
 -- | Release the 4 KiB-aligned DMA Huffman tables.
-hpack-huffman-table-destroy: HpackHuffmanTable -> [IO, MVar] Unit
-hpack-huffman-table-destroy tbl =
-  if eq-u64 tbl.huff-slab-addr 0 then ()
+table-destroy: Table -> [IO, MVar] Unit
+table-destroy tbl =
+  if eq-u64 tbl.slab-addr 0 then ()
   else do
-    _ <- engine-dma-free tbl.huff-slab-addr tbl.huff-slab-bytes
+    _ <- engine-dma-free tbl.slab-addr tbl.slab-bytes
     ()
 
 -- =========================================================================
@@ -657,10 +657,10 @@ encode-len-loop tbl-base src len i bits =
 -- | Compute the exact RFC 7541 Huffman-encoded byte length for `[src, src + len)`
 -- using the precomputed flat DMA table (`#[no-alloc]`).
 #[no-alloc]
-hpack-huffman-encode-len: HpackHuffmanTable -> I64 -> U32 -> [MVar] U32
-hpack-huffman-encode-len tbl src len =
-  if hpack-huffman-table-valid tbl then do
-    total-bits <- encode-len-loop (wrapping-u64-to-i64 tbl.huff-slab-addr) src len 0 0
+huffman-encode-len: Table -> I64 -> U32 -> [MVar] U32
+huffman-encode-len tbl src len =
+  if table-valid tbl then do
+    total-bits <- encode-len-loop (wrapping-u64-to-i64 tbl.slab-addr) src len 0 0
     wrapping-u64-to-u32 (wrapping-shr-u64 (wrapping-add-u64 total-bits 7) 3)
   else 0
 
@@ -670,13 +670,13 @@ encode-len-pure-loop src len i bits =
   if ge-u32 i len then bits
   else do
     b <- raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i))
-    let blen = hpack-huffman-len b
+    let blen = huffman-len b
     encode-len-pure-loop src len (wrapping-add-u32 i 1) (wrapping-add-u64 bits (u8-to-u64 blen))
 
 -- | Compute the exact RFC 7541 Huffman-encoded byte length without a table handle (`#[no-alloc]`).
 #[no-alloc]
-hpack-huffman-encode-len-pure: I64 -> U32 -> [MVar] U32
-hpack-huffman-encode-len-pure src len = do
+huffman-encode-len-pure: I64 -> U32 -> [MVar] U32
+huffman-encode-len-pure src len = do
   total-bits <- encode-len-pure-loop src len 0 0
   wrapping-u64-to-u32 (wrapping-shr-u64 (wrapping-add-u64 total-bits 7) 3)
 
@@ -773,10 +773,10 @@ encode-raw-loop tbl-base src src-len i dst dst-cap out-pos acc nbits =
 -- | RFC 7541 Huffman-encode raw DMA bytes `[src, src + src-len)` directly into
 -- `[dst, dst + dst-cap)` using a 64-bit bit accumulator (`#[no-alloc]`).
 #[no-alloc]
-hpack-huffman-encode-raw: HpackHuffmanTable -> I64 -> U32 -> I64 -> U32 -> [MVar] HpackHuffmanResult
-hpack-huffman-encode-raw tbl src src-len dst dst-cap =
-  if hpack-huffman-table-valid tbl then
-    unpack-hr (encode-raw-loop (wrapping-u64-to-i64 tbl.huff-slab-addr) src src-len 0 dst dst-cap 0 0 0)
+huffman-encode-raw: Table -> I64 -> U32 -> I64 -> U32 -> [MVar] HpackHuffmanResult
+huffman-encode-raw tbl src src-len dst dst-cap =
+  if table-valid tbl then
+    unpack-hr (encode-raw-loop (wrapping-u64-to-i64 tbl.slab-addr) src src-len 0 dst dst-cap 0 0 0)
   else HpackHuffmanResult huff-err-invalid-table 0
 
 -- =========================================================================
@@ -837,9 +837,9 @@ decode-dfa-loop dfa-base src src-len i dst dst-cap out-pos st accept =
 -- raw DMA `[dst, dst + dst-cap)` using the 2-level 4-bit nibble DFA (`#[no-alloc]`).
 -- Strictly enforces RFC 7541 §5.2 (rejects EOS, non-1 padding, and padding > 7 bits).
 #[no-alloc]
-hpack-huffman-decode-raw: HpackHuffmanTable -> I64 -> U32 -> I64 -> U32 -> [MVar] HpackHuffmanResult
-hpack-huffman-decode-raw tbl src src-len dst dst-cap =
-  if hpack-huffman-table-valid tbl then
-    let dfa-base = wrapping-add-i64 (wrapping-u64-to-i64 tbl.huff-slab-addr) huff-dfa-off in
+huffman-decode-raw: Table -> I64 -> U32 -> I64 -> U32 -> [MVar] HpackHuffmanResult
+huffman-decode-raw tbl src src-len dst dst-cap =
+  if table-valid tbl then
+    let dfa-base = wrapping-add-i64 (wrapping-u64-to-i64 tbl.slab-addr) huff-dfa-off in
     unpack-hr (decode-dfa-loop dfa-base src src-len 0 dst dst-cap 0 0 1)
   else HpackHuffmanResult huff-err-invalid-table 0

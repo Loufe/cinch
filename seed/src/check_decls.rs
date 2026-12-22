@@ -24208,7 +24208,7 @@ impl Checker {
             let meaning = |unit: &str| -> Option<&'static str> {
                 match unit {
                     "data/list.map"
-                    | "data/array.array-map"
+                    | "data/array.map"
                     | "data/list.Functor_List.map"
                     | "data/array.Functor_Array.map"
                     | "data/list.any"
@@ -24223,19 +24223,19 @@ impl Checker {
                     | "data/list.partition"
                     | "data/list.span"
                     | "data/list.break"
-                    | "data/array.array-any"
-                    | "data/array.array-all"
-                    | "data/array.array-find"
+                    | "data/array.any"
+                    | "data/array.all"
+                    | "data/array.find"
                     | "category/foldable.any-list"
                     | "category/foldable.all-list"
                     | "category/foldable.find-list" => Some("map"),
                     "data/list.foldr"
-                    | "data/array.array-foldr"
+                    | "data/array.foldr"
                     | "data/list.Foldable_List.foldr"
                     | "data/array.Foldable_Array.foldr"
                     | "data/option.Foldable_Option.foldr" => Some("foldr"),
                     "data/list.foldl"
-                    | "data/array.array-foldl"
+                    | "data/array.foldl"
                     | "data/list.Foldable_List.foldl"
                     | "data/array.Foldable_Array.foldl" => Some("foldl"),
                     _ => None,
@@ -25542,8 +25542,8 @@ impl Checker {
             ("Stream", "fold", "data/producer.prod-fold"),
             ("Stream", "map", "data/producer.prod-map"),
             ("Scalar", "sum-wrap32", "data/producer.scalar-sum-wrap32"),
-            ("Simd", "sum-wrap32", "data/target.simd-wrap32"),
-            ("Target", "detect-vec-u32", "data/target.detect-u32"),
+            ("Simd", "sum-wrap32", "data/target.simd-sum-wrap32"),
+            ("Target", "detect-vec-u32", "data/target.detect-vec-u32"),
             ("SumProofs", "scalar-to-simd", "data/target.scalar-to-simd"),
         ];
         for (qm, qn, identity) in aliases {
@@ -36672,25 +36672,25 @@ impl Checker {
             "prim/machine.wrapping-add-i32", "prim/machine.wrapping-sub-i32", "prim/machine.wrapping-mul-i32",
             "prim/machine.wrapping-add-u64", "prim/machine.wrapping-sub-u64", "prim/machine.wrapping-mul-u64",
             "prim/machine.eq-i64", "prim/machine.lt-i64", "prim/machine.le-i64", "prim/machine.gt-i64", "prim/machine.ge-i64",
-            "data/array.array-length", "data/array.array-get",
+            "data/array.length", "data/array.get",
             "data/array-list.arraylist-length", "data/array-list.arraylist-is-empty", "data/array-list.arraylist-get",
-            "data/vector.vector-length", "data/vector.vector-is-empty", "data/vector.vector-get",
+            "data/vector.length", "data/vector.is-empty", "data/vector.get",
         ];
         const ALWAYS: &[&str] = &[
             "data/bytes.new",
             "data/string.concat", "data/string.from-bytes", "data/string.to-bytes",
-            "data/array.array-replicate", "data/array.array-tabulate",
+            "data/array.replicate", "data/array.tabulate",
         ];
         const IN_PLACE: &[(&str, Option<usize>)] = &[
-            ("data/array.array-set", None),
-            ("data/array/edit.array-update-at", Some(2)),
+            ("data/array.set", None),
+            ("data/array/edit.update-at", Some(2)),
             ("data/array-list.arraylist-set", None),
             ("data/array-list.arraylist-swap", None),
             ("data/array-list.arraylist-update-at", Some(2)),
             ("data/array-list.arraylist-with-mut", Some(1)),
-            ("data/mutable/bytes.bytes-with-mut", Some(1)),
-            ("data/vector.vector-set", None),
-            ("data/vector.vector-update-at", Some(2)),
+            ("data/mutable/bytes.with-mut", Some(1)),
+            ("data/vector.set", None),
+            ("data/vector.update-at", Some(2)),
         ];
         let value = self.resolve_call_head(module, &path.quals, &path.name)?;
         let is = |id: &&str| crate::known::is_definition(id, &value.module, &value.name);

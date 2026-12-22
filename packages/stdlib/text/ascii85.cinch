@@ -12,58 +12,58 @@ import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, finish)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, sb-finish)
 import data/wide
 
-export Ascii85Error, InvalidAscii85Byte, TruncatedAscii85Quantum
-export ascii85-error-offset, ascii85-error-message
-export Ascii85Encoder, Ascii85Decoder
-export ascii85-max-encoded-length, ascii85-encode, ascii85-decode, ascii85-decode-bytes
-export Ascii85BufferError, Ascii85ShortDestination, Ascii85InvalidSourceOffset, Ascii85InvalidDestinationOffset, ascii85-buffer-error-message
-export ascii85-encode-bytes, ascii85-encode-into, ascii85-decode-prefix, ascii85-decode-into, ascii85-decode-at
-export ascii85-encoder, ascii85-encoder-feed, ascii85-encoder-finish
-export ascii85-decoder, ascii85-decoder-feed, ascii85-decoder-finish
+export Error, InvalidAscii85Byte, TruncatedAscii85Quantum
+export error-offset, error-message
+export Encoder, Decoder
+export max-encoded-length, encode, decode, decode-bytes
+export BufferError, ShortDestination, InvalidSourceOffset, InvalidDestinationOffset, buffer-error-message
+export encode-bytes, encode-into, decode-prefix, decode-into, decode-at
+export encoder, encoder-feed, encoder-finish
+export decoder, decoder-feed, decoder-finish
 
 -- | Malformed encoded input. An unsuccessful feed returns no partial output.
-data Ascii85Error
+data Error
   -- | The absolute zero-based byte offset and invalid byte value.
-  | InvalidAscii85Byte: Nat -> Nat -> Ascii85Error
+  | InvalidAscii85Byte: Nat -> Nat -> Error
   -- | A final single symbol cannot describe a byte; the offset is the input length.
-  | TruncatedAscii85Quantum: Nat -> Ascii85Error
+  | TruncatedAscii85Quantum: Nat -> Error
 
 -- | The absolute original input byte offset associated with a decoding failure.
-ascii85-error-offset: Ascii85Error -> Nat
-ascii85-error-offset error = case error of
+error-offset: Error -> Nat
+error-offset error = case error of
   InvalidAscii85Byte offset byte -> offset
   TruncatedAscii85Quantum offset -> offset
 
 -- | Render a decoding diagnostic, including the offending byte or incomplete tail position.
-ascii85-error-message: Ascii85Error -> String
-ascii85-error-message error = case error of
+error-message: Error -> String
+error-message error = case error of
   InvalidAscii85Byte offset byte -> concat "invalid ASCII85 byte " (concat (nat-to-string byte) (concat " at byte " (nat-to-string offset)))
   TruncatedAscii85Quantum offset -> concat "incomplete ASCII85 quantum at byte " (nat-to-string offset)
 
 -- | An immutable encoding continuation holding at most three pending bytes.
-data Ascii85Encoder
+data Encoder
   -- | Private accumulator in input order and its pending byte count.
-  | EncodeState: U32 -> Nat -> Ascii85Encoder
+  | EncodeState: U32 -> Nat -> Encoder
 
 -- | An immutable decoding continuation holding at most four pending symbols.
-data Ascii85Decoder
+data Decoder
   -- | Private accumulator, symbol count and total original input bytes consumed.
-  | DecodeState: U32 -> Nat -> Nat -> Ascii85Decoder
+  | DecodeState: U32 -> Nat -> Nat -> Decoder
 
 -- | A safe encoded byte bound, including a full five-symbol final allocation.
-ascii85-max-encoded-length: Nat -> Nat
-ascii85-max-encoded-length n = div (n + 3) 4 * 5
+max-encoded-length: Nat -> Nat
+max-encoded-length n = div (n + 3) 4 * 5
 
 -- | Begin an independent encoding. Empty feeds preserve the continuation.
-ascii85-encoder: Ascii85Encoder
-ascii85-encoder = EncodeState 0 0
+encoder: Encoder
+encoder = EncodeState 0 0
 
 -- | Begin an independent decoding with absolute error offsets starting at zero.
-ascii85-decoder: Ascii85Decoder
-ascii85-decoder = DecodeState 0 0 0
+decoder: Decoder
+decoder = DecodeState 0 0 0
 
 -- | Snapshot exactly the initialized prefix of a private output buffer.
 prefix: Bytes -> Nat -> Bytes
@@ -115,7 +115,7 @@ encode-blocks-i64 b i out oi =
 
 -- | Encode full words without carrying a symbol count through the hot loop.
 -- Only the final fringe needs the incremental accumulator and count.
-encode-blocks: Bytes -> Nat -> Bytes -> Nat -> (Bytes, Ascii85Encoder)
+encode-blocks: Bytes -> Nat -> Bytes -> Nat -> (Bytes, Encoder)
 encode-blocks b i out oi =
   if i <= len b && oi <= len out then
     case encode-blocks-i64 b (to-i64 i) out (to-i64 oi) of
@@ -126,7 +126,7 @@ encode-blocks b i out oi =
 
 -- | Complete a carried word or retain the final bytes, then resume the full-word loop.
 #[diverges]
-encode-fringe: Bytes -> Nat -> Bytes -> Nat -> U32 -> Nat -> (Bytes, Ascii85Encoder)
+encode-fringe: Bytes -> Nat -> Bytes -> Nat -> U32 -> Nat -> (Bytes, Encoder)
 encode-fringe b i out oi acc count =
   if i < len b && oi + 5 <= len out then
     let byte = u8-to-u32 (get-u8 b i) in
@@ -138,16 +138,16 @@ encode-fringe b i out oi acc count =
 
 -- | Encode all complete words in a chunk and return their bytes plus the advanced state.
 -- The returned output is independent of subsequent mutation of the input.
-ascii85-encoder-feed: Ascii85Encoder -> Bytes -> (Bytes, Ascii85Encoder)
-ascii85-encoder-feed state b = case state of
+encoder-feed: Encoder -> Bytes -> (Bytes, Encoder)
+encoder-feed state b = case state of
   EncodeState acc count ->
-    let out = new (ascii85-max-encoded-length (len b + count)) in
+    let out = new (max-encoded-length (len b + count)) in
     if count == 0 then encode-blocks b 0 out 0 else encode-fringe b 0 out 0 acc count
 
 -- | Finish an encoding, emitting two through four symbols for any pending bytes.
 -- A partial zero word is never shortened to z. Finishing an empty state is empty.
-ascii85-encoder-finish: Ascii85Encoder -> Bytes
-ascii85-encoder-finish state = case state of
+encoder-finish: Encoder -> Bytes
+encoder-finish state = case state of
   EncodeState acc count ->
     if count > 0 && count < 4 then
       let shift = wrapping-i64-to-u32 (to-i64 ((4 - count) * 8)) in
@@ -157,8 +157,8 @@ ascii85-encoder-finish state = case state of
     else new 0
 
 -- | Encode a complete buffer without document delimiters or inserted whitespace.
-ascii85-encode: Bytes -> String
-ascii85-encode b = case from-bytes (ascii85-encode-bytes b) of
+encode: Bytes -> String
+encode b = case from-bytes (encode-bytes b) of
   Some text -> text
   None -> empty
 
@@ -201,7 +201,7 @@ decode-fast-i64 b i out oi =
 
 -- | Decode full groups with unboxed machine loops; whitespace, z and invalid bytes retain scalar rules.
 #[decreases(len b - i, 1)]
-decode-from: Bytes -> Nat -> Bytes -> Nat -> U32 -> Nat -> Nat -> Result Ascii85Error (Bytes, Ascii85Decoder)
+decode-from: Bytes -> Nat -> Bytes -> Nat -> U32 -> Nat -> Nat -> Result Error (Bytes, Decoder)
 decode-from b i out oi acc count offset =
   if len b <= i then Ok (prefix out oi, DecodeState acc count (offset + len b))
   else if count == 0 && i + 5 <= len b && oi + 4 <= len out then
@@ -213,7 +213,7 @@ decode-from b i out oi acc count offset =
 
 -- | Process one original byte, preserving global offsets across feeds and ignored controls.
 #[decreases(len b - i, 0)]
-decode-byte: Bytes -> Nat -> Bytes -> Nat -> U32 -> Nat -> Nat -> Result Ascii85Error (Bytes, Ascii85Decoder)
+decode-byte: Bytes -> Nat -> Bytes -> Nat -> U32 -> Nat -> Nat -> Result Error (Bytes, Decoder)
 decode-byte b i out oi acc count offset =
   if i < len b then
     let byte = get b i in
@@ -236,8 +236,8 @@ decode-byte b i out oi acc count offset =
 
 -- | Decode complete groups in arbitrary byte chunks, retaining unfinished symbols.
 -- Invalid bytes return an absolute byte offset and no output for this feed.
-ascii85-decoder-feed: Ascii85Decoder -> Bytes -> Result Ascii85Error (Bytes, Ascii85Decoder)
-ascii85-decoder-feed state b = case state of
+decoder-feed: Decoder -> Bytes -> Result Error (Bytes, Decoder)
+decoder-feed state b = case state of
   DecodeState acc count offset ->
     let out = new (len b * 4) in
     decode-from b 0 out 0 acc count offset
@@ -249,8 +249,8 @@ pad-word acc count =
   else acc
 
 -- | Finish decoding: a single remaining symbol is invalid; two through four emit a byte tail.
-ascii85-decoder-finish: Ascii85Decoder -> Result Ascii85Error Bytes
-ascii85-decoder-finish state = case state of
+decoder-finish: Decoder -> Result Error Bytes
+decoder-finish state = case state of
   DecodeState acc count offset ->
     if count == 1 then Err (TruncatedAscii85Quantum offset)
     else if count > 1 && count < 5 then
@@ -260,14 +260,14 @@ ascii85-decoder-finish state = case state of
     else Ok (new 0)
 
 -- | Decode a complete byte buffer. Control bytes through space are ignored; framing is invalid.
-ascii85-decode-bytes: Bytes -> Result Ascii85Error Bytes
-ascii85-decode-bytes b = case ascii85-decode-prefix b True of
+decode-bytes: Bytes -> Result Error Bytes
+decode-bytes b = case decode-prefix b True of
   (out, consumed, None) -> Ok out
   (out, consumed, Some error) -> Err error
 
 -- | Decode complete text with error positions measured in UTF-8 input bytes.
-ascii85-decode: String -> Result Ascii85Error Bytes
-ascii85-decode text = ascii85-decode-bytes (to-bytes text)
+decode: String -> Result Error Bytes
+decode text = decode-bytes (to-bytes text)
 
 -- | Copy source bytes only when their address interval overlaps the destination.
 -- Both owners remain live in the caller; pointer values never escape this comparison.
@@ -278,39 +278,39 @@ source-for-write destination input =
   else input
 
 -- | A source offset or destination interval is outside its accessible buffer.
-data Ascii85BufferError
+data BufferError
   -- | Required bytes and available bytes; the destination has not been changed.
-  | Ascii85ShortDestination: Nat -> Nat -> Ascii85BufferError
+  | ShortDestination: Nat -> Nat -> BufferError
   -- | Requested source offset and source length; no destination bytes were changed.
-  | Ascii85InvalidSourceOffset: Nat -> Nat -> Ascii85BufferError
+  | InvalidSourceOffset: Nat -> Nat -> BufferError
   -- | Requested destination offset and destination length; no bytes were changed.
-  | Ascii85InvalidDestinationOffset: Nat -> Nat -> Ascii85BufferError
+  | InvalidDestinationOffset: Nat -> Nat -> BufferError
 
 -- | Render an interval diagnostic with the requested size or offset and its available bound.
-ascii85-buffer-error-message: Ascii85BufferError -> String
-ascii85-buffer-error-message error = case error of
-  Ascii85ShortDestination required available -> concat "ASCII85 output requires " (concat (nat-to-string required) (concat " bytes; available " (nat-to-string available)))
-  Ascii85InvalidSourceOffset requested available -> concat "ASCII85 source offset " (concat (nat-to-string requested) (concat " exceeds byte length " (nat-to-string available)))
-  Ascii85InvalidDestinationOffset requested available -> concat "ASCII85 destination offset " (concat (nat-to-string requested) (concat " exceeds byte length " (nat-to-string available)))
+buffer-error-message: BufferError -> String
+buffer-error-message error = case error of
+  ShortDestination required available -> concat "ASCII85 output requires " (concat (nat-to-string required) (concat " bytes; available " (nat-to-string available)))
+  InvalidSourceOffset requested available -> concat "ASCII85 source offset " (concat (nat-to-string requested) (concat " exceeds byte length " (nat-to-string available)))
+  InvalidDestinationOffset requested available -> concat "ASCII85 destination offset " (concat (nat-to-string requested) (concat " exceeds byte length " (nat-to-string available)))
 
 -- | Encode a complete buffer to fresh ASCII bytes, including an exact short final word.
-ascii85-encode-bytes: Bytes -> Bytes
-ascii85-encode-bytes input =
-  let out = new (ascii85-max-encoded-length (len input)) in
+encode-bytes: Bytes -> Bytes
+encode-bytes input =
+  let out = new (max-encoded-length (len input)) in
   let end = encode-to input 0 out 0 in prefix out end
 
 -- | Encode at a destination offset and return the actual byte count, including zero-word shorthand.
 -- Capacity must hold ascii85-max-encoded-length; rejection precedes all writes.
 -- Source and destination may overlap: overlapping input is snapshotted before mutation.
-ascii85-encode-into: Bytes -> Nat -> Bytes -> Result Ascii85BufferError Nat
-ascii85-encode-into destination start input =
-  let required = ascii85-max-encoded-length (len input) in
+encode-into: Bytes -> Nat -> Bytes -> Result BufferError Nat
+encode-into destination start input =
+  let required = max-encoded-length (len input) in
   if start <= len destination then
     if required <= len destination - start then
       let source = source-for-write destination input in
       let end = encode-to source 0 destination start in Ok (saturating-sub end start)
-    else Err (Ascii85ShortDestination required (len destination - start))
-  else Err (Ascii85InvalidDestinationOffset start (len destination))
+    else Err (ShortDestination required (len destination - start))
+  else Err (InvalidDestinationOffset start (len destination))
 
 -- | Encode complete words directly into the checked output interval, then emit any short tail.
 encode-to: Bytes -> Nat -> Bytes -> Nat -> Nat
@@ -356,35 +356,35 @@ put-packed-prefix out start word count i =
 -- With finish True, valid short tails are emitted and all input is consumed. On malformed input,
 -- completed output and its consumed boundary remain available alongside the absolute byte error.
 -- An offset beyond the destination is rejected before mutation; overlapping input is snapshotted.
-ascii85-decode-into: Bytes -> Nat -> Bytes -> Bool -> Result Ascii85BufferError (Nat, Nat, Option Ascii85Error)
-ascii85-decode-into destination start input finish = ascii85-decode-at destination start input 0 finish
+decode-into: Bytes -> Nat -> Bytes -> Bool -> Result BufferError (Nat, Nat, Option Error)
+decode-into destination start input finish = decode-at destination start input 0 finish
 
 -- | Decode from a checked source offset without copying an unconsumed suffix into a new input buffer.
 -- Return written bytes and the number consumed from that offset. Errors retain their absolute
 -- original-buffer positions. A caller can add the consumed count to its next source offset.
 -- Four available destination bytes permit progress; final short output occupies only its actual bytes.
 -- Overlapping intervals snapshot the source before writing; disjoint buffers keep their original owners.
-ascii85-decode-at: Bytes -> Nat -> Bytes -> Nat -> Bool -> Result Ascii85BufferError (Nat, Nat, Option Ascii85Error)
-ascii85-decode-at destination start input source-start finish =
+decode-at: Bytes -> Nat -> Bytes -> Nat -> Bool -> Result BufferError (Nat, Nat, Option Error)
+decode-at destination start input source-start finish =
   if start <= len destination then
     if source-start <= len input then
       let source = source-for-write destination input in
       case decode-to source source-start destination start source-start 0 0 finish of
         (end, consumed, error) -> Ok (saturating-sub end start, saturating-sub consumed source-start, error)
-    else Err (Ascii85InvalidSourceOffset source-start (len input))
-  else Err (Ascii85InvalidDestinationOffset start (len destination))
+    else Err (InvalidSourceOffset source-start (len input))
+  else Err (InvalidDestinationOffset start (len destination))
 
 -- | Decode to fresh bytes while exposing completed output, consumed input and any malformed suffix.
 -- A non-final call leaves an unfinished quantum in the input suffix rather than hidden state.
-ascii85-decode-prefix: Bytes -> Bool -> (Bytes, Nat, Option Ascii85Error)
-ascii85-decode-prefix input finish =
+decode-prefix: Bytes -> Bool -> (Bytes, Nat, Option Error)
+decode-prefix input finish =
   let out = new (len input * 4) in
   case decode-to input 0 out 0 0 0 0 finish of
     (end, consumed, error) -> (prefix out end, consumed, error)
 
 -- | Decode complete five-symbol groups before exact control, shorthand and error handling.
 #[decreases(len input - i, 1)]
-decode-to: Bytes -> Nat -> Bytes -> Nat -> Nat -> U32 -> Nat -> Bool -> (Nat, Nat, Option Ascii85Error)
+decode-to: Bytes -> Nat -> Bytes -> Nat -> Nat -> U32 -> Nat -> Bool -> (Nat, Nat, Option Error)
 decode-to input i out oi boundary acc count finish =
   if i < len input then
     if oi + 4 <= len out then
@@ -412,7 +412,7 @@ decode-to input i out oi boundary acc count finish =
 
 -- | Consume one original byte while retaining the last completed source/output boundary on failure.
 #[decreases(len input - i, 0)]
-decode-to-byte: Bytes -> Nat -> Bytes -> Nat -> Nat -> U32 -> Nat -> Bool -> (Nat, Nat, Option Ascii85Error)
+decode-to-byte: Bytes -> Nat -> Bytes -> Nat -> Nat -> U32 -> Nat -> Bool -> (Nat, Nat, Option Error)
 decode-to-byte input i out oi boundary acc count finish =
   if i < len input && oi + 4 <= len out then
     let byte = get input i in

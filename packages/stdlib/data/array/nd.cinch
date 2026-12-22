@@ -9,11 +9,17 @@
 -- `Transpose2`, `ReplaceLast`), element metadata by an open type family
 -- (`AccumType`), and runtime shape witnesses & bounds-checked N-D coordinates
 -- by open data families (`ShapeWitness sh`, `NDCoord sh`).
+import data/array as array
+import data/tensor as tensor
+import data/array/compute as compute
 import data/core
-import data/array
-import data/array/packed
-import data/tensor
-import data/array/compute
+import data/array (length)
+import data/array/packed as packed
+import data/tensor (tensor-data)
+import data/array/compute (
+  FloatMode, IntReducer, EdgePolicy, zip-binop-f32, zip-binop-i32, reduce-i32, reduce-f32,
+  row-reduce-f32, row-reduce-i32, histogram-batch-u8, stencil2d-u8, float-mode-code, int-reducer-code,
+  edge-policy-code)
 import data/nat
 import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/bool
@@ -29,30 +35,30 @@ export AppendShape, SnocShape, ReverseShape, Transpose2, ReplaceLast
 export DimElem, DimShape, DimTail, DimInit, DimTranspose2
 export AccumType
 export ShapeWitness, SWZ, SWDim, SWNil, SWCons
-export NDCoord, CoordZ, CoordCons, CoordNil, CoordListCons
-export DimWitness, DWEmpty, DWAxis
+export NDCoord, CoordZ, CoordCons, CoordNil, ListCons
+export DimWitness, Empty, Axis
 export DimCoord, DCoordEmpty, DCoordCons
-export NDView, NDArray
+export View, NDArray
 export shape-rank, shape-size, shape-dims, shape-strides, shape-last-dim
 export shape-tail, shape-init, shape-append, shape-snoc, shape-reverse
 export shape-transpose2, shape-replace-last
 export dim-rank, dim-size, dim-extents, dim-strides, dim-last-dim
 export dim-init, dim-transpose2, dim-to-shape
-export nd-shape, nd-data, nd-offset, nd-strides, nd-rank, nd-size
-export nd-is-contiguous, nd-from-array, nd-from-tensor
-export nd-tabulate-f32, nd-tabulate-i32, nd-tabulate-u8
-export nd-linear-index, nd-get
-export nd-reshape, nd-transpose, nd-transpose-all, nd-slice-outer, nd-slice-outer-list
-export nd-pack-f32, nd-pack-i32, nd-pack-u8
-export nd-map-f32, nd-map-i32, nd-zip-add-f32, nd-zip-mul-f32
-export nd-dot-f32, nd-dot-i32
-export nd-reduce-all-f32, nd-reduce-all-i32
-export nd-reduce-last-f32, nd-reduce-last-i32
-export nd-stencil2d-batch-u8, nd-histogram-last-u8
+export shape, nd-data, offset, strides, rank, size
+export is-contiguous, from-array, from-tensor
+export tabulate-f32, tabulate-i32, tabulate-u8
+export linear-index, get
+export reshape, transpose, transpose-all, slice-outer, slice-outer-list
+export pack-f32, pack-i32, pack-u8
+export map-f32, map-i32, zip-add-f32, zip-mul-f32
+export dot-f32, dot-i32
+export reduce-all-f32, reduce-all-i32
+export reduce-last-f32, reduce-last-i32
+export stencil2d-batch-u8, histogram-last-u8
 export ndarray-shape, ndarray-data, ndarray-offset, ndarray-strides, ndarray-rank, ndarray-size
-export ndarray-is-contiguous, ndarray-from-array, ndarray-from-tensor
+export ndarray-is-contiguous, to-ndarray, ndarray-from-tensor
 export ndarray-tabulate-f32, ndarray-tabulate-i32, ndarray-tabulate-u8
-export ndarray-linear-index, ndarray-get, ndarray-to-view
+export ndarray-linear-index, ndarray-get, from-ndarray
 export ndarray-reshape, ndarray-transpose, ndarray-slice-outer
 export ndarray-pack-f32, ndarray-pack-i32, ndarray-pack-u8
 export ndarray-map-f32, ndarray-map-i32, ndarray-zip-add-f32, ndarray-zip-mul-f32
@@ -247,16 +253,16 @@ extend NDCoord
   | CoordNil: NDCoord []
 
 extend NDCoord
-  | CoordListCons: forall (n: Nat) rest. Fin n -> NDCoord rest -> NDCoord (Cons n rest)
+  | ListCons: forall (n: Nat) rest. Fin n -> NDCoord rest -> NDCoord (Cons n rest)
 
 -- Dimension witness & coordinate families for `NDArray [(10, Int32), (20, Int32), (30, Int32)]`
 open data DimWitness (dims: List (Nat, Type))
 
 extend DimWitness
-  | DWEmpty: DimWitness []
+  | Empty: DimWitness []
 
 extend DimWitness
-  | DWAxis: forall (t: Type) (rest: List (Nat, Type)). (d: Nat) -> DimWitness rest -> DimWitness (Cons (d, t) rest)
+  | Axis: forall (t: Type) (rest: List (Nat, Type)). (d: Nat) -> DimWitness rest -> DimWitness (Cons (d, t) rest)
 
 open data DimCoord (dims: List (Nat, Type))
 
@@ -267,8 +273,8 @@ extend DimCoord
   | DCoordCons: forall (n: Nat) (t: Type) (rest: List (Nat, Type)). Fin n -> DimCoord rest -> DimCoord (Cons (n, t) rest)
 
 -- One unified strided N-dimensional view for ALL ranks N >= 0.
-data NDView sh a
-  | MkNDView: Array a -> ShapeWitness sh -> Nat -> List Nat -> NDView sh a
+data View sh a
+  | MkNDView: Array a -> ShapeWitness sh -> Nat -> List Nat -> View sh a
 
 -- Unified N-dimensional array indexed directly by a promoted list of
 -- `(extent, elem_type)` pairs, e.g. `NDArray [(10, Int32), (20, Int32), (30, Int32)]`.
@@ -401,49 +407,49 @@ shape-replace-last w k = case w of
 
 dim-rank: forall (dims: List (Nat, Type)). DimWitness dims -> Nat
 dim-rank w = case w of
-  DWEmpty -> 0
-  DWAxis _ rest -> 1 + dim-rank rest
+  Empty -> 0
+  Axis _ rest -> 1 + dim-rank rest
 
 dim-size: forall (dims: List (Nat, Type)). DimWitness dims -> Nat
 dim-size w = case w of
-  DWEmpty -> 1
-  DWAxis d rest -> d * dim-size rest
+  Empty -> 1
+  Axis d rest -> d * dim-size rest
 
 dim-extents: forall (dims: List (Nat, Type)). DimWitness dims -> List Nat
 dim-extents w = case w of
-  DWEmpty -> Nil
-  DWAxis d rest -> Cons d (dim-extents rest)
+  Empty -> Nil
+  Axis d rest -> Cons d (dim-extents rest)
 
 dim-strides: forall (dims: List (Nat, Type)). DimWitness dims -> List Nat
 dim-strides w = case w of
-  DWEmpty -> Nil
-  DWAxis _ rest -> Cons (dim-size rest) (dim-strides rest)
+  Empty -> Nil
+  Axis _ rest -> Cons (dim-size rest) (dim-strides rest)
 
 dim-last-dim: forall (dims: List (Nat, Type)). DimWitness dims -> Nat
 dim-last-dim w = case w of
-  DWEmpty -> 1
-  DWAxis d rest -> case rest of
-    DWEmpty -> d
-    DWAxis _ _ -> dim-last-dim rest
+  Empty -> 1
+  Axis d rest -> case rest of
+    Empty -> d
+    Axis _ _ -> dim-last-dim rest
 
 dim-init: forall (dims: List (Nat, Type)). DimWitness dims -> DimWitness (DimInit dims)
 dim-init w = case w of
-  DWEmpty -> DWEmpty
-  DWAxis d rest -> case rest of
-    DWEmpty -> DWEmpty
-    DWAxis _ _ -> DWAxis d (dim-init rest)
+  Empty -> Empty
+  Axis d rest -> case rest of
+    Empty -> Empty
+    Axis _ _ -> Axis d (dim-init rest)
 
 dim-transpose2: forall (dims: List (Nat, Type)). DimWitness dims -> DimWitness (DimTranspose2 dims)
 dim-transpose2 w = case w of
-  DWEmpty -> DWEmpty
-  DWAxis d1 rest1 -> case rest1 of
-    DWEmpty -> DWAxis d1 DWEmpty
-    DWAxis d2 rest2 -> DWAxis d2 (DWAxis d1 rest2)
+  Empty -> Empty
+  Axis d1 rest1 -> case rest1 of
+    Empty -> Axis d1 Empty
+    Axis d2 rest2 -> Axis d2 (Axis d1 rest2)
 
 dim-to-shape: forall (dims: List (Nat, Type)). DimWitness dims -> ShapeWitness (DimShape dims)
 dim-to-shape w = case w of
-  DWEmpty -> SWNil
-  DWAxis d rest -> SWCons d (dim-to-shape rest)
+  Empty -> SWNil
+  Axis d rest -> SWCons d (dim-to-shape rest)
 
 -- ---------------------------------------------------------------------------
 -- Internal list helpers for arbitrary-rank stride & tensor validation
@@ -475,8 +481,8 @@ list-nat-swap2 xs = case xs of
 
 check-tensor-dims: Array Nat -> Nat -> List Nat -> Bool
 check-tensor-dims arr idx dims = case dims of
-  Nil -> idx == array-length arr
-  Cons d rest -> case array-get arr idx of
+  Nil -> idx == length arr
+  Cons d rest -> case array/get arr idx of
     None -> False
     Some actual -> actual == d && check-tensor-dims arr (idx + 1) rest
 
@@ -498,76 +504,76 @@ flat-to-strided-go rem-k row-strides view-strides acc = case row-strides of
 -- Accessors & checked constructors (ANY rank N)
 -- ---------------------------------------------------------------------------
 
-nd-shape: forall sh a. NDView sh a -> ShapeWitness sh
-nd-shape v = case v of MkNDView _ w _ _ -> w
+shape: forall sh a. View sh a -> ShapeWitness sh
+shape v = case v of MkNDView _ w _ _ -> w
 
-nd-data: forall sh a. NDView sh a -> Array a
+nd-data: forall sh a. View sh a -> Array a
 nd-data v = case v of MkNDView d _ _ _ -> d
 
-nd-offset: forall sh a. NDView sh a -> Nat
-nd-offset v = case v of MkNDView _ _ off _ -> off
+offset: forall sh a. View sh a -> Nat
+offset v = case v of MkNDView _ _ off _ -> off
 
-nd-strides: forall sh a. NDView sh a -> List Nat
-nd-strides v = case v of MkNDView _ _ _ st -> st
+strides: forall sh a. View sh a -> List Nat
+strides v = case v of MkNDView _ _ _ st -> st
 
-nd-rank: forall sh a. NDView sh a -> Nat
-nd-rank v = shape-rank (nd-shape v)
+rank: forall sh a. View sh a -> Nat
+rank v = shape-rank (shape v)
 
-nd-size: forall sh a. NDView sh a -> Nat
-nd-size v = shape-size (nd-shape v)
+size: forall sh a. View sh a -> Nat
+size v = shape-size (shape v)
 
-nd-is-contiguous: forall sh a. NDView sh a -> Bool
-nd-is-contiguous v = case v of
+is-contiguous: forall sh a. View sh a -> Bool
+is-contiguous v = case v of
   MkNDView d w off st ->
-    off == 0 && array-length d == shape-size w && list-nat-eq st (shape-strides w)
+    off == 0 && length d == shape-size w && list-nat-eq st (shape-strides w)
 
-nd-from-array: forall sh a. ShapeWitness sh -> Array a -> Option (NDView sh a)
-nd-from-array w buf =
-  if array-length buf == shape-size w
+from-array: forall sh a. ShapeWitness sh -> Array a -> Option (View sh a)
+from-array w buf =
+  if length buf == shape-size w
   then Some (MkNDView buf w 0 (shape-strides w))
   else None
 
 -- Dynamic `Tensor a` entry point -> statically N-D shape-indexed `NDView sh a`.
-nd-from-tensor: forall sh a. ShapeWitness sh -> Tensor a -> Option (NDView sh a)
-nd-from-tensor w t =
-  let s = tensor-shape t
+from-tensor: forall sh a. ShapeWitness sh -> Tensor a -> Option (View sh a)
+from-tensor w t =
+  let s = tensor/shape t
   in if check-tensor-dims s 0 (shape-dims w)
      then Some (MkNDView (tensor-data t) w 0 (shape-strides w))
      else None
 
-nd-tabulate-f32: forall sh. ShapeWitness sh -> (Nat -> F32) -> NDView sh F32
-nd-tabulate-f32 w f = MkNDView (array-tabulate-f32 (shape-size w) f) w 0 (shape-strides w)
+tabulate-f32: forall sh. ShapeWitness sh -> (Nat -> F32) -> View sh F32
+tabulate-f32 w f = MkNDView (compute/tabulate-f32 (shape-size w) f) w 0 (shape-strides w)
 
-nd-tabulate-i32: forall sh. ShapeWitness sh -> (Nat -> I32) -> NDView sh I32
-nd-tabulate-i32 w f = MkNDView (array-tabulate-i32 (shape-size w) f) w 0 (shape-strides w)
+tabulate-i32: forall sh. ShapeWitness sh -> (Nat -> I32) -> View sh I32
+tabulate-i32 w f = MkNDView (compute/tabulate-i32 (shape-size w) f) w 0 (shape-strides w)
 
-nd-tabulate-u8: forall sh. ShapeWitness sh -> (Nat -> U8) -> NDView sh U8
-nd-tabulate-u8 w f = MkNDView (array-tabulate-u8 (shape-size w) f) w 0 (shape-strides w)
+tabulate-u8: forall sh. ShapeWitness sh -> (Nat -> U8) -> View sh U8
+tabulate-u8 w f = MkNDView (compute/tabulate-u8 (shape-size w) f) w 0 (shape-strides w)
 
 -- ---------------------------------------------------------------------------
 -- Bounds-checked N-dimensional indexing (Fin d_i at every axis)
 -- ---------------------------------------------------------------------------
 
-nd-linear-index: forall sh. ShapeWitness sh -> List Nat -> NDCoord sh -> Nat
-nd-linear-index w strides coord = case w of
+linear-index: forall sh. ShapeWitness sh -> List Nat -> NDCoord sh -> Nat
+linear-index w strides coord = case w of
   SWZ -> case coord of
     CoordZ -> 0
   SWDim _ rest -> case coord of
     CoordCons idx rest-c -> case idx of
       Fin i _ -> case strides of
         Nil -> 0
-        Cons s srest -> i * s + nd-linear-index rest srest rest-c
+        Cons s srest -> i * s + linear-index rest srest rest-c
   SWNil -> case coord of
     CoordNil -> 0
   SWCons _ rest -> case coord of
-    CoordListCons idx rest-c -> case idx of
+    ListCons idx rest-c -> case idx of
       Fin i _ -> case strides of
         Nil -> 0
-        Cons s srest -> i * s + nd-linear-index rest srest rest-c
+        Cons s srest -> i * s + linear-index rest srest rest-c
 
-nd-get: forall sh a. NDView sh a -> NDCoord sh -> Option a
-nd-get v coord = case v of
-  MkNDView d w off st -> array-get d (off + nd-linear-index w st coord)
+get: forall sh a. View sh a -> NDCoord sh -> Option a
+get v coord = case v of
+  MkNDView d w off st -> array/get d (off + linear-index w st coord)
 
 -- ---------------------------------------------------------------------------
 -- Zero-copy N-dimensional view transformations (ANY rank N)
@@ -576,71 +582,71 @@ nd-get v coord = case v of
 -- Statically verifies `Size sh1 == Size sh2` at compile time via the `Size`
 -- type family! Returns `Some` without copying when contiguous; `None` when
 -- strided/transposed until explicitly packed via `nd-pack-*`.
-nd-reshape: forall sh1 sh2 a. (Size sh1 == Size sh2) => NDView sh1 a -> ShapeWitness sh2 -> Option (NDView sh2 a)
-nd-reshape v w2 = case v of
+reshape: forall sh1 sh2 a. (Size sh1 == Size sh2) => View sh1 a -> ShapeWitness sh2 -> Option (View sh2 a)
+reshape v w2 = case v of
   MkNDView d w1 off st ->
-    if nd-is-contiguous v && shape-size w1 == shape-size w2
+    if is-contiguous v && shape-size w1 == shape-size w2
     then Some (MkNDView d w2 0 (shape-strides w2))
     else None
 
 -- Zero-copy swap of the two outermost axes for ANY rank >= 2 (both `Dim` and list shapes).
-nd-transpose: forall sh a. NDView sh a -> NDView (Transpose2 sh) a
-nd-transpose v = case v of
+transpose: forall sh a. View sh a -> View (Transpose2 sh) a
+transpose v = case v of
   MkNDView d w off st -> MkNDView d (shape-transpose2 w) off (list-nat-swap2 st)
 
 -- Zero-copy reversal of ALL axes for ANY rank N >= 0.
-nd-transpose-all: forall sh a. NDView sh a -> NDView (ReverseShape sh) a
-nd-transpose-all v = case v of
+transpose-all: forall sh a. View sh a -> View (ReverseShape sh) a
+transpose-all v = case v of
   MkNDView d w off st -> MkNDView d (shape-reverse w) off (list-nat-rev st)
 
 -- Zero-copy outermost axis slice with static `Fin n` bounds witness (rank N -> N-1).
-nd-slice-outer: forall (n: Nat) rest a. NDView (Dim n rest) a -> Fin n -> NDView (TailShape (Dim n rest)) a
-nd-slice-outer v idx = case v of
+slice-outer: forall (n: Nat) rest a. View (Dim n rest) a -> Fin n -> View (TailShape (Dim n rest)) a
+slice-outer v idx = case v of
   MkNDView d w off st -> case idx of
     Fin i _ -> case st of
       Nil -> MkNDView d (shape-tail w) off Nil
       Cons s0 srest -> MkNDView d (shape-tail w) (off + i * s0) srest
 
-nd-slice-outer-list: forall (n: Nat) (rest: List Nat) a. NDView (Cons n rest) a -> Fin n -> NDView rest a
-nd-slice-outer-list v idx = case v of
+slice-outer-list: forall (n: Nat) (rest: List Nat) a. View (Cons n rest) a -> Fin n -> View rest a
+slice-outer-list v idx = case v of
   MkNDView d w off st -> case idx of
     Fin i _ -> case st of
       Nil -> MkNDView d (shape-tail w) off Nil
       Cons s0 srest -> MkNDView d (shape-tail w) (off + i * s0) srest
 
 -- Pack an arbitrary-rank strided/transposed view into contiguous row-major storage.
-nd-pack-f32: forall sh. NDView sh F32 -> NDView sh F32
-nd-pack-f32 v =
-  if nd-is-contiguous v then v
+pack-f32: forall sh. View sh F32 -> View sh F32
+pack-f32 v =
+  if is-contiguous v then v
   else case v of
     MkNDView d w off st ->
       let rstrides = shape-strides w
-      in let packed = array-tabulate-f32 (shape-size w) (\k ->
-           case array-get d (off + flat-to-strided-go k rstrides st 0) of
+      in let packed = compute/tabulate-f32 (shape-size w) (\k ->
+           case array/get d (off + flat-to-strided-go k rstrides st 0) of
              None -> 0.0
              Some x -> x)
       in MkNDView packed w 0 rstrides
 
-nd-pack-i32: forall sh. NDView sh I32 -> NDView sh I32
-nd-pack-i32 v =
-  if nd-is-contiguous v then v
+pack-i32: forall sh. View sh I32 -> View sh I32
+pack-i32 v =
+  if is-contiguous v then v
   else case v of
     MkNDView d w off st ->
       let rstrides = shape-strides w
-      in let packed = array-tabulate-i32 (shape-size w) (\k ->
-           case array-get d (off + flat-to-strided-go k rstrides st 0) of
+      in let packed = compute/tabulate-i32 (shape-size w) (\k ->
+           case array/get d (off + flat-to-strided-go k rstrides st 0) of
              None -> 0
              Some x -> x)
       in MkNDView packed w 0 rstrides
 
-nd-pack-u8: forall sh. NDView sh U8 -> NDView sh U8
-nd-pack-u8 v =
-  if nd-is-contiguous v then v
+pack-u8: forall sh. View sh U8 -> View sh U8
+pack-u8 v =
+  if is-contiguous v then v
   else case v of
     MkNDView d w off st ->
       let rstrides = shape-strides w
-      in let packed = array-tabulate-u8 (shape-size w) (\k ->
-           case array-get d (off + flat-to-strided-go k rstrides st 0) of
+      in let packed = compute/tabulate-u8 (shape-size w) (\k ->
+           case array/get d (off + flat-to-strided-go k rstrides st 0) of
              None -> 0
              Some x -> x)
       in MkNDView packed w 0 rstrides
@@ -649,81 +655,81 @@ nd-pack-u8 v =
 -- Rank-polymorphic parallel compute operations (ANY rank N)
 -- ---------------------------------------------------------------------------
 
-nd-map-f32: forall sh. (F32 -> F32) -> NDView sh F32 -> NDView sh F32
-nd-map-f32 f v =
-  let p = nd-pack-f32 v
-  in MkNDView (array-map-f32 f (nd-data p)) (nd-shape p) 0 (nd-strides p)
+map-f32: forall sh. (F32 -> F32) -> View sh F32 -> View sh F32
+map-f32 f v =
+  let p = pack-f32 v
+  in MkNDView (compute/map-f32 f (nd-data p)) (shape p) 0 (strides p)
 
-nd-map-i32: forall sh. (I32 -> I32) -> NDView sh I32 -> NDView sh I32
-nd-map-i32 f v =
-  let p = nd-pack-i32 v
-  in MkNDView (array-map-i32 f (nd-data p)) (nd-shape p) 0 (nd-strides p)
+map-i32: forall sh. (I32 -> I32) -> View sh I32 -> View sh I32
+map-i32 f v =
+  let p = pack-i32 v
+  in MkNDView (compute/map-i32 f (nd-data p)) (shape p) 0 (strides p)
 
-nd-zip-add-f32: forall sh. NDView sh F32 -> NDView sh F32 -> NDView sh F32
-nd-zip-add-f32 a b =
-  let pa = nd-pack-f32 a
-  in let pb = nd-pack-f32 b
-  in case array-zip-binop-f32 (nd-data pa) (nd-data pb) 0 of
+zip-add-f32: forall sh. View sh F32 -> View sh F32 -> View sh F32
+zip-add-f32 a b =
+  let pa = pack-f32 a
+  in let pb = pack-f32 b
+  in case zip-binop-f32 (nd-data pa) (nd-data pb) 0 of
     None -> pa
-    Some out -> MkNDView out (nd-shape pa) 0 (nd-strides pa)
+    Some out -> MkNDView out (shape pa) 0 (strides pa)
 
-nd-zip-mul-f32: forall sh. NDView sh F32 -> NDView sh F32 -> NDView sh F32
-nd-zip-mul-f32 a b =
-  let pa = nd-pack-f32 a
-  in let pb = nd-pack-f32 b
-  in case array-zip-binop-f32 (nd-data pa) (nd-data pb) 2 of
+zip-mul-f32: forall sh. View sh F32 -> View sh F32 -> View sh F32
+zip-mul-f32 a b =
+  let pa = pack-f32 a
+  in let pb = pack-f32 b
+  in case zip-binop-f32 (nd-data pa) (nd-data pb) 2 of
     None -> pa
-    Some out -> MkNDView out (nd-shape pa) 0 (nd-strides pa)
+    Some out -> MkNDView out (shape pa) 0 (strides pa)
 
 -- Frobenius inner product over ANY matching N-dimensional shape `sh`.
 -- Fused by Typed Array IR into a single zero-allocation dot pass.
-nd-dot-f32: forall sh. NDView sh F32 -> NDView sh F32 -> FloatMode -> F32
-nd-dot-f32 a b mode =
-  let pa = nd-pack-f32 a
-  in let pb = nd-pack-f32 b
-  in case array-zip-binop-f32 (nd-data pa) (nd-data pb) 2 of
+dot-f32: forall sh. View sh F32 -> View sh F32 -> FloatMode -> F32
+dot-f32 a b mode =
+  let pa = pack-f32 a
+  in let pb = pack-f32 b
+  in case zip-binop-f32 (nd-data pa) (nd-data pb) 2 of
     None -> 0.0
-    Some prod -> array-reduce-f32 prod (float-mode-code mode)
+    Some prod -> reduce-f32 prod (float-mode-code mode)
 
-nd-dot-i32: forall sh. NDView sh I32 -> NDView sh I32 -> I32
-nd-dot-i32 a b =
-  let pa = nd-pack-i32 a
-  in let pb = nd-pack-i32 b
-  in case array-zip-binop-i32 (nd-data pa) (nd-data pb) 2 of
+dot-i32: forall sh. View sh I32 -> View sh I32 -> I32
+dot-i32 a b =
+  let pa = pack-i32 a
+  in let pb = pack-i32 b
+  in case zip-binop-i32 (nd-data pa) (nd-data pb) 2 of
     None -> 0
-    Some prod -> array-reduce-i32 prod 0
+    Some prod -> reduce-i32 prod 0
 
-nd-reduce-all-f32: forall sh. NDView sh F32 -> FloatMode -> F32
-nd-reduce-all-f32 v mode = array-reduce-f32 (nd-data (nd-pack-f32 v)) (float-mode-code mode)
+reduce-all-f32: forall sh. View sh F32 -> FloatMode -> F32
+reduce-all-f32 v mode = reduce-f32 (nd-data (pack-f32 v)) (float-mode-code mode)
 
-nd-reduce-all-i32: forall sh. NDView sh I32 -> IntReducer -> I32
-nd-reduce-all-i32 v red = array-reduce-i32 (nd-data (nd-pack-i32 v)) (int-reducer-code red)
+reduce-all-i32: forall sh. View sh I32 -> IntReducer -> I32
+reduce-all-i32 v red = reduce-i32 (nd-data (pack-i32 v)) (int-reducer-code red)
 
 -- Reduce along the innermost axis of ANY rank N array:
 --   Shape1 n         -> Shape0 (Z)
 --   Shape2 m n       -> Shape1 m
 --   Shape3 f h w     -> Shape2 f h
 --   Shape4 b c h w   -> Shape3 b c h
-nd-reduce-last-f32: forall sh. NDView sh F32 -> FloatMode -> NDView (InitShape sh) F32
-nd-reduce-last-f32 v mode =
-  let p = nd-pack-f32 v
-  in let w = nd-shape p
+reduce-last-f32: forall sh. View sh F32 -> FloatMode -> View (InitShape sh) F32
+reduce-last-f32 v mode =
+  let p = pack-f32 v
+  in let w = shape p
   in let out-w = shape-init w
   in let outer = shape-size out-w
   in let inner = shape-last-dim w
-  in case array-row-reduce-f32 (nd-data p) outer inner (float-mode-code mode) of
-    None -> MkNDView (array-tabulate-f32 outer (\_ -> 0.0)) out-w 0 (shape-strides out-w)
+  in case row-reduce-f32 (nd-data p) outer inner (float-mode-code mode) of
+    None -> MkNDView (compute/tabulate-f32 outer (\_ -> 0.0)) out-w 0 (shape-strides out-w)
     Some out -> MkNDView out out-w 0 (shape-strides out-w)
 
-nd-reduce-last-i32: forall sh. NDView sh I32 -> IntReducer -> NDView (InitShape sh) I32
-nd-reduce-last-i32 v red =
-  let p = nd-pack-i32 v
-  in let w = nd-shape p
+reduce-last-i32: forall sh. View sh I32 -> IntReducer -> View (InitShape sh) I32
+reduce-last-i32 v red =
+  let p = pack-i32 v
+  in let w = shape p
   in let out-w = shape-init w
   in let outer = shape-size out-w
   in let inner = shape-last-dim w
-  in case array-row-reduce-i32 (nd-data p) outer inner (int-reducer-code red) of
-    None -> MkNDView (array-tabulate-i32 outer (\_ -> 0)) out-w 0 (shape-strides out-w)
+  in case row-reduce-i32 (nd-data p) outer inner (int-reducer-code red) of
+    None -> MkNDView (compute/tabulate-i32 outer (\_ -> 0)) out-w 0 (shape-strides out-w)
     Some out -> MkNDView out out-w 0 (shape-strides out-w)
 
 -- Helper to extract spatial (h, w) from a `Dim h (Dim w Z)` suffix given batch prefix.
@@ -742,29 +748,29 @@ shape-split-suffix-hw bw full = case bw of
 
 -- Rank-polymorphic batched 2D stencil: works for 2D single image (`batch = Z`),
 -- 3D video (`batch = Dim f Z`), 4D multi-camera video (`batch = Dim c (Dim f Z)`), etc.
-nd-stencil2d-batch-u8: forall batch (h: Nat) (w: Nat). ShapeWitness batch -> NDView (AppendShape batch (Dim h (Dim w Z))) U8 -> Array I32 -> I32 -> EdgePolicy -> Nat -> Option (NDView (AppendShape batch (Dim h (Dim w Z))) U8)
-nd-stencil2d-batch-u8 bw v weights denom policy steps =
-  let p = nd-pack-u8 v
+stencil2d-batch-u8: forall batch (h: Nat) (w: Nat). ShapeWitness batch -> View (AppendShape batch (Dim h (Dim w Z))) U8 -> Array I32 -> I32 -> EdgePolicy -> Nat -> Option (View (AppendShape batch (Dim h (Dim w Z))) U8)
+stencil2d-batch-u8 bw v weights denom policy steps =
+  let p = pack-u8 v
   in let frames = shape-size bw
-  in let hw = shape-split-suffix-hw @{ h = h, w = w } bw (nd-shape p)
+  in let hw = shape-split-suffix-hw @{ h = h, w = w } bw (shape p)
   in case hw of
-    (dh, dw) -> case array-stencil2d-u8 (nd-data p) frames dh dw weights denom (edge-policy-code policy) steps of
+    (dh, dw) -> case stencil2d-u8 (nd-data p) frames dh dw weights denom (edge-policy-code policy) steps of
       None -> None
-      Some out -> Some (MkNDView out (nd-shape p) 0 (nd-strides p))
+      Some out -> Some (MkNDView out (shape p) 0 (strides p))
 
 -- Rank-polymorphic histogram over the innermost axis of ANY N-D `U8` array:
 --   Shape1 w         -> Shape1 bins
 --   Shape2 h w       -> Shape2 h bins
 --   Shape3 f h w     -> Shape3 f h bins
 --   Shape4 b c h w   -> Shape4 b c h bins
-nd-histogram-last-u8: forall sh. NDView sh U8 -> (bins: Nat) -> Option (NDView (ReplaceLast sh bins) U32)
-nd-histogram-last-u8 v bins =
-  let p = nd-pack-u8 v
-  in let w = nd-shape p
+histogram-last-u8: forall sh. View sh U8 -> (bins: Nat) -> Option (View (ReplaceLast sh bins) U32)
+histogram-last-u8 v bins =
+  let p = pack-u8 v
+  in let w = shape p
   in let out-w = shape-replace-last w bins
   in let outer = shape-size (shape-init w)
   in let inner = shape-last-dim w
-  in case array-histogram-batch-u8 (nd-data p) outer 1 inner bins of
+  in case histogram-batch-u8 (nd-data p) outer 1 inner bins of
     None -> None
     Some out -> Some (MkNDView out out-w 0 (shape-strides out-w))
 
@@ -793,35 +799,35 @@ ndarray-size a = dim-size (ndarray-shape a)
 ndarray-is-contiguous: forall (dims: List (Nat, Type)). NDArray dims -> Bool
 ndarray-is-contiguous a = case a of
   MkNDArray d w off st ->
-    off == 0 && array-length d == dim-size w && list-nat-eq st (dim-strides w)
+    off == 0 && length d == dim-size w && list-nat-eq st (dim-strides w)
 
-ndarray-from-array: forall (dims: List (Nat, Type)). DimWitness dims -> Array (DimElem dims) -> Option (NDArray dims)
-ndarray-from-array w buf =
-  if array-length buf == dim-size w
+to-ndarray: forall (dims: List (Nat, Type)). DimWitness dims -> Array (DimElem dims) -> Option (NDArray dims)
+to-ndarray w buf =
+  if length buf == dim-size w
   then Some (MkNDArray buf w 0 (dim-strides w))
   else None
 
 ndarray-from-tensor: forall (dims: List (Nat, Type)). DimWitness dims -> Tensor (DimElem dims) -> Option (NDArray dims)
 ndarray-from-tensor w t =
-  let s = tensor-shape t
+  let s = tensor/shape t
   in if check-tensor-dims s 0 (dim-extents w)
      then Some (MkNDArray (tensor-data t) w 0 (dim-strides w))
      else None
 
 ndarray-tabulate-f32: forall (n: Nat) (rest: List (Nat, Type)). DimWitness (Cons (n, F32) rest) -> (Nat -> F32) -> NDArray (Cons (n, F32) rest)
-ndarray-tabulate-f32 w f = MkNDArray (array-tabulate-f32 (dim-size w) f) w 0 (dim-strides w)
+ndarray-tabulate-f32 w f = MkNDArray (compute/tabulate-f32 (dim-size w) f) w 0 (dim-strides w)
 
 ndarray-tabulate-i32: forall (n: Nat) (rest: List (Nat, Type)). DimWitness (Cons (n, I32) rest) -> (Nat -> I32) -> NDArray (Cons (n, I32) rest)
-ndarray-tabulate-i32 w f = MkNDArray (array-tabulate-i32 (dim-size w) f) w 0 (dim-strides w)
+ndarray-tabulate-i32 w f = MkNDArray (compute/tabulate-i32 (dim-size w) f) w 0 (dim-strides w)
 
 ndarray-tabulate-u8: forall (n: Nat) (rest: List (Nat, Type)). DimWitness (Cons (n, U8) rest) -> (Nat -> U8) -> NDArray (Cons (n, U8) rest)
-ndarray-tabulate-u8 w f = MkNDArray (array-tabulate-u8 (dim-size w) f) w 0 (dim-strides w)
+ndarray-tabulate-u8 w f = MkNDArray (compute/tabulate-u8 (dim-size w) f) w 0 (dim-strides w)
 
 ndarray-linear-index: forall (dims: List (Nat, Type)). DimWitness dims -> List Nat -> DimCoord dims -> Nat
 ndarray-linear-index w strides coord = case w of
-  DWEmpty -> case coord of
+  Empty -> case coord of
     DCoordEmpty -> 0
-  DWAxis _ rest -> case coord of
+  Axis _ rest -> case coord of
     DCoordCons idx rest-c -> case idx of
       Fin i _ -> case strides of
         Nil -> 0
@@ -829,10 +835,10 @@ ndarray-linear-index w strides coord = case w of
 
 ndarray-get: forall (dims: List (Nat, Type)). NDArray dims -> DimCoord dims -> Option (DimElem dims)
 ndarray-get a coord = case a of
-  MkNDArray d w off st -> array-get d (off + ndarray-linear-index w st coord)
+  MkNDArray d w off st -> array/get d (off + ndarray-linear-index w st coord)
 
-ndarray-to-view: forall (dims: List (Nat, Type)). NDArray dims -> NDView (DimShape dims) (DimElem dims)
-ndarray-to-view a = case a of
+from-ndarray: forall (dims: List (Nat, Type)). NDArray dims -> View (DimShape dims) (DimElem dims)
+from-ndarray a = case a of
   MkNDArray d w off st -> MkNDView d (dim-to-shape w) off st
 
 ndarray-reshape: forall (m: Nat) (k: Nat) (t: Type) (r1: List (Nat, Type)) (r2: List (Nat, Type)). (Size (Cons (m, t) r1) == Size (Cons (k, t) r2)) => NDArray (Cons (m, t) r1) -> DimWitness (Cons (k, t) r2) -> Option (NDArray (Cons (k, t) r2))
@@ -849,7 +855,7 @@ ndarray-transpose a = case a of
 ndarray-slice-outer: forall (m: Nat) (n: Nat) (t: Type) (rest: List (Nat, Type)). NDArray (Cons (m, t) (Cons (n, t) rest)) -> Fin m -> NDArray (Cons (n, t) rest)
 ndarray-slice-outer a idx = case a of
   MkNDArray d w off st -> case w of
-    DWAxis _ rest-w -> case idx of
+    Axis _ rest-w -> case idx of
       Fin i _ -> case st of
         Nil -> MkNDArray d rest-w off Nil
         Cons s0 srest -> MkNDArray d rest-w (off + i * s0) srest
@@ -860,8 +866,8 @@ ndarray-pack-f32 a =
   else case a of
     MkNDArray d w off st ->
       let rstrides = dim-strides w
-      in let packed = array-tabulate-f32 (dim-size w) (\k ->
-           case array-get d (off + flat-to-strided-go k rstrides st 0) of
+      in let packed = compute/tabulate-f32 (dim-size w) (\k ->
+           case array/get d (off + flat-to-strided-go k rstrides st 0) of
              None -> 0.0
              Some x -> x)
       in MkNDArray packed w 0 rstrides
@@ -872,8 +878,8 @@ ndarray-pack-i32 a =
   else case a of
     MkNDArray d w off st ->
       let rstrides = dim-strides w
-      in let packed = array-tabulate-i32 (dim-size w) (\k ->
-           case array-get d (off + flat-to-strided-go k rstrides st 0) of
+      in let packed = compute/tabulate-i32 (dim-size w) (\k ->
+           case array/get d (off + flat-to-strided-go k rstrides st 0) of
              None -> 0
              Some x -> x)
       in MkNDArray packed w 0 rstrides
@@ -884,8 +890,8 @@ ndarray-pack-u8 a =
   else case a of
     MkNDArray d w off st ->
       let rstrides = dim-strides w
-      in let packed = array-tabulate-u8 (dim-size w) (\k ->
-           case array-get d (off + flat-to-strided-go k rstrides st 0) of
+      in let packed = compute/tabulate-u8 (dim-size w) (\k ->
+           case array/get d (off + flat-to-strided-go k rstrides st 0) of
              None -> 0
              Some x -> x)
       in MkNDArray packed w 0 rstrides
@@ -893,18 +899,18 @@ ndarray-pack-u8 a =
 ndarray-map-f32: forall (n: Nat) (rest: List (Nat, Type)). (F32 -> F32) -> NDArray (Cons (n, F32) rest) -> NDArray (Cons (n, F32) rest)
 ndarray-map-f32 f a =
   let p = ndarray-pack-f32 a
-  in MkNDArray (array-map-f32 f (ndarray-data p)) (ndarray-shape p) 0 (ndarray-strides p)
+  in MkNDArray (compute/map-f32 f (ndarray-data p)) (ndarray-shape p) 0 (ndarray-strides p)
 
 ndarray-map-i32: forall (n: Nat) (rest: List (Nat, Type)). (I32 -> I32) -> NDArray (Cons (n, I32) rest) -> NDArray (Cons (n, I32) rest)
 ndarray-map-i32 f a =
   let p = ndarray-pack-i32 a
-  in MkNDArray (array-map-i32 f (ndarray-data p)) (ndarray-shape p) 0 (ndarray-strides p)
+  in MkNDArray (compute/map-i32 f (ndarray-data p)) (ndarray-shape p) 0 (ndarray-strides p)
 
 ndarray-zip-add-f32: forall (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (n, F32) rest) -> NDArray (Cons (n, F32) rest) -> NDArray (Cons (n, F32) rest)
 ndarray-zip-add-f32 a b =
   let pa = ndarray-pack-f32 a
   in let pb = ndarray-pack-f32 b
-  in case array-zip-binop-f32 (ndarray-data pa) (ndarray-data pb) 0 of
+  in case zip-binop-f32 (ndarray-data pa) (ndarray-data pb) 0 of
     None -> pa
     Some out -> MkNDArray out (ndarray-shape pa) 0 (ndarray-strides pa)
 
@@ -912,7 +918,7 @@ ndarray-zip-mul-f32: forall (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (n,
 ndarray-zip-mul-f32 a b =
   let pa = ndarray-pack-f32 a
   in let pb = ndarray-pack-f32 b
-  in case array-zip-binop-f32 (ndarray-data pa) (ndarray-data pb) 2 of
+  in case zip-binop-f32 (ndarray-data pa) (ndarray-data pb) 2 of
     None -> pa
     Some out -> MkNDArray out (ndarray-shape pa) 0 (ndarray-strides pa)
 
@@ -920,23 +926,23 @@ ndarray-dot-f32: forall (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (n, F32
 ndarray-dot-f32 a b mode =
   let pa = ndarray-pack-f32 a
   in let pb = ndarray-pack-f32 b
-  in case array-zip-binop-f32 (ndarray-data pa) (ndarray-data pb) 2 of
+  in case zip-binop-f32 (ndarray-data pa) (ndarray-data pb) 2 of
     None -> 0.0
-    Some prod -> array-reduce-f32 prod (float-mode-code mode)
+    Some prod -> reduce-f32 prod (float-mode-code mode)
 
 ndarray-dot-i32: forall (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (n, I32) rest) -> NDArray (Cons (n, I32) rest) -> I32
 ndarray-dot-i32 a b =
   let pa = ndarray-pack-i32 a
   in let pb = ndarray-pack-i32 b
-  in case array-zip-binop-i32 (ndarray-data pa) (ndarray-data pb) 2 of
+  in case zip-binop-i32 (ndarray-data pa) (ndarray-data pb) 2 of
     None -> 0
-    Some prod -> array-reduce-i32 prod 0
+    Some prod -> reduce-i32 prod 0
 
 ndarray-reduce-all-f32: forall (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (n, F32) rest) -> FloatMode -> F32
-ndarray-reduce-all-f32 a mode = array-reduce-f32 (ndarray-data (ndarray-pack-f32 a)) (float-mode-code mode)
+ndarray-reduce-all-f32 a mode = reduce-f32 (ndarray-data (ndarray-pack-f32 a)) (float-mode-code mode)
 
 ndarray-reduce-all-i32: forall (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (n, I32) rest) -> IntReducer -> I32
-ndarray-reduce-all-i32 a red = array-reduce-i32 (ndarray-data (ndarray-pack-i32 a)) (int-reducer-code red)
+ndarray-reduce-all-i32 a red = reduce-i32 (ndarray-data (ndarray-pack-i32 a)) (int-reducer-code red)
 
 ndarray-reduce-last-f32: forall (m: Nat) (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (m, F32) (Cons (n, F32) rest)) -> FloatMode -> NDArray (DimInit (Cons (m, F32) (Cons (n, F32) rest)))
 ndarray-reduce-last-f32 a mode =
@@ -945,8 +951,8 @@ ndarray-reduce-last-f32 a mode =
   in let out-w = dim-init w
   in let outer = dim-size out-w
   in let inner = dim-last-dim w
-  in case array-row-reduce-f32 (ndarray-data p) outer inner (float-mode-code mode) of
-    None -> MkNDArray (array-tabulate-f32 outer (\_ -> 0.0)) out-w 0 (dim-strides out-w)
+  in case row-reduce-f32 (ndarray-data p) outer inner (float-mode-code mode) of
+    None -> MkNDArray (compute/tabulate-f32 outer (\_ -> 0.0)) out-w 0 (dim-strides out-w)
     Some out -> MkNDArray out out-w 0 (dim-strides out-w)
 
 ndarray-reduce-last-i32: forall (m: Nat) (n: Nat) (rest: List (Nat, Type)). NDArray (Cons (m, I32) (Cons (n, I32) rest)) -> IntReducer -> NDArray (DimInit (Cons (m, I32) (Cons (n, I32) rest)))
@@ -956,6 +962,6 @@ ndarray-reduce-last-i32 a red =
   in let out-w = dim-init w
   in let outer = dim-size out-w
   in let inner = dim-last-dim w
-  in case array-row-reduce-i32 (ndarray-data p) outer inner (int-reducer-code red) of
-    None -> MkNDArray (array-tabulate-i32 outer (\_ -> 0)) out-w 0 (dim-strides out-w)
+  in case row-reduce-i32 (ndarray-data p) outer inner (int-reducer-code red) of
+    None -> MkNDArray (compute/tabulate-i32 outer (\_ -> 0)) out-w 0 (dim-strides out-w)
     Some out -> MkNDArray out out-w 0 (dim-strides out-w)

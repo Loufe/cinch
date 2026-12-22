@@ -77,16 +77,16 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (join, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (join, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/scan (join as scan-string-join)
 import text/show
 
-export OptionSpec, OptSpec, Converter, ConvString, ConvInt, ConvFloat, ConvFlag
+export Spec, OptSpec, Converter, ConvString, ConvInt, ConvFloat, ConvFlag
 export spec-short, spec-long, spec-converter, spec-help, spec-takes-value
-export OptionValue, VString, VInt, VFloat, VBool
+export Value, VString, VInt, VFloat, VBool
 export value-string, value-int, value-float, value-bool, value-to-string
-export ParsedOptions (..), option-value, option-has, option-flag-present, option-flags, option-positionals
-export OptionParseError, UnknownOption, MissingArgument, InvalidValue, AmbiguousOption, UnexpectedValue
+export ParsedOptions (..), value, has, flag-present, flags, positionals
+export ParseError, UnknownOption, MissingArgument, InvalidValue, AmbiguousOption, UnexpectedValue
 export parse-options, option-help, render-option-parse-error
 
 
@@ -106,26 +106,26 @@ data Converter
 -- required long name (the binding key), the converter, and the help line
 -- for `option-help`. `spec-takes-value` is derived from the converter
 -- (every converter but `ConvFlag` consumes a value).
-data OptionSpec
-  | OptSpec: Option String -> String -> Converter -> String -> OptionSpec
+data Spec
+  | OptSpec: Option String -> String -> Converter -> String -> Spec
 
-spec-short: OptionSpec -> Option String
+spec-short: Spec -> Option String
 spec-short s = case s of
   OptSpec sh _ _ _ -> sh
 
-spec-long: OptionSpec -> String
+spec-long: Spec -> String
 spec-long s = case s of
   OptSpec _ l _ _ -> l
 
-spec-converter: OptionSpec -> Converter
+spec-converter: Spec -> Converter
 spec-converter s = case s of
   OptSpec _ _ c _ -> c
 
-spec-help: OptionSpec -> String
+spec-help: Spec -> String
 spec-help s = case s of
   OptSpec _ _ _ h -> h
 
-spec-takes-value: OptionSpec -> Bool
+spec-takes-value: Spec -> Bool
 spec-takes-value s = case spec-converter s of
   ConvFlag -> False
   ConvString -> True
@@ -139,28 +139,28 @@ spec-takes-value s = case spec-converter s of
 
 -- A bound value is one of the four converter images. `VBool` carries a
 -- flag's presence.
-data OptionValue
-  | VString: String -> OptionValue
-  | VInt: Int -> OptionValue
-  | VFloat: F64 -> OptionValue
-  | VBool: Bool -> OptionValue
+data Value
+  | VString: String -> Value
+  | VInt: Int -> Value
+  | VFloat: F64 -> Value
+  | VBool: Bool -> Value
 
-value-string: OptionValue -> Option String
+value-string: Value -> Option String
 value-string v = case v of
   VString s -> Some s
   _ -> None
 
-value-int: OptionValue -> Option Int
+value-int: Value -> Option Int
 value-int v = case v of
   VInt n -> Some n
   _ -> None
 
-value-float: OptionValue -> Option F64
+value-float: Value -> Option F64
 value-float v = case v of
   VFloat f -> Some f
   _ -> None
 
-value-bool: OptionValue -> Option Bool
+value-bool: Value -> Option Bool
 value-bool v = case v of
   VBool b -> Some b
   _ -> None
@@ -169,7 +169,7 @@ value-bool v = case v of
 -- diagnostics. The float uses the runtime's shortest round-trip decimal
 -- (the same spelling `Data.Machine.f64-to-decimal` gives, which `Json`'s
 -- printer uses).
-value-to-string: OptionValue -> String
+value-to-string: Value -> String
 value-to-string v = case v of
   VString s -> s
   VInt n -> int-to-string n
@@ -188,30 +188,30 @@ value-to-string v = case v of
 -- Flags bind `VBool True`; `option-flags` is the flag subset of that
 -- list.
 data ParsedOptions
-  | ParsedOptions: List (String, OptionValue) -> List String -> ParsedOptions
+  | ParsedOptions: List (String, Value) -> List String -> ParsedOptions
 
-option-value: ParsedOptions -> String -> Option OptionValue
-option-value p name = case p of
+value: ParsedOptions -> String -> Option Value
+value p name = case p of
   ParsedOptions bs _ -> lookup-binding name bs
 
-option-has: ParsedOptions -> String -> Bool
-option-has p name = case option-value p name of
+has: ParsedOptions -> String -> Bool
+has p name = case value p name of
   Some _ -> True
   None -> False
 
-option-flag-present: ParsedOptions -> String -> Bool
-option-flag-present p name = case option-value p name of
+flag-present: ParsedOptions -> String -> Bool
+flag-present p name = case value p name of
   Some v -> case v of
     VBool b -> b
     _ -> False
   None -> False
 
-option-flags: ParsedOptions -> List String
-option-flags p = case p of
+flags: ParsedOptions -> List String
+flags p = case p of
   ParsedOptions bs _ -> flag-names bs
 
-option-positionals: ParsedOptions -> List String
-option-positionals p = case p of
+positionals: ParsedOptions -> List String
+positionals p = case p of
   ParsedOptions _ ps -> ps
 
 
@@ -224,14 +224,14 @@ option-positionals p = case p of
 -- fails its converter (the name and the offending spelling), an
 -- ambiguous long-name prefix (the prefix and its candidates, in spec
 -- order), and a value on a flag.
-data OptionParseError
-  | UnknownOption: String -> OptionParseError
-  | MissingArgument: String -> OptionParseError
-  | InvalidValue: String -> String -> OptionParseError
-  | AmbiguousOption: String -> List String -> OptionParseError
-  | UnexpectedValue: String -> OptionParseError
+data ParseError
+  | UnknownOption: String -> ParseError
+  | MissingArgument: String -> ParseError
+  | InvalidValue: String -> String -> ParseError
+  | AmbiguousOption: String -> List String -> ParseError
+  | UnexpectedValue: String -> ParseError
 
-render-option-parse-error: OptionParseError -> String
+render-option-parse-error: ParseError -> String
 render-option-parse-error e = case e of
   UnknownOption n -> string/concat "unknown option: " n
   MissingArgument n -> string/concat "missing argument for option: " n
@@ -244,13 +244,13 @@ render-option-parse-error e = case e of
 -- The parse.
 -- -----------------------------------------------------------------
 
-parse-options: List OptionSpec -> List String -> Result OptionParseError ParsedOptions
+parse-options: List Spec -> List String -> Result ParseError ParsedOptions
 parse-options specs argv = walk specs argv Nil Nil False
 
 -- The argv walk. `bs` accumulates raw occurrences in reverse argv order
 -- (deduped at the end, so a repeated option keeps its last value) and
 -- `ps` the positionals in reverse; `done` is set by `--`.
-walk: List OptionSpec -> List String -> List (String, OptionValue) -> List String -> Bool -> Result OptionParseError ParsedOptions
+walk: List Spec -> List String -> List (String, Value) -> List String -> Bool -> Result ParseError ParsedOptions
 walk specs argv bs ps done = case argv of
   Nil -> Ok (ParsedOptions (finish-bindings bs) (reverse ps))
   Cons w rest ->
@@ -271,7 +271,7 @@ is-short-word w =
   string/compare (slice w 0 1) "-" == 0 &&
   string/compare (slice w 0 2) "--" /= 0
 
-walk-long: List OptionSpec -> String -> List String -> List (String, OptionValue) -> List String -> Result OptionParseError ParsedOptions
+walk-long: List Spec -> String -> List String -> List (String, Value) -> List String -> Result ParseError ParsedOptions
 walk-long specs w rest bs ps =
   case split-eq (slice w 2 (string/length w)) of
     (name, inline) -> case resolve-long specs name of
@@ -281,7 +281,7 @@ walk-long specs w rest bs ps =
 -- A resolved long option: a value option consumes its value (the same
 -- converter on either spelling), a flag binds presence and refuses an
 -- inline value.
-walk-long-spec: List OptionSpec -> OptionSpec -> Option String -> List String -> List (String, OptionValue) -> List String -> Result OptionParseError ParsedOptions
+walk-long-spec: List Spec -> Spec -> Option String -> List String -> List (String, Value) -> List String -> Result ParseError ParsedOptions
 walk-long-spec specs sp inline rest bs ps =
   if spec-takes-value sp then walk-long-value specs sp inline rest bs ps
   else case inline of
@@ -290,7 +290,7 @@ walk-long-spec specs sp inline rest bs ps =
 
 -- The `--name value` and `--name=value` forms (the same converter on
 -- either spelling; the `=`-joined value needs no next word).
-walk-long-value: List OptionSpec -> OptionSpec -> Option String -> List String -> List (String, OptionValue) -> List String -> Result OptionParseError ParsedOptions
+walk-long-value: List Spec -> Spec -> Option String -> List String -> List (String, Value) -> List String -> Result ParseError ParsedOptions
 walk-long-value specs sp inline rest bs ps = case inline of
   Some v -> case apply-converter (spec-long sp) (spec-converter sp) v of
     Err e -> Err e
@@ -303,7 +303,7 @@ walk-long-value specs sp inline rest bs ps = case inline of
 
 -- Resolve a long name: an exact match wins; otherwise an unambiguous
 -- long-name prefix; otherwise unknown or ambiguous.
-resolve-long: List OptionSpec -> String -> Result OptionParseError OptionSpec
+resolve-long: List Spec -> String -> Result ParseError Spec
 resolve-long specs name =
   if string/length name == 0 then Err (UnknownOption "--")
   else case exact-spec specs name of
@@ -314,7 +314,7 @@ resolve-long specs name =
         Nil -> Ok first
         Cons _ _ -> Err (AmbiguousOption name (long-names (reverse (Cons first more))))
 
-exact-spec: List OptionSpec -> String -> Option OptionSpec
+exact-spec: List Spec -> String -> Option Spec
 exact-spec specs name = case specs of
   Nil -> None
   Cons sp rest -> if string/compare (spec-long sp) name == 0 then Some sp else exact-spec rest name
@@ -322,13 +322,13 @@ exact-spec specs name = case specs of
 -- The specs whose long name has `name` as a prefix, in reverse spec
 -- order (the caller reverses to render the candidate list in spec
 -- order).
-prefix-candidates: List OptionSpec -> String -> List OptionSpec -> List OptionSpec
+prefix-candidates: List Spec -> String -> List Spec -> List Spec
 prefix-candidates specs name acc = case specs of
   Nil -> acc
   Cons sp rest -> if starts-with name (spec-long sp) then prefix-candidates rest name (Cons sp acc)
                   else prefix-candidates rest name acc
 
-exact-short: List OptionSpec -> String -> Option OptionSpec
+exact-short: List Spec -> String -> Option Spec
 exact-short specs ch = case specs of
   Nil -> None
   Cons sp rest -> case spec-short sp of
@@ -339,7 +339,7 @@ exact-short specs ch = case specs of
 -- consumes the rest of the cluster (or the next word) and ends it, a
 -- flag binds presence and the cluster continues.
 #[diverges]
-walk-cluster: List OptionSpec -> String -> List String -> List (String, OptionValue) -> List String -> Result OptionParseError ParsedOptions
+walk-cluster: List Spec -> String -> List String -> List (String, Value) -> List String -> Result ParseError ParsedOptions
 walk-cluster specs body rest bs ps =
   if string/length body == 0 then walk specs rest bs ps False
   else case exact-short specs (slice body 0 1) of
@@ -356,7 +356,7 @@ walk-cluster specs body rest bs ps =
 -- The value of a short value option: the rest of the cluster (an
 -- attached spelling, a leading `=` stripped) or, if that is empty, the
 -- next word.
-short-value-arg: String -> String -> List String -> Result OptionParseError (String, List String)
+short-value-arg: String -> String -> List String -> Result ParseError (String, List String)
 short-value-arg name rem rest =
   let attached = strip-eq rem in
   if string/length attached > 0 then Ok (attached, rest)
@@ -367,7 +367,7 @@ short-value-arg name rem rest =
 -- Run the converter; a failure is the named `InvalidValue` (the flag
 -- arm is unreachable through the walk, which routes a flag's value to
 -- `UnexpectedValue`, and exists so the converter stays total).
-apply-converter: String -> Converter -> String -> Result OptionParseError OptionValue
+apply-converter: String -> Converter -> String -> Result ParseError Value
 apply-converter name c v = case c of
   ConvString -> Ok (VString v)
   ConvInt -> case string-to-int v of
@@ -405,7 +405,7 @@ strip-eq s = case char-at s 0 of
 starts-with: String -> String -> Bool
 starts-with pre s = string/compare (slice s 0 (string/length pre)) pre == 0
 
-lookup-binding: String -> List (String, OptionValue) -> Option OptionValue
+lookup-binding: String -> List (String, Value) -> Option Value
 lookup-binding name bs = case bs of
   Nil -> None
   Cons p rest -> case p of
@@ -414,10 +414,10 @@ lookup-binding name bs = case bs of
 -- The occurrence list is in reverse argv order; keeping the FIRST entry
 -- of each name there (its LAST occurrence in argv) and reversing gives
 -- the bindings in last-occurrence order with last-value-wins.
-finish-bindings: List (String, OptionValue) -> List (String, OptionValue)
+finish-bindings: List (String, Value) -> List (String, Value)
 finish-bindings bs = reverse (dedupe bs Nil)
 
-dedupe: List (String, OptionValue) -> List String -> List (String, OptionValue)
+dedupe: List (String, Value) -> List String -> List (String, Value)
 dedupe bs seen = case bs of
   Nil -> Nil
   Cons p rest -> case p of
@@ -428,12 +428,12 @@ mem-string n xs = case xs of
   Nil -> False
   Cons y ys -> if string/compare y n == 0 then True else mem-string n ys
 
-long-names: List OptionSpec -> List String
+long-names: List Spec -> List String
 long-names specs = case specs of
   Nil -> Nil
   Cons sp rest -> Cons (spec-long sp) (long-names rest)
 
-flag-names: List (String, OptionValue) -> List String
+flag-names: List (String, Value) -> List String
 flag-names bs = case bs of
   Nil -> Nil
   Cons p rest -> case p of
@@ -529,23 +529,23 @@ digit-at s i = case char-at s i of
 -- `option-help` renders one row per spec: the short/long spellings and
 -- the value placeholder in a padded left column, then the help text, so
 -- the rendered table names every declared option.
-option-help: List OptionSpec -> String
+option-help: List Spec -> String
 option-help specs =
   let width = column-width specs + 2 in
   join-lines (map (\sp -> render-row width sp) specs)
 
-render-row: Nat -> OptionSpec -> String
+render-row: Nat -> Spec -> String
 render-row width sp = string/concat "  " (string/concat (pad-right width (flag-column sp)) (spec-help sp))
 
-flag-column: OptionSpec -> String
+flag-column: Spec -> String
 flag-column sp = string/concat (short-column sp) (long-column sp)
 
-short-column: OptionSpec -> String
+short-column: Spec -> String
 short-column sp = case spec-short sp of
   Some s -> string/concat "-" (string/concat s ", ")
   None -> "    "
 
-long-column: OptionSpec -> String
+long-column: Spec -> String
 long-column sp = string/concat "--" (string/concat (spec-long sp) (value-placeholder (spec-converter sp)))
 
 value-placeholder: Converter -> String
@@ -555,7 +555,7 @@ value-placeholder c = case c of
   ConvFloat -> " <float>"
   ConvFlag -> ""
 
-column-width: List OptionSpec -> Nat
+column-width: List Spec -> Nat
 column-width specs = max-length (map flag-column specs) 0
 
 max-length: List String -> Nat -> Nat

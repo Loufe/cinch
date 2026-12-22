@@ -6,6 +6,7 @@
 -- of the rest, but not the sub-second breakdown (2000 milliseconds
 -- comes back as 2 seconds); the fractional-unit and clock-form
 -- printers keep the length; `span-from-string` reads both prints.
+import data/time/span as span
 import data/machine
 import data/wide
 import data/option
@@ -14,62 +15,64 @@ import data/ordering
 import data/string
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/span
+import data/time/unit as unit
+import data/time/duration (Duration, total-nanos)
+import data/time/span (
+  Span, Class, Clock, Calendar, from-units, clock-from-units, years, months, weeks, days, hours,
+  minutes, seconds, milliseconds, microseconds, nanoseconds, fieldwise-eq, to-calendar, time-nanos)
 import text/time/duration
 
 sp: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Calendar
-sp y mo w d h mi s ms us ns = case span-from-units y mo w d h mi s ms us ns of
-  Err _ -> span-to-calendar span-zero
+sp y mo w d h mi s ms us ns = case from-units y mo w d h mi s ms us ns of
+  Err _ -> to-calendar span/zero
   Ok x -> x
 
-fields: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+fields: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 fields x y mo w d h mi s ms us ns =
-  span-years x == y && span-months x == mo && span-weeks x == w && span-days x == d
-  && span-hours x == h && span-minutes x == mi && span-seconds x == s
-  && span-milliseconds x == ms && span-microseconds x == us && span-nanoseconds x == ns
+  years x == y && months x == mo && weeks x == w && days x == d
+  && hours x == h && minutes x == mi && seconds x == s
+  && milliseconds x == ms && microseconds x == us && nanoseconds x == ns
 
 -- A parse result is the span with these ten fields.
-is: forall (c: SpanClass). Result DurationTextError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+is: forall (c: Class). Result TextError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 is r y mo w d h mi s ms us ns = case r of
   Err _ -> False
   Ok x -> fields x y mo w d h mi s ms us ns
 
 -- A parse result is the duration of this many nanoseconds.
-dur-is: Result DurationTextError Duration -> I128 -> Bool
+dur-is: Result TextError Duration -> I128 -> Bool
 dur-is r n = case r of
   Err _ -> False
-  Ok x -> eq-i128 (duration-total-nanos x) n
+  Ok x -> eq-i128 (total-nanos x) n
 
-code: DurationTextError -> I64
+code: TextError -> I64
 code e = case e of
-  DurationTextEmpty _ -> 1
-  DurationTextMissingP _ -> 2
-  DurationTextLowercaseDesignator _ -> 3
-  DurationTextMissingComponent _ -> 4
-  DurationTextExpectedNumber _ -> 5
-  DurationTextBadDesignator _ -> 6
-  DurationTextUnitsOutOfOrder _ -> 7
-  DurationTextRepeatedUnit _ -> 8
-  DurationTextFractionNotLast _ -> 9
-  DurationTextFractionOnUnit _ -> 10
-  DurationTextTooManyFractionDigits _ -> 11
-  DurationTextEmptyFraction _ -> 12
-  DurationTextNumberTooLarge _ -> 13
-  DurationTextUnitLimit _ -> 14
-  DurationTextTimeWithoutComponent _ -> 15
-  DurationTextSignTwice _ -> 16
-  DurationTextTrailingInput _ -> 17
-  DurationTextCalendarUnit _ -> 18
-  DurationTextExpectedColon _ -> 19
-  DurationTextOutOfRange _ -> 20
+  TextEmpty _ -> 1
+  TextMissingP _ -> 2
+  TextLowercaseDesignator _ -> 3
+  TextMissingComponent _ -> 4
+  TextExpectedNumber _ -> 5
+  TextBadDesignator _ -> 6
+  TextUnitsOutOfOrder _ -> 7
+  TextRepeatedUnit _ -> 8
+  TextFractionNotLast _ -> 9
+  TextFractionOnUnit _ -> 10
+  TextTooManyFractionDigits _ -> 11
+  TextEmptyFraction _ -> 12
+  TextNumberTooLarge _ -> 13
+  TextUnitLimit _ -> 14
+  TextTimeWithoutComponent _ -> 15
+  TextSignTwice _ -> 16
+  TextTrailingInput _ -> 17
+  TextCalendarUnit _ -> 18
+  TextExpectedColon _ -> 19
+  TextOutOfRange _ -> 20
 
 -- A refusal as constructor code * 1000 + byte position; 0 for `Ok`.
-refusal: forall a. Result DurationTextError a -> I64
+refusal: forall a. Result TextError a -> I64
 refusal r = case r of
   Ok _ -> 0
-  Err e -> wrapping-add-i64 (wrapping-mul-i64 (code e) 1000) (duration-text-error-position e)
+  Err e -> wrapping-add-i64 (wrapping-mul-i64 (code e) 1000) (error-position e)
 
 md: I64 -> I64 -> I64
 md a d = case checked-rem-i64 a d of
@@ -147,16 +150,16 @@ printer n =
   let de = md n 3 in
   let sc = md (dv n 3) 3 in
   let sg = md (dv n 18) 4 in
-  friendly-with-sign (if sg == 0 then SignAuto else if sg == 1 then SignPrefix else if sg == 2 then SignForce else SignSuffix)
+  friendly-with-sign (if sg == 0 then Auto else if sg == 1 then Prefix else if sg == 2 then Force else Suffix)
     (friendly-with-comma (md (dv n 9) 2 == 1)
       (friendly-with-spacing (if sc == 0 then SpacingNone else if sc == 1 then SpacingBetweenUnits else SpacingBetweenUnitsAndDesignators)
-        (friendly-with-designator (if de == 0 then DesignatorCompact else if de == 1 then DesignatorShort else DesignatorVerbose)
+        (friendly-with-designator (if de == 0 then Compact else if de == 1 then Short else Verbose)
           friendly-printer-default)))
 
 lossless: FriendlyPrinter -> Span Calendar -> Bool
 lossless p x = case span-from-friendly-string (span-print-friendly p x) of
   Err _ -> False
-  Ok y -> span-fieldwise-eq x y
+  Ok y -> fieldwise-eq x y
 
 -- Every printer `p..71` against wide spans `k..39`.
 sweep-wide: I64 -> I64 -> Bool
@@ -185,9 +188,9 @@ iso-keeps: Span Calendar -> Bool
 iso-keeps x = case span-from-iso-string (span-to-iso-string x) of
   Err _ -> False
   Ok y ->
-    span-years x == span-years y && span-months x == span-months y && span-weeks x == span-weeks y
-    && span-days x == span-days y && span-hours x == span-hours y && span-minutes x == span-minutes y
-    && eq-i128 (span-time-nanos x) (span-time-nanos y)
+    years x == years y && months x == months y && weeks x == weeks y
+    && days x == days y && hours x == hours y && minutes x == minutes y
+    && eq-i128 (time-nanos x) (time-nanos y)
 
 sweep-iso: I64 -> Bool
 sweep-iso k =
@@ -205,8 +208,8 @@ check-iso-sweep =
 
 -- The clock part of a span as a clock span.
 clock-of: Span Calendar -> Span Clock
-clock-of x = case span-clock-from-units (span-hours x) (span-minutes x) (span-seconds x) (span-milliseconds x) (span-microseconds x) (span-nanoseconds x) of
-  Err _ -> span-zero
+clock-of x = case clock-from-units (hours x) (minutes x) (seconds x) (milliseconds x) (microseconds x) (nanoseconds x) of
+  Err _ -> span/zero
   Ok c -> c
 
 is-eq: Ordering -> Bool
@@ -219,7 +222,7 @@ is-eq o = case o of
 iso-same-length: Span Clock -> Bool
 iso-same-length x = case span-clock-from-iso-string (span-to-iso-string x) of
   Err _ -> False
-  Ok y -> is-eq (span-compare x y)
+  Ok y -> is-eq (span/compare x y)
 
 sweep-iso-clock: I64 -> Bool
 sweep-iso-clock k =
@@ -252,7 +255,7 @@ check-iso-loss =
 same-length-under: FriendlyPrinter -> Span Clock -> Bool
 same-length-under p x = case span-clock-from-friendly-string (span-print-friendly p x) of
   Err _ -> False
-  Ok y -> is-eq (span-compare x y)
+  Ok y -> is-eq (span/compare x y)
 
 sweep-folding: I64 -> Bool
 sweep-folding k =
@@ -279,7 +282,7 @@ either-reads x = case span-from-string (span-to-friendly-string x) of
   Err _ -> False
   Ok y -> case span-from-string (span-to-iso-string x) of
     Err _ -> False
-    Ok z -> span-fieldwise-eq x y && eq-i128 (span-time-nanos x) (span-time-nanos z) && span-years x == span-years z
+    Ok z -> fieldwise-eq x y && eq-i128 (time-nanos x) (time-nanos z) && years x == years z
 
 sweep-either: I64 -> Bool
 sweep-either k =

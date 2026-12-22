@@ -1,6 +1,7 @@
 -- | cinch/cxx/build: repeatable native shared library builder for generated
 -- imports and exports, matching `seed/src/cxx/build.rs`.
 
+import data/path as path
 import algebra/semigroup ((<>))
 import cinch/cxx/codegen (generate-bindings-from-spec)
 import cinch/cxx/exports (extra-export-files, generate-exports)
@@ -13,11 +14,11 @@ import data/bool (not)
 import data/list (List, elem, indexed, length-nat, map, nub, reverse)
 import data/nat (saturating-sub)
 import data/option (Option, None, Some)
-import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/path (dirname, from-string, to-string)
 import data/string (from-bytes, length, to-bytes)
-import effect/env (env-lookup)
-import effect/fs (fs-metadata, fs-read, fs-rename, fs-write)
-import effect/process (command, process-run)
+import effect/env as env
+import effect/fs (metadata, read, rename, write)
+import effect/process (command, run)
 import text/parse (Parsed)
 import text/scan (string-contains, string-ends-with, join, string-lines, string-split-on, string-starts-with, string-strip, string-take)
 import text/show (nat-to-string)
@@ -33,9 +34,9 @@ ensure-dir dir =
 
 write-file-with-dirs: String -> String -> [IO] Result String Unit
 write-file-with-dirs file-path content =
-  let dir = path-dirname (path-from-string file-path)
+  let dir = dirname (from-string file-path)
       _ = ensure-dir dir
-  in case fs-write (path-from-string file-path) (to-bytes content) of
+  in case write (from-string file-path) (to-bytes content) of
     Err _ -> Err ("C++ bindings: cannot write `" <> file-path <> "`")
     Ok () -> Ok ()
 
@@ -43,7 +44,7 @@ write-all-files: String -> List (String, String) -> [IO] Result String Unit
 write-all-files out-dir files = case files of
   [] -> Ok ()
   (rel, text) : rest ->
-    let full = path-to-string (path-join (path-from-string out-dir) (path-from-string rel))
+    let full = to-string (path/join (from-string out-dir) (from-string rel))
     in do
       r <- write-file-with-dirs full text
       case r of
@@ -84,8 +85,8 @@ load-impl-sources root bd srcs files = case srcs of
        else case lookup-assoc-str rel bd.b-script-sources of
          Some snap -> load-impl-sources root bd rest (files <> [(rel, snap)])
          None ->
-           let full = path-to-string (path-join (path-from-string root) (path-from-string rel))
-           in case fs-read (path-from-string full) of
+           let full = to-string (path/join (from-string root) (from-string rel))
+           in case read (from-string full) of
              Err _ -> Err ("C++ bindings: cannot read source `" <> rel <> "`")
              Ok bs -> case from-bytes bs of
                None -> Err ("C++ bindings: invalid UTF-8 in `" <> rel <> "`")
@@ -108,7 +109,7 @@ collect-library-files root bd = case generate-bindings-from-spec bd of
 first-existing: List String -> [IO] Option String
 first-existing xs = case xs of
   [] -> None
-  p : rest -> case fs-metadata (path-from-string p) of
+  p : rest -> case metadata (from-string p) of
     Ok _ -> Some p
     Err _ -> first-existing rest
 
@@ -119,21 +120,21 @@ json-get key doc = case doc of
 
 resolve-cxx: [IO] String
 resolve-cxx = do
-  ev <- env-lookup "CINCH_CXX"
+  ev <- env/lookup "CINCH_CXX"
   case ev of
     Ok (Some c) | c /= "" -> c
     _ -> "c++"
 
 resolve-clang: [IO] String
 resolve-clang = do
-  ev <- env-lookup "CINCH_CLANG"
+  ev <- env/lookup "CINCH_CLANG"
   case ev of
     Ok (Some c) | c /= "" -> c
     _ -> "clang"
 
 resolve-runtime-archive: [IO] Option String
 resolve-runtime-archive = do
-  ev <- env-lookup "CINCH_RUNTIME_ARCHIVE"
+  ev <- env/lookup "CINCH_RUNTIME_ARCHIVE"
   case ev of
     Ok (Some p) | p /= "" -> first-existing [p]
     _ -> first-existing
@@ -143,7 +144,7 @@ resolve-runtime-archive = do
 
 resolve-base-object: [IO] Option String
 resolve-base-object = do
-  ev <- env-lookup "CINCH_OBJECTS"
+  ev <- env/lookup "CINCH_OBJECTS"
   cfg-opt <- case ev of
     Ok (Some p) | p /= "" -> Some p
     _ -> first-existing
@@ -152,7 +153,7 @@ resolve-base-object = do
       ]
   case cfg-opt of
     None -> None
-    Some p -> case fs-read (path-from-string p) of
+    Some p -> case read (from-string p) of
       Err _ -> None
       Ok bs -> case parse-json p bs of
         Parsed doc [] -> case json-get "object" doc of
@@ -175,11 +176,11 @@ compile-native-sources: String -> List String -> List String -> String -> Nat ->
 compile-native-sources cxx defs incs out-dir idx srcs acc = case srcs of
   [] -> Ok (reverse acc)
   src : rest ->
-    let obj = path-to-string (path-join (path-from-string out-dir) (path-from-string ("native-" <> nat-to-string idx <> ".o")))
+    let obj = to-string (path/join (from-string out-dir) (from-string ("native-" <> nat-to-string idx <> ".o")))
         def-args = map (\d -> "-D" <> d) defs
         inc-args = concat-inc-args incs
         args = ["-std=c++17", "-fPIC", "-fvisibility=hidden", "-c", src, "-o", obj] <> def-args <> inc-args
-    in case process-run (command (path-from-string cxx) args) "" of
+    in case run (command (from-string cxx) args) "" of
       Ok (0, _) -> compile-native-sources cxx defs incs out-dir (idx + 1) rest (obj : acc)
       Ok (_, out) ->
         let msg = case from-bytes out of Some s -> string-strip s; None -> ""
@@ -193,7 +194,7 @@ concat-inc-args incs = case incs of
 
 compile-ir-to-object: String -> String -> String -> [IO] Result String Unit
 compile-ir-to-object clang ir-path obj-path =
-  case process-run (command (path-from-string clang) ["-O2", "-Wno-override-module", "-fPIC", "-fvisibility=hidden", "-c", ir-path, "-o", obj-path]) "" of
+  case run (command (from-string clang) ["-O2", "-Wno-override-module", "-fPIC", "-fvisibility=hidden", "-c", ir-path, "-o", obj-path]) "" of
     Ok (0, _) -> Ok ()
     Ok (_, out) ->
       let msg = case from-bytes out of Some s -> string-strip s; None -> ""
@@ -202,7 +203,7 @@ compile-ir-to-object clang ir-path obj-path =
 
 write-version-script: String -> List String -> [IO] Result String String
 write-version-script out-dir symbols =
-  let vs-path = path-to-string (path-join (path-from-string out-dir) (path-from-string "exports.map"))
+  let vs-path = to-string (path/join (from-string out-dir) (from-string "exports.map"))
       globals = join "" (map (\s -> "    " <> s <> ";\n") symbols)
       body = "{\n  global:\n" <> globals <> "  local:\n    *;\n};\n"
   in do
@@ -239,10 +240,10 @@ link-shared-lib clang out-dir lib-name lib-path objects libs export-syms = do
           sys-args = if is-darwin-host then [] else ["-ldl", "-lpthread", "-lm"]
           args = ["-fPIC"] <> plat <> inputs2 <> ["-o", stage-path] <> lib-args <> sys-args
       in do
-        pr <- process-run (command (path-from-string clang) args) ""
+        pr <- run (command (from-string clang) args) ""
         case pr of
           Ok (0, _) -> do
-            rn <- fs-rename (path-from-string stage-path) (path-from-string lib-path)
+            rn <- rename (from-string stage-path) (from-string lib-path)
             case rn of
               Ok () -> Ok ()
               Err _ -> Err ("C++ bindings: failed publishing `" <> lib-path <> "`")
@@ -257,7 +258,7 @@ hash-object-entries: List String -> [IO] List Json
 hash-object-entries objs = case objs of
   [] -> []
   o : rest -> do
-    bs-res <- fs-read (path-from-string o)
+    bs-res <- read (from-string o)
     let h = case bs-res of
           Ok bs -> fnv-source-hash bs
           Err _ -> ""
@@ -276,7 +277,7 @@ json-str-arr xs = json-arr-of (map (\s -> JStr s) xs)
 write-build-manifest: String -> String -> List String -> [IO] Result String Unit
 write-build-manifest out-dir stem native-objs = do
   obj-entries <- hash-object-entries native-objs
-  let manifest-path = path-to-string (path-join (path-from-string out-dir) (path-from-string ("build/" <> stem <> "-library.manifest.json")))
+  let manifest-path = to-string (path/join (from-string out-dir) (from-string ("build/" <> stem <> "-library.manifest.json")))
       doc = JObj "link"
               (JObj "shared" (JBool True)
                 (JObj "native_objects" (json-arr-of obj-entries) JObjEnd))
@@ -287,7 +288,7 @@ write-build-manifest out-dir stem native-objs = do
 
 write-native-build-json: String -> String -> Bindings -> String -> String -> [IO] Result String Unit
 write-native-build-json out-dir spec-path bd cxx lib-path =
-  let p = path-to-string (path-join (path-from-string out-dir) (path-from-string "native-build.json"))
+  let p = to-string (path/join (from-string out-dir) (from-string "native-build.json"))
       doc = JObj "bindings" (JStr spec-path)
               (JObj "sources" (json-str-arr bd.b-sources)
                 (JObj "native_sources" (json-str-arr bd.b-native-sources)
@@ -300,10 +301,10 @@ write-native-build-json out-dir spec-path bd cxx lib-path =
 
 write-generated-pkg-toml: String -> List String -> [IO] Result String Unit
 write-generated-pkg-toml out-dir libs =
-  let p = path-to-string (path-join (path-from-string out-dir) (path-from-string "package.toml"))
+  let p = to-string (path/join (from-string out-dir) (from-string "package.toml"))
       libs-str = join ", " (map (\l -> "\"" <> l <> "\"") libs)
       toml = "schema = 2\nname = \"cinch/generated-library\"\nversion = \"0.1.0\"\nmodules = []\n\n[link]\nlibs = [" <> libs-str <> "]\n"
-  in case fs-read (path-from-string p) of
+  in case read (from-string p) of
     Ok bs -> case from-bytes bs of
       Some existing ->
         if not (string-contains "name = \"cinch/generated-library\"" existing) then
@@ -322,7 +323,7 @@ parse-build-args args = case args of
 
 join-all-native-sources: String -> String -> List String -> List String
 join-all-native-sources root cpp-path extra =
-  cpp-path : map (\p -> path-to-string (path-join (path-from-string root) (path-from-string p))) extra
+  cpp-path : map (\p -> to-string (path/join (from-string root) (from-string p))) extra
 
 -- | Build a self-contained shared library from `bindings.json`.
 run-cxx-build: (String -> String -> String -> [IO] Int) -> List String -> [IO] Int
@@ -383,12 +384,12 @@ run-cxx-build-compile emit-ir spec-path root out-dir bd libs = do
   cxx <- resolve-cxx
   clang <- resolve-clang
   let stem = file-stem-of bd.b-module
-  let cpp-path = path-to-string (path-join (path-from-string out-dir) (path-from-string (stem <> ".cpp")))
-  let lib-source = path-to-string (path-join (path-from-string out-dir) (path-from-string (library-entry-name bd.b-module)))
-  let ir-path = path-to-string (path-join (path-from-string out-dir) (path-from-string (stem <> "-library.ll")))
-  let cinch-obj = path-to-string (path-join (path-from-string out-dir) (path-from-string (stem <> "-library.o")))
+  let cpp-path = to-string (path/join (from-string out-dir) (from-string (stem <> ".cpp")))
+  let lib-source = to-string (path/join (from-string out-dir) (from-string (library-entry-name bd.b-module)))
+  let ir-path = to-string (path/join (from-string out-dir) (from-string (stem <> "-library.ll")))
+  let cinch-obj = to-string (path/join (from-string out-dir) (from-string (stem <> "-library.o")))
   let lib-name = "lib" <> stem <> "." <> shared-ext
-  let lib-path = path-to-string (path-join (path-from-string out-dir) (path-from-string lib-name))
+  let lib-path = to-string (path/join (from-string out-dir) (from-string lib-name))
   let all-native = join-all-native-sources root cpp-path bd.b-native-sources
   comp-r <- compile-native-sources cxx [] [out-dir, root] out-dir 0 all-native []
   case comp-r of

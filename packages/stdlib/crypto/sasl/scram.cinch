@@ -9,15 +9,17 @@
 --   * Enforces minimum iteration floor against downgrade attacks and verifies
 --     full server nonce prefix & GS2 channel binding consistency.
 
+import crypto/hmac as hmac
+import text/digest as digest
 import data/nat as nat
 import data/list as list
 import data/char as char
 import data/string as string
-import crypto/constant-time
-import crypto/hmac
+import crypto/constant-time (bytes-equal)
+import crypto/hmac hiding (Sha256, Sha512, key, sum, append, size)
 import data/bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/char hiding (code)
 import data/core
 import data/int
@@ -26,26 +28,26 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import text/base64
-import text/digest
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import text/base64 (encode, decode)
+import text/digest (bytes)
 import text/show
 
-export ScramAlgo, ScramSha256, ScramSha512
+export Algo, Sha256, Sha512
 export ChannelBinding, CbNone, CbUnsupported, CbBind
-export scram-mechanism-name, scram-digest-size
-export scram-hash, scram-hmac, scram-salted-password, scram-xor-bytes
-export scram-escape-username, scram-unescape-username
-export ScramClient (..), ScramServerFirst (..), ScramVerifier (..)
-export scram-client-new, scram-client-new-with, scram-client-first
-export scram-parse-server-first, scram-client-final, scram-client-verify-server
-export ScramStoredCredentials (..), ScramClientFirst (..), ScramServerSession (..)
-export scram-derive-credentials, scram-server-parse-client-first
-export scram-server-challenge, scram-server-verify-client-final
+export mechanism-name, digest-size
+export hash, hmac, salted-password, xor-bytes
+export escape-username, unescape-username
+export Client (..), ServerFirst (..), Verifier (..)
+export client-new, client-new-with, client-first
+export parse-server-first, client-final, client-verify-server
+export StoredCredentials (..), ClientFirst (..), ServerSession (..)
+export derive-credentials, server-parse-client-first
+export server-challenge, server-verify-client-final
 
-data ScramAlgo
-  | ScramSha256: ScramAlgo
-  | ScramSha512: ScramAlgo
+data Algo
+  | Sha256: Algo
+  | Sha512: Algo
 
 -- | RFC 5802 §6 GS2 channel binding mode.
 data ChannelBinding
@@ -56,31 +58,31 @@ data ChannelBinding
   -- | Client requires channel binding (`p=<cb-name>,a=<authzid>,` + cb-data).
   | CbBind: String -> Bytes -> ChannelBinding
 
-scram-mechanism-name: ScramAlgo -> ChannelBinding -> String
-scram-mechanism-name algo cb = case (algo, cb) of
-  (ScramSha256, CbBind _ _) -> "SCRAM-SHA-256-PLUS"
-  (ScramSha512, CbBind _ _) -> "SCRAM-SHA-512-PLUS"
-  (ScramSha256, _) -> "SCRAM-SHA-256"
-  (ScramSha512, _) -> "SCRAM-SHA-512"
+mechanism-name: Algo -> ChannelBinding -> String
+mechanism-name algo cb = case (algo, cb) of
+  (Sha256, CbBind _ _) -> "SCRAM-SHA-256-PLUS"
+  (Sha512, CbBind _ _) -> "SCRAM-SHA-512-PLUS"
+  (Sha256, _) -> "SCRAM-SHA-256"
+  (Sha512, _) -> "SCRAM-SHA-512"
 
-scram-digest-size: ScramAlgo -> Nat
-scram-digest-size algo = case algo of
-  ScramSha256 -> 32
-  ScramSha512 -> 64
+digest-size: Algo -> Nat
+digest-size algo = case algo of
+  Sha256 -> 32
+  Sha512 -> 64
 
-scram-hmac-algo: ScramAlgo -> HmacAlgorithm
+scram-hmac-algo: Algo -> Algorithm
 scram-hmac-algo algo = case algo of
-  ScramSha256 -> HmacSha256
-  ScramSha512 -> HmacSha512
+  Sha256 -> hmac/Sha256
+  Sha512 -> hmac/Sha512
 
-scram-hash: ScramAlgo -> Bytes -> Bytes
-scram-hash algo msg = case algo of
-  ScramSha256 -> digest-bytes DigestSha256 msg
-  ScramSha512 -> digest-bytes DigestSha512 msg
+hash: Algo -> Bytes -> Bytes
+hash algo msg = case algo of
+  Sha256 -> bytes digest/Sha256 msg
+  Sha512 -> bytes digest/Sha512 msg
 
-scram-hmac: ScramAlgo -> Bytes -> Bytes -> Bytes
-scram-hmac algo key msg =
-  hmac-tag (hmac-key (scram-hmac-algo algo) key) msg
+hmac: Algo -> Bytes -> Bytes -> Bytes
+hmac algo key msg =
+  tag (hmac/key (scram-hmac-algo algo) key) msg
 
 -- ---------------------------------------------------------------------------
 -- Fast 8-byte word XOR & Prepared-Key PBKDF2-HMAC (RFC 5802 Hi())
@@ -111,9 +113,9 @@ xor-tail-loop acc u pos n =
   else ()
 
 -- | Return a fresh buffer containing `a XOR b`.
-scram-xor-bytes: Bytes -> Bytes -> Bytes
-scram-xor-bytes a b =
-  let out = bytes-clone a in
+xor-bytes: Bytes -> Bytes -> Bytes
+xor-bytes a b =
+  let out = build/clone a in
   let na = len-i64 a in
   let nb = len-i64 b in
   let n = if lt-i64 na nb then na else nb in
@@ -121,26 +123,26 @@ scram-xor-bytes a b =
   out
 
 -- | Prepared-key PBKDF2 iteration loop (precomputed `HmacKey`, zero key re-hashing).
-pbkdf2-iter-loop: HmacKey -> I64 -> I64 -> Bytes -> Bytes -> Bytes
+pbkdf2-iter-loop: Key -> I64 -> I64 -> Bytes -> Bytes -> Bytes
 pbkdf2-iter-loop pkey done total prev acc =
   if lt-i64 done total then
-    let u = hmac-tag pkey prev in
+    let u = tag pkey prev in
     let _ = xor-words-loop acc u 0 (len-i64 acc) in
     pbkdf2-iter-loop pkey (wrapping-add-i64 done 1) total u acc
   else acc
 
 -- | Compute `Hi(password, salt, iterations)` = `PBKDF2-HMAC(password, salt, iterations, dkLen)`.
-scram-salted-password: ScramAlgo -> Bytes -> Bytes -> Nat -> Result String Bytes
-scram-salted-password algo password salt iterations =
+salted-password: Algo -> Bytes -> Bytes -> Nat -> Result String Bytes
+salted-password algo password salt iterations =
   if iterations == 0 then Err "scram: iteration count must be >= 1"
   else
     case nat/checked-to-i64 iterations of
       None -> Err "scram: iteration count overflow"
       Some iters-i ->
-        let pkey = hmac-key (scram-hmac-algo algo) password in
-        let salt1 = bytes-concat [salt, from-u8s [0, 0, 0, 1]] in
-        let u1 = hmac-tag pkey salt1 in
-        let acc = bytes-clone u1 in
+        let pkey = hmac/key (scram-hmac-algo algo) password in
+        let salt1 = build/concat [salt, from-u8s [0, 0, 0, 1]] in
+        let u1 = tag pkey salt1 in
+        let acc = build/clone u1 in
         Ok (pbkdf2-iter-loop pkey 1 iters-i u1 acc)
 
 -- ---------------------------------------------------------------------------
@@ -155,8 +157,8 @@ escape-chars cs = case cs of
     else if c == ',' then list/Cons '=' (list/Cons '2' (list/Cons 'C' (escape-chars rest)))
     else list/Cons c (escape-chars rest)
 
-scram-escape-username: String -> String
-scram-escape-username u = pack (escape-chars (unpack u))
+escape-username: String -> String
+escape-username u = pack (escape-chars (unpack u))
 
 unescape-chars: list/List Char -> Result String (list/List Char)
 unescape-chars cs = case cs of
@@ -181,8 +183,8 @@ unescape-chars cs = case cs of
         Err e -> Err e
         Ok tail -> Ok (list/Cons c tail)
 
-scram-unescape-username: String -> Result String String
-scram-unescape-username s = case unescape-chars (unpack s) of
+unescape-username: String -> Result String String
+unescape-username s = case unescape-chars (unpack s) of
   Err e -> Err e
   Ok cs -> Ok (pack cs)
 
@@ -230,22 +232,22 @@ gs2-header-string cb authzid =
     CbBind cb-name _ -> string/concat "p=" cb-name) in
   let az = (case authzid of
     None -> ""
-    Some a -> string/concat "a=" (scram-escape-username a)) in
+    Some a -> string/concat "a=" (escape-username a)) in
   string/concat flag (string/concat "," (string/concat az ","))
 
 gs2-cb-input: ChannelBinding -> Option String -> Bytes
 gs2-cb-input cb authzid =
   let hdr = to-bytes (gs2-header-string cb authzid) in
   case cb of
-    CbBind _ cb-data -> bytes-concat [hdr, cb-data]
+    CbBind _ cb-data -> build/concat [hdr, cb-data]
     _ -> hdr
 
 -- ---------------------------------------------------------------------------
 -- Client State Machine (RFC 5802 §5)
 -- ---------------------------------------------------------------------------
 
-data ScramClient = {
-  algo: ScramAlgo,
+data Client = {
+  algo: Algo,
   authzid: Option String,
   username: String,
   password: String,
@@ -254,20 +256,20 @@ data ScramClient = {
   min-iterations: Nat,
 
 }
-data ScramServerFirst = {
+data ServerFirst = {
   full-nonce: String,
   salt: Bytes,
   iterations: Nat,
 
 }
-data ScramVerifier = {
+data Verifier = {
   expected-server-sig: Bytes,
 
 }
 -- | Create a new SCRAM client session (no channel binding, min 4096 iterations).
-scram-client-new: ScramAlgo -> String -> String -> String -> ScramClient
-scram-client-new algo user pass nonce =
-  ScramClient {
+client-new: Algo -> String -> String -> String -> Client
+client-new algo user pass nonce =
+  Client {
     algo = algo,
     authzid = None,
     username = user,
@@ -278,9 +280,9 @@ scram-client-new algo user pass nonce =
   }
 
 -- | Create a SCRAM client session with full options (authzid, channel binding, min iterations).
-scram-client-new-with: ScramAlgo -> Option String -> String -> String -> String -> ChannelBinding -> Nat -> ScramClient
-scram-client-new-with algo authzid user pass nonce cb min-iters =
-  ScramClient {
+client-new-with: Algo -> Option String -> String -> String -> String -> ChannelBinding -> Nat -> Client
+client-new-with algo authzid user pass nonce cb min-iters =
+  Client {
     algo = algo,
     authzid = authzid,
     username = user,
@@ -290,18 +292,18 @@ scram-client-new-with algo authzid user pass nonce cb min-iters =
     min-iterations = min-iters
   }
 
-client-first-bare: ScramClient -> String
+client-first-bare: Client -> String
 client-first-bare cli =
-  string/concat "n=" (string/concat (scram-escape-username cli.username) (string/concat ",r=" cli.client-nonce))
+  string/concat "n=" (string/concat (escape-username cli.username) (string/concat ",r=" cli.client-nonce))
 
 -- | Build the client-first-message (`<gs2-header><client-first-message-bare>`).
-scram-client-first: ScramClient -> Bytes
-scram-client-first cli =
+client-first: Client -> Bytes
+client-first cli =
   to-bytes (string/concat (gs2-header-string cli.channel-binding cli.authzid) (client-first-bare cli))
 
 -- | Parse a server-first-message (`r=<nonce>,s=<salt-b64>,i=<iters>`).
-scram-parse-server-first: String -> Result String ScramServerFirst
-scram-parse-server-first msg =
+parse-server-first: String -> Result String ServerFirst
+parse-server-first msg =
   let parts = split-comma msg in
   case find-attr "e=" parts of
     Some err-ext -> Err (string/concat "scram: server error: " err-ext)
@@ -315,22 +317,22 @@ scram-parse-server-first msg =
               case find-attr "i=" parts of
                 None -> Err "scram: server-first missing i="
                 Some i-str ->
-                  case base64-decode s-b64 of
+                  case decode s-b64 of
                     Err _ -> Err "scram: invalid base64 salt"
                     Ok salt-bytes ->
                       case parse-nat-chars (unpack i-str) 0 False of
                         None -> Err "scram: invalid iteration count"
                         Some iters ->
                           if iters == 0 then Err "scram: iteration count must be >= 1"
-                          else Ok (ScramServerFirst { full-nonce = r-val, salt = salt-bytes, iterations = iters })
+                          else Ok (ServerFirst { full-nonce = r-val, salt = salt-bytes, iterations = iters })
 
 -- | Process `server-first-bytes` and return `(client-final-bytes, ScramVerifier)`.
-scram-client-final: ScramClient -> Bytes -> Result String (Bytes, ScramVerifier)
-scram-client-final cli sf-bytes =
+client-final: Client -> Bytes -> Result String (Bytes, Verifier)
+client-final cli sf-bytes =
   case from-bytes sf-bytes of
     None -> Err "scram: server-first is not valid UTF-8"
     Some sf-str ->
-      case scram-parse-server-first sf-str of
+      case parse-server-first sf-str of
         Err e -> Err e
         Ok sf ->
           case strip-prefix cli.client-nonce sf.full-nonce of
@@ -339,25 +341,25 @@ scram-client-final cli sf-bytes =
               if sf.iterations < cli.min-iterations then
                 Err "scram: server iteration count below configured minimum"
               else
-                case scram-salted-password cli.algo (to-bytes cli.password) sf.salt sf.iterations of
+                case salted-password cli.algo (to-bytes cli.password) sf.salt sf.iterations of
                   Err e -> Err e
                   Ok salted-pw ->
-                    let client-key = scram-hmac cli.algo salted-pw (to-bytes "Client Key") in
-                    let stored-key = scram-hash cli.algo client-key in
-                    let server-key = scram-hmac cli.algo salted-pw (to-bytes "Server Key") in
-                    let c-b64 = base64-encode (gs2-cb-input cli.channel-binding cli.authzid) in
+                    let client-key = hmac cli.algo salted-pw (to-bytes "Client Key") in
+                    let stored-key = hash cli.algo client-key in
+                    let server-key = hmac cli.algo salted-pw (to-bytes "Server Key") in
+                    let c-b64 = encode (gs2-cb-input cli.channel-binding cli.authzid) in
                     let cf-no-proof = string/concat "c=" (string/concat c-b64 (string/concat ",r=" sf.full-nonce)) in
                     let auth-msg = string/concat (client-first-bare cli) (string/concat "," (string/concat sf-str (string/concat "," cf-no-proof))) in
                     let auth-bytes = to-bytes auth-msg in
-                    let client-sig = scram-hmac cli.algo stored-key auth-bytes in
-                    let client-proof = scram-xor-bytes client-key client-sig in
-                    let server-sig = scram-hmac cli.algo server-key auth-bytes in
-                    let cf-msg = string/concat cf-no-proof (string/concat ",p=" (base64-encode client-proof)) in
-                    Ok (to-bytes cf-msg, ScramVerifier { expected-server-sig = server-sig })
+                    let client-sig = hmac cli.algo stored-key auth-bytes in
+                    let client-proof = xor-bytes client-key client-sig in
+                    let server-sig = hmac cli.algo server-key auth-bytes in
+                    let cf-msg = string/concat cf-no-proof (string/concat ",p=" (encode client-proof)) in
+                    Ok (to-bytes cf-msg, Verifier { expected-server-sig = server-sig })
 
 -- | Constant-time verification of `server-final-message` (`v=<base64-sig>`).
-scram-client-verify-server: ScramVerifier -> Bytes -> Result String Unit
-scram-client-verify-server verifier sf-final-bytes =
+client-verify-server: Verifier -> Bytes -> Result String Unit
+client-verify-server verifier sf-final-bytes =
   case from-bytes sf-final-bytes of
     None -> Err "scram: server-final is not valid UTF-8"
     Some s ->
@@ -368,24 +370,24 @@ scram-client-verify-server verifier sf-final-bytes =
           case find-attr "v=" parts of
             None -> Err "scram: server-final missing v="
             Some v-b64 ->
-              case base64-decode v-b64 of
+              case decode v-b64 of
                 Err _ -> Err "scram: invalid base64 in server signature"
                 Ok got-sig ->
-                  if constant-bytes-equal got-sig verifier.expected-server-sig then Ok ()
+                  if bytes-equal got-sig verifier.expected-server-sig then Ok ()
                   else Err "scram: server signature mismatch"
 
 -- ---------------------------------------------------------------------------
 -- Server State Machine (RFC 5802 §5)
 -- ---------------------------------------------------------------------------
 
-data ScramStoredCredentials = {
+data StoredCredentials = {
   salt: Bytes,
   iterations: Nat,
   stored-key: Bytes,
   server-key: Bytes,
 
 }
-data ScramClientFirst = {
+data ClientFirst = {
   gs2-flag: String,
   authzid: Option String,
   username: String,
@@ -393,23 +395,23 @@ data ScramClientFirst = {
   bare: String,
 
 }
-data ScramServerSession = {
-  client-first: ScramClientFirst,
+data ServerSession = {
+  client-first: ClientFirst,
   full-nonce: String,
   server-first-str: String,
-  creds: ScramStoredCredentials,
+  creds: StoredCredentials,
 
 }
 -- | Derive salted `StoredKey` and `ServerKey` from a plaintext password for server storage.
-scram-derive-credentials: ScramAlgo -> String -> Bytes -> Nat -> Result String ScramStoredCredentials
-scram-derive-credentials algo password salt iterations =
-  case scram-salted-password algo (to-bytes password) salt iterations of
+derive-credentials: Algo -> String -> Bytes -> Nat -> Result String StoredCredentials
+derive-credentials algo password salt iterations =
+  case salted-password algo (to-bytes password) salt iterations of
     Err e -> Err e
     Ok salted-pw ->
-      let client-key = scram-hmac algo salted-pw (to-bytes "Client Key") in
-      let stored-key = scram-hash algo client-key in
-      let server-key = scram-hmac algo salted-pw (to-bytes "Server Key") in
-      Ok (ScramStoredCredentials {
+      let client-key = hmac algo salted-pw (to-bytes "Client Key") in
+      let stored-key = hash algo client-key in
+      let server-key = hmac algo salted-pw (to-bytes "Server Key") in
+      Ok (StoredCredentials {
         salt = salt,
         iterations = iterations,
         stored-key = stored-key,
@@ -423,8 +425,8 @@ join-commas xs = case xs of
   list/Cons s rest -> string/concat s (string/concat "," (join-commas rest))
 
 -- | Parse a client-first-message on the server side.
-scram-server-parse-client-first: Bytes -> Result String ScramClientFirst
-scram-server-parse-client-first raw =
+server-parse-client-first: Bytes -> Result String ClientFirst
+server-parse-client-first raw =
   case from-bytes raw of
     None -> Err "scram: client-first is not valid UTF-8"
     Some s ->
@@ -434,7 +436,7 @@ scram-server-parse-client-first raw =
             if eq-i64 (len-i64 (to-bytes az-field)) 0 then Ok None
             else case strip-prefix "a=" az-field of
               None -> Err "scram: invalid GS2 authzid field"
-              Some esc-az -> case scram-unescape-username esc-az of
+              Some esc-az -> case unescape-username esc-az of
                 Err e -> Err e
                 Ok u -> Ok (Some u)
           ) in
@@ -445,7 +447,7 @@ scram-server-parse-client-first raw =
               case find-attr "n=" bare-parts of
                 None -> Err "scram: client-first missing n="
                 Some esc-user ->
-                  case scram-unescape-username esc-user of
+                  case unescape-username esc-user of
                     Err e -> Err e
                     Ok user ->
                       case find-attr "r=" bare-parts of
@@ -454,7 +456,7 @@ scram-server-parse-client-first raw =
                           if eq-i64 (len-i64 (to-bytes cnonce)) 0 then
                             Err "scram: empty client nonce"
                           else
-                            Ok (ScramClientFirst {
+                            Ok (ClientFirst {
                               gs2-flag = gs2-flag,
                               authzid = az-opt,
                               username = user,
@@ -464,11 +466,11 @@ scram-server-parse-client-first raw =
         _ -> Err "scram: malformed client-first message"
 
 -- | Emit the server-first-message (`r=<client-nonce><server-nonce>,s=<salt-b64>,i=<iters>`).
-scram-server-challenge: ScramClientFirst -> String -> ScramStoredCredentials -> (Bytes, ScramServerSession)
-scram-server-challenge cf server-nonce creds =
+server-challenge: ClientFirst -> String -> StoredCredentials -> (Bytes, ServerSession)
+server-challenge cf server-nonce creds =
   let full-nonce = string/concat cf.client-nonce server-nonce in
-  let sf-str = string/concat "r=" (string/concat full-nonce (string/concat ",s=" (string/concat (base64-encode creds.salt) (string/concat ",i=" (nat-to-string creds.iterations))))) in
-  let sess = ScramServerSession {
+  let sf-str = string/concat "r=" (string/concat full-nonce (string/concat ",s=" (string/concat (encode creds.salt) (string/concat ",i=" (nat-to-string creds.iterations))))) in
+  let sess = ServerSession {
     client-first = cf,
     full-nonce = full-nonce,
     server-first-str = sf-str,
@@ -486,8 +488,8 @@ strip-proof-parts xs = case xs of
       None -> list/Cons p (strip-proof-parts rest)
 
 -- | Verify client-final-message on the server side in constant time and emit `v=<ServerSignature>`.
-scram-server-verify-client-final: ScramAlgo -> ScramServerSession -> ChannelBinding -> Bytes -> Result String Bytes
-scram-server-verify-client-final algo sess expected-cb cf-bytes =
+server-verify-client-final: Algo -> ServerSession -> ChannelBinding -> Bytes -> Result String Bytes
+server-verify-client-final algo sess expected-cb cf-bytes =
   case from-bytes cf-bytes of
     None -> Err "scram: client-final is not valid UTF-8"
     Some cf-str ->
@@ -501,24 +503,24 @@ scram-server-verify-client-final algo sess expected-cb cf-bytes =
               if ne-i64 (string/compare r-val sess.full-nonce) 0 then
                 Err "scram: client-final nonce mismatch"
               else
-                let want-c = base64-encode (gs2-cb-input expected-cb sess.client-first.authzid) in
+                let want-c = encode (gs2-cb-input expected-cb sess.client-first.authzid) in
                 if ne-i64 (string/compare c-b64 want-c) 0 then
                   Err "scram: channel binding data mismatch"
                 else
                   case find-attr "p=" parts of
                     None -> Err "scram: client-final missing p="
                     Some p-b64 ->
-                      case base64-decode p-b64 of
+                      case decode p-b64 of
                         Err _ -> Err "scram: invalid base64 client proof"
                         Ok client-proof ->
                           let cf-no-proof = join-commas (strip-proof-parts parts) in
                           let auth-msg = string/concat sess.client-first.bare (string/concat "," (string/concat sess.server-first-str (string/concat "," cf-no-proof))) in
                           let auth-bytes = to-bytes auth-msg in
-                          let client-sig = scram-hmac algo sess.creds.stored-key auth-bytes in
-                          let client-key = scram-xor-bytes client-proof client-sig in
-                          let computed-stored = scram-hash algo client-key in
-                          if not (constant-bytes-equal computed-stored sess.creds.stored-key) then
+                          let client-sig = hmac algo sess.creds.stored-key auth-bytes in
+                          let client-key = xor-bytes client-proof client-sig in
+                          let computed-stored = hash algo client-key in
+                          if not (bytes-equal computed-stored sess.creds.stored-key) then
                             Err "scram: invalid client proof"
                           else
-                            let server-sig = scram-hmac algo sess.creds.server-key auth-bytes in
-                            Ok (to-bytes (string/concat "v=" (base64-encode server-sig)))
+                            let server-sig = hmac algo sess.creds.server-key auth-bytes in
+                            Ok (to-bytes (string/concat "v=" (encode server-sig)))

@@ -5,13 +5,14 @@
 -- sites. Names the resolver keeps local are recorded as binders of their
 -- top-level clause, so a rename can tell when a new spelling is captured.
 
+import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/library
 import data/bool as bool
 import data/char as char
 import data/string as string
 import data/string (to-bytes)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-insert-nat, hash-map-lookup, hash-map-lookup-nat)
+import data/hash-map (HashMap, empty, insert-nat, lookup-nat)
 import data/list as list
 import data/machine (wrapping-add-u64)
 import text/lex/token (Span, span-col, span-end, span-start)
@@ -54,12 +55,12 @@ data SiteMap = {
 }
 
 name-table: list/List NamedSymbol -> NameTable
-name-table rows = list/foldl (\acc row -> case hash-map-lookup (row: NamedSymbol).ns-name acc of
+name-table rows = list/foldl (\acc row -> case hash-map/lookup (row: NamedSymbol).ns-name acc of
   Some _ -> acc
-  None -> hash-map-insert row.ns-name row.ns-symbol acc) hash-map-empty rows
+  None -> hash-map/insert row.ns-name row.ns-symbol acc) empty rows
 
 table-lookup: String -> list/List NameTable -> Option String
-table-lookup name layers = list/find-map (hash-map-lookup name) layers
+table-lookup name layers = list/find-map (hash-map/lookup name) layers
 
 binder-key: Nat -> String -> String
 binder-key chunk name = nat-to-string chunk <> ":" <> name
@@ -75,7 +76,7 @@ live-tokens tokens = list/filter (\t -> bool/not (t: TokenView).token-view-virtu
 statement-span: Span -> list/List TokenView -> Span
 statement-span start tokens = case drop-before (span-offset start) tokens of
   [] -> start
-  first : rest -> statement-end (span-col first.token-view-span) (token/line first.token-view-span) rest 0 first.token-view-span
+  first : rest -> statement-end (span-col first.token-view-span) (token/span-line first.token-view-span) rest 0 first.token-view-span
 
 drop-before: Nat -> list/List TokenView -> list/List TokenView
 drop-before at tokens = case tokens of
@@ -89,8 +90,8 @@ statement-end margin line-no tokens depth covered = case tokens of
     let sp = t.token-view-span
         s = t.token-view-spelling
         next = if s == "(" then depth + 1 else if s == ")" then saturating-sub depth 1 else depth
-    in if depth == 0 && token/line sp /= line-no && span-col sp <= margin then covered
-       else statement-end margin (token/line sp) rest next (Span (span-start covered) (span-end sp) (token/line covered) (span-col covered))
+    in if depth == 0 && token/span-line sp /= line-no && span-col sp <= margin then covered
+       else statement-end margin (token/span-line sp) rest next (Span (span-start covered) (span-end sp) (token/span-line covered) (span-col covered))
 
 ident?: TokenView -> Bool
 ident? t = t.token-view-kind == "var" || t.token-view-kind == "con" || t.token-view-kind == "typename"
@@ -111,11 +112,11 @@ type UseMap = HashMap Nat (list/List NameUse)
 
 use-map: list/List NameUse -> UseMap
 use-map uses = list/foldl (\acc use ->
-  let seen = case hash-map-lookup-nat (use: NameUse).use-at acc of Some found -> found; None -> []
-  in hash-map-insert-nat use.use-at (use : seen) acc) hash-map-empty uses
+  let seen = case lookup-nat (use: NameUse).use-at acc of Some found -> found; None -> []
+  in insert-nat use.use-at (use : seen) acc) empty uses
 
 uses-at: Nat -> UseMap -> list/List NameUse
-uses-at at uses = case hash-map-lookup-nat at uses of Some found -> found; None -> []
+uses-at at uses = case lookup-nat at uses of Some found -> found; None -> []
 
 -- ---------------------------------------------------------------- binders
 
@@ -125,7 +126,7 @@ collect-binders uses tokens chunk acc = case tokens of
   t : rest ->
     let here = if chunk-head? t then token-at t else chunk
         bound = list/filter (\use -> (use: NameUse).use-symbol == "") (uses-at (token-at t) uses)
-        next = list/foldl (\seen use -> hash-map-insert (binder-key here (use: NameUse).use-name) True seen) acc bound
+        next = list/foldl (\seen use -> hash-map/insert (binder-key here (use: NameUse).use-name) True seen) acc bound
     in collect-binders uses rest here next
 
 -- ---------------------------------------------------------------- scan
@@ -182,11 +183,11 @@ chunk-methods at rest methods = case methods of
 -- `name pattern = ...`, read up to the end of its line.
 defines-here?: U64 -> list/List TokenView -> Bool
 defines-here? line-no rest = case rest of
-  t : more | token/line t.token-view-span == line-no -> t.token-view-spelling == "=" || defines-here? line-no more
+  t : more | token/span-line t.token-view-span == line-no -> t.token-view-spelling == "=" || defines-here? line-no more
   _ -> False
 
 owner-of: Facts -> String -> (String, String)
-owner-of facts symbol = case hash-map-lookup symbol facts.fa-owners of Some pair -> pair; None -> ("", "")
+owner-of facts symbol = case hash-map/lookup symbol facts.fa-owners of Some pair -> pair; None -> ("", "")
 
 -- A declaration name leads its clause, follows a constructor bar, or
 -- follows a declaration keyword. It binds the name instead of reading it.
@@ -208,7 +209,7 @@ resolved-use facts at written name = list/find-map (\use ->
   else (let (home, member) = owner-of facts use.use-symbol in if member == name then Some use.use-symbol else None)) (uses-at at facts.fa-uses)
 
 bound?: Facts -> Nat -> String -> Bool
-bound? facts chunk name = case hash-map-lookup (binder-key chunk name) facts.fa-binders of Some _ -> True; None -> False
+bound? facts chunk name = case hash-map/lookup (binder-key chunk name) facts.fa-binders of Some _ -> True; None -> False
 
 symbol-of: Facts -> Scan -> Bool -> Span -> String -> String -> (String, Bool)
 symbol-of facts st at-margin chain qualifier name =
@@ -242,7 +243,7 @@ site-of facts st at-margin line-first t rest =
        None ->
          let (symbol, sure) = symbol-of facts st at-margin chain qualifier name
              declared = qualifier == "" && (declares? facts st at-margin line-first symbol
-               || st.sc-quoted && line-first && defines-here? (token/line last) rest)
+               || st.sc-quoted && line-first && defines-here? (token/span-line last) rest)
          in if symbol == "" then []
             -- Nested modules and `meta` rules are not resolved, so a plain word
             -- there may be a parameter as well as a library name.
@@ -270,7 +271,7 @@ attribute-sites facts chunk t =
       -- Drop `#[` and the closing bracket, which would not lex alone.
       interior = string-drop 2 (string-take (offset-u64 (saturating-sub (string/length text) 1)) text)
       tokens = list/map (relocate (wrapping-add-u64 (span-start t.token-view-span) 2)) (live-tokens (tokens-of-source (to-bytes interior)))
-      quiet = Facts hash-map-empty facts.fa-binders facts.fa-layers facts.fa-home facts.fa-owners []
+      quiet = Facts empty facts.fa-binders facts.fa-layers facts.fa-home facts.fa-owners []
       found = scan quiet tokens (Scan chunk "" 0 [] "" "" None False [] [] [] False)
       named = case tokens of head : _ -> list/elem head.token-view-spelling term-attributes; [] -> False
   in if bool/not named then [] else list/map (\s -> Site AttributeSite (s: Site).site-chain s.site-last s.site-qualifier s.site-name s.site-symbol chunk False) found
@@ -286,7 +287,7 @@ step facts st0 t rest =
   let at = token-at t
       s = t.token-view-spelling
       kind = t.token-view-kind
-      line-no = token/line t.token-view-span
+      line-no = token/span-line t.token-view-span
       line-first = line-no /= st0.sc-line
       at-margin = chunk-head? t
       imports = drop-past at st0.sc-imports
@@ -319,7 +320,7 @@ classify: IdentityIndex -> list/List NameTable -> ModuleIdentity -> SiteMap
 classify index layers m =
   let tokens = live-tokens (tokens-of-module m.mi-file)
       uses = use-map m.mi-uses
-      binders = collect-binders uses tokens 0 hash-map-empty
+      binders = collect-binders uses tokens 0 empty
       imports = list/map (\iv -> statement-span (iv: ImportView).import-span tokens) (module-imports m.mi-parsed)
       facts = Facts uses binders layers m.mi-name index.ii-owners m.mi-methods
   in SiteMap (scan facts tokens (Scan 0 "" 0 [] "" "" None False imports [] [] False)) binders

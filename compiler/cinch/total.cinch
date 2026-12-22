@@ -2,6 +2,7 @@
 -- not a body. Only this module can construct the checked graph/function
 -- handles; the complete graph is typed and checked for dependency cycles.
 -- These standalone version-1 artifacts are not yet admitted by cinchif.
+import data/hash-map as hash-map
 import data/list as list
 import data/string as string
 import data/bool as bool
@@ -13,7 +14,7 @@ import cinch/total-rules (valid-sort, decimal-number, operation-type)
 import cinch/document
 import data/bytes (get, len)
 import data/string (to-bytes)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (sort-by)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/nat (from-int, to-int)
@@ -78,7 +79,7 @@ sorts rows = case rows of
 find-row: String -> TotalRows -> Option TotalRow
 find-row name rows = case rows of
   SingleRow identity row -> if name == identity then Some row else None
-  IndexedRows count table -> hash-map-lookup name table
+  IndexedRows count table -> hash-map/lookup name table
 row-count: TotalRows -> Nat
 row-count rows = case rows of SingleRow identity row -> 1; IndexedRows count table -> count
 row-body: TotalRow -> Json
@@ -170,17 +171,17 @@ acyclic-calls-f fuel definitions path visited targets =
   else case targets of
     [] -> Some visited
     name : rest -> case visited of
-      VisitedRows done size selected -> case hash-map-lookup name done of
+      VisitedRows done size selected -> case hash-map/lookup name done of
         Some prior -> acyclic-calls-f (fuel - 1) definitions path visited rest
-        None -> case (hash-map-lookup name path, find-row name definitions) of
-          (None, Some declaration) -> (case acyclic-calls-f (fuel - 1) definitions (hash-map-insert name () path) visited (declaration.targets) of
+        None -> case (hash-map/lookup name path, find-row name definitions) of
+          (None, Some declaration) -> (case acyclic-calls-f (fuel - 1) definitions (hash-map/insert name () path) visited (declaration.targets) of
             Some (VisitedRows checked count reached) ->
-              acyclic-calls-f (fuel - 1) definitions path (VisitedRows (hash-map-insert name declaration checked) (count + 1) (declaration : reached)) rest
+              acyclic-calls-f (fuel - 1) definitions path (VisitedRows (hash-map/insert name declaration checked) (count + 1) (declaration : reached)) rest
             None -> None)
           other -> None
 
 walk-calls: TotalRows -> list/List String -> Option VisitedRows
-walk-calls rows roots = acyclic-calls-f 1000000 rows hash-map-empty (VisitedRows hash-map-empty 0 []) roots
+walk-calls rows roots = acyclic-calls-f 1000000 rows empty (VisitedRows empty 0 []) roots
 definition-name: Json -> Option String
 definition-name declaration = let name = text (field "identity" declaration) in
   if string/length name > 0 && fields ["identity", "parameters", "result", "body"] declaration then Some name else None
@@ -200,8 +201,8 @@ definition-row bodies declaration position =
 index-definitions: Option PackedBodyTable -> Json -> Nat -> HashMap String TotalRow -> list/List TotalRow -> Option (TotalRows, list/List TotalRow)
 index-definitions bodies rows position table indexed = case rows of
   JArr declaration rest -> case definition-row bodies declaration position of
-    Some row -> let name = row.name in (case hash-map-lookup name table of
-      None -> index-definitions bodies rest (position + 1) (hash-map-insert name row table) (row : indexed)
+    Some row -> let name = row.name in (case hash-map/lookup name table of
+      None -> index-definitions bodies rest (position + 1) (hash-map/insert name row table) (row : indexed)
       Some duplicate -> None)
     None -> None
   JArrEnd -> Some (IndexedRows position table, indexed)
@@ -224,7 +225,7 @@ all-packed-rows rows = all (\row -> case row of
 valid-single-definition: TotalRow -> Bool
 valid-single-definition row = case row of
   TotalRow name position original parameters result body targets (Some term) -> (case targets of [] -> True; other -> False)
-  other -> valid-definition (IndexedRows 0 hash-map-empty) row
+  other -> valid-definition (IndexedRows 0 empty) row
 
 check-total-graph: Json -> Option TotalGraph
 check-total-graph doc = check-graph None doc None
@@ -252,7 +253,7 @@ check-graph bodies doc root = if fields ["version", "definitions"] doc && (case 
         if (case root of Some required -> name == required; None -> True) && valid-single-definition row
         then Some (TotalGraph (Some doc) (SingleRow name row) [row]) else None
       None -> None)
-    other -> case index-definitions bodies definitions 0 hash-map-empty [] of
+    other -> case index-definitions bodies definitions 0 empty [] of
       Some (rows, indexed) ->
         if (all-packed-rows indexed || valid-definitions rows indexed) && check-graph-roots rows indexed root then Some (TotalGraph (Some doc) rows (reverse indexed))
         else None
@@ -590,20 +591,20 @@ data TotalCompatibility = {
   orderings: HashMap String TotalFunction,
 }
 empty-total-compatibility: TotalCompatibility
-empty-total-compatibility = TotalCompatibility hash-map-empty hash-map-empty hash-map-empty
+empty-total-compatibility = TotalCompatibility empty empty empty
 remember-descriptor: TotalFunction -> HashMap String TotalFunction -> Option (HashMap String TotalFunction)
 remember-descriptor function descriptors = let name = total-identity function in
-  case hash-map-lookup name descriptors of
-    None -> Some (hash-map-insert name function descriptors)
+  case hash-map/lookup name descriptors of
+    None -> Some (hash-map/insert name function descriptors)
     Some old -> if total-function-equal old function then Some descriptors else None
 remember-graph-rows: list/List TotalRow -> HashMap String TotalRow -> HashMap String TotalFunction -> HashMap String TotalFunction -> Option (HashMap String TotalRow)
 remember-graph-rows rows known projections orderings = case rows of
   row : rest ->
     let name = row.name in
-    case (hash-map-lookup name projections, hash-map-lookup name orderings) of
+    case (hash-map/lookup name projections, hash-map/lookup name orderings) of
       (None, None) ->
-        case hash-map-lookup name known of
-          None -> remember-graph-rows rest (hash-map-insert name row known) projections orderings
+        case hash-map/lookup name known of
+          None -> remember-graph-rows rest (hash-map/insert name row known) projections orderings
           Some prior -> if same-total-row row prior then remember-graph-rows rest known projections orderings else None
       other -> None
   [] -> Some known
@@ -613,12 +614,12 @@ extend-total-compatibility function context = case context of
     MkTotalFunction (TotalGraph doc table ordered) name -> (case remember-graph-rows ordered rows projections orderings of
       Some known -> Some (TotalCompatibility known projections orderings)
       None -> None)
-    MkSourceProjection name domain result steps -> (case hash-map-lookup name rows of
+    MkSourceProjection name domain result steps -> (case hash-map/lookup name rows of
       Some row -> None
       None -> (case remember-descriptor function projections of
         Some known -> Some (TotalCompatibility rows known orderings)
         None -> None))
-    MkKeyedOrdering name less greater -> (case hash-map-lookup name rows of
+    MkKeyedOrdering name less greater -> (case hash-map/lookup name rows of
       Some row -> None
       None -> (case remember-descriptor function orderings of
         Some known -> Some (TotalCompatibility rows projections known)

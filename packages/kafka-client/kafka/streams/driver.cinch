@@ -1,6 +1,9 @@
 -- | Kafka Streams execution engine: in-process `TopologyTestDriver` for
 -- deterministic testing and live `run-streams-poll-cycle` bridging Consumer & Producer.
 
+import kafka/streams/dsl as dsl
+import kafka/client/kernel as kernel
+import data/mutable/var as var
 import data/list as list
 import data/string as string
 import data/bool
@@ -8,57 +11,62 @@ import data/bytes
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/mutable/var
+import data/mutable/var (Var, read, write)
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import kafka/common
-import kafka/errors
-import kafka/serde
-import kafka/topic
-import kafka/client/consumer
-import kafka/client/kernel
-import kafka/client/producer
-import kafka/streams/types
-import kafka/streams/topology
-import kafka/streams/dsl
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import kafka/common (ConsumerRecord)
+import kafka/errors (SerializationError, UnknownError, Error, mk-kafka-error)
+import kafka/serde (serialize, deserialize)
+import kafka/topic (Topic)
+import kafka/client/consumer (Consumer, poll)
+import kafka/client/kernel (
+  st-phase-created, st-phase-running, st-phase-committing, st-evt-start-restore, st-evt-restore-done,
+  st-evt-process, st-evt-begin-commit, st-evt-finish-commit, st-evt-crash, streams-kernel-step,
+  StreamsRecovery, streams-recovery-step, st-evt-replay)
+import kafka/client/producer (Producer, send)
+import kafka/streams/types (RawStreamRecord, Window)
+import kafka/streams/topology (Topology)
+import kafka/streams/dsl (
+  RuntimeState, TopicBuffer, runtime-state-empty, runtime-lookup-kv, runtime-lookup-window,
+  runtime-read-output, NodeAction, StreamGraph, builder-graph)
 
-export TopologyTestDriver, test-driver-new, driver-topology
-export driver-pipe-input, driver-pipe-typed
-export driver-read-output, driver-read-output-typed
-export driver-get-kv-store, driver-get-window-store, driver-advance-wall-clock
+export TopologyTestDriver, test-driver-new, topology
+export pipe-input, pipe-typed
+export read-output, read-output-typed
+export get-kv-store, get-window-store, advance-wall-clock
 export run-streams-poll-cycle
-export StreamsCheckpoint, driver-checkpoint, driver-from-checkpoint
-export driver-crash, driver-restore, driver-recovery-state
+export Checkpoint, checkpoint, from-checkpoint
+export crash, restore, recovery-state
 export execute-stream-record
 
 -- Checkpoints are values: callers own durable storage. This driver does not
 -- claim atomicity with remote Kafka output/source offset transactions.
-data StreamsCheckpoint
-  | MkStreamsCheckpoint: RuntimeState -> StreamsRecovery -> StreamsCheckpoint
+data Checkpoint
+  | MkStreamsCheckpoint: RuntimeState -> StreamsRecovery -> Checkpoint
 
 data TopologyTestDriver (r: Region)
-  | MkTestDriver: StreamGraph -> Var r RuntimeState -> Var r StreamsRecovery -> Var r StreamsCheckpoint -> TopologyTestDriver r
+  | MkTestDriver: StreamGraph -> Var r RuntimeState -> Var r StreamsRecovery -> Var r Checkpoint -> TopologyTestDriver r
 
-test-driver-new: forall (r: Region). StreamsBuilder r -> [Mut r] TopologyTestDriver r
+test-driver-new: forall (r: Region). dsl/Builder r -> [Mut r] TopologyTestDriver r
 test-driver-new b =
-  let restoring = kernel-next (streams-kernel-step st-phase-created 1 st-evt-start-restore) in
-  let ready = kernel-next (streams-kernel-step restoring 1 st-evt-restore-done) in
+  let restoring = kernel/next (streams-kernel-step st-phase-created 1 st-evt-start-restore) in
+  let ready = kernel/next (streams-kernel-step restoring 1 st-evt-restore-done) in
   let running = StreamsRecovery {
     phase = ready, changelog-end = 0, store-offset = 0,
     processed-src = 0, committed-src = 0
   } in
-  MkTestDriver (builder-graph b) (var-new runtime-state-empty) (var-new running)
-    (var-new (MkStreamsCheckpoint runtime-state-empty running))
+  MkTestDriver (builder-graph b) (var/new runtime-state-empty) (var/new running)
+    (var/new (MkStreamsCheckpoint runtime-state-empty running))
 
-driver-topology: forall (r: Region). TopologyTestDriver r -> Topology
-driver-topology d = case d of
+topology: forall (r: Region). TopologyTestDriver r -> Topology
+topology d = case d of
   MkTestDriver g _ _ _ -> g.topology
 
-driver-recovery-state: forall (r: Region). TopologyTestDriver r -> [Mut r] StreamsRecovery
-driver-recovery-state drv = case drv of
-  MkTestDriver _ _ recovery-var _ -> var-read recovery-var
+recovery-state: forall (r: Region). TopologyTestDriver r -> [Mut r] StreamsRecovery
+recovery-state drv = case drv of
+  MkTestDriver _ _ recovery-var _ -> read recovery-var
 
 without-outputs: RuntimeState -> RuntimeState
 without-outputs rt = RuntimeState {
@@ -68,12 +76,12 @@ without-outputs rt = RuntimeState {
 
 -- | Acknowledge delivery of all pending outputs and capture an atomic local
 -- state checkpoint. Persist the returned value before treating it as durable.
-driver-checkpoint: forall (r: Region). TopologyTestDriver r -> [Mut r] Result String StreamsCheckpoint
-driver-checkpoint drv = case drv of
+checkpoint: forall (r: Region). TopologyTestDriver r -> [Mut r] Result String Checkpoint
+checkpoint drv = case drv of
   MkTestDriver _ rt-var recovery-var checkpoint-var -> do
-    s <- var-read recovery-var
+    s <- read recovery-var
     case eq-u8 s.phase st-phase-running && s.processed-src == s.committed-src of
-      True -> Ok (var-read checkpoint-var)
+      True -> Ok (read checkpoint-var)
       False ->
         let begun = (if eq-u8 s.phase st-phase-committing then Some s
           else streams-recovery-step s st-evt-begin-commit) in
@@ -83,22 +91,22 @@ driver-checkpoint drv = case drv of
             case streams-recovery-step committing st-evt-finish-commit of
               None -> Err "streams checkpoint finish rejected"
               Some next -> do
-                cur-rt <- var-read rt-var
+                cur-rt <- read rt-var
                 let rt = without-outputs cur-rt
                 let checkpoint = MkStreamsCheckpoint rt next
-                _ <- var-write rt-var rt
-                _ <- var-write recovery-var next
-                _ <- var-write checkpoint-var checkpoint
+                _ <- write rt-var rt
+                _ <- write recovery-var next
+                _ <- write checkpoint-var checkpoint
                 Ok checkpoint
 
-driver-crash: forall (r: Region). TopologyTestDriver r -> [Mut r] Result String Unit
-driver-crash drv = case drv of
+crash: forall (r: Region). TopologyTestDriver r -> [Mut r] Result String Unit
+crash drv = case drv of
   MkTestDriver _ rt-var recovery-var _ ->
-    case streams-recovery-step (var-read recovery-var) st-evt-crash of
+    case streams-recovery-step (read recovery-var) st-evt-crash of
       None -> Err "streams crash requires a running or committing task"
       Some next -> do
-        _ <- var-write recovery-var next
-        _ <- var-write rt-var runtime-state-empty
+        _ <- write recovery-var next
+        _ <- write rt-var runtime-state-empty
         Ok ()
 
 replay-checkpoint: StreamsRecovery -> StreamsRecovery
@@ -107,34 +115,34 @@ replay-checkpoint s =
     None -> s
     Some next -> replay-checkpoint next
 
-driver-restore: forall (r: Region). TopologyTestDriver r -> [Mut r] Result String Unit
-driver-restore drv = case drv of
+restore: forall (r: Region). TopologyTestDriver r -> [Mut r] Result String Unit
+restore drv = case drv of
   MkTestDriver _ rt-var recovery-var checkpoint-var ->
-    case streams-recovery-step (var-read recovery-var) st-evt-start-restore of
+    case streams-recovery-step (read recovery-var) st-evt-start-restore of
       None -> Err "streams restore requires a crashed/created task"
       Some restoring ->
         let replayed = replay-checkpoint restoring in
         case streams-recovery-step replayed st-evt-restore-done of
           None -> Err "streams checkpoint has not caught up"
           Some next ->
-            case var-read checkpoint-var of
+            case read checkpoint-var of
               MkStreamsCheckpoint rt _ -> do
-                _ <- var-write rt-var rt
-                _ <- var-write recovery-var next
+                _ <- write rt-var rt
+                _ <- write recovery-var next
                 Ok ()
 
-driver-from-checkpoint: forall (r: Region). StreamsBuilder r -> StreamsCheckpoint -> [Mut r] Result String (TopologyTestDriver r)
-driver-from-checkpoint b checkpoint = case checkpoint of
+from-checkpoint: forall (r: Region). dsl/Builder r -> Checkpoint -> [Mut r] Result String (TopologyTestDriver r)
+from-checkpoint b checkpoint = case checkpoint of
   MkStreamsCheckpoint _ recovery ->
     case streams-recovery-step recovery st-evt-crash of
       None -> Err "invalid streams checkpoint phase"
       Some created -> do
         g <- builder-graph b
-        rt-var <- var-new runtime-state-empty
-        rec-var <- var-new created
-        cp-var <- var-new checkpoint
+        rt-var <- var/new runtime-state-empty
+        rec-var <- var/new created
+        cp-var <- var/new checkpoint
         let drv = MkTestDriver g rt-var rec-var cp-var
-        case driver-restore drv of
+        case restore drv of
           Err e -> Err e
           Ok _ -> Ok drv
 
@@ -190,13 +198,13 @@ execute-stream-record graph rec rt =
   run-nodes-on-record graph.actions (sources-for rec.topic graph.actions) rec rt
 
 -- | Processing updates the same recovery counters used by the checked model.
-driver-pipe-input: forall (r: Region). TopologyTestDriver r -> String -> Option Bytes -> Option Bytes -> I64 -> [Mut r] Result String Unit
-driver-pipe-input drv topic key-opt val-opt ts = case drv of
+pipe-input: forall (r: Region). TopologyTestDriver r -> String -> Option Bytes -> Option Bytes -> I64 -> [Mut r] Result String Unit
+pipe-input drv topic key-opt val-opt ts = case drv of
   MkTestDriver g rt-var recovery-var _ ->
-    case streams-recovery-step (var-read recovery-var) st-evt-process of
+    case streams-recovery-step (read recovery-var) st-evt-process of
       None -> Err "streams task is not in Running/restored phase"
       Some next -> do
-        rt <- var-read rt-var
+        rt <- read rt-var
         let rec = RawStreamRecord {
           topic = topic, partition = 0, offset = 0, timestamp = ts,
           key = key-opt, val = val-opt, headers = list/Nil
@@ -204,20 +212,20 @@ driver-pipe-input drv topic key-opt val-opt ts = case drv of
         case execute-stream-record g rec rt of
           Err e -> Err e
           Ok rt1 -> do
-            _ <- var-write rt-var rt1
-            _ <- var-write recovery-var next
+            _ <- write rt-var rt1
+            _ <- write recovery-var next
             Ok ()
 
-driver-pipe-typed: forall (r: Region) k v. TopologyTestDriver r -> Topic k v -> Option k -> v -> I64 -> [Mut r] Result String Unit
-driver-pipe-typed drv top k-opt v ts =
-  let kb = case k-opt of None -> None; Some k -> Some (serde-serialize top.key-serde k) in
-  let vb = Some (serde-serialize top.val-serde v) in
-  driver-pipe-input drv top.name kb vb ts
+pipe-typed: forall (r: Region) k v. TopologyTestDriver r -> Topic k v -> Option k -> v -> I64 -> [Mut r] Result String Unit
+pipe-typed drv top k-opt v ts =
+  let kb = case k-opt of None -> None; Some k -> Some (serialize top.key-serde k) in
+  let vb = Some (serialize top.val-serde v) in
+  pipe-input drv top.name kb vb ts
 
-driver-read-output: forall (r: Region). TopologyTestDriver r -> String -> [Mut r] list/List RawStreamRecord
-driver-read-output drv topic = case drv of
+read-output: forall (r: Region). TopologyTestDriver r -> String -> [Mut r] list/List RawStreamRecord
+read-output drv topic = case drv of
   MkTestDriver _ rt-var _ _ -> do
-    rt <- var-read rt-var
+    rt <- read rt-var
     runtime-read-output rt topic
 
 decode-typed-outputs: forall k v. Topic k v -> list/List RawStreamRecord -> Result String (list/List (Option k, v, I64))
@@ -226,7 +234,7 @@ decode-typed-outputs top xs = case xs of
   list/Cons r rest ->
     let k-res = (case r.key of
       None -> Ok None
-      Some kb -> case serde-deserialize top.key-serde kb of
+      Some kb -> case deserialize top.key-serde kb of
         Err e -> Err e
         Ok k -> Ok (Some k)) in
     case k-res of
@@ -235,34 +243,34 @@ decode-typed-outputs top xs = case xs of
         case r.val of
           None -> decode-typed-outputs top rest
           Some vb ->
-            case serde-deserialize top.val-serde vb of
+            case deserialize top.val-serde vb of
               Err e -> Err e
               Ok v ->
                 case decode-typed-outputs top rest of
                   Err e -> Err e
                   Ok more -> Ok (list/Cons (k-opt, v, r.timestamp) more)
 
-driver-read-output-typed: forall (r: Region) k v. TopologyTestDriver r -> Topic k v -> [Mut r] Result String (list/List (Option k, v, I64))
-driver-read-output-typed drv top =
-  decode-typed-outputs top (driver-read-output drv top.name)
+read-output-typed: forall (r: Region) k v. TopologyTestDriver r -> Topic k v -> [Mut r] Result String (list/List (Option k, v, I64))
+read-output-typed drv top =
+  decode-typed-outputs top (read-output drv top.name)
 
-driver-get-kv-store: forall (r: Region). TopologyTestDriver r -> String -> Bytes -> [Mut r] Option Bytes
-driver-get-kv-store drv sname k = case drv of
+get-kv-store: forall (r: Region). TopologyTestDriver r -> String -> Bytes -> [Mut r] Option Bytes
+get-kv-store drv sname k = case drv of
   MkTestDriver _ rt-var _ _ -> do
-    rt <- var-read rt-var
+    rt <- read rt-var
     runtime-lookup-kv rt sname k
 
-driver-get-window-store: forall (r: Region). TopologyTestDriver r -> String -> Bytes -> I64 -> I64 -> [Mut r] list/List (Window, Bytes)
-driver-get-window-store drv sname k from-ms to-ms = case drv of
+get-window-store: forall (r: Region). TopologyTestDriver r -> String -> Bytes -> I64 -> I64 -> [Mut r] list/List (Window, Bytes)
+get-window-store drv sname k from-ms to-ms = case drv of
   MkTestDriver _ rt-var _ _ -> do
-    rt <- var-read rt-var
+    rt <- read rt-var
     runtime-lookup-window rt sname k from-ms to-ms
 
-driver-advance-wall-clock: forall (r: Region). TopologyTestDriver r -> I64 -> [Mut r] Unit
-driver-advance-wall-clock drv delta-ms = case drv of
+advance-wall-clock: forall (r: Region). TopologyTestDriver r -> I64 -> [Mut r] Unit
+advance-wall-clock drv delta-ms = case drv of
   MkTestDriver _ rt-var _ _ -> do
-    rt <- var-read rt-var
-    var-write rt-var (RuntimeState {
+    rt <- read rt-var
+    write rt-var (RuntimeState {
       kv-stores = rt.kv-stores,
       window-stores = rt.window-stores,
       outputs = rt.outputs,
@@ -273,23 +281,23 @@ driver-advance-wall-clock drv delta-ms = case drv of
 -- Live Streams bridge: poll Consumer -> run Topology -> produce to output topics
 -- ---------------------------------------------------------------------------
 
-feed-consumer-records: forall (r: Region). TopologyTestDriver r -> list/List ConsumerRecord -> Nat -> [Mut r] Result KafkaError Nat
+feed-consumer-records: forall (r: Region). TopologyTestDriver r -> list/List ConsumerRecord -> Nat -> [Mut r] Result Error Nat
 feed-consumer-records drv crs count = case crs of
   list/Nil -> Ok count
   list/Cons cr rest ->
-    case driver-pipe-input drv cr.topic cr.key cr.val cr.timestamp of
+    case pipe-input drv cr.topic cr.key cr.val cr.timestamp of
       Err msg -> Err (mk-kafka-error SerializationError msg)
       Ok _ -> feed-consumer-records drv rest (count + 1)
 
-produce-topic-records: forall (r: Region). Producer r -> list/List RawStreamRecord -> [IO, Mut r, Cancel r] Result KafkaError Unit
+produce-topic-records: forall (r: Region). Producer r -> list/List RawStreamRecord -> [IO, Mut r, Cancel r] Result Error Unit
 produce-topic-records prod recs = case recs of
   list/Nil -> Ok ()
   list/Cons r rest ->
-    case producer-send prod r.topic r.key r.val r.headers of
+    case send prod r.topic r.key r.val r.headers of
       Err e -> Err e
       Ok _ -> produce-topic-records prod rest
 
-flush-driver-outputs: forall (r: Region). Producer r -> list/List TopicBuffer -> [IO, Mut r, Cancel r] Result KafkaError Unit
+flush-driver-outputs: forall (r: Region). Producer r -> list/List TopicBuffer -> [IO, Mut r, Cancel r] Result Error Unit
 flush-driver-outputs prod bufs = case bufs of
   list/Nil -> Ok ()
   list/Cons tb rest ->
@@ -297,38 +305,38 @@ flush-driver-outputs prod bufs = case bufs of
       Err e -> Err e
       Ok _ -> flush-driver-outputs prod rest
 
-finish-live-commit: forall (r: Region). Producer r -> TopologyTestDriver r -> Nat -> [IO, Mut r, Cancel r] Result KafkaError Nat
+finish-live-commit: forall (r: Region). Producer r -> TopologyTestDriver r -> Nat -> [IO, Mut r, Cancel r] Result Error Nat
 finish-live-commit prod drv processed = case drv of
   MkTestDriver _ rt-var _ _ -> do
     -- Retain pending outputs until delivery succeeds; on error the next cycle
     -- retries this commit before polling more input (at-least-once delivery).
-    rt <- var-read rt-var
+    rt <- read rt-var
     case flush-driver-outputs prod rt.outputs of
       Err e -> Err e
-      Ok _ -> case driver-checkpoint drv of
+      Ok _ -> case checkpoint drv of
         Err e -> Err (mk-kafka-error UnknownError e)
         Ok _ -> Ok processed
 
 -- | Live bridge with local checkpoint recovery. Remote outputs and source
 -- offsets are NOT an atomic transaction: use external coordination for EOS.
 -- After driver-crash/restore callers must seek input to their saved offsets.
-run-streams-poll-cycle: forall (r: Region). Consumer r -> Producer r -> TopologyTestDriver r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Nat
+run-streams-poll-cycle: forall (r: Region). Consumer r -> Producer r -> TopologyTestDriver r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Nat
 run-streams-poll-cycle cons prod drv timeout-ms = case drv of
   MkTestDriver _ _ recovery-var _ -> do
-    s <- var-read recovery-var
+    s <- read recovery-var
     if eq-u8 s.phase st-phase-committing then finish-live-commit prod drv 0
       else if ne-u8 s.phase st-phase-running then
         Err (mk-kafka-error UnknownError "streams poll requires a restored task")
       else
-        case consumer-poll cons timeout-ms of
+        case poll cons timeout-ms of
           Err e -> Err e
           Ok crs ->
             case feed-consumer-records drv crs 0 of
               Err e -> Err e
               Ok processed ->
                 if processed == 0 then Ok 0
-                else case streams-recovery-step (var-read recovery-var) st-evt-begin-commit of
+                else case streams-recovery-step (read recovery-var) st-evt-begin-commit of
                   None -> Err (mk-kafka-error UnknownError "streams begin commit rejected")
                   Some next -> do
-                    _ <- var-write recovery-var next
+                    _ <- write recovery-var next
                     finish-live-commit prod drv processed

@@ -10,6 +10,8 @@
 -- saturated boundary value alongside a range error when overflow occurs.
 -- Byte-appending functions return fresh buffers without mutating caller
 -- prefixes.
+import text/builder as builder
+import data/unicode/kernel as kernel
 import data/bytes as bytes
 import data/string as string
 import data/nat as nat
@@ -24,15 +26,15 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (Builder, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import data/unicode/kernel
+import data/string hiding (Builder, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/unicode/kernel (is-graphic-code, is-print-code)
 import data/wide (u64-to-u128, wrapping-u128-to-u64, wrapping-mul-u128, wrapping-add-u128, wrapping-shl-u128, wrapping-shr-u128, bit-or-u128, leading-zeros-u128)
 import relation/eq
-import text/builder
+import text/builder (Builder, add-string, add-bytes, add-nat, run, bytes)
 import text/show
 
 export int-size
-export StrconvError, StrconvSyntax, StrconvRange, StrconvBadBase, StrconvBadBitSize, StrconvBadFormat, strconv-error-message
+export Error, Syntax, Range, BadBase, BadBitSize, BadFormat, error-message
 export parse-bool, format-bool, append-bool
 export parse-int, parse-int-with-clamp, parse-uint, parse-uint-with-clamp, atoi, atoi-with-clamp
 export format-int, format-uint, itoa, append-int, append-uint
@@ -56,40 +58,40 @@ int-size: Nat
 int-size = 64
 
 -- | Why a string conversion failed.
-data StrconvError
+data Error
   -- | The input string does not satisfy the expected literal or numeric grammar.
-  | StrconvSyntax: StrconvError
+  | Syntax: Error
   -- | The parsed numeric value overflows the target representation.
-  | StrconvRange: StrconvError
+  | Range: Error
   -- | The requested numeric base is outside the supported range.
-  | StrconvBadBase: StrconvError
+  | BadBase: Error
   -- | The requested integer bit width is outside 0..64.
-  | StrconvBadBitSize: StrconvError
+  | BadBitSize: Error
   -- | The requested floating-point format specifier is not one of b, e, E, f, g, G, x, X.
-  | StrconvBadFormat: StrconvError
+  | BadFormat: Error
 
 -- | Structural equality for conversion errors.
-instance Eq_StrconvError: Eq StrconvError
+instance Eq_StrconvError: Eq Error
   (==) a b = eq-i64 (error-tag a) (error-tag b)
   (/=) a b = ne-i64 (error-tag a) (error-tag b)
 
 -- | Numeric tag for an error variant.
-error-tag: StrconvError -> I64
+error-tag: Error -> I64
 error-tag err = case err of
-  StrconvSyntax -> 0
-  StrconvRange -> 1
-  StrconvBadBase -> 2
-  StrconvBadBitSize -> 3
-  StrconvBadFormat -> 4
+  Syntax -> 0
+  Range -> 1
+  BadBase -> 2
+  BadBitSize -> 3
+  BadFormat -> 4
 
 -- | Human-readable message describing a conversion error.
-strconv-error-message: StrconvError -> String
-strconv-error-message err = case err of
-  StrconvSyntax -> "invalid syntax"
-  StrconvRange -> "value out of range"
-  StrconvBadBase -> "invalid base"
-  StrconvBadBitSize -> "invalid bit size"
-  StrconvBadFormat -> "invalid format"
+error-message: Error -> String
+error-message err = case err of
+  Syntax -> "invalid syntax"
+  Range -> "value out of range"
+  BadBase -> "invalid base"
+  BadBitSize -> "invalid bit size"
+  BadFormat -> "invalid format"
 
 -- ---------------------------------------------------------------------
 -- Byte and ASCII helpers.
@@ -169,7 +171,7 @@ builder-add-byte: InRange 0 255 Nat -> Builder -> Builder
 builder-add-byte b acc =
   let buf = new 1 in
   let u = set buf 0 b in
-  builder-add-bytes buf acc
+  add-bytes buf acc
 
 -- | Append two bytes to a Builder.
 builder-add-two: InRange 0 255 Nat -> InRange 0 255 Nat -> Builder -> Builder
@@ -177,7 +179,7 @@ builder-add-two b0 b1 acc =
   let buf = new 2 in
   let u0 = set buf 0 b0 in
   let u1 = set buf 1 b1 in
-  builder-add-bytes buf acc
+  add-bytes buf acc
 
 -- | Append a Unicode scalar value's UTF-8 encoding to a Builder.
 builder-add-utf8-cp: Nat -> Builder -> Builder
@@ -185,7 +187,7 @@ builder-add-utf8-cp cp acc =
   let w = utf8-encode-width cp in
   let buf = new w in
   let u = if 0 + utf8-encode-width cp <= bytes/len buf then utf8-encode-into buf 0 cp else 0 in
-  builder-add-bytes buf acc
+  add-bytes buf acc
 
 -- | Append n copies of an ASCII byte to a Builder.
 builder-add-repeat-byte: Nat -> InRange 0 255 Nat -> Builder -> Builder
@@ -194,7 +196,7 @@ builder-add-repeat-byte count ch acc =
   else
     let buf = new count in
     let u = fill-byte-loop buf 0 ch in
-    builder-add-bytes buf acc
+    add-bytes buf acc
 
 -- | Fill every slot of a byte buffer with one constant byte value.
 fill-byte-loop: Bytes -> Nat -> InRange 0 255 Nat -> Unit
@@ -209,11 +211,11 @@ fill-byte-loop buf i ch =
 -- ---------------------------------------------------------------------
 
 -- | Parse a boolean string accepting 1, t, T, TRUE, true, True, 0, f, F, FALSE, false, False.
-parse-bool: String -> Result StrconvError Bool
+parse-bool: String -> Result Error Bool
 parse-bool s =
   if s == "1" || s == "t" || s == "T" || s == "true" || s == "TRUE" || s == "True" then Ok True
   else if s == "0" || s == "f" || s == "F" || s == "false" || s == "FALSE" || s == "False" then Ok False
-  else Err StrconvSyntax
+  else Err Syntax
 
 -- | Format a boolean as "true" or "false".
 format-bool: Bool -> String
@@ -368,7 +370,7 @@ resolve-uint-base-str s start end base =
 
 -- | Fast base-10 unsigned parser using SWAR 8-digit chunks with exact overflow/syntax fallback.
 #[diverges]
-parse-uint-dec-fast: String -> I64 -> I64 -> I64 -> Bool -> U64 -> U64 -> Bool -> (U64, Option StrconvError)
+parse-uint-dec-fast: String -> I64 -> I64 -> I64 -> Bool -> U64 -> U64 -> Bool -> (U64, Option Error)
 parse-uint-dec-fast s orig-start i end base0 max-val acc saw-us =
   if ge-i64 (wrapping-sub-i64 end i) 8 && le-u64 acc 184467440736 then
     let word = string/load-le64-at s i in
@@ -385,30 +387,30 @@ parse-uint-dec-fast s orig-start i end base0 max-val acc saw-us =
     parse-uint-dec-scalar s orig-start i end base0 max-val acc saw-us
 
 -- | Scalar base-10 unsigned tail/fallback loop using unboxed `U8`/`I64`/`U64` arithmetic.
-parse-uint-dec-scalar: String -> I64 -> I64 -> I64 -> Bool -> U64 -> U64 -> Bool -> (U64, Option StrconvError)
+parse-uint-dec-scalar: String -> I64 -> I64 -> I64 -> Bool -> U64 -> U64 -> Bool -> (U64, Option Error)
 parse-uint-dec-scalar s orig-start i end base0 max-val acc saw-us =
   if ge-i64 i end then
-    if saw-us && not (underscore-ok-str s orig-start end) then (0, Some StrconvSyntax)
+    if saw-us && not (underscore-ok-str s orig-start end) then (0, Some Syntax)
     else (acc, None)
   else
     let c = string/get-u8-at s i in
     let d = wrapping-sub-u8 c 48 in
     if lt-u8 d 10 then
-      if ge-u64 acc 1844674407370955162 then (max-val, Some StrconvRange)
+      if ge-u64 acc 1844674407370955162 then (max-val, Some Range)
       else
         let prod = wrapping-mul-u64 acc 10 in
         let next = wrapping-add-u64 prod (u8-to-u64 d) in
-        if lt-u64 next prod || gt-u64 next max-val then (max-val, Some StrconvRange)
+        if lt-u64 next prod || gt-u64 next max-val then (max-val, Some Range)
         else parse-uint-dec-scalar s orig-start (wrapping-add-i64 i 1) end base0 max-val next saw-us
     else if eq-u8 c 95 && base0 then
       parse-uint-dec-scalar s orig-start (wrapping-add-i64 i 1) end base0 max-val acc True
-    else (0, Some StrconvSyntax)
+    else (0, Some Syntax)
 
 -- | General base (2..36) unsigned digit accumulation loop directly over a `String` slice.
-parse-uint-base-loop: String -> I64 -> I64 -> I64 -> Bool -> U8 -> U64 -> U64 -> U64 -> U64 -> Bool -> (U64, Option StrconvError)
+parse-uint-base-loop: String -> I64 -> I64 -> I64 -> Bool -> U8 -> U64 -> U64 -> U64 -> U64 -> Bool -> (U64, Option Error)
 parse-uint-base-loop s orig-start i end base0 eff-base-u8 b64 cutoff max-val acc saw-us =
   if ge-i64 i end then
-    if saw-us && not (underscore-ok-str s orig-start end) then (0, Some StrconvSyntax)
+    if saw-us && not (underscore-ok-str s orig-start end) then (0, Some Syntax)
     else (acc, None)
   else
     let c = string/get-u8-at s i in
@@ -416,25 +418,25 @@ parse-uint-base-loop s orig-start i end base0 eff-base-u8 b64 cutoff max-val acc
       parse-uint-base-loop s orig-start (wrapping-add-i64 i 1) end base0 eff-base-u8 b64 cutoff max-val acc True
     else
       let d = base-digit-u8 c in
-      if ge-u8 d eff-base-u8 then (0, Some StrconvSyntax)
-      else if ge-u64 acc cutoff then (max-val, Some StrconvRange)
+      if ge-u8 d eff-base-u8 then (0, Some Syntax)
+      else if ge-u64 acc cutoff then (max-val, Some Range)
       else
         let prod = wrapping-mul-u64 acc b64 in
         let next = wrapping-add-u64 prod (u8-to-u64 d) in
-        if lt-u64 next prod || gt-u64 next max-val then (max-val, Some StrconvRange)
+        if lt-u64 next prod || gt-u64 next max-val then (max-val, Some Range)
         else parse-uint-base-loop s orig-start (wrapping-add-i64 i 1) end base0 eff-base-u8 b64 cutoff max-val next saw-us
 
 -- | Parse an unsigned integer directly from a `String` slice `[start, end)` without copying.
-parse-uint-str: String -> I64 -> I64 -> I64 -> I64 -> (U64, Option StrconvError)
+parse-uint-str: String -> I64 -> I64 -> I64 -> I64 -> (U64, Option Error)
 parse-uint-str s start end base bit-size =
-  if ge-i64 start end then (0, Some StrconvSyntax)
+  if ge-i64 start end then (0, Some Syntax)
   else
     let base0 = eq-i64 base 0 in
-    if not base0 && (lt-i64 base 2 || gt-i64 base 36) then (0, Some StrconvBadBase)
+    if not base0 && (lt-i64 base 2 || gt-i64 base 36) then (0, Some BadBase)
     else
       case resolve-uint-base-str s start end base of
         (eff-base, digit-start) ->
-          if lt-i64 bit-size 0 || gt-i64 bit-size 64 then (0, Some StrconvBadBitSize)
+          if lt-i64 bit-size 0 || gt-i64 bit-size 64 then (0, Some BadBitSize)
           else
             let eff-bits = if eq-i64 bit-size 0 then (64: I64) else bit-size in
             let max-val = uint-max-val eff-bits in
@@ -447,21 +449,21 @@ parse-uint-str s start end base bit-size =
               parse-uint-base-loop s start digit-start end base0 eff-base-u8 b64 cutoff max-val 0 False
 
 -- | Parse an unsigned integer, returning both the value (clamped to the bit-size maximum on overflow) and any error.
-parse-uint-with-clamp: String -> I64 -> I64 -> (U64, Option StrconvError)
+parse-uint-with-clamp: String -> I64 -> I64 -> (U64, Option Error)
 parse-uint-with-clamp s base bit-size =
   parse-uint-str s 0 (byte-length-i64 s) base bit-size
 
 -- | Parse an unsigned integer in the given base (0, or 2..36) and bit size (0..64).
-parse-uint: String -> I64 -> I64 -> Result StrconvError U64
+parse-uint: String -> I64 -> I64 -> Result Error U64
 parse-uint s base bit-size = case parse-uint-with-clamp s base bit-size of
   (v, None) -> Ok v
   (_, Some e) -> Err e
 
 -- | Parse a signed integer, returning both the value (clamped to the bit-size minimum or maximum on overflow) and any error.
-parse-int-with-clamp: String -> I64 -> I64 -> (I64, Option StrconvError)
+parse-int-with-clamp: String -> I64 -> I64 -> (I64, Option Error)
 parse-int-with-clamp s base bit-size =
   let len = byte-length-i64 s in
-  if eq-i64 len 0 then (0, Some StrconvSyntax)
+  if eq-i64 len 0 then (0, Some Syntax)
   else
     let b0 = string/get-u8-at s 0 in
     let neg = eq-u8 b0 45 in
@@ -470,36 +472,36 @@ parse-int-with-clamp s base bit-size =
       (un, err) ->
         case err of
           Some e ->
-            if e /= StrconvRange then (0, Some e)
+            if e /= Range then (0, Some e)
             else clamp-signed un neg bit-size
           None -> clamp-signed un neg bit-size
 
 -- | Apply signed range bounds and sign negation for a parsed unsigned magnitude.
-clamp-signed: U64 -> Bool -> I64 -> (I64, Option StrconvError)
+clamp-signed: U64 -> Bool -> I64 -> (I64, Option Error)
 clamp-signed un neg bit-size =
   let eff-bits = if eq-i64 bit-size 0 then (64: I64) else bit-size in
   let shift = wrapping-i64-to-u32 (wrapping-sub-i64 eff-bits 1) in
   let cutoff = wrapping-shl-u64 1 shift in
   if not neg && ge-u64 un cutoff then
-    (wrapping-u64-to-i64 (wrapping-sub-u64 cutoff 1), Some StrconvRange)
+    (wrapping-u64-to-i64 (wrapping-sub-u64 cutoff 1), Some Range)
   else if neg && gt-u64 un cutoff then
-    (wrapping-neg-i64 (wrapping-u64-to-i64 cutoff), Some StrconvRange)
+    (wrapping-neg-i64 (wrapping-u64-to-i64 cutoff), Some Range)
   else
     let n = wrapping-u64-to-i64 un in
     (if neg then wrapping-neg-i64 n else n, None)
 
 -- | Parse a signed integer in the given base (0, or 2..36) and bit size (0..64).
-parse-int: String -> I64 -> I64 -> Result StrconvError I64
+parse-int: String -> I64 -> I64 -> Result Error I64
 parse-int s base bit-size = case parse-int-with-clamp s base bit-size of
   (v, None) -> Ok v
   (_, Some e) -> Err e
 
 -- | Parse a base-10 64-bit signed integer, returning the clamped value alongside any error.
-atoi-with-clamp: String -> (I64, Option StrconvError)
+atoi-with-clamp: String -> (I64, Option Error)
 atoi-with-clamp s = parse-int-with-clamp s 10 0
 
 -- | Parse a base-10 64-bit signed integer.
-atoi: String -> Result StrconvError I64
+atoi: String -> Result Error I64
 atoi s = parse-int s 10 0
 
 -- | Format an unsigned 64-bit integer in base 10 with optional leading minus into one exact-length buffer.
@@ -562,17 +564,17 @@ append-dec-bytes dst u neg =
   else dst
 
 -- | Format an unsigned 64-bit integer in the given base (2..36) using lowercase letters a..z.
-format-uint: U64 -> I64 -> Result StrconvError String
+format-uint: U64 -> I64 -> Result Error String
 format-uint u base =
-  if lt-i64 base 2 || gt-i64 base 36 then Err StrconvBadBase
+  if lt-i64 base 2 || gt-i64 base 36 then Err BadBase
   else if eq-i64 base 10 then Ok (from-u64 u)
   else if eq-i64 base 16 then Ok (from-hex-u64 u)
   else Ok (ascii-bytes-to-string (format-uint-bytes u base False))
 
 -- | Format a signed 64-bit integer in the given base (2..36) using lowercase letters a..z.
-format-int: I64 -> I64 -> Result StrconvError String
+format-int: I64 -> I64 -> Result Error String
 format-int i base =
-  if lt-i64 base 2 || gt-i64 base 36 then Err StrconvBadBase
+  if lt-i64 base 2 || gt-i64 base 36 then Err BadBase
   else if eq-i64 base 10 then Ok (string/from-i64 i)
   else
     let neg = lt-i64 i 0 in
@@ -584,9 +586,9 @@ itoa: I64 -> String
 itoa i = string/from-i64 i
 
 -- | Append the base-b representation of a signed 64-bit integer to a byte buffer.
-append-int: Bytes -> I64 -> I64 -> Result StrconvError Bytes
+append-int: Bytes -> I64 -> I64 -> Result Error Bytes
 append-int dst i base =
-  if lt-i64 base 2 || gt-i64 base 36 then Err StrconvBadBase
+  if lt-i64 base 2 || gt-i64 base 36 then Err BadBase
   else
     let neg = lt-i64 i 0 in
     let mag = if neg then wrapping-neg-u64 (wrapping-i64-to-u64 i) else wrapping-i64-to-u64 i in
@@ -594,9 +596,9 @@ append-int dst i base =
     else Ok (append-raw-bytes dst (format-uint-bytes mag base neg))
 
 -- | Append the base-b representation of an unsigned 64-bit integer to a byte buffer.
-append-uint: Bytes -> U64 -> I64 -> Result StrconvError Bytes
+append-uint: Bytes -> U64 -> I64 -> Result Error Bytes
 append-uint dst u base =
-  if lt-i64 base 2 || gt-i64 base 36 then Err StrconvBadBase
+  if lt-i64 base 2 || gt-i64 base 36 then Err BadBase
   else if eq-i64 base 10 then Ok (append-dec-bytes dst u False)
   else Ok (append-raw-bytes dst (format-uint-bytes u base False))
 
@@ -1094,9 +1096,9 @@ is-valid-float-fmt fmt =
 
 -- | Format a binary64 floating-point value according to format specifier and precision.
 -- Supported formats: 'b', 'e', 'E', 'f', 'g', 'G', 'x', 'X'. Negative precision selects shortest round-trip digits.
-format-float64: F64 -> Char -> I64 -> Result StrconvError String
+format-float64: F64 -> Char -> I64 -> Result Error String
 format-float64 f fmt prec =
-  if not (is-valid-float-fmt fmt) then Err StrconvBadFormat
+  if not (is-valid-float-fmt fmt) then Err BadFormat
   else
     let bits = f64-bits f in
     let neg = ne-u64 (wrapping-shr-u64 bits 63) 0 in
@@ -1112,9 +1114,9 @@ format-float64 f fmt prec =
       Ok (format-float-finite True f neg mant exp 52 fmt prec)
 
 -- | Format a binary32 floating-point value according to format specifier and precision.
-format-float32: F32 -> Char -> I64 -> Result StrconvError String
+format-float32: F32 -> Char -> I64 -> Result Error String
 format-float32 f fmt prec =
-  if not (is-valid-float-fmt fmt) then Err StrconvBadFormat
+  if not (is-valid-float-fmt fmt) then Err BadFormat
   else
     let bits = f32-bits f in
     let neg = ne-u32 (wrapping-shr-u32 bits 31) 0 in
@@ -1130,13 +1132,13 @@ format-float32 f fmt prec =
       Ok (format-float-finite False (f32-to-f64 f) neg mant exp 23 fmt prec)
 
 -- | Append the formatted binary64 string to a byte buffer.
-append-float64: Bytes -> F64 -> Char -> I64 -> Result StrconvError Bytes
+append-float64: Bytes -> F64 -> Char -> I64 -> Result Error Bytes
 append-float64 dst f fmt prec = case format-float64 f fmt prec of
   Ok s -> Ok (append-raw-string dst s)
   Err e -> Err e
 
 -- | Append the formatted binary32 string to a byte buffer.
-append-float32: Bytes -> F32 -> Char -> I64 -> Result StrconvError Bytes
+append-float32: Bytes -> F32 -> Char -> I64 -> Result Error Bytes
 append-float32 dst f fmt prec = case format-float32 f fmt prec of
   Ok s -> Ok (append-raw-string dst s)
   Err e -> Err e
@@ -1167,14 +1169,14 @@ format-float-finite is64 f64-val neg mant exp mantbits fmt prec =
 fmt-b: Bool -> U64 -> I64 -> I64 -> String
 fmt-b neg mant exp mantbits =
   let e = wrapping-sub-i64 exp mantbits in
-  let b0 = if neg then builder-add-byte 45 builder-new else builder-new in
-  let b1 = builder-add-bytes (format-uint-bytes mant 10 False) b0 in
+  let b0 = if neg then builder-add-byte 45 builder/new else builder/new in
+  let b1 = add-bytes (format-uint-bytes mant 10 False) b0 in
   let b2 = builder-add-byte 112 b1 in
   let b3 = if ge-i64 e 0 then builder-add-byte 43 b2 else b2 in
   let eneg = lt-i64 e 0 in
   let emag = if eneg then wrapping-neg-u64 (wrapping-i64-to-u64 e) else wrapping-i64-to-u64 e in
-  let b4 = builder-add-bytes (format-uint-bytes emag 10 eneg) b3 in
-  builder-run b4
+  let b4 = add-bytes (format-uint-bytes emag 10 eneg) b3 in
+  run b4
 
 -- | Normalize a nonzero hex mantissa so its leading 1 sits at bit 60.
 #[diverges]
@@ -1224,7 +1226,7 @@ fmt-x neg mant0 exp0 mantbits upper prec =
   let rounded = case norm of (m, e) -> hex-round m e prec in
   case rounded of
     (mant, exp) ->
-      let b0 = if neg then builder-add-byte 45 builder-new else builder-new in
+      let b0 = if neg then builder-add-byte 45 builder/new else builder/new in
       let b1 = builder-add-two 48 (if upper then 88 else 120) b0 in
       let b2 = builder-add-byte (if eq-u64 (bit-and-u64 (wrapping-shr-u64 mant 60) 1) 0 then 48 else 49) b1 in
       let frac = wrapping-shl-u64 mant 4 in
@@ -1233,13 +1235,13 @@ fmt-x neg mant0 exp0 mantbits upper prec =
       let b5 = builder-add-byte (if lt-i64 exp 0 then 45 else 43) b4 in
       let aexp = i64-abs-nat exp in
       let b6 = append-exp-digits aexp b5 in
-      builder-run b6
+      run b6
 
 -- | Append an unsigned decimal exponent with at least 2 digits.
 append-exp-digits: Nat -> Builder -> Builder
 append-exp-digits e acc =
   if e < 10 then builder-add-two 48 (48 + e) acc
-  else builder-add-nat e acc
+  else add-nat e acc
 
 -- | Dispatch decimal digits to 'e'/'E', 'f', or 'g'/'G' rendering.
 format-decimal-digits: Bool -> Bool -> ExactDec -> Int -> Nat -> String
@@ -1268,24 +1270,24 @@ fmt-e: Bool -> ExactDec -> Int -> Nat -> String
 fmt-e neg dec prec efmt = case dec of
   ExactDec digs dp ->
     let nd = bytes/len digs in
-    let b0 = if neg then builder-add-byte 45 builder-new else builder-new in
+    let b0 = if neg then builder-add-byte 45 builder/new else builder/new in
     let b1 = if nd > 0 then builder-add-byte (get digs 0) b0 else builder-add-byte 48 b0 in
     let b2 = fmt-e-frac digs nd prec b1 in
     let b3 = if efmt == 69 then builder-add-byte 69 b2 else builder-add-byte 101 b2 in
     let exp = if nd == 0 then 0 else dp - 1 in
     let b4 = if exp < 0 then builder-add-byte 45 b3 else builder-add-byte 43 b3 in
     let aexp = if exp < 0 then (from-int (0 - exp): Nat) else from-int exp in
-    builder-run (append-exp-digits aexp b4)
+    run (append-exp-digits aexp b4)
 
 -- | Render fixed-point notation -dddd.dddd.
 fmt-f: Bool -> ExactDec -> Int -> String
 fmt-f neg dec prec = case dec of
   ExactDec digs dp ->
     let nd = bytes/len digs in
-    let b0 = if neg then builder-add-byte 45 builder-new else builder-new in
+    let b0 = if neg then builder-add-byte 45 builder/new else builder/new in
     let b1 = fmt-f-int digs nd dp b0 in
     let b2 = fmt-f-frac digs dp prec b1 in
-    builder-run b2
+    run b2
 
 -- | Append fractional digits for scientific notation when prec > 0.
 fmt-e-frac: Bytes -> Nat -> Int -> Builder -> Builder
@@ -1295,7 +1297,7 @@ fmt-e-frac digs nd prec b1 =
     let bdot = builder-add-byte 46 b1 in
     let avail = if nd > 1 then nd - 1 else 0 in
     let take = if avail < p then avail else p in
-    let bcopy = if take > 0 then builder-add-bytes (bytes-slice digs 1 (1 + take)) bdot else bdot in
+    let bcopy = if take > 0 then add-bytes (bytes-slice digs 1 (1 + take)) bdot else bdot in
     let pad = if p > take then p - take else 0 in
     builder-add-repeat-byte pad 48 bcopy
   else b1
@@ -1306,7 +1308,7 @@ fmt-f-int digs nd dp b0 =
   if dp > 0 then
     let dp-nat = from-int dp in
     let m = if nd < dp-nat then nd else dp-nat in
-    let bhead = if m > 0 then builder-add-bytes (bytes-slice digs 0 m) b0 else b0 in
+    let bhead = if m > 0 then add-bytes (bytes-slice digs 0 m) b0 else b0 in
     let pad = if dp-nat > m then dp-nat - m else 0 in
     builder-add-repeat-byte pad 48 bhead
   else builder-add-byte 48 b0
@@ -1340,7 +1342,7 @@ append-frac-digits digs dp i prec acc =
         let avail = nd - jn in
         let rem = prec - i in
         let take = if avail < rem then avail else rem in
-        append-frac-digits digs dp (i + take) prec (builder-add-bytes (bytes-slice digs jn (jn + take)) acc)
+        append-frac-digits digs dp (i + take) prec (add-bytes (bytes-slice digs jn (jn + take)) acc)
 
 -- ---------------------------------------------------------------------
 -- Floating-point parsing (specials, hex floats, exact decimals).
@@ -2131,37 +2133,37 @@ parse-float32-slow buf s0 e0 neg =
           (mag-bits, ovf) -> Some (f32-from-bits (bit-or-u32 sign-bit mag-bits), e0, ovf)
 
 -- | Parse a binary64 float, returning ±Inf alongside StrconvRange on overflow.
-parse-float64-with-clamp: String -> (F64, Option StrconvError)
+parse-float64-with-clamp: String -> (F64, Option Error)
 parse-float64-with-clamp s =
   let buf = to-bytes s in
   let len = bytes/len buf in
   case parse-float64-prefix buf 0 len of
-    None -> (0, Some StrconvSyntax)
+    None -> (0, Some Syntax)
     Some (v, next, ovf) ->
-      if next /= len then (0, Some StrconvSyntax)
-      else if ovf then (v, Some StrconvRange)
+      if next /= len then (0, Some Syntax)
+      else if ovf then (v, Some Range)
       else (v, None)
 
 -- | Parse a binary64 floating-point number (decimal, hexadecimal, NaN, or ±Inf/Infinity).
-parse-float64: String -> Result StrconvError F64
+parse-float64: String -> Result Error F64
 parse-float64 s = case parse-float64-with-clamp s of
   (v, None) -> Ok v
   (_, Some e) -> Err e
 
 -- | Parse a binary32 float, returning ±Inf alongside StrconvRange on overflow.
-parse-float32-with-clamp: String -> (F32, Option StrconvError)
+parse-float32-with-clamp: String -> (F32, Option Error)
 parse-float32-with-clamp s =
   let buf = to-bytes s in
   let len = bytes/len buf in
   case parse-float32-prefix buf 0 len of
-    None -> (0, Some StrconvSyntax)
+    None -> (0, Some Syntax)
     Some (v, next, ovf) ->
-      if next /= len then (0, Some StrconvSyntax)
-      else if ovf then (v, Some StrconvRange)
+      if next /= len then (0, Some Syntax)
+      else if ovf then (v, Some Range)
       else (v, None)
 
 -- | Parse a binary32 floating-point number with exact single-rounding IEEE-754 semantics.
-parse-float32: String -> Result StrconvError F32
+parse-float32: String -> Result Error F32
 parse-float32 s = case parse-float32-with-clamp s of
   (v, None) -> Ok v
   (_, Some e) -> Err e
@@ -2171,7 +2173,7 @@ parse-float32 s = case parse-float32-with-clamp s of
 -- ---------------------------------------------------------------------
 
 -- | Parse a 128-bit complex number (pair of F64), returning clamped components alongside StrconvRange on overflow.
-parse-complex128-with-clamp: String -> ((F64, F64), Option StrconvError)
+parse-complex128-with-clamp: String -> ((F64, F64), Option Error)
 parse-complex128-with-clamp s =
   let buf = to-bytes s in
   let len = bytes/len buf in
@@ -2179,33 +2181,33 @@ parse-complex128-with-clamp s =
   let start = if parens then (1: Nat) else 0 in
   let end = if parens && len >= 1 then len - 1 else len in
   case parse-float64-prefix buf start end of
-    None -> ((0, 0), Some StrconvSyntax)
+    None -> ((0, 0), Some Syntax)
     Some (re, pos, ovf1) ->
-      if pos == end then ((re, 0), if ovf1 then Some StrconvRange else None)
-      else if pos >= bytes/len buf then ((0, 0), Some StrconvSyntax)
+      if pos == end then ((re, 0), if ovf1 then Some Range else None)
+      else if pos >= bytes/len buf then ((0, 0), Some Syntax)
       else
         let sep = get buf pos in
         if sep == 105 then
-          if pos + 1 == end then ((0, re), if ovf1 then Some StrconvRange else None)
-          else ((0, 0), Some StrconvSyntax)
+          if pos + 1 == end then ((0, re), if ovf1 then Some Range else None)
+          else ((0, 0), Some Syntax)
         else if sep == 43 || sep == 45 then
           let im-start = (if sep == 43 && pos + 1 < end && pos + 1 < bytes/len buf && get buf (pos + 1) /= 43 then pos + 1 else pos) in
           case parse-float64-prefix buf im-start end of
-            None -> ((0, 0), Some StrconvSyntax)
+            None -> ((0, 0), Some Syntax)
             Some (im, pos2, ovf2) ->
               if pos2 + 1 == end && pos2 < bytes/len buf && get buf pos2 == 105 then
-                ((re, im), if ovf1 || ovf2 then Some StrconvRange else None)
-              else ((0, 0), Some StrconvSyntax)
-        else ((0, 0), Some StrconvSyntax)
+                ((re, im), if ovf1 || ovf2 then Some Range else None)
+              else ((0, 0), Some Syntax)
+        else ((0, 0), Some Syntax)
 
 -- | Parse a 128-bit complex number of the form N, Ni, or N±Ni (optionally parenthesized).
-parse-complex128: String -> Result StrconvError (F64, F64)
+parse-complex128: String -> Result Error (F64, F64)
 parse-complex128 s = case parse-complex128-with-clamp s of
   (v, None) -> Ok v
   (_, Some e) -> Err e
 
 -- | Parse a 64-bit complex number (pair of F32), returning clamped components alongside StrconvRange on overflow.
-parse-complex64-with-clamp: String -> ((F32, F32), Option StrconvError)
+parse-complex64-with-clamp: String -> ((F32, F32), Option Error)
 parse-complex64-with-clamp s =
   let buf = to-bytes s in
   let len = bytes/len buf in
@@ -2213,27 +2215,27 @@ parse-complex64-with-clamp s =
   let start = if parens then (1: Nat) else 0 in
   let end = if parens && len >= 1 then len - 1 else len in
   case parse-float32-prefix buf start end of
-    None -> ((0, 0), Some StrconvSyntax)
+    None -> ((0, 0), Some Syntax)
     Some (re, pos, ovf1) ->
-      if pos == end then ((re, 0), if ovf1 then Some StrconvRange else None)
-      else if pos >= bytes/len buf then ((0, 0), Some StrconvSyntax)
+      if pos == end then ((re, 0), if ovf1 then Some Range else None)
+      else if pos >= bytes/len buf then ((0, 0), Some Syntax)
       else
         let sep = get buf pos in
         if sep == 105 then
-          if pos + 1 == end then ((0, re), if ovf1 then Some StrconvRange else None)
-          else ((0, 0), Some StrconvSyntax)
+          if pos + 1 == end then ((0, re), if ovf1 then Some Range else None)
+          else ((0, 0), Some Syntax)
         else if sep == 43 || sep == 45 then
           let im-start = (if sep == 43 && pos + 1 < end && pos + 1 < bytes/len buf && get buf (pos + 1) /= 43 then pos + 1 else pos) in
           case parse-float32-prefix buf im-start end of
-            None -> ((0, 0), Some StrconvSyntax)
+            None -> ((0, 0), Some Syntax)
             Some (im, pos2, ovf2) ->
               if pos2 + 1 == end && pos2 < bytes/len buf && get buf pos2 == 105 then
-                ((re, im), if ovf1 || ovf2 then Some StrconvRange else None)
-              else ((0, 0), Some StrconvSyntax)
-        else ((0, 0), Some StrconvSyntax)
+                ((re, im), if ovf1 || ovf2 then Some Range else None)
+              else ((0, 0), Some Syntax)
+        else ((0, 0), Some Syntax)
 
 -- | Parse a 64-bit complex number of the form N, Ni, or N±Ni (optionally parenthesized).
-parse-complex64: String -> Result StrconvError (F32, F32)
+parse-complex64: String -> Result Error (F32, F32)
 parse-complex64 s = case parse-complex64-with-clamp s of
   (v, None) -> Ok v
   (_, Some e) -> Err e
@@ -2243,15 +2245,15 @@ wrap-complex-strings: String -> String -> String
 wrap-complex-strings re-str im-str =
   let im-bytes = to-bytes im-str in
   let needs-plus = bytes/len im-bytes == 0 || (get im-bytes 0 /= 43 && get im-bytes 0 /= 45) in
-  let b0 = builder-add-byte 40 builder-new in
-  let b1 = builder-add-string re-str b0 in
+  let b0 = builder-add-byte 40 builder/new in
+  let b1 = add-string re-str b0 in
   let b2 = if needs-plus then builder-add-byte 43 b1 else b1 in
-  let b3 = builder-add-string im-str b2 in
+  let b3 = add-string im-str b2 in
   let b4 = builder-add-two 105 41 b3 in
-  builder-run b4
+  run b4
 
 -- | Format a 128-bit complex number (real, imag) as "(a+bi)".
-format-complex128: (F64, F64) -> Char -> I64 -> Result StrconvError String
+format-complex128: (F64, F64) -> Char -> I64 -> Result Error String
 format-complex128 pair fmt prec = case pair of
   (re, im) -> case format-float64 re fmt prec of
     Err e -> Err e
@@ -2260,7 +2262,7 @@ format-complex128 pair fmt prec = case pair of
       Ok is -> Ok (wrap-complex-strings rs is)
 
 -- | Format a 64-bit complex number (real, imag) as "(a+bi)".
-format-complex64: (F32, F32) -> Char -> I64 -> Result StrconvError String
+format-complex64: (F32, F32) -> Char -> I64 -> Result Error String
 format-complex64 pair fmt prec = case pair of
   (re, im) -> case format-float32 re fmt prec of
     Err e -> Err e
@@ -2274,22 +2276,22 @@ format-complex64 pair fmt prec = case pair of
 
 -- | Report whether a Unicode scalar is printable (letters, marks, numbers, punctuation, symbols, and ASCII space).
 is-print: Char -> Bool
-is-print c = unicode-is-print c
+is-print c = kernel/is-print c
 
 -- | Report whether a Unicode scalar is a Unicode graphic character (categories L, M, N, P, S, and Zs).
 is-graphic: Char -> Bool
-is-graphic c = unicode-is-graphic c
+is-graphic c = kernel/is-graphic c
 
 -- | Printable predicate on a scalar code point as Nat.
 is-print-nat: Nat -> Bool
 is-print-nat cp =
-  if cp <= 1114111 then unicode-is-print-code (wrapping-i64-to-i32 (nat/to-i64 cp))
+  if cp <= 1114111 then is-print-code (wrapping-i64-to-i32 (nat/to-i64 cp))
   else False
 
 -- | Graphic predicate on a scalar code point as Nat.
 is-graphic-nat: Nat -> Bool
 is-graphic-nat cp =
-  if cp <= 1114111 then unicode-is-graphic-code (wrapping-i64-to-i32 (nat/to-i64 cp))
+  if cp <= 1114111 then is-graphic-code (wrapping-i64-to-i32 (nat/to-i64 cp))
   else False
 
 -- | Append `\xNN` escape for a single byte.
@@ -2300,7 +2302,7 @@ builder-add-hex2 b acc =
   let u1 = set buf 1 120 in
   let u2 = set buf 2 (hex-nibble-byte (nat/rem (nat/div b 16) 16) False) in
   let u3 = set buf 3 (hex-nibble-byte (nat/rem b 16) False) in
-  builder-add-bytes buf acc
+  add-bytes buf acc
 
 -- | Append `\uNNNN` escape for a BMP code point.
 builder-add-hex4: Nat -> Builder -> Builder
@@ -2312,7 +2314,7 @@ builder-add-hex4 cp acc =
   let u3 = set buf 3 (hex-nibble-byte (nat/rem (nat/div cp 256) 16) False) in
   let u4 = set buf 4 (hex-nibble-byte (nat/rem (nat/div cp 16) 16) False) in
   let u5 = set buf 5 (hex-nibble-byte (nat/rem cp 16) False) in
-  builder-add-bytes buf acc
+  add-bytes buf acc
 
 -- | Append `\UNNNNNNNN` escape for a supplementary code point.
 builder-add-hex8: Nat -> Builder -> Builder
@@ -2328,7 +2330,7 @@ builder-add-hex8 cp acc =
   let u7 = set buf 7 (hex-nibble-byte (nat/rem (nat/div cp 256) 16) False) in
   let u8 = set buf 8 (hex-nibble-byte (nat/rem (nat/div cp 16) 16) False) in
   let u9 = set buf 9 (hex-nibble-byte (nat/rem cp 16) False) in
-  builder-add-bytes buf acc
+  add-bytes buf acc
 
 -- | Append one escaped scalar value to a Builder according to delimiter, ASCII-only, and graphic-only flags.
 append-escaped-cp: Nat -> InRange 0 255 Nat -> Bool -> Bool -> Builder -> Builder
@@ -2369,9 +2371,9 @@ quote-bytes-loop buf i delim ascii-only graphic-only acc =
 -- | Quote raw bytes into a double-quoted literal string.
 quote-bytes-with: Bytes -> Bool -> Bool -> String
 quote-bytes-with buf ascii-only graphic-only =
-  let b0 = builder-add-byte 34 builder-new in
+  let b0 = builder-add-byte 34 builder/new in
   let b1 = quote-bytes-loop buf 0 34 ascii-only graphic-only b0 in
-  builder-run (builder-add-byte 34 b1)
+  run (builder-add-byte 34 b1)
 
 -- | Return a double-quoted literal representing raw bytes, escaping control, non-printable, and invalid UTF-8 bytes.
 quote-bytes: Bytes -> String
@@ -2412,9 +2414,9 @@ append-quote-to-graphic dst s = append-raw-string dst (quote-to-graphic s)
 -- | Quote a single Unicode scalar into a single-quoted character literal.
 quote-rune-with: Char -> Bool -> Bool -> String
 quote-rune-with c ascii-only graphic-only =
-  let b0 = builder-add-byte 39 builder-new in
+  let b0 = builder-add-byte 39 builder/new in
   let b1 = append-escaped-cp (code c) 39 ascii-only graphic-only b0 in
-  builder-run (builder-add-byte 39 b1)
+  run (builder-add-byte 39 b1)
 
 -- | Return a single-quoted character literal representing a Unicode scalar.
 quote-rune: Char -> String
@@ -2472,19 +2474,19 @@ parse-fixed-hex buf i count acc =
     Some d -> parse-fixed-hex buf (i + 1) (count - 1) (acc * 16 + d)
 
 -- | Decode one escaped or raw character from `buf` starting at `i`, returning (codepoint, multibyte, next-index).
-unquote-char-at: Bytes -> Nat -> Nat -> Result StrconvError (Nat, Bool, Nat)
+unquote-char-at: Bytes -> Nat -> Nat -> Result Error (Nat, Bool, Nat)
 unquote-char-at buf i q =
-  if i >= bytes/len buf then Err StrconvSyntax
+  if i >= bytes/len buf then Err Syntax
   else
     let b0 = get buf i in
-    if b0 == q && (q == 39 || q == 34) then Err StrconvSyntax
+    if b0 == q && (q == 39 || q == 34) then Err Syntax
     else if b0 >= 128 then
       case utf8-at buf i of
         Some (ch, w) -> Ok (code ch, True, i + w)
         None -> Ok (65533, True, i + 1)
     else if b0 /= 92 then
       Ok (b0, False, i + 1)
-    else if i + 1 >= bytes/len buf then Err StrconvSyntax
+    else if i + 1 >= bytes/len buf then Err Syntax
     else
       let c = get buf (i + 1) in
       let after = i + 2 in
@@ -2498,42 +2500,42 @@ unquote-char-at buf i q =
       else if c == 92 then Ok (92, False, after)
       else if c == 39 || c == 34 then
         if c == q then Ok (c, False, after)
-        else Err StrconvSyntax
+        else Err Syntax
       else if c == 120 then
         case parse-fixed-hex buf after 2 0 of
           Some v -> Ok (v, False, after + 2)
-          None -> Err StrconvSyntax
+          None -> Err Syntax
       else if c == 117 then
         case parse-fixed-hex buf after 4 0 of
           Some v ->
             case from-code v of
               Some _ -> Ok (v, True, after + 4)
-              None -> Err StrconvSyntax
-          None -> Err StrconvSyntax
+              None -> Err Syntax
+          None -> Err Syntax
       else if c == 85 then
         case parse-fixed-hex buf after 8 0 of
           Some v ->
             case from-code v of
               Some _ -> Ok (v, True, after + 8)
-              None -> Err StrconvSyntax
-          None -> Err StrconvSyntax
+              None -> Err Syntax
+          None -> Err Syntax
       else if c >= 48 && c <= 55 then
-        if after + 2 > bytes/len buf then Err StrconvSyntax
+        if after + 2 > bytes/len buf then Err Syntax
         else
           let c1 = get buf after in
           let c2 = get buf (after + 1) in
           if 48 <= c1 && c1 <= 55 then
             if 48 <= c2 && c2 <= 55 then
               let v = (c - 48) * 64 + (c1 - 48) * 8 + (c2 - 48) in
-              if v > 255 then Err StrconvSyntax
+              if v > 255 then Err Syntax
               else Ok (v, False, after + 2)
-            else Err StrconvSyntax
-          else Err StrconvSyntax
-      else Err StrconvSyntax
+            else Err Syntax
+          else Err Syntax
+      else Err Syntax
 
 -- | Decode the first character or byte escape in a quoted literal body.
 -- Returns the decoded character, whether it requires multibyte UTF-8 encoding, and the remaining tail string.
-unquote-char: String -> Char -> Result StrconvError (Char, Bool, String)
+unquote-char: String -> Char -> Result Error (Char, Bool, String)
 unquote-char s quote-ch =
   let buf = to-bytes s in
   let q = code quote-ch in
@@ -2541,12 +2543,12 @@ unquote-char s quote-ch =
     Err e -> Err e
     Ok (cp, mb, next) ->
       case from-code cp of
-        None -> Err StrconvSyntax
+        None -> Err Syntax
         Some ch ->
           let tail-bytes = bytes-slice buf next (bytes/len buf) in
           case from-bytes tail-bytes of
             Some tail -> Ok (ch, mb, tail)
-            None -> Err StrconvSyntax
+            None -> Err Syntax
 
 -- | Find the first occurrence of byte `needle` in `buf` at or after `i`.
 find-byte-from: Bytes -> Nat -> Nat -> Option Nat
@@ -2558,42 +2560,42 @@ find-byte-from buf i needle =
 -- | Copy bytes in [start, end) while stripping carriage returns ('\r').
 strip-cr-loop: Bytes -> Nat -> Nat -> Builder -> Bytes
 strip-cr-loop buf i end acc =
-  if i >= end || i >= bytes/len buf then builder-bytes acc
+  if i >= end || i >= bytes/len buf then bytes acc
   else
     let c = get buf i in
     if c == 13 then strip-cr-loop buf (i + 1) end acc
     else strip-cr-loop buf (i + 1) end (builder-add-byte c acc)
 
 -- | Parse a single-quoted, double-quoted, or backquoted prefix of `buf`, returning (unescaped-or-raw bytes, end-index).
-unquote-prefix-core: Bytes -> Bool -> Result StrconvError (Bytes, Nat)
+unquote-prefix-core: Bytes -> Bool -> Result Error (Bytes, Nat)
 unquote-prefix-core buf unescape =
   let len = bytes/len buf in
-  if len < 2 then Err StrconvSyntax
+  if len < 2 then Err Syntax
   else
     let q = get buf 0 in
     if q == 96 then
       case find-byte-from buf 1 96 of
-        None -> Err StrconvSyntax
+        None -> Err Syntax
         Some close-idx ->
           let end = close-idx + 1 in
           if not unescape then Ok (bytes-slice buf 0 end, end)
-          else Ok (strip-cr-loop buf 1 close-idx builder-new, end)
+          else Ok (strip-cr-loop buf 1 close-idx builder/new, end)
     else if q == 34 || q == 39 then
-      unquote-quoted-loop buf 1 q unescape builder-new
-    else Err StrconvSyntax
+      unquote-quoted-loop buf 1 q unescape builder/new
+    else Err Syntax
 
 -- | Tail-recursive loop scanning and optionally unescaping characters inside a single- or double-quoted literal.
 #[diverges]
-unquote-quoted-loop: Bytes -> Nat -> Nat -> Bool -> Builder -> Result StrconvError (Bytes, Nat)
+unquote-quoted-loop: Bytes -> Nat -> Nat -> Bool -> Builder -> Result Error (Bytes, Nat)
 unquote-quoted-loop buf i q unescape acc =
-  if i >= bytes/len buf then Err StrconvSyntax
+  if i >= bytes/len buf then Err Syntax
   else
     let c = get buf i in
     if c == q then
       let end = i + 1 in
-      if unescape then Ok (builder-bytes acc, end)
+      if unescape then Ok (bytes acc, end)
       else Ok (bytes-slice buf 0 end, end)
-    else if c == 10 then Err StrconvSyntax
+    else if c == 10 then Err Syntax
     else case unquote-char-at buf i q of
       Err e -> Err e
       Ok (cp, mb, next) ->
@@ -2601,13 +2603,13 @@ unquote-quoted-loop buf i q unescape acc =
         if q == 39 then
           if next < bytes/len buf && get buf next == 39 then
             let end = next + 1 in
-            if unescape then Ok (builder-bytes next-acc, end)
+            if unescape then Ok (bytes next-acc, end)
             else Ok (bytes-slice buf 0 end, end)
-          else Err StrconvSyntax
+          else Err Syntax
         else unquote-quoted-loop buf next q unescape next-acc
 
 -- | Return the verbatim quoted string literal at the prefix of `s`.
-quoted-prefix: String -> Result StrconvError String
+quoted-prefix: String -> Result Error String
 quoted-prefix s =
   let buf = to-bytes s in
   case unquote-prefix-core buf False of
@@ -2615,23 +2617,23 @@ quoted-prefix s =
     Ok (out, _) ->
       case from-bytes out of
         Some text -> Ok text
-        None -> Err StrconvSyntax
+        None -> Err Syntax
 
 -- | Interpret a single-quoted, double-quoted, or backquoted literal, returning its exact unescaped bytes.
-unquote-bytes: String -> Result StrconvError Bytes
+unquote-bytes: String -> Result Error Bytes
 unquote-bytes s =
   let buf = to-bytes s in
   case unquote-prefix-core buf True of
     Err e -> Err e
     Ok (out, end) ->
       if end == bytes/len buf then Ok out
-      else Err StrconvSyntax
+      else Err Syntax
 
 -- | Interpret a single-quoted, double-quoted, or backquoted literal as a UTF-8 string.
-unquote: String -> Result StrconvError String
+unquote: String -> Result Error String
 unquote s = case unquote-bytes s of
   Err e -> Err e
   Ok raw ->
     case from-bytes raw of
       Some text -> Ok text
-      None -> Err StrconvSyntax
+      None -> Err Syntax

@@ -1,14 +1,17 @@
 -- | cinch/watch/engine: reusable filesystem snapshot, glob/suffix filtering,
 -- and content-deduplicated change detection for `cinch watch` and `cinch hotpatch`.
 
+import data/path as path
+import effect/fs as fs
+import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/interface (sha256-hex)
 import data/bool (not)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/list (List, any, reverse)
 import data/option (Option, None, Some)
-import data/path (Path, path-from-string, path-join, path-to-string)
-import effect/fs (FileKind, FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read)
+import data/path (Path, from-string, to-string)
+import effect/fs (FileKind, IsDirectory, IsFile, file-meta-kind, list, read)
 import text/scan (string-contains, string-ends-with, string-starts-with)
 
 export WatchFilter (..), WatchDelta (..)
@@ -59,11 +62,11 @@ split-slash-chars cs cur acc = case cs of
 -- | Recursively snapshot matching files under `root` mapped to their SHA-256 hex digest.
 #[diverges]
 snapshot-tree: WatchFilter -> String -> [IO] HashMap String String
-snapshot-tree flt root = snapshot-dir flt (path-from-string root) "" hash-map-empty
+snapshot-tree flt root = snapshot-dir flt (from-string root) "" empty
 
 #[diverges]
 snapshot-dir: WatchFilter -> Path -> String -> HashMap String String -> [IO] HashMap String String
-snapshot-dir flt dir rel acc = case fs-list dir of
+snapshot-dir flt dir rel acc = case list dir of
   Err _ -> acc
   Ok names -> snapshot-entries flt dir rel names acc
 
@@ -72,21 +75,21 @@ snapshot-entry: WatchFilter -> Path -> String -> String -> HashMap String String
 snapshot-entry flt dir rel nm acc =
   if flt.wf-default-ignores && is-default-ignored nm then acc
   else
-    let full = path-join dir (path-from-string nm) in
+    let full = path/join dir (from-string nm) in
     let child-rel = if rel == "" then nm else rel <> "/" <> nm in
-    case fs-metadata full of
+    case fs/metadata full of
       Err _ -> acc
       Ok metadata -> snapshot-entry-kind flt full child-rel (file-meta-kind metadata) acc
 
 #[diverges]
 snapshot-entry-kind: WatchFilter -> Path -> String -> FileKind -> HashMap String String -> [IO] HashMap String String
 snapshot-entry-kind flt full child-rel kind acc = case kind of
-  FileIsDirectory -> snapshot-dir flt full child-rel acc
-  FileIsFile ->
+  IsDirectory -> snapshot-dir flt full child-rel acc
+  IsFile ->
     if not (matches-watch-filter flt child-rel) then acc
-    else case fs-read full of
+    else case read full of
       Err _ -> acc
-      Ok bs -> hash-map-insert (path-to-string full) (sha256-hex bs) acc
+      Ok bs -> hash-map/insert (to-string full) (sha256-hex bs) acc
   _ -> acc
 
 #[diverges]
@@ -100,8 +103,8 @@ snapshot-entries flt dir rel names acc = case names of
 -- | Compute changed and removed paths between two snapshots.
 diff-snapshots: HashMap String String -> HashMap String String -> WatchDelta
 diff-snapshots prev curr =
-  let curr-entries = hash-map-to-list curr
-      prev-entries = hash-map-to-list prev
+  let curr-entries = to-list curr
+      prev-entries = to-list prev
       changed = find-changed prev curr-entries []
       removed = find-removed curr prev-entries []
   in WatchDelta changed removed
@@ -109,13 +112,13 @@ diff-snapshots prev curr =
 find-changed: HashMap String String -> List (String, String) -> List String -> List String
 find-changed prev entries acc = case entries of
   [] -> reverse acc
-  (path, digest) : rest -> case hash-map-lookup path prev of
+  (path, digest) : rest -> case hash-map/lookup path prev of
     Some old | old == digest -> find-changed prev rest acc
     _ -> find-changed prev rest (path : acc)
 
 find-removed: HashMap String String -> List (String, String) -> List String -> List String
 find-removed curr entries acc = case entries of
   [] -> reverse acc
-  (path, _) : rest -> case hash-map-lookup path curr of
+  (path, _) : rest -> case hash-map/lookup path curr of
     Some _ -> find-removed curr rest acc
     None -> find-removed curr rest (path : acc)

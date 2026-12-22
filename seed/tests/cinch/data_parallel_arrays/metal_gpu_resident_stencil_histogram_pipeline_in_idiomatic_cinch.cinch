@@ -1,12 +1,14 @@
 import data/nat as nat
 import data/bool as bool
-import data/array
-import data/array/packed
-import data/array/compute
-import data/device
+import data/array as array
+import data/array/packed (from-i32s)
+import data/array/compute (Clamp, view2-data, view3-of, tabulate-u8, stencil-histogram-batch-u8)
+import data/device (
+  open-metal-required, close, reset-telemetry, upload, download-u32, buffer-free, stencil-histogram-u8,
+  report-bytes)
 import data/machine
 import data/bytes
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import data/result
 
 bytes-match-at: Bytes -> Bytes -> Nat -> Nat -> Bool
@@ -31,47 +33,47 @@ main =
       h = 32
       w = 32
       total = frames * h * w
-      imgs = array-tabulate-u8 total (\i -> if i <= 10000000 then wrapping-i64-to-u8 (wrapping-mul-i64 (nat/to-i64 i) 17) else 0)
-      weights = array-from-i32s [1, 1, 1, 1, 1, 1, 1, 1, 1]
-  in case device-open-metal-required () of
+      imgs = tabulate-u8 total (\i -> if i <= 10000000 then wrapping-i64-to-u8 (wrapping-mul-i64 (nat/to-i64 i) 17) else 0)
+      weights = from-i32s [1, 1, 1, 1, 1, 1, 1, 1, 1]
+  in case open-metal-required () of
     Err _ -> 1
-    Ok dev -> case device-upload dev imgs of
+    Ok dev -> case upload dev imgs of
       Err _ -> 2
-      Ok d-in -> case device-stencil-histogram-u8 dev d-in 32 32 32 weights 9 EdgeClamp 2 256 of
+      Ok d-in -> case stencil-histogram-u8 dev d-in 32 32 32 weights 9 Clamp 2 256 of
         Err _ -> 3
-        Ok d-hist -> case device-download-u32 dev d-hist of
+        Ok d-hist -> case download-u32 dev d-hist of
           Err _ -> 4
           Ok gpu-hist ->
-            let rep = device-report-bytes dev
-                _ = ignore (device-buffer-free d-in)
-                _ = ignore (device-buffer-free d-hist)
+            let rep = report-bytes dev
+                _ = ignore (buffer-free d-in)
+                _ = ignore (buffer-free d-hist)
                 -- Also verify few-large-frames launch plan on the same GPU context
-                _ = ignore (device-reset-telemetry dev)
+                _ = ignore (reset-telemetry dev)
                 f2 = 2
                 h2 = 256
                 w2 = 256
-                imgs2 = array-tabulate-u8 (f2 * h2 * w2) (\i -> if i <= 10000000 then wrapping-i64-to-u8 (wrapping-mul-i64 (nat/to-i64 i) 13) else 0)
-                ok2 = case device-upload dev imgs2 of
+                imgs2 = tabulate-u8 (f2 * h2 * w2) (\i -> if i <= 10000000 then wrapping-i64-to-u8 (wrapping-mul-i64 (nat/to-i64 i) 13) else 0)
+                ok2 = case upload dev imgs2 of
                   Err _ -> False
-                  Ok d2-in -> case device-stencil-histogram-u8 dev d2-in 2 256 256 weights 9 EdgeClamp 2 256 of
+                  Ok d2-in -> case stencil-histogram-u8 dev d2-in 2 256 256 weights 9 Clamp 2 256 of
                     Err _ -> False
-                    Ok d2-hist -> case device-download-u32 dev d2-hist of
+                    Ok d2-hist -> case download-u32 dev d2-hist of
                       Err _ -> False
                       Ok gpu-hist2 ->
-                        let rep2 = device-report-bytes dev
-                            _ = ignore (device-buffer-free d2-in)
-                            _ = ignore (device-buffer-free d2-hist)
-                        in array-length gpu-hist2 == f2 * 256 && bytes-has rep2 "few-large-frames" && bytes-has rep2 "\"uploads\":1" && bytes-has rep2 "\"downloads\":1"
-                _ = ignore (device-close dev)
+                        let rep2 = report-bytes dev
+                            _ = ignore (buffer-free d2-in)
+                            _ = ignore (buffer-free d2-hist)
+                        in array/length gpu-hist2 == f2 * 256 && bytes-has rep2 "few-large-frames" && bytes-has rep2 "\"uploads\":1" && bytes-has rep2 "\"downloads\":1"
+                _ = ignore (close dev)
             in if bool/not ok2 || bool/not (bytes-has rep "many-small-frames") || bool/not (bytes-has rep "\"uploads\":1") || bool/not (bytes-has rep "\"downloads\":1") then 8
             else case view3-of frames h w imgs of
               None -> 5
-              Some v3 -> case stencil-histogram-batch-u8 v3 weights 9 EdgeClamp 2 256 of
+              Some v3 -> case stencil-histogram-batch-u8 v3 weights 9 Clamp 2 256 of
                 None -> 6
                 Some cpu-v2 ->
                   let cpu-hist = view2-data cpu-v2
-                      g0 = case array-get gpu-hist 0 of Some x -> u32-to-i64 x; None -> (-1)
-                      c0 = case array-get cpu-hist 0 of Some x -> u32-to-i64 x; None -> (-2)
-                      g120 = case array-get gpu-hist 120 of Some x -> u32-to-i64 x; None -> (-1)
-                      c120 = case array-get cpu-hist 120 of Some x -> u32-to-i64 x; None -> (-2)
-                  in if array-length gpu-hist == frames * 256 && g0 == c0 && g120 == c120 then 0 else 7
+                      g0 = case array/get gpu-hist 0 of Some x -> u32-to-i64 x; None -> (-1)
+                      c0 = case array/get cpu-hist 0 of Some x -> u32-to-i64 x; None -> (-2)
+                      g120 = case array/get gpu-hist 120 of Some x -> u32-to-i64 x; None -> (-1)
+                      c120 = case array/get cpu-hist 120 of Some x -> u32-to-i64 x; None -> (-2)
+                  in if array/length gpu-hist == frames * 256 && g0 == c0 && g120 == c120 then 0 else 7

@@ -1,6 +1,7 @@
 -- Translation validation for a single recursive entry. This evaluator
 -- has no access to the optimizer's substitutions, decision stack or
 -- selected arms. Both executions start with arbitrary worker arguments.
+import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition, rewrite-term-equal)
@@ -11,7 +12,7 @@ import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
 import cinch/type (scheme-body)
 import cinch/type/subst (same-shape)
 import cinch/type/syntax (UFun, UFunEff, UType)
-import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-empty)
+import data/hash-map (HashMap, empty)
 import data/list (all, length-nat, reverse)
 import text/lex/token (Span)
 import algebra/semigroup
@@ -54,9 +55,9 @@ data Relation = {
 
 -- Only actual definitions from the current lowering scope may unfold.
 definition: HashMap String CoreDefinition -> String -> Option CoreDefinition
-definition defs name = case hash-map-lookup name defs of
+definition defs name = case hash-map/lookup name defs of
   Some d -> Some d
-  None -> hash-map-lookup ("#adapter:" <> name) defs
+  None -> hash-map/lookup ("#adapter:" <> name) defs
 
 -- Flattening a curried call is safe only when every application
 -- before the final argument is pure. A fixed closure must be pure
@@ -117,7 +118,7 @@ bind env ps xs = case (ps, xs) of
   -- Erased wrappers do not change the stored field. The operation
   -- that produced it is still compared with its original contract.
   (CPVar _ t id _ : rest, x : more) | matches-type (pe-base t) (pe-base (core-type x)) ->
-    bind (hash-map-insert id x env) rest more
+    bind (hash-map/insert id x env) rest more
   _ -> None
 
 -- Use a lexical environment, never a syntactic substitution. In
@@ -138,7 +139,7 @@ match-arm env name fields arms = case arms of
 open-body: HashMap Nat CoreTerm -> list/List CoreTerm -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
 open-body env xs term = case (xs, term) of
   ([], _) -> Some (env, term)
-  (x : rest, CLet _ _ id _ _ _ body) -> open-body (hash-map-insert id x env) rest body
+  (x : rest, CLet _ _ id _ _ _ body) -> open-body (hash-map/insert id x env) rest body
   _ -> None
 
 data Budget = {
@@ -169,7 +170,7 @@ evaluate-list rel env b xs k = case xs of
 #[diverges]
 execute: Relation -> Budget -> CoreDefinition -> list/List CoreTerm -> Observation
 execute rel b d args = case d.clauses of
-  [CoreClause _ ps body] -> case bind hash-map-empty ps args of
+  [CoreClause _ ps body] -> case bind empty ps args of
     Some env -> evaluate rel True env b body (\_ x -> Finish x)
     None -> Unknown
   _ -> Unknown
@@ -203,7 +204,7 @@ apply-values rel tailpos b sp h xs k = case pe-rebuild-spine sp h xs of
           [CoreClause _ ps body] | length-nat ps == length-nat xs && pe-term-nodes body <= 96
               && not (pe-mentions-global name body) ->
             (case pe-static-view sp 0 d ts [] xs of
-              Some view -> case open-body hash-map-empty xs view of
+              Some view -> case open-body empty xs view of
                 Some (local, rhs) -> evaluate rel False local b rhs k
                 None -> Unknown
               None -> observe b call k)
@@ -222,8 +223,8 @@ evaluate rel tailpos env b term k =
   let next = Budget (steps - 1) b.splits b.reply b.terminal
       go = evaluate rel False env next in
   case term of
-    CLocal _ _ id _ [] -> case hash-map-lookup id env of Some x -> k next x; None -> Unknown
-    CLet _ _ id _ _ rhs body -> go rhs (\after x -> evaluate rel tailpos (hash-map-insert id x env) after body k)
+    CLocal _ _ id _ [] -> case hash-map/lookup id env of Some x -> k next x; None -> Unknown
+    CLet _ _ id _ _ rhs body -> go rhs (\after x -> evaluate rel tailpos (hash-map/insert id x env) after body k)
     CIf _ _ test yes no -> go test (\after c ->
       let remaining = after.splits in
       if remaining == 0 then Unknown else

@@ -6,38 +6,39 @@
 -- racing on the same key deduplicate work and always observe the exact same
 -- value regardless of scheduling order (an `IMap` LVar).
 
-import data/concurrent/hash-map (ConcurrentHashMap, cmap-new, cmap-get, cmap-get-or-insert, cmap-size)
-import data/concurrent/once-cell (OnceCell, once-cell-new, once-cell-get, once-cell-get-or-init)
+import data/concurrent/once-cell as once-cell
+import data/concurrent/hash-map (HashMap, cmap-new, cmap-get, cmap-get-or-insert, cmap-size)
+import data/concurrent/once-cell (OnceCell, get-or-init)
 import data/hash (Hash)
 import data/option (Option, Some, None)
 import relation/eq (Eq)
 
 export MemoMap
-export memo-map-new, memo-map-get-or-compute, memo-map-lookup, memo-map-size
+export new, get-or-compute, lookup, size
 
 -- | A deterministic concurrent memo table. Constructors are private.
 data MemoMap k v
-  | MkMemoMap: ConcurrentHashMap k (OnceCell v) -> MemoMap k v
+  | MkMemoMap: HashMap k (OnceCell v) -> MemoMap k v
 
 -- | Allocate an empty `MemoMap`.
-memo-map-new: forall k v. [MVar] MemoMap k v
-memo-map-new = MkMemoMap (cmap-new)
+new: forall k v. [MVar] MemoMap k v
+new = MkMemoMap (cmap-new)
 
 -- | Return the memoized value for `key`, or compute it once via `compute`
 -- outside the shard lock (so sibling keys in the same shard never stall and
 -- nested/recursive queries cannot deadlock on the shard lock).
-memo-map-get-or-compute: forall k v. (h: Hash k, eq: Eq k, Nonempty v) => MemoMap k v -> k -> (Unit -> v) -> [MVar] v
-memo-map-get-or-compute (MkMemoMap tbl) key compute = do
-  cell <- cmap-get-or-insert tbl key once-cell-new
-  once-cell-get-or-init cell (compute ())
+get-or-compute: forall k v. (h: Hash k, eq: Eq k, Nonempty v) => MemoMap k v -> k -> (Unit -> v) -> [MVar] v
+get-or-compute (MkMemoMap tbl) key compute = do
+  cell <- cmap-get-or-insert tbl key once-cell/new
+  get-or-init cell (compute ())
 
 -- | Non-blocking lookup of an already-computed entry.
-memo-map-lookup: forall k v. (h: Hash k, eq: Eq k) => MemoMap k v -> k -> [MVar] Option v
-memo-map-lookup (MkMemoMap tbl) key =
+lookup: forall k v. (h: Hash k, eq: Eq k) => MemoMap k v -> k -> [MVar] Option v
+lookup (MkMemoMap tbl) key =
   case cmap-get tbl key of
     None -> None
-    Some cell -> once-cell-get cell
+    Some cell -> once-cell/get cell
 
 -- | Number of keys registered in the memo table.
-memo-map-size: forall k v. MemoMap k v -> [MVar] Nat
-memo-map-size (MkMemoMap tbl) = cmap-size tbl
+size: forall k v. MemoMap k v -> [MVar] Nat
+size (MkMemoMap tbl) = cmap-size tbl

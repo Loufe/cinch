@@ -1,11 +1,14 @@
 
+import net/quic/conn as conn
 import data/bool
 import data/machine
 import data/option
 import engine/types
 import net/quic/types
-import net/quic/stream
-import net/quic/conn
+import net/quic/stream as stream
+import net/quic/conn (
+  Conn, is-valid, new-client, new-server, destroy, step-crypto, needs-crypto-step, on-datagram,
+  poll-tx, open-stream, stream-find, stream-write, stream-read, is-established, handshake-confirmed)
 import prim/atomic
 
 #[no-alloc]
@@ -26,22 +29,22 @@ check-chunk addr i n seed =
     if eq-u8 got exp then check-chunk addr (wrapping-add-u32 i 1) n seed
       else eq-u32 0 1
 
-pump-hs-dir: QuicConn -> QuicConn -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U32
+pump-hs-dir: Conn -> Conn -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U32
 pump-hs-dir src dst src-addr buf now-ns lim =
   if eq-u32 lim 0 then 0
   else do
-    _s1 <- if quic-conn-needs-crypto-step src then (do { _ <- quic-conn-step-crypto src now-ns; () }) else ()
-    p <- quic-conn-poll-tx src buf 2048 now-ns
+    _s1 <- if needs-crypto-step src then (do { _ <- step-crypto src now-ns; () }) else ()
+    p <- poll-tx src buf 2048 now-ns
     if eq-u8 p.tx-ok 0 then 0
       else do
-        _rx <- quic-conn-on-datagram dst buf p.tx-len src-addr (wrapping-add-u64 now-ns 1000000)
-        _s2 <- if quic-conn-needs-crypto-step dst then (do { _ <- quic-conn-step-crypto dst (wrapping-add-u64 now-ns 1000000); () }) else ()
+        _rx <- on-datagram dst buf p.tx-len src-addr (wrapping-add-u64 now-ns 1000000)
+        _s2 <- if needs-crypto-step dst then (do { _ <- step-crypto dst (wrapping-add-u64 now-ns 1000000); () }) else ()
         wrapping-add-u32 1 (pump-hs-dir src dst src-addr buf (wrapping-add-u64 now-ns 100000) (wrapping-sub-u32 lim 1))
 
-complete-hs: QuicConn -> QuicConn -> U64 -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U64
+complete-hs: Conn -> Conn -> U64 -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U64
 complete-hs cli srv cli-addr srv-addr buf now-ns rounds =
   if eq-u32 rounds 0 then now-ns
-  else if quic-conn-is-established cli && quic-conn-is-established srv && quic-conn-handshake-confirmed cli && quic-conn-handshake-confirmed srv then now-ns
+  else if is-established cli && is-established srv && handshake-confirmed cli && handshake-confirmed srv then now-ns
   else do
     _a <- pump-hs-dir cli srv cli-addr buf now-ns 8
     let t1 = wrapping-add-u64 now-ns 5000000
@@ -52,7 +55,7 @@ complete-hs cli srv cli-addr srv-addr buf now-ns rounds =
 -- Each cycle: client writes 256B -> poll-tx -> server on-datagram -> server stream-read ->
 -- verify bytes -> server poll-tx (ACK + MAX_DATA/MAX_STREAM_DATA) -> client on-datagram.
 #[no-alloc]
-hot-steady-loop: QuicConn -> QuicConn -> U32 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
+hot-steady-loop: Conn -> Conn -> U32 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
 hot-steady-loop cli srv cslot sslot dma rem now-ns =
   if eq-u32 rem 0 then 0
   else do
@@ -61,27 +64,27 @@ hot-steady-loop cli srv cslot sslot dma rem now-ns =
     let rx-buf = wrapping-add-i64 dma 4096
     let seed = wrapping-u32-to-u8 rem
     _f <- fill-chunk tx-buf 0 256 seed
-    wr <- quic-conn-stream-write cli cslot tx-buf 256 0
+    wr <- stream-write cli cslot tx-buf 256 0
     if ne-u32 wr 256 then 10
       else do
-        p <- quic-conn-poll-tx cli pkt-buf 2048 now-ns
+        p <- poll-tx cli pkt-buf 2048 now-ns
         if eq-u8 p.tx-ok 0 then 11
           else do
-            rx-st <- quic-conn-on-datagram srv pkt-buf p.tx-len 0x01001111 (wrapping-add-u64 now-ns 50000)
-            if ne-u8 rx-st quic-rx-ok then 12
+            rx-st <- on-datagram srv pkt-buf p.tx-len 0x01001111 (wrapping-add-u64 now-ns 50000)
+            if ne-u8 rx-st conn/rx-ok then 12
               else do
-                rd <- quic-conn-stream-read srv sslot rx-buf 256
+                rd <- stream-read srv sslot rx-buf 256
                 if ne-u32 rd 256 then 13
                   else if check-chunk rx-buf 0 256 seed then do
                     -- Flush ACK + flow control updates back to client so send ring & SentPacketRing recycle continuously
-                    a1 <- quic-conn-poll-tx srv pkt-buf 2048 (wrapping-add-u64 now-ns 100000)
+                    a1 <- poll-tx srv pkt-buf 2048 (wrapping-add-u64 now-ns 100000)
                     _r1 <- (if ne-u8 a1.tx-ok 0 then do
-                        _ <- quic-conn-on-datagram cli pkt-buf a1.tx-len 0x02002222 (wrapping-add-u64 now-ns 150000)
+                        _ <- on-datagram cli pkt-buf a1.tx-len 0x02002222 (wrapping-add-u64 now-ns 150000)
                         ()
                       else ())
-                    a2 <- quic-conn-poll-tx srv pkt-buf 2048 (wrapping-add-u64 now-ns 160000)
+                    a2 <- poll-tx srv pkt-buf 2048 (wrapping-add-u64 now-ns 160000)
                     _r2 <- (if ne-u8 a2.tx-ok 0 then do
-                        _ <- quic-conn-on-datagram cli pkt-buf a2.tx-len 0x02002222 (wrapping-add-u64 now-ns 180000)
+                        _ <- on-datagram cli pkt-buf a2.tx-len 0x02002222 (wrapping-add-u64 now-ns 180000)
                         ()
                       else ())
                     hot-steady-loop cli srv cslot sslot dma (wrapping-sub-u32 rem 1) (wrapping-add-u64 now-ns 1000000)
@@ -93,37 +96,37 @@ main = do
   if eq-u64 dma 0 then 99
     else do
       let buf = wrapping-u64-to-i64 dma
-      let cscid = quic-cid-encode-core (core-id 0) 1 0 8
-      let sscid = quic-cid-encode-core (core-id 1) 2 0 8
-      let odcid = quic-cid-encode-core (core-id 0) 3 0 8
+      let cscid = cid-encode-core (core-id 0) 1 0 8
+      let sscid = cid-encode-core (core-id 1) 2 0 8
+      let odcid = cid-encode-core (core-id 0) 3 0 8
       let cli-addr = (0x01001111: U64)
       let srv-addr = (0x02002222: U64)
-      cli <- quic-conn-new-client cscid odcid srv-addr 1200 1000 101
-      srv <- quic-conn-new-server sscid cscid odcid cli-addr 1200 1000 202
-      if not (quic-conn-is-valid cli) || not (quic-conn-is-valid srv) then do
-          _dc <- quic-conn-destroy cli
-          _ds <- quic-conn-destroy srv
+      cli <- new-client cscid odcid srv-addr 1200 1000 101
+      srv <- new-server sscid cscid odcid cli-addr 1200 1000 202
+      if not (is-valid cli) || not (is-valid srv) then do
+          _dc <- destroy cli
+          _ds <- destroy srv
           _df <- engine-dma-free dma 8192
           98
         else do
           t-est <- complete-hs cli srv cli-addr srv-addr buf 2000 12
-          cslot <- quic-conn-open-stream cli 0
+          cslot <- open-stream cli 0
           -- Warm up 1 cycle so server opens remote stream slot 0 and caches active
           _w0 <- fill-chunk (wrapping-add-i64 buf 2048) 0 64 5
-          _wr0 <- quic-conn-stream-write cli cslot (wrapping-add-i64 buf 2048) 64 0
-          p0 <- quic-conn-poll-tx cli buf 2048 t-est
-          _rx0 <- quic-conn-on-datagram srv buf p0.tx-len cli-addr (wrapping-add-u64 t-est 50000)
-          sslot <- quic-conn-stream-find srv (StreamId 0)
-          _rd0 <- quic-conn-stream-read srv sslot (wrapping-add-i64 buf 4096) 64
-          a0 <- quic-conn-poll-tx srv buf 2048 (wrapping-add-u64 t-est 100000)
-          _ra0 <- if ne-u8 a0.tx-ok 0 then (do { _ <- quic-conn-on-datagram cli buf a0.tx-len srv-addr (wrapping-add-u64 t-est 150000); () }) else ()
+          _wr0 <- stream-write cli cslot (wrapping-add-i64 buf 2048) 64 0
+          p0 <- poll-tx cli buf 2048 t-est
+          _rx0 <- on-datagram srv buf p0.tx-len cli-addr (wrapping-add-u64 t-est 50000)
+          sslot <- stream-find srv (StreamId 0)
+          _rd0 <- stream-read srv sslot (wrapping-add-i64 buf 4096) 64
+          a0 <- poll-tx srv buf 2048 (wrapping-add-u64 t-est 100000)
+          _ra0 <- if ne-u8 a0.tx-ok 0 then (do { _ <- on-datagram cli buf a0.tx-len srv-addr (wrapping-add-u64 t-est 150000); () }) else ()
           -- Reset thread alloc & atomic-RC counters and run 20,000 steady-state 1-RTT stream cycles!
           _rst <- engine-thread-counters-reset
           loop-rc <- hot-steady-loop cli srv cslot sslot buf 20000 (wrapping-add-u64 t-est 1000000)
           allocs <- engine-thread-alloc-count
           atomic-rcs <- engine-thread-atomic-rc-count
-          _dc <- quic-conn-destroy cli
-          _ds <- quic-conn-destroy srv
+          _dc <- destroy cli
+          _ds <- destroy srv
           _df <- engine-dma-free dma 8192
           if eq-u32 loop-rc 10 then 10
             else if eq-u32 loop-rc 11 then 11

@@ -32,8 +32,8 @@ export pn-space-initial, pn-space-handshake, pn-space-app
 export pkt-status-empty, pkt-status-in-flight, pkt-status-acked, pkt-status-lost
 
 -- RFC 9002 Appendix A.2 constants
-export quic-initial-rtt-ns, quic-granularity-ns, quic-default-max-ack-delay-ns
-export quic-packet-threshold, quic-persistent-congestion-threshold
+export initial-rtt-ns, granularity-ns, default-max-ack-delay-ns
+export packet-threshold, persistent-congestion-threshold
 
 -- POD records
 export SentPacketEntry (..), RttEstimator (..), AckOutcome (..)
@@ -49,15 +49,15 @@ export sent-ring-push, sent-ring-load, sent-ring-store-status
 export sent-ring-head, sent-ring-tail, sent-ring-count, sent-ring-cap
 
 -- RFC 9002 Recovery engine API
-export RecoveryState (..), recovery-new, recovery-new-with-max-ack-delay, recovery-destroy
-export recovery-new-raw, recovery-destroy-raw
-export recovery-set-handshake-confirmed, recovery-set-handshake-confirmed-raw, recovery-set-max-ack-delay-ns, recovery-set-app-limited
-export recovery-on-packet-sent, recovery-on-packet-sent-raw, recovery-on-ack-received, recovery-on-ack-ranges-received, recovery-on-ack-ranges-received-raw
-export recovery-pto-duration-ns, recovery-pto-duration-ns-raw, recovery-loss-time-ns, recovery-loss-time-ns-raw, recovery-next-timeout-ns, recovery-next-timeout-ns-raw
-export recovery-on-loss-timeout, recovery-on-loss-timeout-raw
-export recovery-rtt, recovery-rtt-raw, recovery-bytes-in-flight, recovery-bytes-in-flight-raw, recovery-pto-count
-export recovery-delivered-bytes, recovery-delivered-ns, recovery-in-flight-count
-export recovery-largest-acked-pn, recovery-largest-acked-pn-raw, recovery-is-app-limited
+export State (..), new, new-with-max-ack-delay, destroy
+export new-raw, destroy-raw
+export set-handshake-confirmed, set-handshake-confirmed-raw, set-max-ack-delay-ns, set-app-limited
+export on-packet-sent, on-packet-sent-raw, on-ack-received, on-ack-ranges-received, on-ack-ranges-received-raw
+export pto-duration-ns, pto-duration-ns-raw, loss-time-ns, loss-time-ns-raw, next-timeout-ns, next-timeout-ns-raw
+export on-loss-timeout, on-loss-timeout-raw
+export rtt, rtt-raw, bytes-in-flight, bytes-in-flight-raw, pto-count
+export delivered-bytes, delivered-ns, in-flight-count
+export largest-acked-pn, largest-acked-pn-raw, is-app-limited
 
 -- =========================================================================
 -- 0. Constants & internal #[no-alloc] helpers
@@ -101,32 +101,32 @@ pkt-status-lost = 3
 -- | RFC 9002 kInitialRtt = 333 ms (in nanoseconds).
 #[inline(always)]
 #[no-alloc]
-quic-initial-rtt-ns: U64
-quic-initial-rtt-ns = 333000000
+initial-rtt-ns: U64
+initial-rtt-ns = 333000000
 
 -- | RFC 9002 kGranularity = 1 ms (in nanoseconds).
 #[inline(always)]
 #[no-alloc]
-quic-granularity-ns: U64
-quic-granularity-ns = 1000000
+granularity-ns: U64
+granularity-ns = 1000000
 
 -- | RFC 9000 / 9002 default max_ack_delay = 25 ms (in nanoseconds).
 #[inline(always)]
 #[no-alloc]
-quic-default-max-ack-delay-ns: U64
-quic-default-max-ack-delay-ns = 25000000
+default-max-ack-delay-ns: U64
+default-max-ack-delay-ns = 25000000
 
 -- | RFC 9002 kPacketThreshold = 3 packets.
 #[inline(always)]
 #[no-alloc]
-quic-packet-threshold: U64
-quic-packet-threshold = 3
+packet-threshold: U64
+packet-threshold = 3
 
 -- | RFC 9002 kPersistentCongestionThreshold = 3 PTOs.
 #[inline(always)]
 #[no-alloc]
-quic-persistent-congestion-threshold: U64
-quic-persistent-congestion-threshold = 3
+persistent-congestion-threshold: U64
+persistent-congestion-threshold = 3
 
 #[inline(always)]
 #[no-alloc]
@@ -258,8 +258,8 @@ ack-outcome-empty _ = AckOutcome 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 #[no-alloc]
 rtt-estimator-init: U64 -> RttEstimator
 rtt-estimator-init max-ack-delay-ns =
-  let mad = if eq-u64 max-ack-delay-ns 0 then quic-default-max-ack-delay-ns else max-ack-delay-ns in
-  RttEstimator 0 quic-initial-rtt-ns (wrapping-shr-u64 quic-initial-rtt-ns 1) u64-unset mad 0 0 0 0
+  let mad = if eq-u64 max-ack-delay-ns 0 then default-max-ack-delay-ns else max-ack-delay-ns in
+  RttEstimator 0 initial-rtt-ns (wrapping-shr-u64 initial-rtt-ns 1) u64-unset mad 0 0 0 0
 
 -- | Update `RttEstimator` on a new `latest-rtt-ns` sample and `ack-delay-ns`
 -- per RFC 9002 Section 5.3. When `clamp-ack-delay /= 0`, `ack-delay-ns` is
@@ -292,7 +292,7 @@ rtt-estimator-update r latest-rtt ack-delay-ns clamp-ack-delay =
 rtt-estimator-pto-base-ns: RttEstimator -> U64
 rtt-estimator-pto-base-ns r =
   let var4 = saturating-mul-u64 4 r.rtt-var-ns in
-  let var-term = max-u64 var4 quic-granularity-ns in
+  let var-term = max-u64 var4 granularity-ns in
   saturating-add-u64 (saturating-add-u64 r.rtt-smoothed-ns var-term) r.rtt-max-ack-delay-ns
 
 -- | RFC 9002 Section 6.1.2 time-threshold loss delay:
@@ -303,7 +303,7 @@ rtt-estimator-loss-delay-ns: RttEstimator -> U64
 rtt-estimator-loss-delay-ns r =
   let base = max-u64 r.rtt-latest-ns r.rtt-smoothed-ns in
   let scaled = wrapping-shr-u64 (saturating-mul-u64 base 9) 3 in
-  max-u64 scaled quic-granularity-ns
+  max-u64 scaled granularity-ns
 
 -- =========================================================================
 -- 3. Standalone 48-byte-stride SentPacketRing helpers & API
@@ -520,8 +520,8 @@ sent-ring-store-status r idx st = do
 --     +272 ae-in-flight[3]      :: [U32; 3] (272, 276, 280)
 --   Entries (bytes 448..):
 --     +448 entries[cap]        :: [SentPacketEntry; cap] (48 bytes each)
-data RecoveryState = {
-  rec-base: U64,
+data State = {
+  base: U64,
 
 }
 #[inline(always)] #[no-alloc] off-head: U64
@@ -663,8 +663,8 @@ space-u8-off base-off sp =
 
 -- | Allocate a new RFC 9002 recovery DMA slab directly (returning raw base
 -- address `U64`, or `0` on invalid capacity / mmap error).
-recovery-new-raw: U32 -> U64 -> [IO, MVar] U64
-recovery-new-raw ring-cap max-ack-delay-ns =
+new-raw: U32 -> U64 -> [IO, MVar] U64
+new-raw ring-cap max-ack-delay-ns =
   if not (is-pow2-u32 ring-cap) then 0
   else do
     let raw-bytes = wrapping-add-u64 off-entries (wrapping-mul-u64 (u32-to-u64 ring-cap) 48)
@@ -699,20 +699,20 @@ recovery-new-raw ring-cap max-ack-delay-ns =
 -- | Allocate a new RFC 9002 `RecoveryState` with a power-of-two
 -- `SentPacketRing` of `ring-cap` entries (`>= 16`) and explicit
 -- `max-ack-delay-ns` (defaults to `25ms` when `0`).
-recovery-new-with-max-ack-delay: U32 -> U64 -> [IO, MVar] Option RecoveryState
-recovery-new-with-max-ack-delay ring-cap max-ack-delay-ns = do
-  b <- recovery-new-raw ring-cap max-ack-delay-ns
+new-with-max-ack-delay: U32 -> U64 -> [IO, MVar] Option State
+new-with-max-ack-delay ring-cap max-ack-delay-ns = do
+  b <- new-raw ring-cap max-ack-delay-ns
   case eq-u64 b 0 of
     True -> None
-    False -> Some (RecoveryState b)
+    False -> Some (State b)
 
 -- | Allocate a new RFC 9002 `RecoveryState` with default `max_ack_delay = 25ms`.
-recovery-new: U32 -> [IO, MVar] Option RecoveryState
-recovery-new ring-cap = recovery-new-with-max-ack-delay ring-cap quic-default-max-ack-delay-ns
+new: U32 -> [IO, MVar] Option State
+new ring-cap = new-with-max-ack-delay ring-cap default-max-ack-delay-ns
 
 -- | Release a raw recovery DMA slab allocated by `recovery-new-raw`.
-recovery-destroy-raw: U64 -> [IO, MVar] Unit
-recovery-destroy-raw base =
+destroy-raw: U64 -> [IO, MVar] Unit
+destroy-raw base =
   if eq-u64 base 0 then ()
   else do
     sz <- raw-load-u64 (addr-at base off-slab)
@@ -720,8 +720,8 @@ recovery-destroy-raw base =
     ()
 
 -- | Release the DMA slab owned by `rec`.
-recovery-destroy: RecoveryState -> [IO, MVar] Unit
-recovery-destroy rec = recovery-destroy-raw rec.rec-base
+destroy: State -> [IO, MVar] Unit
+destroy rec = destroy-raw rec.base
 
 -- =========================================================================
 -- 5. Accessors & configuration (#[no-alloc])
@@ -754,90 +754,90 @@ store-rtt base r = do
 
 #[inline(always)]
 #[no-alloc]
-recovery-rtt-raw: U64 -> [MVar] RttEstimator
-recovery-rtt-raw base = load-rtt base
+rtt-raw: U64 -> [MVar] RttEstimator
+rtt-raw base = load-rtt base
 
 #[inline(always)]
 #[no-alloc]
-recovery-rtt: RecoveryState -> [MVar] RttEstimator
-recovery-rtt rec = load-rtt rec.rec-base
+rtt: State -> [MVar] RttEstimator
+rtt rec = load-rtt rec.base
 
 #[inline(always)]
 #[no-alloc]
-recovery-bytes-in-flight-raw: U64 -> [MVar] U64
-recovery-bytes-in-flight-raw base = raw-load-u64 (addr-at base off-bif)
+bytes-in-flight-raw: U64 -> [MVar] U64
+bytes-in-flight-raw base = raw-load-u64 (addr-at base off-bif)
 
 #[inline(always)]
 #[no-alloc]
-recovery-bytes-in-flight: RecoveryState -> [MVar] U64
-recovery-bytes-in-flight rec = raw-load-u64 (addr-at rec.rec-base off-bif)
+bytes-in-flight: State -> [MVar] U64
+bytes-in-flight rec = raw-load-u64 (addr-at rec.base off-bif)
 
 #[inline(always)]
 #[no-alloc]
-recovery-in-flight-count: RecoveryState -> [MVar] U64
-recovery-in-flight-count rec = raw-load-u64 (addr-at rec.rec-base off-inf-cnt)
+in-flight-count: State -> [MVar] U64
+in-flight-count rec = raw-load-u64 (addr-at rec.base off-inf-cnt)
 
 #[inline(always)]
 #[no-alloc]
-recovery-pto-count: RecoveryState -> [MVar] U32
-recovery-pto-count rec = raw-load-u32 (addr-at rec.rec-base off-pto-cnt)
+pto-count: State -> [MVar] U32
+pto-count rec = raw-load-u32 (addr-at rec.base off-pto-cnt)
 
 #[inline(always)]
 #[no-alloc]
-recovery-delivered-bytes: RecoveryState -> [MVar] U64
-recovery-delivered-bytes rec = raw-load-u64 (addr-at rec.rec-base off-deliv-bytes)
+delivered-bytes: State -> [MVar] U64
+delivered-bytes rec = raw-load-u64 (addr-at rec.base off-deliv-bytes)
 
 #[inline(always)]
 #[no-alloc]
-recovery-delivered-ns: RecoveryState -> [MVar] U64
-recovery-delivered-ns rec = raw-load-u64 (addr-at rec.rec-base off-deliv-ns)
+delivered-ns: State -> [MVar] U64
+delivered-ns rec = raw-load-u64 (addr-at rec.base off-deliv-ns)
 
 #[inline(always)]
 #[no-alloc]
-recovery-largest-acked-pn-raw: U64 -> U8 -> [MVar] U64
-recovery-largest-acked-pn-raw base sp =
+largest-acked-pn-raw: U64 -> U8 -> [MVar] U64
+largest-acked-pn-raw base sp =
   raw-load-u64 (addr-at base (space-u64-off off-largest-acked sp))
 
 #[inline(always)]
 #[no-alloc]
-recovery-largest-acked-pn: RecoveryState -> U8 -> [MVar] U64
-recovery-largest-acked-pn rec sp =
-  recovery-largest-acked-pn-raw rec.rec-base sp
+largest-acked-pn: State -> U8 -> [MVar] U64
+largest-acked-pn rec sp =
+  largest-acked-pn-raw rec.base sp
 
 #[inline(always)]
 #[no-alloc]
-recovery-is-app-limited: RecoveryState -> [MVar] Bool
-recovery-is-app-limited rec = do
-  lim <- raw-load-u64 (addr-at rec.rec-base off-app-lim)
+is-app-limited: State -> [MVar] Bool
+is-app-limited rec = do
+  lim <- raw-load-u64 (addr-at rec.base off-app-lim)
   case eq-u64 lim 0 of
     True -> b-false
-    False -> lt-u64 (raw-load-u64 (addr-at rec.rec-base off-deliv-bytes)) lim
+    False -> lt-u64 (raw-load-u64 (addr-at rec.base off-deliv-bytes)) lim
 
 #[inline(always)]
 #[no-alloc]
-recovery-set-handshake-confirmed-raw: U64 -> U8 -> [MVar] Unit
-recovery-set-handshake-confirmed-raw base confirmed =
+set-handshake-confirmed-raw: U64 -> U8 -> [MVar] Unit
+set-handshake-confirmed-raw base confirmed =
   raw-store-u8 (addr-at base off-hs-conf) (if ne-u8 confirmed 0 then 1 else 0)
 
 #[inline(always)]
 #[no-alloc]
-recovery-set-handshake-confirmed: RecoveryState -> U8 -> [MVar] Unit
-recovery-set-handshake-confirmed rec confirmed =
-  recovery-set-handshake-confirmed-raw rec.rec-base confirmed
+set-handshake-confirmed: State -> U8 -> [MVar] Unit
+set-handshake-confirmed rec confirmed =
+  set-handshake-confirmed-raw rec.base confirmed
 
 #[inline(always)]
 #[no-alloc]
-recovery-set-max-ack-delay-ns: RecoveryState -> U64 -> [MVar] Unit
-recovery-set-max-ack-delay-ns rec mad-ns =
-  raw-store-u64 (addr-at rec.rec-base off-rtt-mad) mad-ns
+set-max-ack-delay-ns: State -> U64 -> [MVar] Unit
+set-max-ack-delay-ns rec mad-ns =
+  raw-store-u64 (addr-at rec.base off-rtt-mad) mad-ns
 
 -- | Mark the connection as application-limited until all currently in-flight
 -- bytes have been delivered (BBRv2 delivery-rate estimation).
 #[inline(always)]
 #[no-alloc]
-recovery-set-app-limited: RecoveryState -> [MVar] Unit
-recovery-set-app-limited rec = do
-  let base = rec.rec-base
+set-app-limited: State -> [MVar] Unit
+set-app-limited rec = do
+  let base = rec.base
   deliv <- raw-load-u64 (addr-at base off-deliv-bytes)
   bif <- raw-load-u64 (addr-at base off-bif)
   let app-mark = saturating-add-u64 deliv (if gt-u64 bif 0 then bif else 1)
@@ -851,8 +851,8 @@ recovery-set-app-limited rec = do
 -- `1`=Handshake, `2`=AppData) of `nbytes` at `sent-ns`.
 -- Returns `True` on success, or `False` if the `SentPacketRing` is full.
 #[no-alloc]
-recovery-on-packet-sent-raw: U64 -> U8 -> U64 -> U32 -> U64 -> U8 -> U8 -> [MVar] Bool
-recovery-on-packet-sent-raw base pn-space pn nbytes sent-ns ack-eliciting in-flight = do
+on-packet-sent-raw: U64 -> U8 -> U64 -> U32 -> U64 -> U8 -> U8 -> [MVar] Bool
+on-packet-sent-raw base pn-space pn nbytes sent-ns ack-eliciting in-flight = do
   let sp = clamp-space pn-space
   h <- raw-load-u64 (addr-at base off-head)
   t <- raw-load-u64 (addr-at base off-tail)
@@ -901,9 +901,9 @@ recovery-on-packet-sent-raw base pn-space pn nbytes sent-ns ack-eliciting in-fli
 
 #[inline(always)]
 #[no-alloc]
-recovery-on-packet-sent: RecoveryState -> U8 -> U64 -> U32 -> U64 -> U8 -> U8 -> [MVar] Bool
-recovery-on-packet-sent rec pn-space pn nbytes sent-ns ack-eliciting in-flight =
-  recovery-on-packet-sent-raw rec.rec-base pn-space pn nbytes sent-ns ack-eliciting in-flight
+on-packet-sent: State -> U8 -> U64 -> U32 -> U64 -> U8 -> U8 -> [MVar] Bool
+on-packet-sent rec pn-space pn nbytes sent-ns ack-eliciting in-flight =
+  on-packet-sent-raw rec.base pn-space pn nbytes sent-ns ack-eliciting in-flight
 
 -- =========================================================================
 -- 7. Ring compaction, ACK range matching, & RFC 9002 Loss Detection
@@ -1095,7 +1095,7 @@ loss-pass-loop base idx tail mask =
                 sent-ns <- raw-load-u64 (addr-at ea 8)
                 loss-delay <- raw-load-u64 (addr-at base sc-p-loss-delay)
                 lost-send-time <- raw-load-u64 (addr-at base sc-p-lost-send)
-                let by-pkt = le-u64 (saturating-add-u64 pn quic-packet-threshold) largest-acked
+                let by-pkt = le-u64 (saturating-add-u64 pn packet-threshold) largest-acked
                 let by-time = le-u64 sent-ns lost-send-time
                 let is-lost = if by-pkt then b-true else by-time
                 case is-lost of
@@ -1167,7 +1167,7 @@ check-persistent-congestion base sp pto-base-ns has-sample = do
             True -> 0
             False ->
               let span = saturating-sub-u64 run-end run-start in
-              let pc-period = saturating-mul-u64 pto-base-ns quic-persistent-congestion-threshold in
+              let pc-period = saturating-mul-u64 pto-base-ns persistent-congestion-threshold in
               case ge-u64 span pc-period of
                 True -> do
                   _ <- raw-store-u32 (addr-at base (space-u32-off off-lost-cnt sp)) 0
@@ -1177,8 +1177,8 @@ check-persistent-congestion base sp pto-base-ns has-sample = do
 -- Shared RFC 9002 ACK + Loss Detection entry point supporting both single-range
 -- and multi-range DMA ACK frames (`AckMap.ack-map-extract-ranges-raw` format).
 #[no-alloc]
-recovery-on-ack-ranges-received-raw: U64 -> U8 -> U64 -> U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] AckOutcome
-recovery-on-ack-ranges-received-raw base pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns = do
+on-ack-ranges-received-raw: U64 -> U8 -> U64 -> U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] AckOutcome
+on-ack-ranges-received-raw base pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns = do
   let sp = clamp-space pn-space
   h0 <- raw-load-u64 (addr-at base off-head)
   t0 <- raw-load-u64 (addr-at base off-tail)
@@ -1284,17 +1284,17 @@ recovery-on-ack-ranges-received-raw base pn-space largest-acked first-ack-range 
 
 #[inline(always)]
 #[no-alloc]
-recovery-on-ack-ranges-received: RecoveryState -> U8 -> U64 -> U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] AckOutcome
-recovery-on-ack-ranges-received rec pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns =
-  recovery-on-ack-ranges-received-raw rec.rec-base pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns
+on-ack-ranges-received: State -> U8 -> U64 -> U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] AckOutcome
+on-ack-ranges-received rec pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns =
+  on-ack-ranges-received-raw rec.base pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns
 
 -- | Convenience RFC 9002 ACK handler for a contiguous ACK range
 -- `[largest-acked - first-ack-range .. largest-acked]`.
 #[inline(always)]
 #[no-alloc]
-recovery-on-ack-received: RecoveryState -> U8 -> U64 -> U64 -> U64 -> U64 -> [MVar] AckOutcome
-recovery-on-ack-received rec pn-space largest-acked first-ack-range ack-delay-ns now-ns =
-  recovery-on-ack-ranges-received-raw rec.rec-base pn-space largest-acked first-ack-range 0 0 ack-delay-ns now-ns
+on-ack-received: State -> U8 -> U64 -> U64 -> U64 -> U64 -> [MVar] AckOutcome
+on-ack-received rec pn-space largest-acked first-ack-range ack-delay-ns now-ns =
+  on-ack-ranges-received-raw rec.base pn-space largest-acked first-ack-range 0 0 ack-delay-ns now-ns
 
 -- =========================================================================
 -- 8. RFC 9002 Section 6.2 PTO & Loss Detection Timer
@@ -1303,8 +1303,8 @@ recovery-on-ack-received rec pn-space largest-acked first-ack-range ack-delay-ns
 -- | Current PTO duration in nanoseconds:
 -- `(smoothed_rtt + max(4 * rttvar, 1ms) + max_ack_delay) << min(pto_count, 16)`.
 #[no-alloc]
-recovery-pto-duration-ns-raw: U64 -> [MVar] U64
-recovery-pto-duration-ns-raw base = do
+pto-duration-ns-raw: U64 -> [MVar] U64
+pto-duration-ns-raw base = do
   rtt <- load-rtt base
   let pto-base = rtt-estimator-pto-base-ns rtt
   cnt <- raw-load-u32 (addr-at base off-pto-cnt)
@@ -1314,14 +1314,14 @@ recovery-pto-duration-ns-raw base = do
 
 #[inline(always)]
 #[no-alloc]
-recovery-pto-duration-ns: RecoveryState -> [MVar] U64
-recovery-pto-duration-ns rec = recovery-pto-duration-ns-raw rec.rec-base
+pto-duration-ns: State -> [MVar] U64
+pto-duration-ns rec = pto-duration-ns-raw rec.base
 
 -- | Return the earliest active time-threshold loss deadline across all three
 -- packet number spaces (in nanoseconds), or `0` if no loss timer is armed.
 #[no-alloc]
-recovery-loss-time-ns-raw: U64 -> [MVar] U64
-recovery-loss-time-ns-raw base = do
+loss-time-ns-raw: U64 -> [MVar] U64
+loss-time-ns-raw base = do
   t0 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-initial))
   t1 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-handshake))
   t2 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-app))
@@ -1330,22 +1330,22 @@ recovery-loss-time-ns-raw base = do
 
 #[inline(always)]
 #[no-alloc]
-recovery-loss-time-ns: RecoveryState -> [MVar] U64
-recovery-loss-time-ns rec = recovery-loss-time-ns-raw rec.rec-base
+loss-time-ns: State -> [MVar] U64
+loss-time-ns rec = loss-time-ns-raw rec.base
 
 -- | Return the earliest RFC 9002 loss-detection OR PTO timeout timestamp
 -- (nanoseconds), or `0` if no ack-eliciting packets are in flight.
 #[no-alloc]
-recovery-next-timeout-ns-raw: U64 -> [MVar] U64
-recovery-next-timeout-ns-raw base = do
-  lt <- recovery-loss-time-ns-raw base
+next-timeout-ns-raw: U64 -> [MVar] U64
+next-timeout-ns-raw base = do
+  lt <- loss-time-ns-raw base
   case ne-u64 lt 0 of
     True -> lt
     False -> do
       ae0 <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf pn-space-initial))
       ae1 <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf pn-space-handshake))
       ae2 <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf pn-space-app))
-      pto <- recovery-pto-duration-ns-raw base
+      pto <- pto-duration-ns-raw base
       d0 <- case gt-u32 ae0 0 of
         True -> saturating-add-u64 (raw-load-u64 (addr-at base (space-u64-off off-last-ae-ns pn-space-initial))) pto
         False -> 0
@@ -1360,8 +1360,8 @@ recovery-next-timeout-ns-raw base = do
 
 #[inline(always)]
 #[no-alloc]
-recovery-next-timeout-ns: RecoveryState -> [MVar] U64
-recovery-next-timeout-ns rec = recovery-next-timeout-ns-raw rec.rec-base
+next-timeout-ns: State -> [MVar] U64
+next-timeout-ns rec = next-timeout-ns-raw rec.base
 
 -- Pick which space has the earliest active loss time (`3` = none).
 #[inline(always)]
@@ -1387,8 +1387,8 @@ earliest-loss-space base = do
 -- * Otherwise (PTO fired), increments `pto_count` and sets
 --   `ack-out-pto-fired = 1` so the caller transmits 1-2 probe packets.
 #[no-alloc]
-recovery-on-loss-timeout-raw: U64 -> U64 -> [MVar] AckOutcome
-recovery-on-loss-timeout-raw base now-ns = do
+on-loss-timeout-raw: U64 -> U64 -> [MVar] AckOutcome
+on-loss-timeout-raw base now-ns = do
   sp <- earliest-loss-space base
   case lt-u8 sp 3 of
     True -> do
@@ -1447,5 +1447,5 @@ recovery-on-loss-timeout-raw base now-ns = do
 
 #[inline(always)]
 #[no-alloc]
-recovery-on-loss-timeout: RecoveryState -> U64 -> [MVar] AckOutcome
-recovery-on-loss-timeout rec now-ns = recovery-on-loss-timeout-raw rec.rec-base now-ns
+on-loss-timeout: State -> U64 -> [MVar] AckOutcome
+on-loss-timeout rec now-ns = on-loss-timeout-raw rec.base now-ns

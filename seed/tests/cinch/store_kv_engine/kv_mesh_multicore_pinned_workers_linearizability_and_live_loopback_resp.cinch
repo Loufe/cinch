@@ -1,4 +1,6 @@
 
+import store/kv/engine as engine
+import engine/runtime as runtime
 import data/bytes as bytes
 import data/int as int
 import data/bool
@@ -7,14 +9,19 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
-import engine/reactor/darwin
-import engine/ring/spsc
-import engine/runtime
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/reactor/darwin (
+  ipv4-loopback, tcp-listen-reuseport, tcp-accept-nonblock, tcp-connect-nonblock, close-fd, recv-dma,
+  send-dma, clock-monotonic-ns)
+import engine/ring/spsc as spsc
+import engine/runtime (
+  WorkerConfig, WorkerState, worker-state-destroy, worker-core-id, worker-mesh,
+  worker-is-shutdown-requested, spawn-workers, request-shutdown, wait-all-ready, join-all,
+  worker-slot-user-out, boot-init, boot-mark-ready, boot-publish-and-done, boot-user-ctx)
 import engine/types
 import prim/atomic
-import store/kv/engine
-import store/kv/resp
+import store/kv/engine (owner-core, shard-new, shard-destroy, shard-ops-count, format-i64-dma, shard-incr)
+import store/kv/resp (cmd-incr, write-bulk-raw, write-array-header)
 import store/kv/server
 
 foreign import ccall "kv_get_worker_closure" getKvWorkerClo: [IO] I64
@@ -34,9 +41,9 @@ foreign import ccall "kv_get_worker_closure" getKvWorkerClo: [IO] I64
 --   +128: k0-bytes[32]
 --   +160: k1-bytes[32]
 
-load-xpool: I64 -> [MVar] KvXCorePool
+load-xpool: I64 -> [MVar] XCorePool
 load-xpool coord =
-  KvXCorePool
+  XCorePool
     (raw-load-i64 coord)
     (raw-load-u64 (wrapping-add-i64 coord 8))
     (raw-load-u64 (wrapping-add-i64 coord 16))
@@ -81,52 +88,52 @@ find-key-for-core dst want-core idx = do
   _0 <- raw-store-u8 dst 115 -- 's'
   _1 <- raw-store-u8 (wrapping-add-i64 dst 1) 104 -- 'h'
   _2 <- raw-store-u8 (wrapping-add-i64 dst 2) 58 -- ':'
-  n <- kv-format-i64-dma (wrapping-add-i64 dst 3) (u32-to-i64 idx)
+  n <- format-i64-dma (wrapping-add-i64 dst 3) (u32-to-i64 idx)
   let len = wrapping-add-u32 3 n
-  if eq-u16 (kv-owner-core dst len 2) want-core then len
+  if eq-u16 (owner-core dst len 2) want-core then len
     else find-key-for-core dst want-core (wrapping-add-u32 idx 1)
 
 -- Phase 1 worker loop: execute 100 INCRs on k0 (Core 0) and 100 INCRs on k1 (Core 1)
 -- concurrently across both pinned cores, pumping inbox on every step!
-run-phase1-incrs: KvMeshServer -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] Bool
+run-phase1-incrs: MeshServer -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] Bool
 run-phase1-incrs srv k0 k0-len k1 k1-len scratch i total =
   if ge-u32 i total then True
   else do
-    _p <- kv-mesh-poll-inbox srv 8
-    cid <- kv-mesh-server-core srv
+    _p <- mesh-poll-inbox srv 8
+    cid <- mesh-server-core srv
     let self-raw = cid.core-id-raw
     -- 1. Increment k0 (local on Core 0, cross-core SPSC on Core 1!)
     ok0 <- case eq-u16 self-raw 0 of
       True -> do
-        sh0 <- kv-mesh-server-shard srv
-        ir0 <- kv-shard-incr sh0 k0 k0-len
-        eq-u8 ir0.kv-int-status kv-ok
+        sh0 <- mesh-server-shard srv
+        ir0 <- shard-incr sh0 k0 k0-len
+        eq-u8 ir0.kv-int-status engine/ok
       False -> do
-        n <- kv-mesh-remote-exec-sync srv 0 cmd-incr k0 k0-len 0 0 0 scratch 0 256 2
+        n <- mesh-remote-exec-sync srv 0 cmd-incr k0 k0-len 0 0 0 scratch 0 256 2
         gt-u32 n 0 && le-u32 n 256
-    _p2 <- kv-mesh-poll-inbox srv 8
+    _p2 <- mesh-poll-inbox srv 8
     -- 2. Increment k1 (cross-core SPSC on Core 0, local on Core 1!)
     ok1 <- case eq-u16 self-raw 1 of
       True -> do
-        sh1 <- kv-mesh-server-shard srv
-        ir1 <- kv-shard-incr sh1 k1 k1-len
-        eq-u8 ir1.kv-int-status kv-ok
+        sh1 <- mesh-server-shard srv
+        ir1 <- shard-incr sh1 k1 k1-len
+        eq-u8 ir1.kv-int-status engine/ok
       False -> do
-        n <- kv-mesh-remote-exec-sync srv 1 cmd-incr k1 k1-len 0 0 0 scratch 0 256 2
+        n <- mesh-remote-exec-sync srv 1 cmd-incr k1 k1-len 0 0 0 scratch 0 256 2
         gt-u32 n 0 && le-u32 n 256
     if ok0 && ok1 then run-phase1-incrs srv k0 k0-len k1 k1-len scratch (wrapping-add-u32 i 1) total
       else False
 
 -- Core 0 steady-state loop: pump SPSC inbox + accept/serve live loopback RESP TCP client
 #[diverges]
-server-worker-loop: WorkerState -> KvMeshServer -> Fd -> I32 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO, MVar] I32
+server-worker-loop: WorkerState -> MeshServer -> Fd -> I32 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [IO, MVar] I32
 server-worker-loop ws srv lfd peer-raw rx-buf tx-buf cmds-buf args-buf rx-used-addr proto-addr =
   if worker-is-shutdown-requested ws then peer-raw
   else do
-    _in <- kv-mesh-poll-inbox srv 32
+    _in <- mesh-poll-inbox srv 32
     cur-peer <- case lt-i32 peer-raw 0 of
       True ->
-        case darwin-tcp-accept-nonblock lfd of
+        case tcp-accept-nonblock lfd of
           Ok cfd -> do
             _r <- raw-store-u32 rx-used-addr 0
             _p <- raw-store-u8 proto-addr 2
@@ -135,12 +142,12 @@ server-worker-loop ws srv lfd peer-raw rx-buf tx-buf cmds-buf args-buf rx-used-a
       False -> peer-raw
     next-peer <- case ge-i32 cur-peer 0 of
       True -> do
-        ns <- darwin-clock-monotonic-ns
+        ns <- clock-monotonic-ns
         let now-ms = div-u64 ns 1000000
-        rc <- kv-darwin-serve-once srv (fd-of cur-peer) rx-buf 16384 rx-used-addr tx-buf 16384 cmds-buf args-buf proto-addr now-ms
+        rc <- darwin-serve-once srv (fd-of cur-peer) rx-buf 16384 rx-used-addr tx-buf 16384 cmds-buf args-buf proto-addr now-ms
         case lt-i32 rc 0 of
           True -> do
-            _cl <- darwin-close-fd (fd-of cur-peer)
+            _cl <- close-fd (fd-of cur-peer)
             -1
           False -> cur-peer
       False -> cur-peer
@@ -149,36 +156,36 @@ server-worker-loop ws srv lfd peer-raw rx-buf tx-buf cmds-buf args-buf rx-used-a
 
 -- Core 1 steady-state loop: pump SPSC inbox for cross-core forwarded requests until shutdown
 #[diverges]
-peer-worker-loop: WorkerState -> KvMeshServer -> [IO, MVar] Unit
+peer-worker-loop: WorkerState -> MeshServer -> [IO, MVar] Unit
 peer-worker-loop ws srv =
   if worker-is-shutdown-requested ws then ()
   else do
-    n <- kv-mesh-poll-inbox srv 32
+    n <- mesh-poll-inbox srv 32
     _p <- if eq-u32 n 0 then cpu-pause
       else ()
     peer-worker-loop ws srv
 
 worker-entry: I64 -> [IO, MVar] I64
 worker-entry slot-addr = do
-  ns <- darwin-clock-monotonic-ns
+  ns <- clock-monotonic-ns
   let now-ms = div-u64 ns 1000000
-  case runtime-boot-init slot-addr now-ms of
+  case boot-init slot-addr now-ms of
     None -> -1
     Some ws -> do
-      coord <- runtime-boot-user-ctx slot-addr
+      coord <- boot-user-ctx slot-addr
       cid <- worker-core-id ws
       xpool <- load-xpool coord
-      case kv-shard-new cid 256 65536 128 now-ms of
+      case shard-new cid 256 65536 128 now-ms of
         None -> do
           _dw <- worker-state-destroy ws
           -2
         Some sh -> do
           wmesh <- worker-mesh ws
-          srv <- kv-mesh-server-new cid 2 sh wmesh xpool
+          srv <- mesh-server-new cid 2 sh wmesh xpool
           work-dma <- engine-dma-alloc 65536 4096
           case eq-u64 work-dma 0 of
             True -> do
-              _ds <- kv-shard-destroy sh
+              _ds <- shard-destroy sh
               _dw <- worker-state-destroy ws
               -3
             False -> do
@@ -196,43 +203,43 @@ worker-entry slot-addr = do
               k1-len <- raw-load-u32 (wrapping-add-i64 coord 68)
               case eq-u16 cid.core-id-raw 0 of
                 True ->
-                  case darwin-tcp-listen-reuseport 0 64 of
+                  case tcp-listen-reuseport 0 64 of
                     Err _ -> do
                       _a <- store-release-i64 (wrapping-add-i64 coord 56) (-10)
-                      _rdy <- runtime-boot-mark-ready slot-addr
+                      _rdy <- boot-mark-ready slot-addr
                       _fw <- engine-dma-free work-dma 65536
-                      _ds <- kv-shard-destroy sh
+                      _ds <- shard-destroy sh
                       _dw <- worker-state-destroy ws
                       -10
                     Ok (lfd, port) -> do
                       _sp <- store-release-i64 (wrapping-add-i64 coord 40) (u16-to-i64 port)
-                      _rdy <- runtime-boot-mark-ready slot-addr
+                      _rdy <- boot-mark-ready slot-addr
                       -- Wait for both workers ready before starting concurrent Phase 1 INCRs
                       ok-p1 <- run-phase1-incrs srv k0 k0-len k1 k1-len scratch 0 100
                       _e1 <- if not ok-p1 then store-release-i64 (wrapping-add-i64 coord 56) (-11)
                         else ()
                       _d1 <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
                       last-peer <- server-worker-loop ws srv lfd (-1) rx-buf tx-buf cmds-buf args-buf rx-used-addr proto-addr
-                      _cp <- if ge-i32 last-peer 0 then darwin-close-fd (fd-of last-peer)
+                      _cp <- if ge-i32 last-peer 0 then close-fd (fd-of last-peer)
                         else IoOk
-                      _cl <- darwin-close-fd lfd
-                      ops-cnt <- kv-shard-ops-count sh
-                      _pub <- runtime-boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 ops-cnt)
+                      _cl <- close-fd lfd
+                      ops-cnt <- shard-ops-count sh
+                      _pub <- boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 ops-cnt)
                       _fw <- engine-dma-free work-dma 65536
-                      _ds <- kv-shard-destroy sh
+                      _ds <- shard-destroy sh
                       _dw <- worker-state-destroy ws
                       0
                 False -> do
-                  _rdy <- runtime-boot-mark-ready slot-addr
+                  _rdy <- boot-mark-ready slot-addr
                   ok-p1 <- run-phase1-incrs srv k0 k0-len k1 k1-len scratch 0 100
                   _e1 <- if not ok-p1 then store-release-i64 (wrapping-add-i64 coord 56) (-21)
                     else ()
                   _d1 <- fetch-add-acqrel-i64 (wrapping-add-i64 coord 48) 1
                   _lp <- peer-worker-loop ws srv
-                  ops-cnt <- kv-shard-ops-count sh
-                  _pub <- runtime-boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 ops-cnt)
+                  ops-cnt <- shard-ops-count sh
+                  _pub <- boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 ops-cnt)
                   _fw <- engine-dma-free work-dma 65536
-                  _ds <- kv-shard-destroy sh
+                  _ds <- shard-destroy sh
                   _dw <- worker-state-destroy ws
                   0
 
@@ -253,7 +260,7 @@ send-all-cli fd buf sent total budget =
   else if eq-u32 budget 0 then False
   else do
     let rem = wrapping-sub-u32 total sent
-    nw <- darwin-send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
+    nw <- send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
     if gt-i32 nw 0 then send-all-cli fd buf (wrapping-add-u32 sent (wrapping-i32-to-u32 nw)) total budget
       else if eq-i32 nw (-35) || eq-i32 nw (-4) || eq-i32 nw (-57) then do
         _p <- cpu-pause
@@ -267,7 +274,7 @@ recv-exact-cli fd buf got want budget =
   else if eq-u32 budget 0 then False
   else do
     let rem = wrapping-sub-u32 want got
-    nr <- darwin-recv-dma fd (wrapping-add-i64 buf (u32-to-i64 got)) rem
+    nr <- recv-dma fd (wrapping-add-i64 buf (u32-to-i64 got)) rem
     if gt-i32 nr 0 then recv-exact-cli fd buf (wrapping-add-u32 got (wrapping-i32-to-u32 nr)) want budget
       else if eq-i32 nr (-35) || eq-i32 nr (-4) then do
         _p <- cpu-pause
@@ -277,45 +284,45 @@ recv-exact-cli fd buf got want budget =
 -- Encode a single RESP command array into `dst + pos`.
 append-cmd1: I64 -> U32 -> I64 -> String -> [MVar] U32
 append-cmd1 dst pos tmp a0 = do
-  p0 <- resp-write-array-header dst pos 16384 1
+  p0 <- write-array-header dst pos 16384 1
   n0 <- copy-str-dma a0 tmp
-  resp-write-bulk-raw dst p0 16384 tmp n0
+  write-bulk-raw dst p0 16384 tmp n0
 
 append-cmd2-raw: I64 -> U32 -> I64 -> String -> I64 -> U32 -> [MVar] U32
 append-cmd2-raw dst pos tmp a0 kaddr klen = do
-  p0 <- resp-write-array-header dst pos 16384 2
+  p0 <- write-array-header dst pos 16384 2
   n0 <- copy-str-dma a0 tmp
-  p1 <- resp-write-bulk-raw dst p0 16384 tmp n0
-  resp-write-bulk-raw dst p1 16384 kaddr klen
+  p1 <- write-bulk-raw dst p0 16384 tmp n0
+  write-bulk-raw dst p1 16384 kaddr klen
 
 append-cmd3-raw: I64 -> U32 -> I64 -> String -> I64 -> U32 -> String -> [MVar] U32
 append-cmd3-raw dst pos tmp a0 kaddr klen a2 = do
-  p0 <- resp-write-array-header dst pos 16384 3
+  p0 <- write-array-header dst pos 16384 3
   n0 <- copy-str-dma a0 tmp
-  p1 <- resp-write-bulk-raw dst p0 16384 tmp n0
-  p2 <- resp-write-bulk-raw dst p1 16384 kaddr klen
+  p1 <- write-bulk-raw dst p0 16384 tmp n0
+  p2 <- write-bulk-raw dst p1 16384 kaddr klen
   n2 <- copy-str-dma a2 tmp
-  resp-write-bulk-raw dst p2 16384 tmp n2
+  write-bulk-raw dst p2 16384 tmp n2
 
 append-mget2: I64 -> U32 -> I64 -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
 append-mget2 dst pos tmp k0 k0-len k1 k1-len = do
-  p0 <- resp-write-array-header dst pos 16384 3
+  p0 <- write-array-header dst pos 16384 3
   n0 <- copy-str-dma "MGET" tmp
-  p1 <- resp-write-bulk-raw dst p0 16384 tmp n0
-  p2 <- resp-write-bulk-raw dst p1 16384 k0 k0-len
-  resp-write-bulk-raw dst p2 16384 k1 k1-len
+  p1 <- write-bulk-raw dst p0 16384 tmp n0
+  p2 <- write-bulk-raw dst p1 16384 k0 k0-len
+  write-bulk-raw dst p2 16384 k1 k1-len
 
 -- Run live loopback -P 16 pipelined RESP2 + RESP3 client against Core 0
 -- exercising BOTH Core 0 local keys AND Core 1 cross-core forwarded keys!
 run-loopback-resp-client: U16 -> I64 -> U32 -> I64 -> U32 -> [IO, MVar] U32
 run-loopback-resp-client port k0 k0-len k1 k1-len =
-  case darwin-tcp-connect-nonblock ipv4-loopback port of
+  case tcp-connect-nonblock ipv4-loopback port of
     Err _ -> 50
     Ok cfd -> do
       dma <- engine-dma-alloc 32768 4096
       case eq-u64 dma 0 of
         True -> do
-          _cl <- darwin-close-fd cfd
+          _cl <- close-fd cfd
           51
         False -> do
           let tx = wrapping-u64-to-i64 dma
@@ -353,7 +360,7 @@ run-loopback-resp-client port k0 k0-len k1 k1-len =
             else False
           match-ok <- if recv-ok then dma-eq-str rx exp-len expected
             else False
-          _cl <- darwin-close-fd cfd
+          _cl <- close-fd cfd
           _fd <- engine-dma-free dma 32768
           if not sent-ok then 52
             else if not recv-ok then 53
@@ -365,7 +372,7 @@ main = do
   coord-u <- engine-dma-alloc 4096 4096
   if eq-u64 coord-u 0 then 1
     else
-      case kv-xcore-pool-new 2 32 of
+      case xcore-pool-new 2 32 of
         None -> do
           _f <- engine-dma-free coord-u 4096
           2
@@ -387,25 +394,25 @@ main = do
           let cfg = WorkerConfig 2 4096 8 32 32 32 256 2 16384 128 500000 coord
           clo-raw <- getKvWorkerClo
           let clo = wrapping-i64-to-u64 clo-raw
-          case runtime-spawn-workers cfg clo of
+          case spawn-workers cfg clo of
             None -> do
-              _dx <- kv-xcore-pool-destroy xpool
+              _dx <- xcore-pool-destroy xpool
               _fc <- engine-dma-free coord-u 4096
               3
             Some rt -> do
-              rdy <- runtime-wait-all-ready rt 100000000
+              rdy <- wait-all-ready rt 100000000
               p1-ok <- if rdy then wait-atomic-ge (wrapping-add-i64 coord 48) 2 200000000
                 else False
               port-i <- load-acquire-i64 (wrapping-add-i64 coord 40)
               cli-rc <- if p1-ok && gt-i64 port-i 0 then run-loopback-resp-client (wrapping-i64-to-u16 port-i) k0 k0-len k1 k1-len
                 else 49
-              _sh <- runtime-request-shutdown rt
-              join-rc <- runtime-join-all rt
+              _sh <- request-shutdown rt
+              join-rc <- join-all rt
               err-c <- load-acquire-i64 (wrapping-add-i64 coord 56)
-              ops0 <- runtime-worker-slot-user-out rt (core-id 0)
-              ops1 <- runtime-worker-slot-user-out rt (core-id 1)
-              _dr <- runtime-destroy rt
-              _dx <- kv-xcore-pool-destroy xpool
+              ops0 <- worker-slot-user-out rt (core-id 0)
+              ops1 <- worker-slot-user-out rt (core-id 1)
+              _dr <- runtime/destroy rt
+              _dx <- xcore-pool-destroy xpool
               _fc <- engine-dma-free coord-u 4096
               if not rdy then 4
                 else if not p1-ok || ne-i64 err-c 0 then 5

@@ -1,4 +1,5 @@
 
+import store/lsm/engine as engine
 import data/int as int
 import data/bool
 import data/bytes
@@ -6,16 +7,18 @@ import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
-import engine/reactor/darwin
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/reactor/darwin (close-fd, open-direct, clock-monotonic-ns)
 import engine/types
 import prim/atomic
 import prim/sys/io/darwin hiding (is-err, errno)
-import store/lsm/bloom
+import store/lsm/bloom as bloom
 import store/lsm/buffer-pool
 import store/lsm/mem-table
 import store/lsm/compaction
-import store/lsm/engine
+import store/lsm/engine (
+  ok, status-found, status-not-found, StorageOps, darwin-storage-ops, Engine, destroy-with, put-raw,
+  delete-raw, get-cached-raw, get-raw, flush, compact, recover)
 import text/show
 
 foreign import ccall "write" c-write: I32 -> I64 -> I64 -> [IO] I64
@@ -49,55 +52,55 @@ write-live-key buf idx = do
   _3 <- raw-store-u8 (wrapping-add-i64 buf 6) (wrapping-add-u8 48 (wrapping-u32-to-u8 d1))
   raw-store-u8 (wrapping-add-i64 buf 7) (wrapping-add-u8 48 (wrapping-u32-to-u8 d0))
 
-put-batch: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
+put-batch: forall (r: Region). StorageOps r -> Engine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
 put-batch ops eng kbuf vbuf i end base =
   if ge-u32 i end then True
   else do
     _k <- write-live-key kbuf i
     _v <- raw-store-u64 vbuf (wrapping-add-u64 base (u32-to-u64 i))
-    rc <- lsm-put-raw ops eng kbuf 8 vbuf 8
-    if ne-u32 rc lsm-ok then False
+    rc <- put-raw ops eng kbuf 8 vbuf 8
+    if ne-u32 rc ok then False
       else put-batch ops eng kbuf vbuf (wrapping-add-u32 i 1) end base
 
-del-batch: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
+del-batch: forall (r: Region). StorageOps r -> Engine -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
 del-batch ops eng kbuf i end =
   if ge-u32 i end then True
   else do
     _k <- write-live-key kbuf i
-    rc <- lsm-delete-raw ops eng kbuf 8
-    if ne-u32 rc lsm-ok then False
+    rc <- delete-raw ops eng kbuf 8
+    if ne-u32 rc ok then False
       else del-batch ops eng kbuf (wrapping-add-u32 i 1) end
 
-verify-live-range: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
+verify-live-range: forall (r: Region). StorageOps r -> Engine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
 verify-live-range ops eng kbuf obuf i end base =
   if ge-u32 i end then True
   else do
     _k <- write-live-key kbuf i
-    r <- lsm-get-raw ops eng kbuf 8 obuf 64
-    if ne-u32 r.lg-status lsm-status-found || ne-u32 r.lg-val-len 8 then False
+    r <- get-raw ops eng kbuf 8 obuf 64
+    if ne-u32 r.lg-status status-found || ne-u32 r.lg-val-len 8 then False
       else if ne-u64 (raw-load-u64 obuf) (wrapping-add-u64 base (u32-to-u64 i)) then False
       else verify-live-range ops eng kbuf obuf (wrapping-add-u32 i 1) end base
 
-verify-del-range: forall (r: Region). LsmStorageOps r -> LsmEngine -> I64 -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
+verify-del-range: forall (r: Region). StorageOps r -> Engine -> I64 -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
 verify-del-range ops eng kbuf obuf i end =
   if ge-u32 i end then True
   else do
     _k <- write-live-key kbuf i
-    r <- lsm-get-raw ops eng kbuf 8 obuf 64
-    if ne-u32 r.lg-status lsm-status-not-found then False
+    r <- get-raw ops eng kbuf 8 obuf 64
+    if ne-u32 r.lg-status status-not-found then False
       else verify-del-range ops eng kbuf obuf (wrapping-add-u32 i 1) end
 
 -- 50,000 steady-state point lookups
-hot-lookup50k: LsmEngine -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] U32
+hot-lookup50k: Engine -> I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> [IO, MVar] U32
 hot-lookup50k eng kbuf obuf hist i limit ok-acc =
   if ge-u32 i limit then ok-acc
   else do
     let sel = rem-u32 i 250
     let k = if lt-u32 sel 200 then sel else wrapping-add-u32 sel 300
     _wk <- write-live-key kbuf k
-    t0 <- darwin-clock-monotonic-ns
-    res <- lsm-get-cached-raw eng kbuf 8 obuf 64
-    t1 <- darwin-clock-monotonic-ns
+    t0 <- clock-monotonic-ns
+    res <- get-cached-raw eng kbuf 8 obuf 64
+    t1 <- clock-monotonic-ns
     let dt-ns = saturating-sub-u64 t1 t0
     let dt-us = div-u64 dt-ns 1000
     let bkt = if gt-u64 dt-us 511 then (511: U32) else wrapping-u64-to-u32 dt-us
@@ -105,13 +108,13 @@ hot-lookup50k eng kbuf obuf hist i limit ok-acc =
     old-cnt <- raw-load-u32 bp
     _hb <- raw-store-u32 bp (wrapping-add-u32 old-cnt 1)
     good <- if lt-u32 k 100 then
-        if eq-u32 res.lg-status lsm-status-found then eq-u64 (raw-load-u64 obuf) (wrapping-add-u64 10000 (u32-to-u64 k)) else eq-u32 0 1
+        if eq-u32 res.lg-status status-found then eq-u64 (raw-load-u64 obuf) (wrapping-add-u64 10000 (u32-to-u64 k)) else eq-u32 0 1
       else if lt-u32 k 120 then
-        eq-u32 res.lg-status lsm-status-not-found
+        eq-u32 res.lg-status status-not-found
       else if lt-u32 k 200 then
-        if eq-u32 res.lg-status lsm-status-found then eq-u64 (raw-load-u64 obuf) (wrapping-add-u64 20000 (u32-to-u64 k)) else eq-u32 0 1
+        if eq-u32 res.lg-status status-found then eq-u64 (raw-load-u64 obuf) (wrapping-add-u64 20000 (u32-to-u64 k)) else eq-u32 0 1
       else
-        eq-u32 res.lg-status lsm-status-not-found
+        eq-u32 res.lg-status status-not-found
     let next-ok = if good then wrapping-add-u32 ok-acc 1 else ok-acc
     hot-lookup50k eng kbuf obuf hist (wrapping-add-u32 i 1) limit next-ok
 
@@ -136,58 +139,58 @@ run-live-darwin sc = do
   let man-path = to-bytes "__MAN_PATH__"
   let create-flags = wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc)
   let reopen-flags = wrapping-i64-to-i32 o-rdwr
-  ops <- lsm-darwin-storage-ops dir-path
-  let cfg = LsmConfig 65536 56000 64 4 4 64 4194304 16384 1
-  case (darwin-open-direct wal-path create-flags, darwin-open-direct man-path create-flags) of
+  ops <- darwin-storage-ops dir-path
+  let cfg = engine/Config 65536 56000 64 4 4 64 4194304 16384 1
+  case (open-direct wal-path create-flags, open-direct man-path create-flags) of
     (Ok wfd1, Ok mfd1) ->
-      case lsm-engine-new wfd1 mfd1 cfg of
+      case engine/new wfd1 mfd1 cfg of
         None -> do
-          _0 <- darwin-close-fd wfd1
-          _1 <- darwin-close-fd mfd1
+          _0 <- close-fd wfd1
+          _1 <- close-fd mfd1
           1
         Some eng1 -> do
-          e-init <- lsm-engine-init ops eng1
+          e-init <- engine/init ops eng1
           -- Batch 1: keys 0..119 (base 10000) -> flush -> compact L0->L1 -> compact L1->L2
           ok1 <- put-batch ops eng1 kbuf vbuf 0 120 10000
-          fl1 <- lsm-flush ops eng1
-          c1 <- lsm-compact ops eng1
-          c2 <- lsm-compact ops eng1
+          fl1 <- flush ops eng1
+          c1 <- compact ops eng1
+          c2 <- compact ops eng1
           -- Batch 2: delete 100..119, put 120..149 (base 20000) -> flush to L0 -> compact L0->L1
           ok2 <- del-batch ops eng1 kbuf 100 120 && put-batch ops eng1 kbuf vbuf 120 150 20000
-          fl2 <- lsm-flush ops eng1
-          c3 <- lsm-compact ops eng1
+          fl2 <- flush ops eng1
+          c3 <- compact ops eng1
           -- Batch 3: put 150..199 (base 20000) left in WAL + Active MemTable (unflushed!)
           ok3 <- put-batch ops eng1 kbuf vbuf 150 200 20000
-          _d1 <- lsm-engine-destroy-with ops eng1
-          _cw1 <- darwin-close-fd wfd1
-          _cm1 <- darwin-close-fd mfd1
-          if not (io-error-is-ok e-init) || not ok1 || ne-u32 fl1 lsm-ok || ne-u32 c1.cres-status compact-ok || ne-u32 c2.cres-status compact-ok then 2
-            else if not ok2 || ne-u32 fl2 lsm-ok || ne-u32 c3.cres-status compact-ok || not ok3 then 3
+          _d1 <- destroy-with ops eng1
+          _cw1 <- close-fd wfd1
+          _cm1 <- close-fd mfd1
+          if not (io-error-is-ok e-init) || not ok1 || ne-u32 fl1 ok || ne-u32 c1.cres-status compact-ok || ne-u32 c2.cres-status compact-ok then 2
+            else if not ok2 || ne-u32 fl2 ok || ne-u32 c3.cres-status compact-ok || not ok3 then 3
             else
               -- Reopen completely fresh F_NOCACHE fds and recover!
-              case (darwin-open-direct wal-path reopen-flags, darwin-open-direct man-path reopen-flags) of
+              case (open-direct wal-path reopen-flags, open-direct man-path reopen-flags) of
                 (Ok wfd2, Ok mfd2) ->
-                  case lsm-engine-new wfd2 mfd2 cfg of
+                  case engine/new wfd2 mfd2 cfg of
                     None -> do
-                      _0 <- darwin-close-fd wfd2
-                      _1 <- darwin-close-fd mfd2
+                      _0 <- close-fd wfd2
+                      _1 <- close-fd mfd2
                       4
                     Some eng2 -> do
-                      rep <- lsm-recover ops eng2
-                      case ne-u32 rep.lrr-status lsm-ok || ne-u64 rep.lrr-wal-replayed 50 of
+                      rep <- recover ops eng2
+                      case ne-u32 rep.status ok || ne-u64 rep.wal-replayed 50 of
                         True -> do
-                          _d2 <- lsm-engine-destroy-with ops eng2
-                          _cw2 <- darwin-close-fd wfd2
-                          _cm2 <- darwin-close-fd mfd2
+                          _d2 <- destroy-with ops eng2
+                          _cw2 <- close-fd wfd2
+                          _cm2 <- close-fd mfd2
                           5
                         False -> do
                           -- Verify every live and deleted key (also warms S3-FIFO cache for all SSTable pages!)
                           v-ok <- verify-live-range ops eng2 kbuf obuf 0 100 10000 && verify-del-range ops eng2 kbuf obuf 100 120 && verify-live-range ops eng2 kbuf obuf 120 200 20000
                           case not v-ok of
                             True -> do
-                              _d2 <- lsm-engine-destroy-with ops eng2
-                              _cw2 <- darwin-close-fd wfd2
-                              _cm2 <- darwin-close-fd mfd2
+                              _d2 <- destroy-with ops eng2
+                              _cw2 <- close-fd wfd2
+                              _cm2 <- close-fd mfd2
                               6
                             False -> do
                               -- Steady-state 50,000 point-lookup benchmark:
@@ -203,9 +206,9 @@ run-live-darwin sc = do
                               _p2 <- write-kv "P99_US=" (u32-to-u64 p99-us)
                               _p3 <- write-kv "ALLOCS=" allocs
                               _p4 <- write-kv "ATOMIC_RC=" atomic-rcs
-                              _d2 <- lsm-engine-destroy-with ops eng2
-                              _cw2 <- darwin-close-fd wfd2
-                              _cm2 <- darwin-close-fd mfd2
+                              _d2 <- destroy-with ops eng2
+                              _cw2 <- close-fd wfd2
+                              _cm2 <- close-fd mfd2
                               if ne-u32 ok-cnt 50000 then 10
                                 else if ne-u64 allocs 0 then 11
                                 else if ne-u64 atomic-rcs 0 then 12

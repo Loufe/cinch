@@ -2,6 +2,7 @@
 -- `add` (path / git / registry), `install [--locked]`, and `publish`
 -- matching `seed/src/pkg.rs`.
 
+import data/path as path
 import algebra/semigroup ((<>))
 import cinch/document (Json, JArr, JArrEnd, JObj, JObjEnd, JStr, ordered-json-bytes, parse-json)
 import cinch/pkg/lock (LockEntry, read-lock-entries, upsert-lock-entry, base64-encode-str, write-slsa-provenance)
@@ -10,11 +11,11 @@ import cinch/interface (sha256-hex)
 import data/bool (not)
 import data/list (List, reverse)
 import data/option (Option, None, Some)
-import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/path (dirname, from-string, to-string)
 import data/string (from-bytes, to-bytes)
-import effect/env (env-lookup)
-import effect/fs (FileIsDirectory, file-meta-kind, fs-metadata, fs-read, fs-write)
-import effect/process (command, process-run)
+import effect/env as env
+import effect/fs (IsDirectory, file-meta-kind, metadata, read, write)
+import effect/process (command, run)
 import text/parse (Parsed)
 import text/scan (string-contains, string-ends-with, string-split-on, string-strip)
 import text/show (nat-to-string)
@@ -47,8 +48,8 @@ data SourceRequest
 
 default-flags: [IO] PkgFlags
 default-flags = do
-  reg-e <- env-lookup "CINCH_REGISTRY"
-  tok-e <- env-lookup "CINCH_REGISTRY_TOKEN"
+  reg-e <- env/lookup "CINCH_REGISTRY"
+  tok-e <- env/lookup "CINCH_REGISTRY_TOKEN"
   let reg = case reg-e of Ok (Some r) | r /= "" -> r; _ -> "http://127.0.0.1:8787"
       tok = case tok-e of Ok (Some t) | t /= "" -> Some t; _ -> None
   PkgFlags reg "." tok None None None None False False None None
@@ -94,8 +95,8 @@ parse-pkg-flags args allow-vis = do
   parse-flags-loop args allow-vis base None
 
 is-dir: String -> [IO] Bool
-is-dir p = case fs-metadata (path-from-string p) of
-  Ok fmeta -> case file-meta-kind fmeta of FileIsDirectory -> True; _ -> False
+is-dir p = case metadata (from-string p) of
+  Ok fmeta -> case file-meta-kind fmeta of IsDirectory -> True; _ -> False
   Err _ -> False
 
 resolve-pos-spec: String -> [IO] Result String SourceRequest
@@ -134,8 +135,8 @@ ensure-dir d =
 
 write-with-dirs: String -> Bytes -> [IO] Result String Unit
 write-with-dirs p bs =
-  let _ = ensure-dir (path-dirname (path-from-string p)) in
-  case fs-write (path-from-string p) bs of
+  let _ = ensure-dir (dirname (from-string p)) in
+  case write (from-string p) bs of
     Err _ -> Err ("cannot write `" <> p <> "`")
     Ok () -> Ok ()
 
@@ -145,8 +146,8 @@ read-and-check-files dir rels acc = case rels of
   rel : rest -> case safe-relative-path rel of
     Err e -> Err e
     Ok clean ->
-      let full = path-to-string (path-join (path-from-string dir) (path-from-string clean)) in
-      case fs-read (path-from-string full) of
+      let full = to-string (path/join (from-string dir) (from-string clean)) in
+      case read (from-string full) of
         Err _ -> Err ("missing package file `" <> full <> "`")
         Ok bs -> read-and-check-files dir rest ((clean, bs) : acc)
 
@@ -154,7 +155,7 @@ copy-files-to: String -> List (String, Bytes) -> [IO] Result String Unit
 copy-files-to dst-dir files = case files of
   [] -> Ok ()
   (rel, bs) : rest -> do
-    let dst = path-to-string (path-join (path-from-string dst-dir) (path-from-string rel))
+    let dst = to-string (path/join (from-string dst-dir) (from-string rel))
     r <- write-with-dirs dst bs
     case r of
       Err e -> Err e
@@ -176,8 +177,8 @@ install-verified-manifest project src-dir skind sref srev mbs mf = do
     Ok files -> do
       let pkg-id = compute-package-identity mf files
           rel-dir = "vendor/" <> mf.pkg-name <> "/" <> mf.pkg-version
-          dst-dir = path-to-string (path-join (path-from-string project) (path-from-string rel-dir))
-          dst-manifest = path-to-string (path-join (path-from-string dst-dir) (path-from-string "package.toml"))
+          dst-dir = to-string (path/join (from-string project) (from-string rel-dir))
+          dst-manifest = to-string (path/join (from-string dst-dir) (from-string "package.toml"))
           _ = ensure-dir dst-dir
       wm <- write-with-dirs dst-manifest mbs
       case wm of
@@ -200,8 +201,8 @@ install-verified-manifest project src-dir skind sref srev mbs mf = do
 
 install-local-dir: String -> String -> String -> String -> Option String -> [IO] Result String String
 install-local-dir project src-dir skind sref srev =
-  let mpath = path-to-string (path-join (path-from-string src-dir) (path-from-string "package.toml")) in
-  case fs-read (path-from-string mpath) of
+  let mpath = to-string (path/join (from-string src-dir) (from-string "package.toml")) in
+  case read (from-string mpath) of
     Err _ -> Err ("path package " <> src-dir <> " has no package.toml manifest")
     Ok mbs -> case from-bytes mbs of
       None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
@@ -217,23 +218,23 @@ install-local-dir project src-dir skind sref srev =
 
 install-git: String -> String -> String -> [IO] Result String String
 install-git project url rev = do
-  ws <- case process-run (command (path-from-string "mktemp") ["-d", "/tmp/cinch-pkg-git-XXXXXX"]) "" of
+  ws <- case run (command (from-string "mktemp") ["-d", "/tmp/cinch-pkg-git-XXXXXX"]) "" of
     Ok (0, bs) -> case from-bytes bs of Some s -> string-strip s; None -> "/tmp/cinch-pkg-git"
     _ -> "/tmp/cinch-pkg-git"
-  c <- process-run (command (path-from-string "git") ["clone", "--no-checkout", url, ws]) ""
+  c <- run (command (from-string "git") ["clone", "--no-checkout", url, ws]) ""
   case c of
     Ok (0, _) -> do
-      co <- process-run (command (path-from-string "git") ["-C", ws, "checkout", rev]) ""
+      co <- run (command (from-string "git") ["-C", ws, "checkout", rev]) ""
       case co of
         Ok (0, _) -> do
           res <- install-local-dir project ws "git" url (Some rev)
-          _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+          _ <- case run (command (from-string "rm") ["-rf", ws]) "" of _ -> ()
           res
         _ -> do
-          _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+          _ <- case run (command (from-string "rm") ["-rf", ws]) "" of _ -> ()
           Err ("failed to checkout git revision `" <> rev <> "` from `" <> url <> "`")
     _ -> do
-      _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+      _ <- case run (command (from-string "rm") ["-rf", ws]) "" of _ -> ()
       Err ("failed to clone git package `" <> url <> "`")
 
 curl-get: String -> Option String -> [IO] Result String Bytes
@@ -242,7 +243,7 @@ curl-get url tok =
       auth-args = case tok of
         Some t -> ["-H", "Authorization: Bearer " <> t]
         None -> []
-  in case process-run (command (path-from-string "curl") (base-args <> auth-args <> [url])) "" of
+  in case run (command (from-string "curl") (base-args <> auth-args <> [url])) "" of
     Ok (0, bs) -> Ok bs
     _ -> Err ("failed to fetch `" <> url <> "`")
 
@@ -314,8 +315,8 @@ run-pkg-install args = do
               Err e -> Err e
               Ok entries -> Ok ("locked lockfile OK (" <> nat-to-string (count-entries entries) <> " package(s))\n")
           else
-            let mpath = path-to-string (path-join (path-from-string fl.pf-project) (path-from-string "package.toml")) in
-            case fs-read (path-from-string mpath) of
+            let mpath = to-string (path/join (from-string fl.pf-project) (from-string "package.toml")) in
+            case read (from-string mpath) of
               Err _ -> Err ("missing `" <> mpath <> "`")
               Ok bs -> case from-bytes bs of
                 None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
@@ -349,7 +350,7 @@ publish-verified-manifest fl tok vis mf = do
           body = case from-bytes (ordered-json-bytes payload) of Some s -> s; None -> "{}"
           url = fl.pf-registry <> "/api/v1/packages"
           cargs = ["-fsS", "-X", "POST", "-H", "Content-Type: application/json", "-H", "Authorization: Bearer " <> tok, "--data-binary", "@-", url]
-      in case process-run (command (path-from-string "curl") cargs) body of
+      in case run (command (from-string "curl") cargs) body of
         Ok (0, _) -> Ok ("published " <> mf.pkg-name <> " " <> mf.pkg-version <> "\n  package: " <> pkg-id <> "\n")
         _ -> Err ("failed to publish to `" <> url <> "`")
 
@@ -365,8 +366,8 @@ run-pkg-publish args = do
         if vis /= "public" && vis /= "private" then
           Err "visibility must be public or private"
         else
-          let mpath = path-to-string (path-join (path-from-string fl.pf-project) (path-from-string "package.toml")) in
-          case fs-read (path-from-string mpath) of
+          let mpath = to-string (path/join (from-string fl.pf-project) (from-string "package.toml")) in
+          case read (from-string mpath) of
             Err _ -> Err ("missing `" <> mpath <> "`")
             Ok mbs -> case from-bytes mbs of
               None -> Err ("invalid UTF-8 in `" <> mpath <> "`")

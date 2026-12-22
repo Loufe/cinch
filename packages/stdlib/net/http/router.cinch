@@ -41,7 +41,7 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import data/wide
 import engine/types
 import prim/atomic
@@ -50,20 +50,20 @@ import prim/simd-ext
 -- Method index constants (0..8) & match/node kind constants
 export route-method-get, route-method-head, route-method-post, route-method-put
 export route-method-delete, route-method-patch, route-method-options
-export route-method-connect, route-method-trace, router-max-methods, router-max-params
+export route-method-connect, route-method-trace, max-methods, max-params
 export route-not-found, route-matched, route-method-not-allowed
 export node-kind-static, node-kind-param, node-kind-wildcard
 
 -- POD match & frozen router handle types
-export ParamSpan (..), RouteMatch (..), RouterFrozen (..), RouterBuilder (..)
-export param-span-make, route-match-none, router-method-bit, router-allow-has
+export ParamSpan (..), RouteMatch (..), Frozen (..), Builder (..)
+export param-span-make, route-match-none, method-bit, allow-has
 
 -- Startup builder & lifecycle API
-export router-builder-new, router-add, router-freeze, router-destroy
+export builder-new, add, freeze, destroy
 
 -- Frozen metadata & zero-alloc hot-path matching API
-export router-is-valid, router-node-count, router-pool-len
-export router-match-dma, router-match-bytes, router-param-get
+export is-valid, node-count, pool-len
+export match-dma, match-bytes, param-get
 
 -- =========================================================================
 -- 1. Constants & POD types
@@ -116,13 +116,13 @@ route-method-trace = 8
 
 #[inline(always)]
 #[no-alloc]
-router-max-methods: U8
-router-max-methods = 9
+max-methods: U8
+max-methods = 9
 
 #[inline(always)]
 #[no-alloc]
-router-max-params: U32
-router-max-params = 8
+max-params: U32
+max-params = 8
 
 #[inline(always)]
 #[no-alloc]
@@ -260,7 +260,7 @@ data RouteMatch = {
 -- Allocated once at startup in `router-freeze`; all hot-path lookups read
 -- `router-base` and `router-pool-addr` with zero heap allocation and zero
 -- atomic reference-counting traffic.
-data RouterFrozen = {
+data Frozen = {
   router-base: U64,
   router-pool-addr: U64,
 
@@ -295,35 +295,35 @@ route-match-none _ = RouteMatch route-not-found 0 0 0
 
 #[inline(always)]
 #[no-alloc]
-router-method-bit: U8 -> U16
-router-method-bit m =
-  if ge-u8 m router-max-methods then 0
+method-bit: U8 -> U16
+method-bit m =
+  if ge-u8 m max-methods then 0
   else wrapping-shl-u16 1 (u8-to-u32 m)
 
 #[inline(always)]
 #[no-alloc]
-router-allow-has: U16 -> U8 -> Bool
-router-allow-has mask m =
-  let bit = router-method-bit m in
+allow-has: U16 -> U8 -> Bool
+allow-has mask m =
+  let bit = method-bit m in
   if eq-u16 bit 0 then eq-u32 0 1
   else ne-u16 (bit-and-u16 mask bit) 0
 
 #[inline(always)]
 #[no-alloc]
-router-is-valid: RouterFrozen -> Bool
-router-is-valid r = ne-u64 r.router-base 0
+is-valid: Frozen -> Bool
+is-valid r = ne-u64 r.router-base 0
 
 #[inline(always)]
 #[no-alloc]
-router-node-count: RouterFrozen -> [MVar] U32
-router-node-count r =
+node-count: Frozen -> [MVar] U32
+node-count r =
   if eq-u64 r.router-base 0 then 0
   else raw-load-u32 (addr-at r.router-base off-hdr-node-count)
 
 #[inline(always)]
 #[no-alloc]
-router-pool-len: RouterFrozen -> [MVar] U32
-router-pool-len r =
+pool-len: Frozen -> [MVar] U32
+pool-len r =
   if eq-u64 r.router-base 0 then 0
   else raw-load-u32 (addr-at r.router-base off-hdr-pool-len)
 
@@ -1010,7 +1010,7 @@ fast-prefix-eq16 path-addr pref plen pos path-len =
 #[diverges]
 probe-allow-mask: U64 -> U64 -> U64 -> U8 -> U8 -> I64 -> U32 -> U16 -> [MVar] U16
 probe-allow-mask base pool mmask skip-m cur-m path-addr eff-len acc =
-  if ge-u8 cur-m router-max-methods then acc
+  if ge-u8 cur-m max-methods then acc
   else
     let next-m = wrapping-add-u8 cur-m 1 in
     if eq-u8 cur-m skip-m then
@@ -1151,7 +1151,7 @@ match-fast-static-u64 base node-idx path-addr path-len pos params-out pidx-metho
 #[no-alloc]
 router-match-dynamic-u64: U64 -> U8 -> I64 -> U32 -> I64 -> [MVar] U64
 router-match-dynamic-u64 base method path-addr eff-len params-out-addr =
-  if lt-u8 method router-max-methods then do
+  if lt-u8 method max-methods then do
     root <- raw-load-u32 (addr-at base (wrapping-shl-u64 (u8-to-u64 method) 2))
     if ne-u32 root no-node then
         if ge-u32 eff-len 8 then
@@ -1170,7 +1170,7 @@ router-match-dynamic-u64 base method path-addr eff-len params-out-addr =
 router-match-with-eff-u64: U64 -> U64 -> U8 -> I64 -> U32 -> I64 -> [MVar] U64
 router-match-with-eff-u64 base pool method path-addr eff-len params-out-addr =
   if eq-u32 eff-len 0 then 0
-  else if lt-u8 method router-max-methods then do
+  else if lt-u8 method max-methods then do
     sres <- lookup-static-u64 base pool method path-addr eff-len
     if ne-u64 sres 0 then sres
       else router-match-dynamic-u64 base method path-addr eff-len params-out-addr
@@ -1193,7 +1193,7 @@ router-match-general-u64: U64 -> U64 -> U8 -> I64 -> U32 -> I64 -> [MVar] U64
 router-match-general-u64 base pool method path-addr path-len params-out-addr = do
   eff-len <- find-query-end path-addr path-len
   if eq-u32 eff-len 0 then 0
-    else if lt-u8 method router-max-methods then do
+    else if lt-u8 method max-methods then do
       max-len <- raw-load-u32 (addr-at base off-hdr-static-max-len)
       if gt-u32 eff-len max-len then
           router-match-dynamic-u64 base method path-addr eff-len params-out-addr
@@ -1206,7 +1206,7 @@ router-match-general-u64 base pool method path-addr path-len params-out-addr = d
 -- direct tail-branches `b` on dynamic/cold transitions!).
 #[inline(always)]
 #[no-alloc]
-router-match-dma-u64: RouterFrozen -> U8 -> I64 -> U32 -> I64 -> [MVar] U64
+router-match-dma-u64: Frozen -> U8 -> I64 -> U32 -> I64 -> [MVar] U64
 router-match-dma-u64 router method path-addr path-len params-out-addr =
   let base = router.router-base in
   if eq-u64 base 0 then 0
@@ -1220,7 +1220,7 @@ router-match-dma-u64 router method path-addr path-len params-out-addr =
     let z0 = swar-has-byte-u64 w0 0x3F3F3F3F3F3F3F3F
     let z1 = swar-has-byte-u64 w1 0x3F3F3F3F3F3F3F3F
     if eq-u64 (bit-or-u64 z0 z1) 0 then
-        if lt-u8 method router-max-methods then do
+        if lt-u8 method max-methods then do
           tbl-meta <- raw-load-u64 (addr-at base off-hdr-static-tbl-off)
           let tbl-off = wrapping-u64-to-u32 tbl-meta
           if ne-u32 tbl-off 0 then do
@@ -1262,7 +1262,7 @@ router-match-dma-u64 router method path-addr path-len params-out-addr =
       else
         simd-u8x16-or e0 e-end)
     if eq-u128 e-all 0 then
-        if lt-u8 method router-max-methods then do
+        if lt-u8 method max-methods then do
           max-len <- raw-load-u32 (addr-at base off-hdr-static-max-len)
           if gt-u32 path-len max-len then do
               root <- raw-load-u32 (addr-at base (wrapping-shl-u64 (u8-to-u64 method) 2))
@@ -1284,8 +1284,8 @@ router-match-dma-u64 router method path-addr path-len params-out-addr =
 -- `ParamSpan`s into `params-out-addr` (64-byte scratch buffer, or `0` to ignore).
 -- 100% `#[no-alloc]` with zero heap allocations and zero atomic RC ops.
 #[no-alloc]
-router-match-dma: RouterFrozen -> U8 -> I64 -> U32 -> I64 -> [MVar] RouteMatch
-router-match-dma router method path-addr path-len params-out-addr =
+match-dma: Frozen -> U8 -> I64 -> U32 -> I64 -> [MVar] RouteMatch
+match-dma router method path-addr path-len params-out-addr =
   unpack-route-match (router-match-dma-u64 router method path-addr path-len params-out-addr)
 
 -- Non-inlined liveness barrier keeping `path` alive until after `router-match-dma` completes.
@@ -1298,23 +1298,23 @@ keep-bytes-alive path res =
 -- | Convenience wrapper matching a `Bytes` path buffer with zero heap allocation.
 -- Keeps `path` alive across `router-match-dma` so Perceus RC cannot free its
 -- backing buffer before raw DMA reads complete.
-router-match-bytes: RouterFrozen -> U8 -> Bytes -> I64 -> [MVar] RouteMatch
-router-match-bytes router method path params-out-addr =
+match-bytes: Frozen -> U8 -> Bytes -> I64 -> [MVar] RouteMatch
+match-bytes router method path params-out-addr =
   let addr = bytes-data path in
   let len64 = len-i64 path in
   if gt-i64 len64 4294967295 then route-match-none ()
   else do
-    res <- router-match-dma router method addr (wrapping-i64-to-u32 len64) params-out-addr
+    res <- match-dma router method addr (wrapping-i64-to-u32 len64) params-out-addr
     keep-bytes-alive path res
 
 -- | Read the `idx`-th captured `ParamSpan` (`0..7`) from `params-out-addr`.
 -- Returns `ParamSpan 0 0` if `params-out-addr == 0` or `idx >= 8`.
 #[inline(always)]
 #[no-alloc]
-router-param-get: I64 -> U32 -> [MVar] ParamSpan
-router-param-get params-out-addr idx =
+param-get: I64 -> U32 -> [MVar] ParamSpan
+param-get params-out-addr idx =
   if eq-i64 params-out-addr 0 then ParamSpan 0 0
-  else if ge-u32 idx router-max-params then ParamSpan 0 0
+  else if ge-u32 idx max-params then ParamSpan 0 0
   else do
     let slot = wrapping-add-i64 params-out-addr (u32-to-i64 (wrapping-shl-u32 idx 3))
     packed <- raw-load-u64 slot
@@ -1351,22 +1351,22 @@ data StaticRoute
   | StaticRoute: U8 -> Bytes -> U32 -> U16 -> StaticRoute
 
 -- | Startup route builder holding per-method (`0..8`) compressed radix tries.
-data RouterBuilder = {
-  rb-m0: BuildNode,
-  rb-m1: BuildNode,
-  rb-m2: BuildNode,
-  rb-m3: BuildNode,
-  rb-m4: BuildNode,
-  rb-m5: BuildNode,
-  rb-m6: BuildNode,
-  rb-m7: BuildNode,
-  rb-m8: BuildNode,
+data Builder = {
+  m0: BuildNode,
+  m1: BuildNode,
+  m2: BuildNode,
+  m3: BuildNode,
+  m4: BuildNode,
+  m5: BuildNode,
+  m6: BuildNode,
+  m7: BuildNode,
+  m8: BuildNode,
 
 }
 -- | Create an empty startup `RouterBuilder`.
-router-builder-new: Unit -> RouterBuilder
-router-builder-new _ =
-  RouterBuilder BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty
+builder-new: Unit -> Builder
+builder-new _ =
+  Builder BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty BEmpty
 
 -- Copy `[start, end)` from `src` into a fresh `Bytes` buffer.
 slice-bytes: Bytes -> I64 -> I64 -> Bytes
@@ -1463,7 +1463,7 @@ parse-static-run b seg-start i n pcount acc =
       -- ':' must immediately follow '/'
       if le-i64 i seg-start || ne-u8 (byte-at b (wrapping-sub-i64 i 1)) 47 then
         Err "parameter ':' must immediately follow '/'"
-      else if ge-u32 pcount router-max-params then
+      else if ge-u32 pcount max-params then
         Err "route pattern exceeds maximum of 8 parameters"
       else
         let static-seg = SegStatic (slice-bytes b seg-start i) in
@@ -1480,7 +1480,7 @@ parse-static-run b seg-start i n pcount acc =
       -- '*' must immediately follow '/' and be the final segment
       if le-i64 i seg-start || ne-u8 (byte-at b (wrapping-sub-i64 i 1)) 47 then
         Err "wildcard '*' must immediately follow '/'"
-      else if ge-u32 pcount router-max-params then
+      else if ge-u32 pcount max-params then
         Err "route pattern exceeds maximum of 8 parameters"
       else
         let static-seg = SegStatic (slice-bytes b seg-start i) in
@@ -1643,42 +1643,42 @@ insert-into-root root segs hid amask = case segs of
     SegParam _ -> Err "route pattern must start with '/'"
     SegWild _ -> Err "route pattern must start with '/'"
 
-builder-get-root: RouterBuilder -> U8 -> BuildNode
+builder-get-root: Builder -> U8 -> BuildNode
 builder-get-root b m =
-  if eq-u8 m 0 then b.rb-m0
-  else if eq-u8 m 1 then b.rb-m1
-  else if eq-u8 m 2 then b.rb-m2
-  else if eq-u8 m 3 then b.rb-m3
-  else if eq-u8 m 4 then b.rb-m4
-  else if eq-u8 m 5 then b.rb-m5
-  else if eq-u8 m 6 then b.rb-m6
-  else if eq-u8 m 7 then b.rb-m7
-  else b.rb-m8
+  if eq-u8 m 0 then b.m0
+  else if eq-u8 m 1 then b.m1
+  else if eq-u8 m 2 then b.m2
+  else if eq-u8 m 3 then b.m3
+  else if eq-u8 m 4 then b.m4
+  else if eq-u8 m 5 then b.m5
+  else if eq-u8 m 6 then b.m6
+  else if eq-u8 m 7 then b.m7
+  else b.m8
 
-builder-set-root: RouterBuilder -> U8 -> BuildNode -> RouterBuilder
+builder-set-root: Builder -> U8 -> BuildNode -> Builder
 builder-set-root b m r =
-  if eq-u8 m 0 then RouterBuilder r b.rb-m1 b.rb-m2 b.rb-m3 b.rb-m4 b.rb-m5 b.rb-m6 b.rb-m7 b.rb-m8
-  else if eq-u8 m 1 then RouterBuilder b.rb-m0 r b.rb-m2 b.rb-m3 b.rb-m4 b.rb-m5 b.rb-m6 b.rb-m7 b.rb-m8
-  else if eq-u8 m 2 then RouterBuilder b.rb-m0 b.rb-m1 r b.rb-m3 b.rb-m4 b.rb-m5 b.rb-m6 b.rb-m7 b.rb-m8
-  else if eq-u8 m 3 then RouterBuilder b.rb-m0 b.rb-m1 b.rb-m2 r b.rb-m4 b.rb-m5 b.rb-m6 b.rb-m7 b.rb-m8
-  else if eq-u8 m 4 then RouterBuilder b.rb-m0 b.rb-m1 b.rb-m2 b.rb-m3 r b.rb-m5 b.rb-m6 b.rb-m7 b.rb-m8
-  else if eq-u8 m 5 then RouterBuilder b.rb-m0 b.rb-m1 b.rb-m2 b.rb-m3 b.rb-m4 r b.rb-m6 b.rb-m7 b.rb-m8
-  else if eq-u8 m 6 then RouterBuilder b.rb-m0 b.rb-m1 b.rb-m2 b.rb-m3 b.rb-m4 b.rb-m5 r b.rb-m7 b.rb-m8
-  else if eq-u8 m 7 then RouterBuilder b.rb-m0 b.rb-m1 b.rb-m2 b.rb-m3 b.rb-m4 b.rb-m5 b.rb-m6 r b.rb-m8
-  else RouterBuilder b.rb-m0 b.rb-m1 b.rb-m2 b.rb-m3 b.rb-m4 b.rb-m5 b.rb-m6 b.rb-m7 r
+  if eq-u8 m 0 then Builder r b.m1 b.m2 b.m3 b.m4 b.m5 b.m6 b.m7 b.m8
+  else if eq-u8 m 1 then Builder b.m0 r b.m2 b.m3 b.m4 b.m5 b.m6 b.m7 b.m8
+  else if eq-u8 m 2 then Builder b.m0 b.m1 r b.m3 b.m4 b.m5 b.m6 b.m7 b.m8
+  else if eq-u8 m 3 then Builder b.m0 b.m1 b.m2 r b.m4 b.m5 b.m6 b.m7 b.m8
+  else if eq-u8 m 4 then Builder b.m0 b.m1 b.m2 b.m3 r b.m5 b.m6 b.m7 b.m8
+  else if eq-u8 m 5 then Builder b.m0 b.m1 b.m2 b.m3 b.m4 r b.m6 b.m7 b.m8
+  else if eq-u8 m 6 then Builder b.m0 b.m1 b.m2 b.m3 b.m4 b.m5 r b.m7 b.m8
+  else if eq-u8 m 7 then Builder b.m0 b.m1 b.m2 b.m3 b.m4 b.m5 b.m6 r b.m8
+  else Builder b.m0 b.m1 b.m2 b.m3 b.m4 b.m5 b.m6 b.m7 r
 
 -- | Register `(method, pattern, handler-id)` into `builder`.
 -- Validates `method <= 8`, pattern syntax, and detects duplicate/conflicting
 -- static, `:param`, and `*wildcard` routes immediately.
-router-add: RouterBuilder -> U8 -> String -> U32 -> Result String RouterBuilder
-router-add builder method pattern handler-id =
-  if ge-u8 method router-max-methods then Err "HTTP method index out of range (expected 0..8)"
+add: Builder -> U8 -> String -> U32 -> Result String Builder
+add builder method pattern handler-id =
+  if ge-u8 method max-methods then Err "HTTP method index out of range (expected 0..8)"
   else
     case parse-pattern pattern of
       Err e -> Err e
       Ok segs ->
         let root = builder-get-root builder method in
-        let amask = router-method-bit method in
+        let amask = method-bit method in
         case insert-into-root root segs handler-id amask of
           Err e -> Err e
           Ok root1 -> Ok (builder-set-root builder method root1)
@@ -1705,9 +1705,9 @@ collect-static-siblings m acc-pref node out = case node of
     collect-static-siblings m acc-pref ns out1
 
 #[diverges]
-collect-all-static: RouterBuilder -> U8 -> list/List StaticRoute -> list/List StaticRoute
+collect-all-static: Builder -> U8 -> list/List StaticRoute -> list/List StaticRoute
 collect-all-static builder m acc =
-  if ge-u8 m router-max-methods then acc
+  if ge-u8 m max-methods then acc
   else
     let root = builder-get-root builder m in
     let acc1 = collect-static-siblings m (new 0) root acc in
@@ -1748,18 +1748,18 @@ prune-static-node node = case node of
       else
         BNode node-kind-static pref False 0 0 fc1 BEmpty pc wc
 
-prune-builder-dynamic: RouterBuilder -> RouterBuilder
+prune-builder-dynamic: Builder -> Builder
 prune-builder-dynamic b =
-  RouterBuilder
-    (prune-static-node b.rb-m0)
-    (prune-static-node b.rb-m1)
-    (prune-static-node b.rb-m2)
-    (prune-static-node b.rb-m3)
-    (prune-static-node b.rb-m4)
-    (prune-static-node b.rb-m5)
-    (prune-static-node b.rb-m6)
-    (prune-static-node b.rb-m7)
-    (prune-static-node b.rb-m8)
+  Builder
+    (prune-static-node b.m0)
+    (prune-static-node b.m1)
+    (prune-static-node b.m2)
+    (prune-static-node b.m3)
+    (prune-static-node b.m4)
+    (prune-static-node b.m5)
+    (prune-static-node b.m6)
+    (prune-static-node b.m7)
+    (prune-static-node b.m8)
 
 -- Statistics over extracted static routes.
 static-list-count: list/List StaticRoute -> U32 -> U32
@@ -1904,9 +1904,9 @@ emit-node base pool-addr my-idx node cur = case node of
 
 -- Emit all dynamic method trees and return `(dyn-method-mask, final-pool-cur)`.
 #[diverges]
-emit-all-dyn-methods: RouterBuilder -> U64 -> U64 -> U8 -> U64 -> U64 -> [MVar] U64
+emit-all-dyn-methods: Builder -> U64 -> U64 -> U8 -> U64 -> U64 -> [MVar] U64
 emit-all-dyn-methods builder base pool-addr m cur mmask =
-  if ge-u8 m router-max-methods then
+  if ge-u8 m max-methods then
     -- Pack `(mmask << 32) | pool-cur` into one U64 (`mmask` uses only bits 0..8!).
     bit-or-u64 (wrapping-shl-u64 mmask 32) (u32-to-u64 (cursor-pool cur))
   else
@@ -1967,22 +1967,22 @@ emit-static-routes tbl mask pool-addr pool-cur xs = case xs of
       emit-static-routes tbl mask pool-addr (wrapping-add-u32 pool-cur len) rest
 
 #[diverges]
-count-all-nodes: RouterBuilder -> U8 -> U32 -> U32
+count-all-nodes: Builder -> U8 -> U32 -> U32
 count-all-nodes builder m acc =
-  if ge-u8 m router-max-methods then acc
+  if ge-u8 m max-methods then acc
   else count-all-nodes builder (wrapping-add-u8 m 1) (wrapping-add-u32 acc (count-nodes (builder-get-root builder m)))
 
 #[diverges]
-count-all-pool: RouterBuilder -> U8 -> U64 -> U64
+count-all-pool: Builder -> U8 -> U64 -> U64
 count-all-pool builder m acc =
-  if ge-u8 m router-max-methods then acc
+  if ge-u8 m max-methods then acc
   else count-all-pool builder (wrapping-add-u8 m 1) (wrapping-add-u64 acc (count-pool (builder-get-root builder m)))
 
 -- | Freeze `builder` into a single contiguous 4 KiB-aligned DMA slab (`RouterFrozen`).
 -- Header (128B) + flat 64B dynamic radix nodes + 32B flat static hash table +
 -- contiguous byte pool live in one mapping.
-router-freeze: RouterBuilder -> [IO, MVar] Result String RouterFrozen
-router-freeze builder =
+freeze: Builder -> [IO, MVar] Result String Frozen
+freeze builder =
   let static-routes = collect-all-static builder 0 list/Nil in
   let static-count = static-list-count static-routes 0 in
   let static-pool64 = static-list-pool-bytes static-routes 0 in
@@ -2034,11 +2034,11 @@ router-freeze builder =
           _ <- raw-store-u64 (addr-at base off-hdr-static-len-mask) static-len-mask
           _ <- raw-store-u64 (addr-at base off-hdr-dyn-method-mask) dyn-mmask
           _ <- raw-store-u32 (addr-at base off-hdr-dyn-node-count) dyn-nodes
-          Ok (RouterFrozen base pool-addr)
+          Ok (Frozen base pool-addr)
 
 -- | Unmap the DMA slab backing `router`.
-router-destroy: RouterFrozen -> [IO, MVar] Unit
-router-destroy router =
+destroy: Frozen -> [IO, MVar] Unit
+destroy router =
   if eq-u64 router.router-base 0 then ()
   else do
     total-bytes <- raw-load-u64 (addr-at router.router-base off-hdr-total-bytes)

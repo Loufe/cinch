@@ -23,6 +23,8 @@
 --      (`--format csv` / `--csv-report`), and self-contained HTML with inline
 --      SVG confidence-interval whisker charts (`--html-report`).
 
+import effect/process as process
+import data/hash-map as hash-map
 import data/list as list
 import data/option as option
 import data/nat as nat
@@ -34,13 +36,13 @@ import cinch/runtime-ir/discovery (DiscoveredBench, BenchEntryKind, BKDirect, BK
 import data/bool
 import data/bytes (len)
 import data/char (code, from-code)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/int (checked-to-i64, from-i64)
 import data/list (reverse, map, length-nat, filter)
 import function/combinators (const, ($))
 import data/machine (eq-u64, gt-u64, le-u64, lt-i64, gt-i64, div-u64, saturating-sub-u64, wrapping-add-u64, wrapping-u64-to-i64, wrapping-i64-to-u64, wrapping-u64-to-u32, wrapping-shl-u64, wrapping-shr-u64, bit-or-u64, checked-u64-to-i64, checked-add-u64, checked-mul-u64, max-bound-u64, u32-to-nat, u64-to-f64, flt-f64, fle-f64, fgt-f64, div-f64, mul-f64, i64-to-f64, round-f64, saturating-f64-to-u64, abs-f64)
 import data/nat (add, mul, div, rem, to-i64, to-int, from-int, checked-from-i64, saturating-sub)
-import data/path (Path, path-from-string, path-to-string, path-is-absolute)
+import data/path (Path, from-string, to-string, is-absolute)
 import data/string (unpack, pack, concat, concat-all, length, to-bytes, from-bytes, from-u64)
 import effect/benchmark
   ( Throughput, ThroughputNone, ThroughputBytes, ThroughputElements
@@ -51,13 +53,13 @@ import effect/benchmark
   , BenchStats, stats-slope, stats-r-squared, stats-mean, stats-median, stats-std-dev, stats-mad
   , stats-min-ns, stats-max-ns, stats-outliers, stats-total-iterations, stats-total-time-ns, stats-sample-count
   , BenchOutcome, MkBenchOutcome, outcome-name, outcome-group, outcome-param, outcome-full-name, outcome-throughput, outcome-samples, outcome-stats
-  , ChangeClassification, ChangeImproved, ChangeRegressed, ChangeWithinNoise, ChangeNoDifference
+  , ChangeClassification, Improved, Regressed, WithinNoise, NoDifference
   , BenchComparison, cmp-pct-lower, cmp-pct-point, cmp-pct-upper, cmp-p-value, cmp-classification, cmp-baseline-ns, cmp-current-ns
   , analyze-samples, compare-samples, format-duration-ns, format-f64-fixed, format-throughput
   )
-import effect/clock (clock-monotonic-ns)
-import effect/fs (fs-read, fs-write)
-import effect/process (Command, command, command-with-env, Child, Stream, Stdout, Stderr, process-spawn, child-close-stdin, child-read, child-wait, child-close)
+import effect/clock (monotonic-ns)
+import effect/fs (read, write)
+import effect/process (Command, command, command-with-env, Child, Stream, Stdout, Stderr, child-close-stdin, child-read, child-wait, child-close)
 import text/parse (Parsed, Failed)
 import text/scan (string-contains, string-starts-with, string-ends-with, string-index-of, string-take, string-drop, string-strip, join, string-split-on, string-lines)
 import text/show (nat-to-string, int-to-string)
@@ -730,7 +732,7 @@ execute-one-bench exe-path cfg b =
         , from-u64 qf
         ] in
   let cmd = if cfg.leak-check then command-with-env exe-path args [("CINCH_RC_DEBUG", "1"), ("CINCH_LEAK_CHECK", "1")] else command exe-path args in
-  case process-spawn None cmd of
+  case process/spawn None cmd of
     Err _ -> Err ("failed to spawn benchmark process for " <> b.display-name)
     Ok child ->
       case child-close-stdin child of
@@ -791,7 +793,7 @@ save-baseline-file cfg name outcomes = do
   let payload = case from-bytes (canonical-bytes doc) of
         Some s -> to-bytes (s <> "\n")
         None -> canonical-bytes doc
-  case fs-write (path-from-string path) payload of
+  case write (from-string path) payload of
     Ok _ -> Ok ()
     Err _ -> Err ("could not write baseline file: " <> path)
 
@@ -819,7 +821,7 @@ index-baseline-entries: Json -> HashMap String (list/List BenchSample) -> HashMa
 index-baseline-entries arr acc = case arr of
   JArr obj rest ->
     let next = case (json-field "name" obj, json-field "samples" obj) of
-          (Some (JStr nm), Some sarr) -> hash-map-insert nm (parse-baseline-samples sarr list/Nil) acc
+          (Some (JStr nm), Some sarr) -> hash-map/insert nm (parse-baseline-samples sarr list/Nil) acc
           other -> acc in
     index-baseline-entries rest next
   other -> acc
@@ -827,11 +829,11 @@ index-baseline-entries arr acc = case arr of
 load-baseline-file: BenchCliConfig -> String -> [IO] Result String (HashMap String (list/List BenchSample))
 load-baseline-file cfg name =
   let path = baseline-file-path cfg name in
-  case fs-read (path-from-string path) of
+  case read (from-string path) of
     Err _ -> Err ("could not read baseline `" <> name <> "` at " <> path)
     Ok bs -> case parse-json path bs of
       Parsed doc [] -> case json-field "benchmarks" doc of
-        Some arr -> Ok (index-baseline-entries arr hash-map-empty)
+        Some arr -> Ok (index-baseline-entries arr empty)
         None -> Err ("baseline `" <> name <> "` is missing `benchmarks` array")
       other -> Err ("baseline `" <> name <> "` is not valid JSON")
 
@@ -905,10 +907,10 @@ render-human-entry col res =
           let pct-str = "[" <> format-signed-pct (cmp-pct-lower cmp) <> " " <> format-signed-pct (cmp-pct-point cmp) <> " " <> format-signed-pct (cmp-pct-upper cmp) <> "]" in
           let p-str = format-f64-fixed 2 (cmp-p-value cmp) in
           let (code, verdict) = case cmp-classification cmp of
-                ChangeImproved -> ("1;32", "Performance has improved.")
-                ChangeRegressed -> ("1;31", "Performance has regressed.")
-                ChangeWithinNoise -> ("33", "Change within noise threshold.")
-                ChangeNoDifference -> ("2", "No change in performance detected.") in
+                Improved -> ("1;32", "Performance has improved.")
+                Regressed -> ("1;31", "Performance has regressed.")
+                WithinNoise -> ("33", "Change within noise threshold.")
+                NoDifference -> ("2", "No change in performance detected.") in
           "                        change: " <> ansi-wrap col code pct-str <> " (p = " <> p-str <> ")\n"
           <> "                        " <> ansi-wrap col code verdict <> "\n" in
   let out = stats-outliers st in
@@ -959,10 +961,10 @@ json-ci ci =
 
 classification-str: ChangeClassification -> String
 classification-str c = case c of
-  ChangeImproved -> "improved"
-  ChangeRegressed -> "regressed"
-  ChangeWithinNoise -> "within_noise"
-  ChangeNoDifference -> "no_change"
+  Improved -> "improved"
+  Regressed -> "regressed"
+  WithinNoise -> "within_noise"
+  NoDifference -> "no_change"
 
 json-comparison: Option BenchComparison -> String
 json-comparison opt = case opt of
@@ -1120,10 +1122,10 @@ render-html-row max-ns res =
         Some cmp ->
           let lbl = format-signed-pct (cmp-pct-point cmp) <> " (p=" <> format-f64-fixed 2 (cmp-p-value cmp) <> ")" in
           case cmp-classification cmp of
-            ChangeImproved -> "<span class=\"badge improved\">" <> lbl <> "</span>"
-            ChangeRegressed -> "<span class=\"badge regressed\">" <> lbl <> "</span>"
-            ChangeWithinNoise -> "<span class=\"badge noise\">" <> lbl <> "</span>"
-            ChangeNoDifference -> "<span class=\"badge muted\">" <> lbl <> "</span>" in
+            Improved -> "<span class=\"badge improved\">" <> lbl <> "</span>"
+            Regressed -> "<span class=\"badge regressed\">" <> lbl <> "</span>"
+            WithinNoise -> "<span class=\"badge noise\">" <> lbl <> "</span>"
+            NoDifference -> "<span class=\"badge muted\">" <> lbl <> "</span>" in
   concat-all
     [ "<tr><td><strong>", html-escape (outcome-full-name o), "</strong></td>"
     , "<td class=\"num\">", format-duration-ns (ci-point med), "</td>"
@@ -1175,7 +1177,7 @@ attach-comparisons cfg base-opt outcomes = case outcomes of
     let bcfg = MkBenchConfig 0 0 100 (bench-nat-to-u64 (case cfg.resamples of Some r -> r; None -> 1000)) (bench-nat-to-u64 cfg.noise-bps) (bench-nat-to-u64 (cfg.significance-bps)) cfg.quick in
     let cmp = case base-opt of
           None -> None
-          Some bmap -> case hash-map-lookup (outcome-full-name o) bmap of
+          Some bmap -> case hash-map/lookup (outcome-full-name o) bmap of
             Some base-samples -> Some (compare-samples bcfg base-samples (outcome-samples o))
             None -> None in
     list/Cons (MkBenchEntryResult o cmp) (attach-comparisons cfg base-opt rest)
@@ -1186,8 +1188,8 @@ count-cmp-changes rs acc = case rs of
   list/Cons r rest -> case acc of
     (imp, reg) -> case entry-comparison r of
       Some cmp -> case cmp-classification cmp of
-        ChangeImproved -> count-cmp-changes rest (imp + 1, reg)
-        ChangeRegressed -> count-cmp-changes rest (imp, reg + 1)
+        Improved -> count-cmp-changes rest (imp + 1, reg)
+        Regressed -> count-cmp-changes rest (imp, reg + 1)
         other -> count-cmp-changes rest (imp, reg)
       None -> count-cmp-changes rest (imp, reg)
 
@@ -1220,13 +1222,13 @@ write-optional-reports: BenchCliConfig -> Nat -> Nat -> Nat -> Nat -> Nat -> lis
 write-optional-reports cfg compile-ms total-ms imp reg skip results = do
   case cfg.json-report of
     None -> ()
-    Some p -> case fs-write (path-from-string p) (to-bytes (render-json-report compile-ms total-ms imp reg skip results)) of _ -> ()
+    Some p -> case write (from-string p) (to-bytes (render-json-report compile-ms total-ms imp reg skip results)) of _ -> ()
   case cfg.csv-report of
     None -> ()
-    Some p -> case fs-write (path-from-string p) (to-bytes (render-csv-report results)) of _ -> ()
+    Some p -> case write (from-string p) (to-bytes (render-csv-report results)) of _ -> ()
   case cfg.html-report of
     None -> ()
-    Some p -> case fs-write (path-from-string p) (to-bytes (render-html-report compile-ms total-ms results)) of _ -> ()
+    Some p -> case write (from-string p) (to-bytes (render-html-report compile-ms total-ms results)) of _ -> ()
 
 run-benchmark-suite: BenchCliConfig -> String -> Nat -> list/List DiscoveredBench -> [IO] Int
 run-benchmark-suite cfg executable compile-ms all-benches =
@@ -1250,12 +1252,12 @@ run-benchmark-suite cfg executable compile-ms all-benches =
                   let hdr = ansi-wrap col "1;34" "    Running" <> " " <> nat-to-string (length-nat runnable) <> " benchmark(s) (compiled in " <> nat-to-string compile-ms <> " ms, -O" <> nat-to-string cfg.opt-level <> ")\n\n" in
                   case ioWrite (to-bytes hdr) of _ -> ()
                 other -> ()
-              let prog = path-from-string executable
-              let exe-path = if path-is-absolute prog then prog else path-from-string ("./" <> executable)
-              t0 <- clock-monotonic-ns
+              let prog = from-string executable
+              let exe-path = if is-absolute prog then prog else from-string ("./" <> executable)
+              t0 <- monotonic-ns
               case run-benches-seq exe-path cfg base-opt runnable list/Nil 0 of
                 (results, errors) -> do
-                  t1 <- clock-monotonic-ns
+                  t1 <- monotonic-ns
                   let total-ms = case checked-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0
                   case count-cmp-changes results (0, 0) of
                     (imp, reg) -> do

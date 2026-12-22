@@ -2,6 +2,9 @@
 -- Harmonica spring-animated progress bars) unified with Ratatui `Gauge` and
 -- `LineGauge` cell-buffer renderers.
 
+import terminal-ui/style as style
+import terminal-ui/spring as spring
+import text/builder as builder
 import data/string as string
 import algebra/arithmetic
 import data/bool
@@ -9,43 +12,43 @@ import data/list
 import data/machine
 import data/nat
 import data/option hiding (map)
-import data/string hiding (Builder, is-empty, from-int, length, from-i64, concat, len, empty)
+import data/string hiding (Builder, sb-is-empty, from-int, length, from-i64, concat, sb-len, empty)
 import relation/eq
 import relation/ord
-import text/builder
+import text/builder (Builder, add-string, run)
 import text/show
 import terminal-ui/ansi
 import terminal-ui/buffer
-import terminal-ui/color
-import terminal-ui/layout
-import terminal-ui/spring
-import terminal-ui/style
+import terminal-ui/color (Color, ansi256, hex-or, lerp)
+import terminal-ui/layout (Rect, rect-new, rect-is-empty)
+import terminal-ui/spring (Spring, update, fps-delta, is-settled)
+import terminal-ui/style (Style, fg, apply-inline)
 
-export ProgressModel (..), progress-new, progress-width, progress-solid, progress-gradient
-export progress-chars, progress-show-percentage, progress-percent
-export progress-set-percent, progress-incr-percent, progress-set-target
-export progress-tick, progress-is-animating
-export progress-view, progress-view-as
+export Model (..), new, width, solid, gradient
+export chars, show-percentage, percent
+export set-percent, incr-percent, set-target
+export tick, is-animating
+export view, view-as
 export gauge-draw, line-gauge-draw
 
 -- ------------------------------------------------------------------
 -- ProgressModel (bubbles/progress + Harmonica spring animation)
 -- ------------------------------------------------------------------
 
-data ProgressModel = {
-  pm-width: Nat,
-  pm-full-char: String,
-  pm-empty-char: String,
-  pm-color-a: Color,
-  pm-color-b: Color,
-  pm-use-gradient: Bool,
-  pm-empty-color: Color,
-  pm-show-pct: Bool,
-  pm-pct-style: Style,
-  pm-spring: Spring,
-  pm-cur-pct: F64,
-  pm-target-pct: F64,
-  pm-velocity: F64,
+data Model = {
+  width: Nat,
+  full-char: String,
+  empty-char: String,
+  color-a: Color,
+  color-b: Color,
+  use-gradient: Bool,
+  empty-color: Color,
+  show-pct: Bool,
+  pct-style: Style,
+  spring: Spring,
+  cur-pct: F64,
+  target-pct: F64,
+  velocity: F64,
 
 }
 f64-zero: F64
@@ -60,171 +63,171 @@ clamp-pct-f64 v =
   else if fgt-f64 v f64-one then f64-one
   else v
 
-progress-new: ProgressModel
-progress-new = ProgressModel
-  { pm-width = 40
-  , pm-full-char = "█"
-  , pm-empty-char = "░"
-  , pm-color-a = color-hex-or "#5A56E0"
-  , pm-color-b = color-hex-or "#EE6FF8"
-  , pm-use-gradient = True
-  , pm-empty-color = color-ansi256 238
-  , pm-show-pct = True
-  , pm-pct-style = style-new |> style-fg (color-ansi256 250)
-  , pm-spring = spring-new (fps-delta 60) (i64-to-f64 18) (f64-one)
-  , pm-cur-pct = f64-zero
-  , pm-target-pct = f64-zero
-  , pm-velocity = f64-zero
+new: Model
+new = Model
+  { width = 40
+  , full-char = "█"
+  , empty-char = "░"
+  , color-a = hex-or "#5A56E0"
+  , color-b = hex-or "#EE6FF8"
+  , use-gradient = True
+  , empty-color = ansi256 238
+  , show-pct = True
+  , pct-style = style/new |> fg (ansi256 250)
+  , spring = spring/new (fps-delta 60) (i64-to-f64 18) (f64-one)
+  , cur-pct = f64-zero
+  , target-pct = f64-zero
+  , velocity = f64-zero
   }
 
-progress-width: Nat -> ProgressModel -> ProgressModel
-progress-width w p = ProgressModel
-  { pm-width = w, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-  , pm-color-a = p.pm-color-a, pm-color-b = p.pm-color-b, pm-use-gradient = p.pm-use-gradient
-  , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-  , pm-spring = p.pm-spring, pm-cur-pct = p.pm-cur-pct, pm-target-pct = p.pm-target-pct
-  , pm-velocity = p.pm-velocity
+width: Nat -> Model -> Model
+width w p = Model
+  { width = w, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
   }
 
-progress-solid: Color -> ProgressModel -> ProgressModel
-progress-solid c p = ProgressModel
-  { pm-width = p.pm-width, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-  , pm-color-a = c, pm-color-b = c, pm-use-gradient = False
-  , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-  , pm-spring = p.pm-spring, pm-cur-pct = p.pm-cur-pct, pm-target-pct = p.pm-target-pct
-  , pm-velocity = p.pm-velocity
+solid: Color -> Model -> Model
+solid c p = Model
+  { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = c, color-b = c, use-gradient = False
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
   }
 
-progress-gradient: Color -> Color -> ProgressModel -> ProgressModel
-progress-gradient ca cb p = ProgressModel
-  { pm-width = p.pm-width, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-  , pm-color-a = ca, pm-color-b = cb, pm-use-gradient = True
-  , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-  , pm-spring = p.pm-spring, pm-cur-pct = p.pm-cur-pct, pm-target-pct = p.pm-target-pct
-  , pm-velocity = p.pm-velocity
+gradient: Color -> Color -> Model -> Model
+gradient ca cb p = Model
+  { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = ca, color-b = cb, use-gradient = True
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
   }
 
-progress-chars: String -> String -> ProgressModel -> ProgressModel
-progress-chars full empty p = ProgressModel
-  { pm-width = p.pm-width, pm-full-char = full, pm-empty-char = empty
-  , pm-color-a = p.pm-color-a, pm-color-b = p.pm-color-b, pm-use-gradient = p.pm-use-gradient
-  , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-  , pm-spring = p.pm-spring, pm-cur-pct = p.pm-cur-pct, pm-target-pct = p.pm-target-pct
-  , pm-velocity = p.pm-velocity
+chars: String -> String -> Model -> Model
+chars full empty p = Model
+  { width = p.width, full-char = full, empty-char = empty
+  , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
   }
 
-progress-show-percentage: Bool -> ProgressModel -> ProgressModel
-progress-show-percentage v p = ProgressModel
-  { pm-width = p.pm-width, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-  , pm-color-a = p.pm-color-a, pm-color-b = p.pm-color-b, pm-use-gradient = p.pm-use-gradient
-  , pm-empty-color = p.pm-empty-color, pm-show-pct = v, pm-pct-style = p.pm-pct-style
-  , pm-spring = p.pm-spring, pm-cur-pct = p.pm-cur-pct, pm-target-pct = p.pm-target-pct
-  , pm-velocity = p.pm-velocity
+show-percentage: Bool -> Model -> Model
+show-percentage v p = Model
+  { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+  , empty-color = p.empty-color, show-pct = v, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
   }
 
 -- | Current displayed percentage as integer `0..100`.
-progress-percent: ProgressModel -> Nat
-progress-percent p =
-  let scaled = round-f64 (mul-f64 p.pm-cur-pct (i64-to-f64 100)) in
+percent: Model -> Nat
+percent p =
+  let scaled = round-f64 (mul-f64 p.cur-pct (i64-to-f64 100)) in
   let i = saturating-f64-to-i64 scaled in
   if lt-i64 i 0 then 0
   else if gt-i64 i 100 then 100
   else case checked-from-i64 i of Some n -> n; None -> 0
 
 -- | Set percentage immediately (`0..1000` permille) without spring animation.
-progress-set-percent: Nat -> ProgressModel -> ProgressModel
-progress-set-percent permille p =
+set-percent: Nat -> Model -> Model
+set-percent permille p =
   let clamped = if permille > 1000 then 1000 else permille in
   let fi = case checked-to-i64 clamped of Some v -> v; None -> 1000 in
   let frac = div-f64 (i64-to-f64 fi) (i64-to-f64 1000) in
-  ProgressModel
-    { pm-width = p.pm-width, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-    , pm-color-a = p.pm-color-a, pm-color-b = p.pm-color-b, pm-use-gradient = p.pm-use-gradient
-    , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-    , pm-spring = p.pm-spring, pm-cur-pct = frac, pm-target-pct = frac
-    , pm-velocity = f64-zero
+  Model
+    { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+    , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+    , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+    , spring = p.spring, cur-pct = frac, target-pct = frac
+    , velocity = f64-zero
     }
 
 -- | Set spring animation target (`0..1000` permille); step via `progress-tick`.
-progress-set-target: Nat -> ProgressModel -> ProgressModel
-progress-set-target permille p =
+set-target: Nat -> Model -> Model
+set-target permille p =
   let clamped = if permille > 1000 then 1000 else permille in
   let fi = case checked-to-i64 clamped of Some v -> v; None -> 1000 in
   let frac = div-f64 (i64-to-f64 fi) (i64-to-f64 1000) in
-  ProgressModel
-    { pm-width = p.pm-width, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-    , pm-color-a = p.pm-color-a, pm-color-b = p.pm-color-b, pm-use-gradient = p.pm-use-gradient
-    , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-    , pm-spring = p.pm-spring, pm-cur-pct = p.pm-cur-pct, pm-target-pct = frac
-    , pm-velocity = p.pm-velocity
+  Model
+    { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+    , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+    , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+    , spring = p.spring, cur-pct = p.cur-pct, target-pct = frac
+    , velocity = p.velocity
     }
 
-progress-incr-percent: Nat -> ProgressModel -> ProgressModel
-progress-incr-percent delta-permille p =
-  let cur-pm = saturating-f64-to-i64 (round-f64 (mul-f64 p.pm-target-pct (i64-to-f64 1000))) in
+incr-percent: Nat -> Model -> Model
+incr-percent delta-permille p =
+  let cur-pm = saturating-f64-to-i64 (round-f64 (mul-f64 p.target-pct (i64-to-f64 1000))) in
   let cur-n = case checked-from-i64 cur-pm of Some n -> n; None -> 0 in
-  progress-set-target (cur-n + delta-permille) p
+  set-target (cur-n + delta-permille) p
 
-progress-tick: ProgressModel -> ProgressModel
-progress-tick p =
-  case spring-update p.pm-spring p.pm-cur-pct p.pm-velocity p.pm-target-pct of
+tick: Model -> Model
+tick p =
+  case update p.spring p.cur-pct p.velocity p.target-pct of
     (np, nv) ->
       let clamped = clamp-pct-f64 np in
-      ProgressModel
-        { pm-width = p.pm-width, pm-full-char = p.pm-full-char, pm-empty-char = p.pm-empty-char
-        , pm-color-a = p.pm-color-a, pm-color-b = p.pm-color-b, pm-use-gradient = p.pm-use-gradient
-        , pm-empty-color = p.pm-empty-color, pm-show-pct = p.pm-show-pct, pm-pct-style = p.pm-pct-style
-        , pm-spring = p.pm-spring, pm-cur-pct = clamped, pm-target-pct = p.pm-target-pct
-        , pm-velocity = nv
+      Model
+        { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+        , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+        , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+        , spring = p.spring, cur-pct = clamped, target-pct = p.target-pct
+        , velocity = nv
         }
 
-progress-is-animating: ProgressModel -> Bool
-progress-is-animating p =
+is-animating: Model -> Bool
+is-animating p =
   let eps = div-f64 f64-one (i64-to-f64 1000) in
-  not (spring-is-settled p.pm-cur-pct p.pm-velocity p.pm-target-pct eps)
+  not (is-settled p.cur-pct p.velocity p.target-pct eps)
 
-render-gradient-cells: ProgressModel -> Nat -> Nat -> Builder -> Builder
+render-gradient-cells: Model -> Nat -> Nat -> Builder -> Builder
 render-gradient-cells p i filled acc =
   if i >= filled then acc
   else
-    let denom = if p.pm-width <= 1 then 1 else saturating-sub p.pm-width 1 in
+    let denom = if p.width <= 1 then 1 else saturating-sub p.width 1 in
     let t = case checked-div (i * 1000) denom of Some v -> v; None -> 0 in
-    let c = color-lerp p.pm-color-a p.pm-color-b t in
-    let piece = style-apply-inline (style-new |> style-fg c) p.pm-full-char in
-    render-gradient-cells p (i + 1) filled (builder-add-string piece acc)
+    let c = lerp p.color-a p.color-b t in
+    let piece = apply-inline (style/new |> fg c) p.full-char in
+    render-gradient-cells p (i + 1) filled (add-string piece acc)
 
 -- | Render the progress bar at an explicit `permille` (`0..1000`).
-progress-view-as: Nat -> ProgressModel -> String
-progress-view-as permille p =
+view-as: Nat -> Model -> String
+view-as permille p =
   let clamped = if permille > 1000 then 1000 else permille in
   let pct = clamped / 10 in
   let pct-label =
-        if p.pm-show-pct then
+        if p.show-pct then
           let num-s = nat-to-string pct in
-          let padded = ansi-pad-left 3 num-s in
-          string/concat " " (style-apply-inline p.pm-pct-style (string/concat padded "%"))
+          let padded = pad-left 3 num-s in
+          string/concat " " (apply-inline p.pct-style (string/concat padded "%"))
         else ""
   in
-  let label-w = if p.pm-show-pct then 5 else 0 in
-  let bar-w = saturating-sub p.pm-width label-w in
+  let label-w = if p.show-pct then 5 else 0 in
+  let bar-w = saturating-sub p.width label-w in
   let filled = (bar-w * clamped + 500) / 1000 in
   let empty-n = saturating-sub bar-w filled in
   let filled-part =
         if filled == 0 then ""
-        else if p.pm-use-gradient then builder-run (render-gradient-cells p 0 filled builder-new)
-        else style-apply-inline (style-new |> style-fg p.pm-color-a) (repeat filled p.pm-full-char)
+        else if p.use-gradient then run (render-gradient-cells p 0 filled builder/new)
+        else apply-inline (style/new |> fg p.color-a) (repeat filled p.full-char)
   in
   let empty-part =
         if empty-n == 0 then ""
-        else style-apply-inline (style-new |> style-fg p.pm-empty-color) (repeat empty-n p.pm-empty-char)
+        else apply-inline (style/new |> fg p.empty-color) (repeat empty-n p.empty-char)
   in
   concat-all [filled-part, empty-part, pct-label]
 
-progress-view: ProgressModel -> String
-progress-view p =
-  let pm-i = saturating-f64-to-i64 (round-f64 (mul-f64 p.pm-cur-pct (i64-to-f64 1000))) in
+view: Model -> String
+view p =
+  let pm-i = saturating-f64-to-i64 (round-f64 (mul-f64 p.cur-pct (i64-to-f64 1000))) in
   let pm = case checked-from-i64 pm-i of Some n -> n; None -> 0 in
-  progress-view-as pm p
+  view-as pm p
 
 -- ------------------------------------------------------------------
 -- Ratatui Gauge & LineGauge (cell-buffer widgets)

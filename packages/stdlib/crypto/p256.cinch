@@ -21,142 +21,142 @@ import data/bytes/word
 import data/machine
 import data/nat hiding (sub)
 import data/result
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import data/wide
 
-export P256Error, P256InvalidPrivateKey, P256InvalidPublicKey, P256InvalidScalar, p256-error-message
-export P256PrivateKey (..), P256PublicKey (..), p256-private-key, p256-private-key-bytes, p256-public-key-of
-export p256-private-key-precompute, p256-base-mult-for
-export p256-public-key, p256-public-key-bytes, p256-public-key-compressed, p256-public-key-coordinates, p256-ecdh
-export P256Scalar (..), p256-scalar, p256-scalar-reduce, p256-scalar-bytes, p256-scalar-is-zero, p256-scalar-mul, p256-scalar-add, p256-scalar-inverse
-export p256-private-scalar, P256Point (..), p256-public-point, p256-base-mult, p256-point-mult, p256-point-add, p256-point-is-identity, p256-point-x-scalar
+export Error, InvalidPrivateKey, InvalidPublicKey, InvalidScalar, error-message
+export PrivateKey (..), PublicKey (..), private-key, private-key-bytes, p256-public-key-of
+export private-key-precompute, base-mult-for
+export public-key, public-key-bytes, public-key-compressed, public-key-coordinates, ecdh
+export Scalar (..), scalar, scalar-reduce, scalar-bytes, scalar-is-zero, scalar-mul, scalar-add, scalar-inverse
+export private-scalar, P256Point (..), public-point, p256-base-mult, p256-point-mult, p256-point-add, point-is-identity, point-x-scalar
 
 -- ---------------------------------------------------------------------
 -- Errors and keys.
 -- ---------------------------------------------------------------------
 
 -- | A rejected key or scalar.
-data P256Error
+data Error
   -- | A private key must be 32 bytes encoding a value in [1, n - 1].
-  | P256InvalidPrivateKey: P256Error
+  | InvalidPrivateKey: Error
   -- | A public key must be a SEC 1 encoding of a point on the curve.
-  | P256InvalidPublicKey: P256Error
+  | InvalidPublicKey: Error
   -- | A scalar must be 32 bytes encoding a value below n.
-  | P256InvalidScalar: P256Error
+  | InvalidScalar: Error
 
 -- | Render an error.
-p256-error-message: P256Error -> String
-p256-error-message e = case e of
-  P256InvalidPrivateKey -> "p256: invalid private key"
-  P256InvalidPublicKey -> "p256: invalid public key"
-  P256InvalidScalar -> "p256: invalid scalar"
+error-message: Error -> String
+error-message e = case e of
+  InvalidPrivateKey -> "p256: invalid private key"
+  InvalidPublicKey -> "p256: invalid public key"
+  InvalidScalar -> "p256: invalid scalar"
 
 -- | A private key: its scalar, its 32-byte encoding, and the fixed-base table
 -- of `p256-private-key-precompute` (empty until that is called).
-data P256PrivateKey
+data PrivateKey
   -- | Scalar, bytes, then the table.
-  | P256PrivateKey: Sc -> Bytes -> Bytes -> P256PrivateKey
+  | PrivateKey: Sc -> Bytes -> Bytes -> PrivateKey
 
 -- | A public key: an affine point (x and y in Montgomery form).
-data P256PublicKey
+data PublicKey
   -- | x, then y.
-  | P256PublicKey: Fe -> Fe -> P256PublicKey
+  | PublicKey: Fe -> Fe -> PublicKey
 
 -- | Parse a 32-byte big-endian private key in [1, n - 1].
-p256-private-key: Bytes -> Result P256Error P256PrivateKey
-p256-private-key b =
-  if bool/not (len b == 32) then Err P256InvalidPrivateKey
+private-key: Bytes -> Result Error PrivateKey
+private-key b =
+  if bool/not (len b == 32) then Err InvalidPrivateKey
   else case raw-pair b 0 of
-    (lo, hi) -> if n-below lo hi && bool/not (is-zero lo hi) then Ok (P256PrivateKey (sc-to-mont (sc-of lo hi)) (copy b) (new 0)) else Err P256InvalidPrivateKey
+    (lo, hi) -> if n-below lo hi && bool/not (is-zero lo hi) then Ok (PrivateKey (sc-to-mont (sc-of lo hi)) (copy b) (new 0)) else Err InvalidPrivateKey
 
 -- | The private key's 32 bytes.
-p256-private-key-bytes: P256PrivateKey -> Bytes
-p256-private-key-bytes k = case k of P256PrivateKey s b _ -> copy b
+private-key-bytes: PrivateKey -> Bytes
+private-key-bytes k = case k of PrivateKey s b _ -> copy b
 
 -- | The private key's scalar.
-p256-private-scalar: P256PrivateKey -> P256Scalar
-p256-private-scalar k = case k of P256PrivateKey s b _ -> P256Scalar s
+private-scalar: PrivateKey -> Scalar
+private-scalar k = case k of PrivateKey s b _ -> Scalar s
 
 -- | The same key carrying a table of multiples of the base point, which makes
 -- every signature under it several times cheaper to start. Worth it for a
 -- key that signs many times (a server certificate's): the table is 86 KiB and
 -- takes about 1,400 point additions and as many field inversions to build.
-p256-private-key-precompute: P256PrivateKey -> P256PrivateKey
-p256-private-key-precompute k = case k of
-  P256PrivateKey s b _ -> do
+private-key-precompute: PrivateKey -> PrivateKey
+private-key-precompute k = case k of
+  PrivateKey s b _ -> do
     let table = new base-table-bytes
     fill-base-table table 0 (generator ())
-    P256PrivateKey s b table
+    PrivateKey s b table
 
 -- | s * G, through the key's base-point table when it has one.
-p256-base-mult-for: P256PrivateKey -> P256Scalar -> P256Point
-p256-base-mult-for k s = case k of
-  P256PrivateKey _ _ table -> case s of
-    P256Scalar v ->
+base-mult-for: PrivateKey -> Scalar -> P256Point
+base-mult-for k s = case k of
+  PrivateKey _ _ table -> case s of
+    Scalar v ->
       if 88064 <= len-i64 table then case v * (sc-raw-one ()) of
         Sc k0 k1 k2 k3 -> P256Point (base-product table k0 k1 k2 k3)
       else P256Point (base-mult (sc-to-bytes v))
 
 -- | The public key d * G.
-p256-public-key-of: P256PrivateKey -> P256PublicKey
+p256-public-key-of: PrivateKey -> PublicKey
 p256-public-key-of k = case k of
-  P256PrivateKey s b _ -> case affine (base-mult (sc-to-bytes s)) of
-    Some (x, y) -> P256PublicKey x y
-    None -> P256PublicKey (fe-zero ()) (fe-zero ())
+  PrivateKey s b _ -> case affine (base-mult (sc-to-bytes s)) of
+    Some (x, y) -> PublicKey x y
+    None -> PublicKey (fe-zero ()) (fe-zero ())
 
 -- | Parse a SEC 1 public key: 0x04 || x || y (65 bytes) or 0x02/0x03 || x (33 bytes); the point must be on the curve.
-p256-public-key: Bytes -> Result P256Error P256PublicKey
-p256-public-key b =
+public-key: Bytes -> Result Error PublicKey
+public-key b =
   if len b == 65 && at b 0 == 4 then uncompressed-key b
   else if len b == 33 && (at b 0 == 2 || at b 0 == 3) then compressed-key b
-  else Err P256InvalidPublicKey
+  else Err InvalidPublicKey
 
 -- The two parsers below test a coordinate's range and then load it, rather
 -- than passing an `Option Fe` around: the seed cannot yet bind a value record
 -- out of an `Option` that an inlined function built.
 
 -- | 0x04 || x || y.
-uncompressed-key: Bytes -> Result P256Error P256PublicKey
+uncompressed-key: Bytes -> Result Error PublicKey
 uncompressed-key b =
   if field-in-range b 1 && field-in-range b 33 then
     let x = field-load b 1
         y = field-load b 33
-    in if on-curve x y then Ok (P256PublicKey x y) else Err P256InvalidPublicKey
-  else Err P256InvalidPublicKey
+    in if on-curve x y then Ok (PublicKey x y) else Err InvalidPublicKey
+  else Err InvalidPublicKey
 
 -- | 0x02 or 0x03 || x: y is the square root of x^3 - 3x + b with the encoded parity.
-compressed-key: Bytes -> Result P256Error P256PublicKey
+compressed-key: Bytes -> Result Error PublicKey
 compressed-key b =
-  if bool/not (field-in-range b 1) then Err P256InvalidPublicKey
+  if bool/not (field-in-range b 1) then Err InvalidPublicKey
   else
     let x = field-load b 1
         rhs = curve-rhs x
         y = fe-pow rhs (p-sqrt-exponent ())
-    in if bool/not (fe-sq y == rhs) then Err P256InvalidPublicKey
+    in if bool/not (fe-sq y == rhs) then Err InvalidPublicKey
     else
       let odd = rem (at (fe-to-bytes y) 31) 2 == 1 in
-      Ok (P256PublicKey x (if odd == (at b 0 == 3) then y else (fe-zero ()) - y))
+      Ok (PublicKey x (if odd == (at b 0 == 3) then y else (fe-zero ()) - y))
 
 -- | The uncompressed encoding (65 bytes).
-p256-public-key-bytes: P256PublicKey -> Bytes
-p256-public-key-bytes k = case k of P256PublicKey x y -> concat3 (one 4) (fe-to-bytes x) (fe-to-bytes y)
+public-key-bytes: PublicKey -> Bytes
+public-key-bytes k = case k of PublicKey x y -> concat3 (one 4) (fe-to-bytes x) (fe-to-bytes y)
 
 -- | The compressed encoding (33 bytes).
-p256-public-key-compressed: P256PublicKey -> Bytes
-p256-public-key-compressed k = case k of
-  P256PublicKey x y -> let yb = fe-to-bytes y in concat3 (one (if rem (at yb 31) 2 == 1 then (3: Nat) else 2)) (fe-to-bytes x) (new 0)
+public-key-compressed: PublicKey -> Bytes
+public-key-compressed k = case k of
+  PublicKey x y -> let yb = fe-to-bytes y in concat3 (one (if rem (at yb 31) 2 == 1 then (3: Nat) else 2)) (fe-to-bytes x) (new 0)
 
 -- | The affine coordinates as 32-byte big-endian values.
-p256-public-key-coordinates: P256PublicKey -> (Bytes, Bytes)
-p256-public-key-coordinates k = case k of P256PublicKey x y -> (fe-to-bytes x, fe-to-bytes y)
+public-key-coordinates: PublicKey -> (Bytes, Bytes)
+public-key-coordinates k = case k of PublicKey x y -> (fe-to-bytes x, fe-to-bytes y)
 
 -- | ECDH: the x-coordinate (32 bytes) of the private scalar times the peer's point.
-p256-ecdh: P256PrivateKey -> P256PublicKey -> Result P256Error Bytes
-p256-ecdh k peer = case k of
-  P256PrivateKey s b _ -> case peer of
-    P256PublicKey x y -> case affine (point-mult (sc-to-bytes s) (Point x y (fe-one ()))) of
+ecdh: PrivateKey -> PublicKey -> Result Error Bytes
+ecdh k peer = case k of
+  PrivateKey s b _ -> case peer of
+    PublicKey x y -> case affine (point-mult (sc-to-bytes s) (Point x y (fe-one ()))) of
       Some (sx, sy) -> Ok (fe-to-bytes sx)
-      None -> Err P256InvalidPublicKey
+      None -> Err InvalidPublicKey
 
 -- | Whether (x, y) satisfies y^2 = x^3 - 3x + b.
 on-curve: Fe -> Fe -> Bool
@@ -173,40 +173,40 @@ curve-rhs x =
 -- ---------------------------------------------------------------------
 
 -- | A scalar modulo n.
-data P256Scalar
+data Scalar
   -- | The Montgomery-form value.
-  | P256Scalar: Sc -> P256Scalar
+  | Scalar: Sc -> Scalar
 
 -- | Parse a 32-byte big-endian scalar below n.
-p256-scalar: Bytes -> Result P256Error P256Scalar
-p256-scalar b = if bool/not (len b == 32) then Err P256InvalidScalar else case raw-pair b 0 of
-  (lo, hi) -> if n-below lo hi then Ok (P256Scalar (sc-to-mont (sc-of lo hi))) else Err P256InvalidScalar
+scalar: Bytes -> Result Error Scalar
+scalar b = if bool/not (len b == 32) then Err InvalidScalar else case raw-pair b 0 of
+  (lo, hi) -> if n-below lo hi then Ok (Scalar (sc-to-mont (sc-of lo hi))) else Err InvalidScalar
 
 -- | Interpret up to the first 32 bytes as a big-endian integer and reduce it modulo n (shorter inputs are left-padded).
-p256-scalar-reduce: Bytes -> P256Scalar
-p256-scalar-reduce b =
+scalar-reduce: Bytes -> Scalar
+scalar-reduce b =
   let padded = left-pad (if len b > 32 then slice b 0 32 else b) 32 in
-  case raw-pair padded 0 of (lo, hi) -> P256Scalar (sc-to-mont (n-reduce lo hi))
+  case raw-pair padded 0 of (lo, hi) -> Scalar (sc-to-mont (n-reduce lo hi))
 
 -- | The scalar's 32-byte big-endian encoding.
-p256-scalar-bytes: P256Scalar -> Bytes
-p256-scalar-bytes s = case s of P256Scalar v -> sc-to-bytes v
+scalar-bytes: Scalar -> Bytes
+scalar-bytes s = case s of Scalar v -> sc-to-bytes v
 
 -- | Whether the scalar is zero.
-p256-scalar-is-zero: P256Scalar -> Bool
-p256-scalar-is-zero s = case s of P256Scalar v -> case v of Sc lo-l lo-h hi-l hi-h -> is-zero (join64 lo-l lo-h) (join64 hi-l hi-h)
+scalar-is-zero: Scalar -> Bool
+scalar-is-zero s = case s of Scalar v -> case v of Sc lo-l lo-h hi-l hi-h -> is-zero (join64 lo-l lo-h) (join64 hi-l hi-h)
 
 -- | Product modulo n.
-p256-scalar-mul: P256Scalar -> P256Scalar -> P256Scalar
-p256-scalar-mul a b = case a of P256Scalar x -> case b of P256Scalar y -> P256Scalar (x * y)
+scalar-mul: Scalar -> Scalar -> Scalar
+scalar-mul a b = case a of Scalar x -> case b of Scalar y -> Scalar (x * y)
 
 -- | Sum modulo n.
-p256-scalar-add: P256Scalar -> P256Scalar -> P256Scalar
-p256-scalar-add a b = case a of P256Scalar x -> case b of P256Scalar y -> P256Scalar (x + y)
+scalar-add: Scalar -> Scalar -> Scalar
+scalar-add a b = case a of Scalar x -> case b of Scalar y -> Scalar (x + y)
 
 -- | Inverse modulo n (zero maps to zero).
-p256-scalar-inverse: P256Scalar -> P256Scalar
-p256-scalar-inverse a = case a of P256Scalar x -> P256Scalar (sc-invert x)
+scalar-inverse: Scalar -> Scalar
+scalar-inverse a = case a of Scalar x -> Scalar (sc-invert x)
 
 -- | A curve point (projective).
 data P256Point
@@ -214,30 +214,30 @@ data P256Point
   | P256Point: Point -> P256Point
 
 -- | A public key's point.
-p256-public-point: P256PublicKey -> P256Point
-p256-public-point k = case k of P256PublicKey x y -> P256Point (Point x y (fe-one ()))
+public-point: PublicKey -> P256Point
+public-point k = case k of PublicKey x y -> P256Point (Point x y (fe-one ()))
 
 -- | s * G.
-p256-base-mult: P256Scalar -> P256Point
-p256-base-mult s = case s of P256Scalar v -> P256Point (base-mult (sc-to-bytes v))
+p256-base-mult: Scalar -> P256Point
+p256-base-mult s = case s of Scalar v -> P256Point (base-mult (sc-to-bytes v))
 
 -- | s * P.
-p256-point-mult: P256Scalar -> P256Point -> P256Point
-p256-point-mult s p = case s of P256Scalar v -> case p of P256Point q -> P256Point (point-mult (sc-to-bytes v) q)
+p256-point-mult: Scalar -> P256Point -> P256Point
+p256-point-mult s p = case s of Scalar v -> case p of P256Point q -> P256Point (point-mult (sc-to-bytes v) q)
 
 -- | P + Q.
 p256-point-add: P256Point -> P256Point -> P256Point
 p256-point-add a b = case a of P256Point p -> case b of P256Point q -> P256Point (point-add p q)
 
 -- | Whether a point is the identity.
-p256-point-is-identity: P256Point -> Bool
-p256-point-is-identity p = case p of P256Point q -> case q of Point _ _ z -> fe-is-zero z
+point-is-identity: P256Point -> Bool
+point-is-identity p = case p of P256Point q -> case q of Point _ _ z -> fe-is-zero z
 
 -- | The affine x-coordinate reduced modulo n (None for the identity).
-p256-point-x-scalar: P256Point -> Option P256Scalar
-p256-point-x-scalar p = case p of
+point-x-scalar: P256Point -> Option Scalar
+point-x-scalar p = case p of
   P256Point q -> case affine q of
-    Some (x, _) -> (case fe-from-mont x of Fe lo-l lo-h hi-l hi-h -> Some (P256Scalar (sc-to-mont (n-reduce (join64 lo-l lo-h) (join64 hi-l hi-h)))))
+    Some (x, _) -> (case fe-from-mont x of Fe lo-l lo-h hi-l hi-h -> Some (Scalar (sc-to-mont (n-reduce (join64 lo-l lo-h) (join64 hi-l hi-h)))))
     None -> None
 
 -- ---------------------------------------------------------------------
@@ -986,7 +986,7 @@ left-pad b n = if len b >= n then b else concat3 (new (n - len b)) b (new 0)
 
 -- | A big-endian 64-bit word.
 be64: Bytes -> Nat -> U64
-be64 b o = if o + 8 <= len b then swap-bytes-u64 (bytes-read-le64 b (to-i64 o)) else 0
+be64 b o = if o + 8 <= len b then swap-bytes-u64 (read-le64 b (to-i64 o)) else 0
 
 -- | 32 big-endian bytes at an offset as low and high halves.
 raw-pair: Bytes -> Nat -> (U128, U128)
@@ -996,10 +996,10 @@ raw-pair b o = (join64 (be64 b (o + 24)) (be64 b (o + 16)), join64 (be64 b (o + 
 pair-bytes: U128 -> U128 -> Bytes
 pair-bytes lo hi = do
   let out = new 32
-  bytes-write-le64 out 0 (swap-bytes-u64 (high64 hi))
-  bytes-write-le64 out 8 (swap-bytes-u64 (low64 hi))
-  bytes-write-le64 out 16 (swap-bytes-u64 (high64 lo))
-  bytes-write-le64 out 24 (swap-bytes-u64 (low64 lo))
+  write-le64 out 0 (swap-bytes-u64 (high64 hi))
+  write-le64 out 8 (swap-bytes-u64 (low64 hi))
+  write-le64 out 16 (swap-bytes-u64 (high64 lo))
+  write-le64 out 24 (swap-bytes-u64 (low64 lo))
   out
 
 -- | Whether both halves are zero.

@@ -1,4 +1,5 @@
 -- | Live TCP listener and ReverseProxy verification.
+import effect/http as effect-http
 import data/string as string
 import data/bool
 import data/bytes
@@ -7,13 +8,15 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/concurrent
-import effect/http
-import effect/http/server
+import effect/http (NoTls, MkHttpRequest, status, header, body, request)
+import effect/http/server (server-config-default, handler-pure, serve-listener-n)
 import effect/http/util
-import effect/net
-import text/http
+import effect/net (Listener, listen, listener-addr, listener-close)
+import text/http (
+  status-ok, status-service-unavailable, method-get, new-request, req-path, req-with-header,
+  req-query-param, response-text, resp-status, resp-body, resp-with-header)
 import text/show (nat-to-string)
 
 -- | Decode bytes to UTF-8 text.
@@ -70,26 +73,26 @@ parse-dec-from b i n acc =
 run-listener-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
 run-listener-scope listener port = withScope (\sc -> do
   srv <- spawn sc (\() -> do
-    let h = http-handler-pure (\req ->
+    let h = handler-pure (\req ->
       let p = req-path req in
       let q = case req-query-param req "n" of Some v -> v; None -> "" in
-      http-response-text status-ok (concat-all ["tcp:", p, ":", q]))
-    sres <- http-serve-listener-n http-server-config-default listener 2 h
-    _ <- net-listener-close listener
+      response-text status-ok (concat-all ["tcp:", p, ":", q]))
+    sres <- serve-listener-n server-config-default listener 2 h
+    _ <- listener-close listener
     case sres of
       Ok 2 -> Ok 1
       _ -> Err 13)
   cli <- spawn sc (\() ->
     let u1 = concat-all ["http://127.0.0.1:", nat-to-string port, "/alpha?n=1"] in
     let u2 = concat-all ["http://127.0.0.1:", nat-to-string port, "/beta?n=2"] in
-    case http-get u1 of
+    case effect-http/get u1 of
       Err _ -> Err 14
       Ok r1 ->
-        if not (http-status r1 == 200 && text (http-body r1) == "tcp:/alpha:1") then Err 15
-        else case http-get u2 of
+        if not (status r1 == 200 && text (body r1) == "tcp:/alpha:1") then Err 15
+        else case effect-http/get u2 of
           Err _ -> Err 16
           Ok r2 ->
-            if http-status r2 == 200 && text (http-body r2) == "tcp:/beta:2" then Ok 1
+            if status r2 == 200 && text (body r2) == "tcp:/beta:2" then Ok 1
             else Err 17)
   joinAllOrCancel sc srv cli)
 
@@ -103,8 +106,8 @@ run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
     let p2 = reverse-proxy-with-rewrite p1 (\q -> req-with-header q "X-Rewritten" "true")
     let p3 = reverse-proxy-with-modify-response p2 (\resp -> resp-with-header resp "X-Proxied" "cinch")
     let h = reverse-proxy-handler p3
-    sres <- http-serve-listener-n http-server-config-default proxy-ln 1 h
-    _ <- net-listener-close proxy-ln
+    sres <- serve-listener-n server-config-default proxy-ln 1 h
+    _ <- listener-close proxy-ln
     case sres of
       Ok 1 -> Ok 1
       _ -> Err 22)
@@ -116,10 +119,10 @@ run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
       ("X-Drop-Req", "must-strip"),
       ("Keep-Alive", "timeout=5")
     ] (Some (to-bytes "ping-body")) in
-    case http-request req of
+    case request req of
       Err _ -> Err 23
       Ok r ->
-        let bt = text (http-body r) in
+        let bt = text (body r) in
         let ok-body = (contains-sub bt "/v1/items/7?q=ok"
           && contains-sub bt "|host=127.0.0.1:{{_n_back_port}}"
           && contains-sub bt "|xff=198.51.100.1, 203.0.113.9"
@@ -129,11 +132,11 @@ run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
           && contains-sub bt "|hop=gone"
           && contains-sub bt "|body=ping-body") in
         let ok-hdrs = (
-          (case http-header r "X-Proxied" of Some v -> v == "cinch"; _ -> False)
-          && (case http-header r "X-Backend" of Some v -> v == "alive"; _ -> False)
-          && (case http-header r "X-Drop-Resp" of None -> True; _ -> False)
-          && (case http-header r "Keep-Alive" of None -> True; _ -> False)) in
-        if http-status r == 200 && ok-body && ok-hdrs then Ok 1
+          (case header r "X-Proxied" of Some v -> v == "cinch"; _ -> False)
+          && (case header r "X-Backend" of Some v -> v == "alive"; _ -> False)
+          && (case header r "X-Drop-Resp" of None -> True; _ -> False)
+          && (case header r "Keep-Alive" of None -> True; _ -> False)) in
+        if status r == 200 && ok-body && ok-hdrs then Ok 1
         else Err 24)
   joinAllOrCancel sc t-proxy t-cli)
 
@@ -141,32 +144,32 @@ run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
 #[diverges]
 main: [Async r, IO r, Cancel r] Int
 main = do
-  ok-no-tls <- case http-get "https://example.com/" of
-    Err HttpNoTls -> True
+  ok-no-tls <- case effect-http/get "https://example.com/" of
+    Err NoTls -> True
     _ -> False
   case ok-no-tls of
     False -> 10
-    True -> case net-listen "127.0.0.1" 0 of
+    True -> case listen "127.0.0.1" 0 of
       Err _ -> 11
-      Ok ln1 -> case net-listener-addr ln1 of
+      Ok ln1 -> case listener-addr ln1 of
         Err _ -> do
-          _ <- net-listener-close ln1
+          _ <- listener-close ln1
           12
         Ok a1 -> case run-listener-scope ln1 (parse-addr-port a1) of
           Err e -> e
-          Ok (1, 1) -> case net-listen "127.0.0.1" 0 of
+          Ok (1, 1) -> case listen "127.0.0.1" 0 of
             Err _ -> 20
-            Ok ln2 -> case net-listener-addr ln2 of
+            Ok ln2 -> case listener-addr ln2 of
               Err _ -> do
-                _ <- net-listener-close ln2
+                _ <- listener-close ln2
                 21
               Ok a2 -> case run-proxy-scope ln2 (parse-addr-port a2) of
                 Err e -> e
                 Ok (1, 1) -> do
                   let bad-proxy = reverse-proxy-single-host "http" "127.0.0.1" 1 ""
-                  bad-resp <- reverse-proxy-forward bad-proxy (http-new-request method-get "/fail" (new 0))
-                  let custom-proxy = reverse-proxy-with-error-handler bad-proxy (\msg -> http-response-text status-service-unavailable (string/concat "custom:" msg))
-                  custom-resp <- reverse-proxy-forward custom-proxy (http-new-request method-get "/fail" (new 0))
+                  bad-resp <- reverse-proxy-forward bad-proxy (new-request method-get "/fail" (new 0))
+                  let custom-proxy = reverse-proxy-with-error-handler bad-proxy (\msg -> response-text status-service-unavailable (string/concat "custom:" msg))
+                  custom-resp <- reverse-proxy-forward custom-proxy (new-request method-get "/fail" (new 0))
                   if not (resp-status bad-resp == 502) then 26
                     else if not (resp-status custom-resp == 503 && contains-sub (text (resp-body custom-resp)) "custom:") then 27
                     else 200

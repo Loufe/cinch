@@ -7,17 +7,17 @@ import data/bytes hiding (len)
 import data/machine
 import data/nat
 import data/option hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import postgres/parser/keywords (PgKeywordTable, build-keyword-table, decode-b64)
-import postgres/parser/tables/yycheck (build-yycheck-bytes)
-import postgres/parser/tables/yytable (build-yytable-bytes)
+import postgres/parser/tables/yycheck as yycheck
+import postgres/parser/tables/yytable as yytable
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
-export LrStep, StepAccept, StepShift, StepReduce, StepError
+export LrStep, Accept, Shift, Reduce, Error
 export RuleInfo (..), PgParserTables (..)
 export yyfinal, yylast, yyntokens, yynnts, yynrules, yynstates, yypact-ninf, yytable-ninf
-export build-parser-tables, query-step, query-goto, query-rule, query-nt-name, state-needs-lookahead
+export build-parser, query-step, query-goto, query-rule, query-nt-name, state-needs-lookahead
 
 -- | Final accepting LALR(1) state ID (`yyfinal`).
 yyfinal: U16
@@ -54,21 +54,21 @@ yytable-ninf = -3051
 -- | O(1) LALR(1) step outcome at `(state, lookahead_sym)`.
 data LrStep
   -- | Automaton reached `YYFINAL` and accepted `stmtblock`.
-  | StepAccept
+  | Accept
   -- | Shift current lookahead token and enter target state.
-  | StepShift U16
+  | Shift U16
   -- | Reduce by 1-based Bison rule number `rule-id` without consuming lookahead.
-  | StepReduce U16
+  | Reduce U16
   -- | Syntax error at current state and lookahead token.
-  | StepError
+  | Error
 
 -- | Structural equality for `LrStep`.
 instance Eq LrStep
   (==) a b = case (a, b) of
-    (StepAccept, StepAccept) -> True
-    (StepShift x, StepShift y) -> x == y
-    (StepReduce x, StepReduce y) -> x == y
-    (StepError, StepError) -> True
+    (Accept, Accept) -> True
+    (Shift x, Shift y) -> x == y
+    (Reduce x, Reduce y) -> x == y
+    (Error, Error) -> True
     _ -> False
   (/=) a b = not (a == b)
 
@@ -308,15 +308,15 @@ nt-blob-b64-p1 =
 
 
 -- | Decode and construct the complete PostgreSQL 19 LALR(1) parser tables.
-build-parser-tables: Unit -> PgParserTables
-build-parser-tables _ = PgParserTables {
+build-parser: Unit -> PgParserTables
+build-parser _ = PgParserTables {
   keywords = build-keyword-table (),
   yypact = decode-b64 (yypact-b64-p0 <> yypact-b64-p1 <> yypact-b64-p2),
   yydefact = decode-b64 (yydefact-b64-p0 <> yydefact-b64-p1),
   yypgoto = decode-b64 yypgoto-b64-p0,
   yydefgoto = decode-b64 yydefgoto-b64-p0,
-  yytable = build-yytable-bytes (),
-  yycheck = build-yycheck-bytes (),
+  yytable = yytable/build-bytes (),
+  yycheck = yycheck/build-bytes (),
   yyr1 = decode-b64 yyr1-b64-p0,
   yyr2 = decode-b64 yyr2-b64-p0,
   nt-str-offs = decode-b64 nt-off-b64-p0,
@@ -364,15 +364,15 @@ state-needs-lookahead tbl state =
 default-step: PgParserTables -> I64 -> LrStep
 default-step tbl s =
   let def-rule = get-u16 tbl.yydefact (wrapping-mul-i64 s 2) in
-  if def-rule == 0 then StepError else StepReduce def-rule
+  if def-rule == 0 then Error else Reduce def-rule
 
 -- | Compute the O(1) Bison LALR(1) step for `(state, lookahead-sym)`.
 query-step: PgParserTables -> U16 -> U16 -> LrStep
 query-step tbl state lookahead-sym =
-  if state == yyfinal then StepAccept
+  if state == yyfinal then Accept
   else
     let s = u16-to-i64 state in
-    if s < 0 || s >= yynstates then StepError
+    if s < 0 || s >= yynstates then Error
     else
       let yyn = get-i32-i64 tbl.yypact (wrapping-mul-i64 s 4) in
       if yyn == yypact-ninf then default-step tbl s
@@ -386,9 +386,9 @@ query-step tbl state lookahead-sym =
           if chk /= tok then default-step tbl s
           else
             let t = get-i16-i64 tbl.yytable (wrapping-mul-i64 idx 2) in
-            if t > 0 then StepShift (wrapping-i64-to-u16 t)
-            else if t == 0 || t == yytable-ninf then StepError
-            else StepReduce (wrapping-i64-to-u16 (wrapping-sub-i64 0 t))
+            if t > 0 then Shift (wrapping-i64-to-u16 t)
+            else if t == 0 || t == yytable-ninf then Error
+            else Reduce (wrapping-i64-to-u16 (wrapping-sub-i64 0 t))
 
 -- | Compute the O(1) Bison `goto` state after reducing to `lhs-nt` (`0 <= lhs-nt < YYNNTS`) atop `top-state`.
 query-goto: PgParserTables -> U16 -> U16 -> U16

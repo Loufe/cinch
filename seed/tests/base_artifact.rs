@@ -45,7 +45,7 @@ fn quoted_functions_src() -> &'static str { common::cinch_corpus::source("base_a
 /// context (`Eq (List Int)`).
 fn program_kinds_src() -> &'static str { common::cinch_corpus::source("base_artifact", "program_kinds") }
 
-/// A base function (`effect/fs.fs-list`, which reaches foreign import
+/// A base function (`effect/fs.list`, which reaches foreign import
 /// `effect/fs.buf-new`) taken as a value: the program reaches its closure
 /// through the accessor the base object publishes for it, and `base.o`
 /// publishes the foreign import's accessor too.
@@ -480,7 +480,7 @@ fn calls_accessor(ir: &str, unit: &str) -> bool {
 fn a_base_foreign_import_taken_as_a_value_links_through_its_accessor() {
     let (ran, ir) = agrees_with_the_closed_program(foreign_value_src());
     assert_eq!(ran.code, Some(0), "{}", ran.stderr);
-    assert!(calls_accessor(&ir, "effect/fs.fs-list"), "the base wrapper is reached as a value");
+    assert!(calls_accessor(&ir, "effect/fs.list"), "the base wrapper is reached as a value");
     let (dir, _) = artifact(shared_cache(), &base_dir());
     let base_ir = std::fs::read_to_string(dir.join("base.ll")).unwrap();
     assert!(base_ir.contains("define i64 @\"effect/fs.buf-new.object-closure\"()"),

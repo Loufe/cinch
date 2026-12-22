@@ -30,6 +30,7 @@
 -- cold compile.
 
 
+import data/hash-map as hash-map
 import data/list as list
 import cinch/ast as ast
 import algebra/semigroup
@@ -41,7 +42,7 @@ import cinch/interface (fnv-ordered-json)
 import cinch/lowering-scope (lowering-scope-name)
 import cinch/parallel (CompileTuning, strategy-name, tuning-lowering-scope)
 import cinch/runtime-ir/cache (UnitIrCache, empty-unit-ir-cache)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/list (any, concat-map, foldl, foldr, reverse)
 import data/nat (to-int)
 import data/option (Option, None, Some, is-some)
@@ -230,9 +231,9 @@ collect-clauses-map: list/List Decl -> HashMap String (list/List (list/List Pat,
 collect-clauses-map ds acc names-rev = case ds of
   [] -> (acc, reverse names-rev)
   d : rest -> case d of
-    DFun sp name clauses -> case hash-map-lookup name acc of
-      Some prior -> collect-clauses-map rest (hash-map-insert name (prior <> clauses) acc) names-rev
-      None -> collect-clauses-map rest (hash-map-insert name clauses acc) (name : names-rev)
+    DFun sp name clauses -> case hash-map/lookup name acc of
+      Some prior -> collect-clauses-map rest (hash-map/insert name (prior <> clauses) acc) names-rev
+      None -> collect-clauses-map rest (hash-map/insert name clauses acc) (name : names-rev)
     other -> collect-clauses-map rest acc names-rev
 
 clauses-refs: list/List (list/List Pat, Expr) -> list/List String -> list/List String
@@ -241,23 +242,23 @@ clauses-refs cs acc = foldl (\refs (pats, body) -> expr-references body <> refs)
 dedup-names: list/List String -> HashMap String Nat -> list/List String -> list/List String
 dedup-names xs seen acc = case xs of
   [] -> reverse acc
-  name : rest -> case hash-map-lookup name seen of
+  name : rest -> case hash-map/lookup name seen of
     Some present -> dedup-names rest seen acc
-    None -> dedup-names rest (hash-map-insert name 1 seen) (name : acc)
+    None -> dedup-names rest (hash-map/insert name 1 seen) (name : acc)
 
 add-reverse-edges: String -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String)
 add-reverse-edges caller callees rev = foldl (\acc callee ->
-    let existing = case hash-map-lookup callee acc of Some xs -> xs; None -> [] in
-    hash-map-insert callee (caller : existing) acc) rev callees
+    let existing = case hash-map/lookup callee acc of Some xs -> xs; None -> [] in
+    hash-map/insert callee (caller : existing) acc) rev callees
 
 build-body-tables: list/List String -> HashMap String (list/List (list/List Pat, Expr)) -> HashMap String String -> HashMap String (list/List String) -> HashMap String (list/List String) -> (HashMap String String, HashMap String (list/List String), HashMap String (list/List String))
 build-body-tables names clause-map hashes deps rev = case names of
   [] -> (hashes, deps, rev)
   name : rest ->
-    let cs = case hash-map-lookup name clause-map of Some found -> found; None -> [] in
+    let cs = case hash-map/lookup name clause-map of Some found -> found; None -> [] in
     let h = fnv-ordered-json (source-clauses-document cs)
-        refs = dedup-names (clauses-refs cs []) hash-map-empty []
-    in build-body-tables rest clause-map (hash-map-insert name h hashes) (hash-map-insert name refs deps) (add-reverse-edges name refs rev)
+        refs = dedup-names (clauses-refs cs []) empty []
+    in build-body-tables rest clause-map (hash-map/insert name h hashes) (hash-map/insert name refs deps) (add-reverse-edges name refs rev)
 
 module-surface-entry: Module -> Json
 module-surface-entry m = JArr (JStr (m.name)) (JArr (decls-surface-json (module-decls m)) JArrEnd)
@@ -272,8 +273,8 @@ index-resolved-program program =
   let surface-doc = modules-surface-json ms in
   let surface = fnv-ordered-json surface-doc in
   let sensitive = any decl-is-sensitive ds || json-has-str "TRefined" surface-doc in
-  let (clause-map, names) = collect-clauses-map ds hash-map-empty [] in
-  let (hashes, deps, rev) = build-body-tables names clause-map hash-map-empty hash-map-empty hash-map-empty in
+  let (clause-map, names) = collect-clauses-map ds empty [] in
+  let (hashes, deps, rev) = build-body-tables names clause-map empty empty empty in
   ProgramIndex surface sensitive hashes names deps rev
 
 -- ------------------------------------------------------------- INCR
@@ -318,17 +319,17 @@ find-dirty-bodies: list/List String -> HashMap String String -> HashMap String S
 find-dirty-bodies names old-hashes new-hashes dirty-rev dirty-set reused = case names of
   [] -> (reverse dirty-rev, dirty-set, length-nat dirty-rev, reused)
   name : rest ->
-    let unchanged = case (hash-map-lookup name old-hashes, hash-map-lookup name new-hashes) of
+    let unchanged = case (hash-map/lookup name old-hashes, hash-map/lookup name new-hashes) of
           (Some a, Some b) -> a == b
           other -> False in
     if unchanged then find-dirty-bodies rest old-hashes new-hashes dirty-rev dirty-set (reused + 1)
-    else find-dirty-bodies rest old-hashes new-hashes (name : dirty-rev) (hash-map-insert name 1 dirty-set) reused
+    else find-dirty-bodies rest old-hashes new-hashes (name : dirty-rev) (hash-map/insert name 1 dirty-set) reused
 
 any-in-set: list/List String -> HashMap String Nat -> Bool
-any-in-set names table = any (\name -> is-some (hash-map-lookup name table)) names
+any-in-set names table = any (\name -> is-some (hash-map/lookup name table)) names
 
 mark-name-list: list/List String -> HashMap String Nat -> HashMap String Nat
-mark-name-list names table = foldl (\acc name -> hash-map-insert name 1 acc) table names
+mark-name-list names table = foldl (\acc name -> hash-map/insert name 1 acc) table names
 
 -- Direct callers of an edited function may have inlined its small total
 -- primitive body during RuntimeIr lowering (`imported-total-body`).
@@ -337,8 +338,8 @@ mark-name-list names table = foldl (\acc name -> hash-map-insert name 1 acc) tab
 -- an independently cached Core definition.
 expand-ir-dirty: list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> HashMap String Nat -> HashMap String Nat
 expand-ir-dirty dirty old-rev new-rev acc = foldl (\marked name ->
-    let callers1 = case hash-map-lookup name old-rev of Some xs -> xs; None -> [] in
-    let callers2 = case hash-map-lookup name new-rev of Some xs -> xs; None -> [] in
+    let callers1 = case hash-map/lookup name old-rev of Some xs -> xs; None -> [] in
+    let callers2 = case hash-map/lookup name new-rev of Some xs -> xs; None -> [] in
     mark-name-list callers2 (mark-name-list callers1 marked)) acc dirty
 
 plan-incremental-build: IncrementalSession -> Program -> IncrementalPlan
@@ -351,7 +352,7 @@ plan-incremental-build session resolved =
         case new-idx of
           ProgramIndex new-surface new-sens new-hashes new-names new-deps new-rev ->
             if old-sens || new-sens || old-surface /= new-surface then PlanFullRebuild new-idx
-            else case find-dirty-bodies new-names old-hashes new-hashes [] hash-map-empty 0 of
+            else case find-dirty-bodies new-names old-hashes new-hashes [] empty 0 of
               (dirty-list, dirty-set, dirty-n, reused-n) ->
                 if dirty-n == 0 then
                   (case last-ir of

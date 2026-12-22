@@ -9,6 +9,7 @@
 --   4. `walk-loan-seq` passes `cont-stack: List (List LoanNode)` (`O(1)` cons push,
 --      zero continuation list copying) and skips loan filtering when `loans == []`.
 
+import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KRegion, KType, Quant, UApp, UBound, UCon, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URigid, UType, UUsageArrow, UsageAffine, UsageOne, quants-list)
@@ -19,7 +20,7 @@ import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/typing/context (TypingContext, context-type-is-restricted, has, with-copy-givens)
 import cinch/global (GlobalBody, GlobalGuardedBody, GlobalMethod, GlobalValue, global-scheme)
 import data/list (all, any, concat-map, elem, filter, foldl, lookup, map, reverse, take)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/nat hiding (rem, div)
 import text/lex/token (Span)
 import text/scan (string-split-on, string-starts-with, string-drop)
@@ -222,7 +223,7 @@ term-list-needs-loan-check context terms = case terms of
 -- ----------------------------------------------------------------------
 
 insert-meta: LocalMeta -> MetaMap -> MetaMap
-insert-meta m metas = hash-map-insert (m.lm-id) m metas
+insert-meta m metas = hash-map/insert (m.lm-id) m metas
 
 #[diverges]
 pattern-bind-metas: TypingContext -> Bool -> CorePattern -> MetaMap -> MetaMap
@@ -308,15 +309,15 @@ collect-term-list-metas context terms acc = case terms of
   t : rest -> collect-term-list-metas context rest (collect-term-metas context t acc)
 
 lookup-local-meta: Nat -> MetaMap -> Option LocalMeta
-lookup-local-meta target metas = hash-map-lookup target metas
+lookup-local-meta target metas = hash-map/lookup target metas
 
 local-is-restricted: Nat -> MetaMap -> Bool
-local-is-restricted id metas = case hash-map-lookup id metas of
+local-is-restricted id metas = case hash-map/lookup id metas of
   Some m -> m.lm-restricted
   None -> False
 
 local-name-of: Nat -> String -> MetaMap -> String
-local-name-of id fallback metas = case hash-map-lookup id metas of
+local-name-of id fallback metas = case hash-map/lookup id metas of
   Some m -> if m.lm-name == "" then fallback else m.lm-name
   None -> if fallback == "" then "local#" <> nat-to-string id else fallback
 
@@ -398,7 +399,7 @@ callee-diverges context head n-args ret-ty =
       None -> False
       Some n ->
         if n == "b.panic" || string-starts-with "effect/throw.throw" n || n == "throw" then True
-        else case hash-map-lookup n ((context.globals).index) of
+        else case hash-map/lookup n ((context.globals).index) of
           Some g -> scheme-returns-fresh-unconstrained (global-scheme g) n-args
           None -> False
 
@@ -603,7 +604,7 @@ extract-term-loans-acc context metas term rev-acc = case extract-record-field-pl
             Err e -> Err e
             Ok [] -> Ok rev-acc
             Ok inner-nodes ->
-              let inner-extra = extend-bound-retained inner-nodes hash-map-empty
+              let inner-extra = extend-bound-retained inner-nodes empty
                   inner-exit = collect-utype-regions lty []
               in case walk-loan-seq inner-nodes [] inner-exit [] inner-metas inner-extra [] [] of
                 Err e -> Err e
@@ -723,8 +724,8 @@ extend-bound-retained nodes acc = case nodes of
   n : rest ->
     let acc1 = case n of
           LNBindRetained lid regs ->
-            let prev = case hash-map-lookup lid acc of Some rs -> rs; None -> [] in
-            hash-map-insert lid (union-strs regs prev) acc
+            let prev = case hash-map/lookup lid acc of Some rs -> rs; None -> [] in
+            hash-map/insert lid (union-strs regs prev) acc
           LNCall hns anss _ _ _ _ ->
             fold-list-retained anss (extend-bound-retained hns acc)
           LNBranch arms -> fold-list-retained arms acc
@@ -738,8 +739,8 @@ fold-list-retained xss acc = case xss of
 
 local-all-regions: Nat -> MetaMap -> HashMap Nat (list/List String) -> list/List String
 local-all-regions id metas extra =
-  let base-regs = case hash-map-lookup id metas of Some m -> m.lm-regions; None -> []
-      ext-regs = case hash-map-lookup id extra of Some rs -> rs; None -> []
+  let base-regs = case hash-map/lookup id metas of Some m -> m.lm-regions; None -> []
+      ext-regs = case hash-map/lookup id extra of Some rs -> rs; None -> []
   in union-strs ext-regs base-regs
 
 #[diverges]
@@ -1018,7 +1019,7 @@ clause-loan-error context sig-relevant opened-ty openings exit-regs clause = cas
     if not sig-relevant && not (any (pattern-needs-loan-check context) patterns) && not (term-needs-loan-check context body) then
       None
     else
-      let m0 = opening-metas context openings hash-map-empty
+      let m0 = opening-metas context openings empty
           m1 = clause-param-metas context opened-ty patterns m0
           metas = collect-term-metas context body m1
       in case extract-term-loans context metas body of
@@ -1027,7 +1028,7 @@ clause-loan-error context sig-relevant opened-ty openings exit-regs clause = cas
           case root-nodes of
             [] -> None
             _ ->
-              let extra = extend-bound-retained root-nodes hash-map-empty in
+              let extra = extend-bound-retained root-nodes empty in
               case walk-loan-seq root-nodes [] exit-regs [] metas extra [] [] of
                 Err err -> Some err
                 Ok _ -> None

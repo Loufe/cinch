@@ -1,7 +1,8 @@
 -- Concrete countermodel realization over the caller's actual semantic graph.
 -- This is mathematical replay, not executable, physical, or LLVM authority.
+import data/hash-map as hash-map
 import data/list as list
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/nat (checked-div, checked-rem, checked-sub, saturating-sub, to-int, from-int)
 import data/int (sub)
 import data/string (concat-all)
@@ -36,7 +37,7 @@ data ConcreteValue
 data WitnessMemo
   | WitnessMemoData: HashMap Nat (Option ConcreteValue) -> WitnessMemo
 empty-witness-memo: WitnessMemo
-empty-witness-memo = WitnessMemoData hash-map-empty
+empty-witness-memo = WitnessMemoData empty
 
 power-two: Nat -> Nat
 power-two n = if n == 0 then 1 else 2 * power-two (n - 1)
@@ -56,7 +57,7 @@ valid-word width n = width > 0 && n < power-two width
 boolean-word: Bool -> ConcreteValue
 boolean-word b = ConcreteWord 1 (if b then 1 else 0)
 remember: Nat -> ConcreteValue -> WitnessMemo -> WitnessMemo
-remember id value (WitnessMemoData memo) = WitnessMemoData (hash-map-insert id (Some value) memo)
+remember id value (WitnessMemoData memo) = WitnessMemoData (hash-map/insert id (Some value) memo)
 
 -- The input callback MUST return None for an unavailable assignment unless
 -- its owner explicitly elects a concrete default for that exact input.
@@ -67,12 +68,12 @@ evaluate-concrete lookup inputs id memo = evaluate-concrete-f 1000000 lookup inp
 evaluate-concrete-f: Nat -> (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> WitnessMemo -> Result String (ConcreteValue, WitnessMemo)
 evaluate-concrete-f fuel lookup inputs id (WitnessMemoData memo) =
   if fuel == 0 then Err "semantic graph evaluation depth exceeded"
-  else case hash-map-lookup id memo of
+  else case hash-map/lookup id memo of
     Some (Some value) -> Ok (value, WitnessMemoData memo)
     Some None -> Err "cyclic actual semantic graph"
     None -> case lookup id of
       None -> Err "missing actual semantic node"
-      Some node -> case evaluate-node-f (fuel - 1) lookup inputs node (WitnessMemoData (hash-map-insert id None memo)) of
+      Some node -> case evaluate-node-f (fuel - 1) lookup inputs node (WitnessMemoData (hash-map/insert id None memo)) of
         Err e -> Err e
         Ok (value, next) -> Ok (value, remember id value next)
 
@@ -244,16 +245,16 @@ check-natural lookup inputs low beyond n (ReplayStateData memo values slots root
   other -> Err "natural observation width mismatch"
 store-natural: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> Nat -> Nat -> Nat -> ReplayState -> Result String ReplayStep
 store-natural lookup inputs identity low beyond n state = case state of
-  ReplayStateData memo values slots roots -> case hash-map-lookup identity values of
+  ReplayStateData memo values slots roots -> case hash-map/lookup identity values of
     Some previous -> if previous /= n then Err "inconsistent duplicate natural identity provenance" else
       case check-natural lookup inputs low beyond n state of
         Err e -> Err e
         Ok checked -> Ok (ReplayContinue checked)
     None -> case check-natural lookup inputs low beyond n state of
       Err e -> Err e
-      Ok (ReplayStateData next old old-slots text) -> Ok (ReplayContinue (ReplayStateData next (hash-map-insert identity n old) old-slots text))
+      Ok (ReplayStateData next old old-slots text) -> Ok (ReplayContinue (ReplayStateData next (hash-map/insert identity n old) old-slots text))
 read-natural: Nat -> ReplayState -> Result String Nat
-read-natural identity (ReplayStateData memo values slots roots) = case hash-map-lookup identity values of
+read-natural identity (ReplayStateData memo values slots roots) = case hash-map/lookup identity values of
   None -> Err "missing imported, root, or operand natural provenance"
   Some n -> Ok n
 read-boolean: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> ReplayState -> Result String (Bool, ReplayState)
@@ -283,14 +284,14 @@ replay-arithmetic lookup inputs op reach identity low beyond a b state = case re
 replay-step: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> NaturalWitnessStep -> ReplayState -> Result String ReplayStep
 replay-step lookup inputs step state = case step of
   NaturalRoot identity slot low beyond -> case state of
-    ReplayStateData memo values slots roots -> case hash-map-lookup slot slots of
+    ReplayStateData memo values slots roots -> case hash-map/lookup slot slots of
       Some previous -> Err "duplicate root slot provenance"
       None -> case evaluate-pair lookup inputs low beyond memo of
         Err e -> Err e
         Ok (ConcreteWord 64 l, ConcreteWord 1 b, next) ->
           let n = l + (if b == 1 then power-two 64 else 0)
               text = concat-all [roots, "root[", nat-to-string slot, "]#", nat-to-string identity, "=", nat-to-string n, "\n"]
-          in store-natural lookup inputs identity low beyond n (ReplayStateData next values (hash-map-insert slot identity slots) text)
+          in store-natural lookup inputs identity low beyond n (ReplayStateData next values (hash-map/insert slot identity slots) text)
         other -> Err "root observation width mismatch"
   NaturalLiteral identity exact low beyond -> store-natural lookup inputs identity low beyond exact state
   NaturalAdd reach identity low beyond a b -> replay-arithmetic lookup inputs "add" reach identity low beyond a b state
@@ -348,5 +349,5 @@ replay lookup inputs index steps state = case steps of
 realize-natural-witness: (Nat -> Option ConcreteNode) -> (Nat -> Nat -> Option Nat) -> Nat -> list/List NaturalWitnessStep -> Result String NaturalWitnessResult
 realize-natural-witness lookup inputs goal steps = case evaluate-concrete lookup inputs goal empty-witness-memo of
   Err e -> Err e
-  Ok (ConcreteWord 1 0, memo) -> replay lookup inputs 0 steps (ReplayStateData memo hash-map-empty hash-map-empty "")
+  Ok (ConcreteWord 1 0, memo) -> replay lookup inputs 0 steps (ReplayStateData memo empty empty "")
   Ok other -> Err "actual goal does not concretely evaluate to false"

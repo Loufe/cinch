@@ -2,8 +2,15 @@
 import data/bool
 import data/machine
 import data/option
-import engine/mem/dma-pool
-import engine/reactor/linux
+import engine/mem/dma-pool as dma-pool
+import engine/reactor/linux (
+  Reactor, pending-sqes, ioring-fsync-datasync, ioring-cqe-f-buffer, ioring-cqe-f-more,
+  ioring-cqe-f-notif, ioring-cqe-buffer-id, write-sqe-slot, read-cqe-slot, write-cqe-slot,
+  write-cmsg-udp-segment, write-cmsg-txtime, read-cmsg-udp-gro, write-msghdr, write-sockaddr-in-any,
+  write-timespec, from-raw-rings, reap-cqes, sqe-prep-accept-multishot, sqe-prep-recv,
+  sqe-prep-recv-multishot, sqe-prep-send, sqe-prep-send-zc, sqe-prep-sendmsg-gso, sqe-prep-recvmsg-gro,
+  sqe-prep-splice, sqe-prep-read-direct, sqe-prep-write-direct, sqe-prep-fsync, sqe-prep-timeout,
+  sqe-prep-cancel, sqe-prep-close, submit-sqe, build-quic-cid-bpf)
 import engine/types
 import prim/atomic
 
@@ -12,7 +19,7 @@ test-sqe-cqe-raw-layout: I64 -> [MVar] Int
 test-sqe-cqe-raw-layout dma = do
   let sqe-addr = dma
   let cqe-addr = wrapping-add-i64 dma 128
-  _ <- linux-write-sqe-slot sqe-addr 53 32 0x1234 42 0x0102030405060708 0x1112131415161718 0x00004000 0x00000080 0xCAFEBABE12345678 0x0007 0x0009 99 0xAAAABBBBCCCCDDDD
+  _ <- write-sqe-slot sqe-addr 53 32 0x1234 42 0x0102030405060708 0x1112131415161718 0x00004000 0x00000080 0xCAFEBABE12345678 0x0007 0x0009 99 0xAAAABBBBCCCCDDDD
   b0 <- raw-load-u8 sqe-addr
   b1 <- raw-load-u8 (wrapping-add-i64 sqe-addr 1)
   ioprio-w <- raw-load-u32 sqe-addr
@@ -49,8 +56,8 @@ test-sqe-cqe-raw-layout dma = do
       -- Verify 16B CQE round-trip + buffer ID extraction (`flags >> 16`)
       let cqe-flags = bit-or-u32 (wrapping-shl-u32 45 16) (bit-or-u32 ioring-cqe-f-buffer ioring-cqe-f-more)
       let want = completion-make (io-token-pack 3 17 55) 1400 cqe-flags
-      _ <- linux-write-cqe-slot cqe-addr want
-      got <- linux-read-cqe-slot cqe-addr
+      _ <- write-cqe-slot cqe-addr want
+      got <- read-cqe-slot cqe-addr
       if not (completion-eq want got) then 24
         else if ne-u64 (raw-load-u64 cqe-addr) want.cqe-token then 25
         else if ne-i32 (wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 cqe-addr 8))) 1400 then 26
@@ -76,30 +83,30 @@ test-in-memory-ring page = do
   _ <- raw-store-u32 (wrapping-add-i64 sq-ptr 4) 0
   _ <- raw-store-u32 cq-ptr 0
   _ <- raw-store-u32 (wrapping-add-i64 cq-ptr 4) 0
-  rx <- linux-reactor-from-raw-rings 7 sq-ptr 0 4 16 64 sqes-ptr cq-ptr 0 4 16 64 st-ptr
+  rx <- from-raw-rings 7 sq-ptr 0 4 16 64 sqes-ptr cq-ptr 0 4 16 64 st-ptr
   let fd = fd-of 10
   let fd2 = fd-of 11
-  ok0 <- linux-sqe-prep-accept-multishot rx fd 0x80800 (io-token-pack 1 1 0)
-  ok1 <- linux-sqe-prep-recv rx fd 0x1000 512 0 (io-token-pack 2 1 1)
-  ok2 <- linux-sqe-prep-recv-multishot rx fd 3 0 (io-token-pack 3 1 2)
-  ok3 <- linux-sqe-prep-send rx fd 0x2000 256 0 (io-token-pack 4 1 3)
-  ok4 <- linux-sqe-prep-send-zc rx fd 0x3000 1024 0 0 (io-token-pack 5 1 4)
-  ok5 <- linux-sqe-prep-sendmsg-gso rx fd 0x4000 0 (io-token-pack 6 1 5)
-  ok6 <- linux-sqe-prep-recvmsg-gro rx fd 0x5000 0 (io-token-pack 7 1 6)
-  ok7 <- linux-sqe-prep-splice rx fd 64 fd2 128 4096 1 (io-token-pack 8 1 7)
-  ok8 <- linux-sqe-prep-read-direct rx fd 0x6000 4096 8192 (io-token-pack 9 1 8)
-  ok9 <- linux-sqe-prep-write-direct rx fd 0x7000 4096 16384 (io-token-pack 10 1 9)
-  ok10 <- linux-sqe-prep-fsync rx fd ioring-fsync-datasync (io-token-pack 11 1 10)
-  ok11 <- linux-sqe-prep-timeout rx 0x8000 1 0 (io-token-pack 12 1 11)
-  ok12 <- linux-sqe-prep-cancel rx (io-token-pack 2 1 1) 0 (io-token-pack 13 1 12)
-  ok13 <- linux-sqe-prep-close rx fd (io-token-pack 14 1 13)
-  ok14 <- linux-reactor-submit-sqe rx (IoSqe op-code-nop 0 0 (-1) 0 0 0 0 (io-token-pack 0 1 14).io-token-raw)
-  ok15 <- linux-reactor-submit-sqe rx (IoSqe op-code-send-v 0 0 fd.fd-raw 0x9000 2 0 0 (io-token-pack 5 1 15).io-token-raw)
+  ok0 <- sqe-prep-accept-multishot rx fd 0x80800 (io-token-pack 1 1 0)
+  ok1 <- sqe-prep-recv rx fd 0x1000 512 0 (io-token-pack 2 1 1)
+  ok2 <- sqe-prep-recv-multishot rx fd 3 0 (io-token-pack 3 1 2)
+  ok3 <- sqe-prep-send rx fd 0x2000 256 0 (io-token-pack 4 1 3)
+  ok4 <- sqe-prep-send-zc rx fd 0x3000 1024 0 0 (io-token-pack 5 1 4)
+  ok5 <- sqe-prep-sendmsg-gso rx fd 0x4000 0 (io-token-pack 6 1 5)
+  ok6 <- sqe-prep-recvmsg-gro rx fd 0x5000 0 (io-token-pack 7 1 6)
+  ok7 <- sqe-prep-splice rx fd 64 fd2 128 4096 1 (io-token-pack 8 1 7)
+  ok8 <- sqe-prep-read-direct rx fd 0x6000 4096 8192 (io-token-pack 9 1 8)
+  ok9 <- sqe-prep-write-direct rx fd 0x7000 4096 16384 (io-token-pack 10 1 9)
+  ok10 <- sqe-prep-fsync rx fd ioring-fsync-datasync (io-token-pack 11 1 10)
+  ok11 <- sqe-prep-timeout rx 0x8000 1 0 (io-token-pack 12 1 11)
+  ok12 <- sqe-prep-cancel rx (io-token-pack 2 1 1) 0 (io-token-pack 13 1 12)
+  ok13 <- sqe-prep-close rx fd (io-token-pack 14 1 13)
+  ok14 <- submit-sqe rx (IoSqe op-code-nop 0 0 (-1) 0 0 0 0 (io-token-pack 0 1 14).io-token-raw)
+  ok15 <- submit-sqe rx (IoSqe op-code-send-v 0 0 fd.fd-raw 0x9000 2 0 0 (io-token-pack 5 1 15).io-token-raw)
   -- 17th submission must fail because SQ capacity (16) is full!
-  rej0 <- linux-sqe-prep-close rx fd (io-token-pack 14 1 16)
+  rej0 <- sqe-prep-close rx fd (io-token-pack 14 1 16)
   let full-rej = not rej0
   if not (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11 && ok12 && ok13 && ok14 && ok15 && full-rej) then 30
-    else if ne-u32 (linux-reactor-pending-sqes rx) 16 then 31
+    else if ne-u32 (pending-sqes rx) 16 then 31
     else if ne-u32 (raw-load-u32 (wrapping-add-i64 sq-ptr 4)) 16 then 32
     else do
       -- Spot-check key SQE opcodes & flags directly in `sqes_ptr`!
@@ -143,14 +150,14 @@ test-in-memory-ring page = do
           let c0 = completion-make (io-token-pack 1 1 0) 20 ioring-cqe-f-more
           let c1 = completion-make (io-token-pack 3 1 2) 1200 (bit-or-u32 ioring-cqe-f-buffer (wrapping-shl-u32 9 16))
           let c2 = completion-make (io-token-pack 5 1 4) 0 ioring-cqe-f-notif
-          _ <- linux-write-cqe-slot cqes-base c0
-          _ <- linux-write-cqe-slot (wrapping-add-i64 cqes-base 16) c1
-          _ <- linux-write-cqe-slot (wrapping-add-i64 cqes-base 32) c2
+          _ <- write-cqe-slot cqes-base c0
+          _ <- write-cqe-slot (wrapping-add-i64 cqes-base 16) c1
+          _ <- write-cqe-slot (wrapping-add-i64 cqes-base 32) c2
           _ <- raw-store-u32 (wrapping-add-i64 cq-ptr 4) 3
-          reaped <- linux-reactor-reap-cqes rx out-ptr 8
-          g0 <- linux-read-cqe-slot out-ptr
-          g1 <- linux-read-cqe-slot (wrapping-add-i64 out-ptr 16)
-          g2 <- linux-read-cqe-slot (wrapping-add-i64 out-ptr 32)
+          reaped <- reap-cqes rx out-ptr 8
+          g0 <- read-cqe-slot out-ptr
+          g1 <- read-cqe-slot (wrapping-add-i64 out-ptr 16)
+          g2 <- read-cqe-slot (wrapping-add-i64 out-ptr 32)
           cq-head-after <- raw-load-u32 cq-ptr
           if ne-u32 reaped 3 || ne-u32 cq-head-after 3 then 40
             else if not (completion-eq g0 c0 && completion-eq g1 c1 && completion-eq g2 c2) then 41
@@ -160,11 +167,11 @@ test-in-memory-ring page = do
 -- 3. UDP_SEGMENT + SO_TXTIME + UDP_GRO cmsg, msghdr, sockaddr_in, timespec layout check.
 test-cmsg-and-aux: I64 -> [MVar] Int
 test-cmsg-and-aux buf = do
-  n1 <- linux-write-cmsg-udp-segment buf 1200
-  n2 <- linux-write-cmsg-txtime (wrapping-add-i64 buf 24) 9876543210
-  _ <- linux-write-msghdr (wrapping-add-i64 buf 64) 0x1111 16 0x2222 1 (wrapping-i64-to-u64 buf) 48 0
-  _ <- linux-write-sockaddr-in-any (wrapping-add-i64 buf 128) 4433
-  _ <- linux-write-timespec (wrapping-add-i64 buf 160) 5 250000000
+  n1 <- write-cmsg-udp-segment buf 1200
+  n2 <- write-cmsg-txtime (wrapping-add-i64 buf 24) 9876543210
+  _ <- write-msghdr (wrapping-add-i64 buf 64) 0x1111 16 0x2222 1 (wrapping-i64-to-u64 buf) 48 0
+  _ <- write-sockaddr-in-any (wrapping-add-i64 buf 128) 4433
+  _ <- write-timespec (wrapping-add-i64 buf 160) 5 250000000
   -- Also write a 2-record recvmsg cmsg buffer: dummy record + UDP_GRO (level=17, type=104, size=1350)
   let rx-cmsg = wrapping-add-i64 buf 256
   _ <- raw-store-u64 rx-cmsg 24
@@ -174,7 +181,7 @@ test-cmsg-and-aux buf = do
   _ <- raw-store-u32 (wrapping-add-i64 rx-cmsg 32) 17
   _ <- raw-store-u32 (wrapping-add-i64 rx-cmsg 36) 104
   _ <- raw-store-u64 (wrapping-add-i64 rx-cmsg 40) 1350
-  gro-sz <- linux-read-cmsg-udp-gro rx-cmsg 48
+  gro-sz <- read-cmsg-udp-gro rx-cmsg 48
   if ne-u32 n1 24 || ne-u32 n2 24 then 50
     else if ne-u64 (raw-load-u64 buf) 18 || ne-u32 (raw-load-u32 (wrapping-add-i64 buf 8)) 17 || ne-u32 (raw-load-u32 (wrapping-add-i64 buf 12)) 103 || ne-u64 (raw-load-u64 (wrapping-add-i64 buf 16)) 1200 then 51
     else if ne-u64 (raw-load-u64 (wrapping-add-i64 buf 24)) 24 || ne-u32 (raw-load-u32 (wrapping-add-i64 buf 32)) 1 || ne-u32 (raw-load-u32 (wrapping-add-i64 buf 36)) 61 || ne-u64 (raw-load-u64 (wrapping-add-i64 buf 40)) 9876543210 then 52
@@ -223,9 +230,9 @@ eval-cbpf prog pc n-insns pkt-len pkt-cid-u16 acc =
 
 test-quic-cid-bpf: I64 -> [MVar] Int
 test-quic-cid-bpf prog =
-  if ne-u32 (linux-build-quic-cid-bpf prog 0) 0 then 60
+  if ne-u32 (build-quic-cid-bpf prog 0) 0 then 60
   else do
-    n <- linux-build-quic-cid-bpf prog 8
+    n <- build-quic-cid-bpf prog 8
     if ne-u32 n 6 then 61
       -- Short packet (< 3 bytes) -> safely steers to core 0
       else if ne-u32 (eval-cbpf prog 0 n 0 0x1234 0) 0 then 62
@@ -238,27 +245,27 @@ test-quic-cid-bpf prog =
       else if ne-u32 (eval-cbpf prog 0 n 1200 0xFFFF 0) 7 then 68
       else do
         -- Rebuild for 16 cores and check `0x001B % 16 == 11`
-        n2 <- linux-build-quic-cid-bpf prog 16
+        n2 <- build-quic-cid-bpf prog 16
         if ne-u32 n2 6 then 69
           else if ne-u32 (eval-cbpf prog 0 n2 128 27 0) 11 then 70
           else 0
 
 -- 5. Steady-state 20,000 SQE submit + CQE reap loop asserting 0 heap allocs & 0 atomic RCs!
-hot-ring-loop: LinuxReactor -> I64 -> I64 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
+hot-ring-loop: Reactor -> I64 -> I64 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
 hot-ring-loop rx sq-ptr cq-ptr cqes-base out-ptr rem ok-acc =
   if eq-u32 rem 0 then ok-acc
   else do
     let tok = io-token-pack 4 1 rem
-    pushed <- linux-sqe-prep-send rx (fd-of 5) 0x4000 128 0 tok
+    pushed <- sqe-prep-send rx (fd-of 5) 0x4000 128 0 tok
     -- Advance mock kernel SQ head + post matching CQE
     sq-t <- raw-load-u32 (wrapping-add-i64 sq-ptr 4)
     _ <- raw-store-u32 sq-ptr sq-t
     cq-t <- raw-load-u32 (wrapping-add-i64 cq-ptr 4)
     let cqe-slot = wrapping-add-i64 cqes-base (wrapping-shl-i64 (u32-to-i64 (bit-and-u32 cq-t 15)) 4)
-    _ <- linux-write-cqe-slot cqe-slot (completion-make tok 128 0)
+    _ <- write-cqe-slot cqe-slot (completion-make tok 128 0)
     _ <- raw-store-u32 (wrapping-add-i64 cq-ptr 4) (wrapping-add-u32 cq-t 1)
-    reaped <- linux-reactor-reap-cqes rx out-ptr 4
-    got <- linux-read-cqe-slot out-ptr
+    reaped <- reap-cqes rx out-ptr 4
+    got <- read-cqe-slot out-ptr
     let step-ok = pushed && eq-u32 reaped 1 && eq-u64 got.cqe-token tok.io-token-raw && eq-i32 got.cqe-res 128
     let next-acc = if step-ok then wrapping-add-u32 ok-acc 1 else ok-acc
     hot-ring-loop rx sq-ptr cq-ptr cqes-base out-ptr (wrapping-sub-u32 rem 1) next-acc
@@ -275,7 +282,7 @@ test-zero-alloc-ring page = do
   _ <- raw-store-u32 (wrapping-add-i64 sq-ptr 4) 0
   _ <- raw-store-u32 cq-ptr 0
   _ <- raw-store-u32 (wrapping-add-i64 cq-ptr 4) 0
-  rx <- linux-reactor-from-raw-rings 7 sq-ptr 0 4 16 64 sqes-ptr cq-ptr 0 4 16 64 st-ptr
+  rx <- from-raw-rings 7 sq-ptr 0 4 16 64 sqes-ptr cq-ptr 0 4 16 64 st-ptr
   _ <- engine-thread-counters-reset ()
   ok-cnt <- hot-ring-loop rx sq-ptr cq-ptr cqes-base out-ptr 20000 0
   allocs <- engine-thread-alloc-count ()

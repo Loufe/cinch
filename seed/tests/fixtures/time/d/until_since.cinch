@@ -6,6 +6,9 @@
 -- antisymmetry of the day-based forms over a sweep, `a + (a until b)
 -- = b`, the month-end cases where `until` and `add` are not inverses,
 -- and the whole range.
+import data/time/span as span
+import data/time/arithmetic as arithmetic
+import data/time/timestamp as timestamp
 import data/machine
 import data/wide
 import data/option
@@ -13,11 +16,18 @@ import data/result hiding (from, map)
 import data/ordering
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/timestamp
-import data/time/span
-import data/time/arithmetic
+import data/time/unit (TimeUnit, Month, RoundMode, with-largest, with-smallest, with-increment, with-mode)
+import data/time/duration as duration
+import data/time/timestamp (Timestamp, epoch, from-unix-seconds-and-nanos)
+import data/time/span (
+  Span, Class, Clock, Calendar, Error, SignConflict, UnitLimit, NeedsAnchor, BadUnits, BadIncrement,
+  OutOfRange, from-units, clock-from-units, of-months, years, months, weeks, days, hours, minutes,
+  seconds, milliseconds, microseconds, nanoseconds, fieldwise-eq, to-calendar, to-duration)
+import data/time/arithmetic (
+  date-add-span, date-sub-span, datetime-add-span, datetime-sub-span, add-span-wrapping,
+  timestamp-add-span, Difference, difference-default, difference-largest, date-until, date-since,
+  date-until-with, date-since-with, datetime-until, datetime-since, timestamp-until-span,
+  timestamp-since-span, Round, round-default)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
@@ -29,11 +39,11 @@ import data/time/date-time as DT
 -- below expects.
 ymd: I64 -> I64 -> I64 -> Date
 ymd y m d = case D/date y m d of
-  None -> D/min-date
+  None -> D/min
   Some x -> x
 
 tod: I64 -> I64 -> I64 -> I64 -> TimeOfDay
-tod h m s ns = case T/time-of-day-checked h m s ns of
+tod h m s ns = case T/checked h m s ns of
   None -> T/midnight
   Some t -> t
 
@@ -41,68 +51,68 @@ at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s ns = DT/datetime (ymd y mo d) (tod h mi s ns)
 
 ts: I64 -> I64 -> Timestamp
-ts secs nanos = case timestamp-from-unix-seconds-and-nanos secs nanos of
-  None -> timestamp-epoch
+ts secs nanos = case from-unix-seconds-and-nanos secs nanos of
+  None -> epoch
   Some t -> t
 
 -- A span from its ten signed units (years down to nanoseconds), and
 -- a clock span from its six.
 sp: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Calendar
-sp y mo w d h mi s ms us ns = case span-from-units y mo w d h mi s ms us ns of
-  Err _ -> span-to-calendar span-zero
+sp y mo w d h mi s ms us ns = case from-units y mo w d h mi s ms us ns of
+  Err _ -> to-calendar span/zero
   Ok x -> x
 
 ck: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Clock
-ck h mi s ms us ns = case span-clock-from-units h mi s ms us ns of
-  Err _ -> span-zero
+ck h mi s ms us ns = case clock-from-units h mi s ms us ns of
+  Err _ -> span/zero
   Ok x -> x
 
-fields: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+fields: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 fields x y mo w d h mi s ms us ns =
-  span-years x == y && span-months x == mo && span-weeks x == w && span-days x == d
-  && span-hours x == h && span-minutes x == mi && span-seconds x == s
-  && span-milliseconds x == ms && span-microseconds x == us && span-nanoseconds x == ns
+  years x == y && months x == mo && weeks x == w && days x == d
+  && hours x == h && minutes x == mi && seconds x == s
+  && milliseconds x == ms && microseconds x == us && nanoseconds x == ns
 
 -- The six clock fields, the calendar fields being zero.
-clock: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+clock: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 clock x h mi s ms us ns = fields x 0 0 0 0 h mi s ms us ns
 
-sp-is: forall (c: SpanClass). Result SpanError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+sp-is: forall (c: Class). Result Error (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 sp-is r y mo w d h mi s ms us ns = case r of
   Err _ -> False
   Ok x -> fields x y mo w d h mi s ms us ns
 
-ck-is: forall (c: SpanClass). Result SpanError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+ck-is: forall (c: Class). Result Error (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 ck-is r h mi s ms us ns = sp-is r 0 0 0 0 h mi s ms us ns
 
-some-is: forall (c: SpanClass). Option (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+some-is: forall (c: Class). Option (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 some-is o y mo w d h mi s ms us ns = case o of
   None -> False
   Some x -> fields x y mo w d h mi s ms us ns
 
-no-span: forall (c: SpanClass). Option (Span c) -> Bool
+no-span: forall (c: Class). Option (Span c) -> Bool
 no-span o = case o of
   None -> True
   Some _ -> False
 
 -- The refusals by number: 1 sign conflict, 2 unit limit, 3 needs
 -- anchor, 4 bad units, 5 bad increment, 6 out of range.
-code: SpanError -> I64
+code: Error -> I64
 code e = case e of
-  SpanSignConflict -> 1
-  SpanUnitLimit -> 2
-  SpanNeedsAnchor -> 3
-  SpanBadUnits -> 4
-  SpanBadIncrement -> 5
-  SpanOutOfRange -> 6
+  SignConflict -> 1
+  UnitLimit -> 2
+  NeedsAnchor -> 3
+  BadUnits -> 4
+  BadIncrement -> 5
+  OutOfRange -> 6
 
-err-is: forall a. Result SpanError a -> I64 -> Bool
+err-is: forall a. Result Error a -> I64 -> Bool
 err-is r want = case r of
   Err e -> code e == want
   Ok _ -> False
 
 -- Refused, whatever the reason.
-sp-err: forall (c: SpanClass). Result SpanError (Span c) -> Bool
+sp-err: forall (c: Class). Result Error (Span c) -> Bool
 sp-err r = case r of
   Err _ -> True
   Ok _ -> False
@@ -127,30 +137,30 @@ no-datetime o = case o of
   None -> True
   Some _ -> False
 
-dtr-is: Result SpanError DateTime -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+dtr-is: Result Error DateTime -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 dtr-is o y mo d h mi s ns = case o of
   Err _ -> False
   Ok x -> x == at y mo d h mi s ns
 
-tr-is: Result SpanError TimeOfDay -> I64 -> I64 -> I64 -> I64 -> Bool
+tr-is: Result Error TimeOfDay -> I64 -> I64 -> I64 -> I64 -> Bool
 tr-is o h mi s ns = case o of
   Err _ -> False
   Ok x -> x == tod h mi s ns
 
-tsr-is: Result SpanError Timestamp -> I64 -> I64 -> Bool
+tsr-is: Result Error Timestamp -> I64 -> I64 -> Bool
 tsr-is o secs nanos = case o of
   Err _ -> False
   Ok x -> x == ts secs nanos
 
 -- An exact total: the reduced numerator and denominator.
-ratio-is: Result SpanError (I128, I128) -> I64 -> I64 -> Bool
+ratio-is: Result Error (I128, I128) -> I64 -> I64 -> Bool
 ratio-is r n d = case r of
   Err _ -> False
   Ok pair -> case pair of
     (a, b) -> eq-i128 a (i64-to-i128 n) && eq-i128 b (i64-to-i128 d)
 
 -- A total within one millionth of the reference's float.
-tot-is: Result SpanError (I128, I128) -> I64 -> Bool
+tot-is: Result Error (I128, I128) -> I64 -> Bool
 tot-is r want = case r of
   Err _ -> False
   Ok pair -> case pair of
@@ -160,7 +170,7 @@ tot-is r want = case r of
         let diff = wrapping-sub-i128 q (i64-to-i128 want) in
         le-i128 diff 1 && ge-i128 diff (-1)
 
-ord-is: Result SpanError Ordering -> I64 -> Bool
+ord-is: Result Error Ordering -> I64 -> Bool
 ord-is r want = case r of
   Err _ -> False
   Ok o -> order-is o want
@@ -174,15 +184,15 @@ order-is o want = case o of
 df: TimeUnit -> TimeUnit -> I64 -> RoundMode -> Difference
 df l s i m = with-largest l (with-smallest s (with-increment i (with-mode m difference-default)))
 
-sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> SpanRound
-sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span-round-default)))
+sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> span/Round
+sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span/round-default)))
 
 rd: TimeUnit -> I64 -> RoundMode -> Round
 rd s i m = with-smallest s (with-increment i (with-mode m round-default))
 
 date-plus: I64 -> Date -> Date
 date-plus n x = case D/add-days n x of
-  None -> D/min-date
+  None -> D/min
   Some d -> d
 
 dt-plus: I64 -> I64 -> DateTime -> DateTime
@@ -209,22 +219,22 @@ check-date =
      && fields (date-until (ymd 2023 2 1) (ymd 2023 3 1)) 0 0 0 28 0 0 0 0 0 0
      && fields (date-until (ymd 2024 1 1) (ymd 2025 1 1)) 0 0 0 366 0 0 0 0 0 0
      && fields (date-until (ymd 1970 1 1) (ymd 2024 2 29)) 0 0 0 19782 0 0 0 0 0 0
-     && span-is-zero (date-until (ymd 2024 2 29) (ymd 2024 2 29))
+     && span/is-zero (date-until (ymd 2024 2 29) (ymd 2024 2 29))
      && fields (date-since (ymd 2024 3 1) (ymd 2024 2 1)) 0 0 0 29 0 0 0 0 0 0
      && fields (date-since (ymd 2024 2 1) (ymd 2024 3 1)) 0 0 0 (-29) 0 0 0 0 0 0
-     && span-is-zero (date-since (ymd 2024 2 29) (ymd 2024 2 29))
+     && span/is-zero (date-since (ymd 2024 2 29) (ymd 2024 2 29))
      && fields (date-until (ymd (-1) 12 31) (ymd 0 1 1)) 0 0 0 1 0 0 0 0 0 0
   then 0 else 1
 
 date-pair-ok: Date -> Date -> Bool
 date-pair-ok a b =
   let u = date-until a b in
-  span-fieldwise-eq (date-until b a) (span-negate u)
-  && span-fieldwise-eq (date-since a b) (span-negate u)
-  && span-fieldwise-eq (date-since b a) u
+  fieldwise-eq (date-until b a) (span/negate u)
+  && fieldwise-eq (date-since a b) (span/negate u)
+  && fieldwise-eq (date-since b a) u
   && same-date (date-add-span u a) b
   && same-date (date-sub-span u b) a
-  && span-days u == D/diff-days a b
+  && days u == D/diff-days a b
 
 date-sweep: I64 -> Bool
 date-sweep i =
@@ -256,15 +266,15 @@ check-datetime =
      && fields (datetime-until (at 2024 1 3 0 0 0 0) (at 2024 1 2 1 0 0 0)) 0 0 0 0 (-23) 0 0 0 0 0
      && fields (datetime-until (at 2024 2 28 23 59 59 999999999) (at 2024 3 1 0 0 0 0)) 0 0 0 1 0 0 0 0 0 1
      && fields (datetime-until (at 2024 1 1 0 0 0 0) (at 2025 1 1 0 0 0 0)) 0 0 0 366 0 0 0 0 0 0
-     && span-is-zero (datetime-until a a) && span-is-zero (datetime-since b b)
+     && span/is-zero (datetime-until a a) && span/is-zero (datetime-since b b)
      && fields (datetime-until (at 2024 1 1 12 0 0 0) (at 2024 1 1 11 59 59 0)) 0 0 0 0 0 0 (-1) 0 0 0
   then 0 else 4
 
 datetime-pair-ok: DateTime -> DateTime -> Bool
 datetime-pair-ok a b =
   let u = datetime-until a b in
-  span-fieldwise-eq (datetime-until b a) (span-negate u)
-  && span-fieldwise-eq (datetime-since a b) (span-negate u)
+  fieldwise-eq (datetime-until b a) (span/negate u)
+  && fieldwise-eq (datetime-since a b) (span/negate u)
   && same-datetime (datetime-add-span u a) b
   && same-datetime (datetime-sub-span u b) a
 
@@ -284,16 +294,16 @@ check-datetime-laws = if datetime-sweep 0 then 0 else 8
 -- 16: times of day, in hours and smaller, never wrapping.
 check-time: Int
 check-time =
-  if clock (time-until (tod 9 0 0 0) (tod 17 30 15 500000000)) 8 30 15 500 0 0
-     && clock (time-until (tod 17 30 15 500000000) (tod 9 0 0 0)) (-8) (-30) (-15) (-500) 0 0
-     && clock (time-since (tod 17 30 15 500000000) (tod 9 0 0 0)) 8 30 15 500 0 0
-     && clock (time-since (tod 9 0 0 0) (tod 17 30 15 500000000)) (-8) (-30) (-15) (-500) 0 0
-     && clock (time-until (tod 23 0 0 0) (tod 1 0 0 0)) (-22) 0 0 0 0 0
-     && clock (time-until T/min-time T/max-time) 23 59 59 999 999 999
-     && clock (time-until T/max-time T/min-time) (-23) (-59) (-59) (-999) (-999) (-999)
-     && span-is-zero (time-until (tod 12 0 0 0) (tod 12 0 0 0))
-     && clock (time-until (tod 0 0 0 1) (tod 0 0 0 0)) 0 0 0 0 0 (-1)
-     && time-add-span-wrapping (time-until (tod 23 0 0 0) (tod 1 0 0 0)) (tod 23 0 0 0) == tod 1 0 0 0
+  if clock (arithmetic/until (tod 9 0 0 0) (tod 17 30 15 500000000)) 8 30 15 500 0 0
+     && clock (arithmetic/until (tod 17 30 15 500000000) (tod 9 0 0 0)) (-8) (-30) (-15) (-500) 0 0
+     && clock (arithmetic/since (tod 17 30 15 500000000) (tod 9 0 0 0)) 8 30 15 500 0 0
+     && clock (arithmetic/since (tod 9 0 0 0) (tod 17 30 15 500000000)) (-8) (-30) (-15) (-500) 0 0
+     && clock (arithmetic/until (tod 23 0 0 0) (tod 1 0 0 0)) (-22) 0 0 0 0 0
+     && clock (arithmetic/until T/min-time T/max-time) 23 59 59 999 999 999
+     && clock (arithmetic/until T/max-time T/min-time) (-23) (-59) (-59) (-999) (-999) (-999)
+     && span/is-zero (arithmetic/until (tod 12 0 0 0) (tod 12 0 0 0))
+     && clock (arithmetic/until (tod 0 0 0 1) (tod 0 0 0 0)) 0 0 0 0 0 (-1)
+     && add-span-wrapping (arithmetic/until (tod 23 0 0 0) (tod 1 0 0 0)) (tod 23 0 0 0) == tod 1 0 0 0
   then 0 else 16
 
 -- 32: timestamps, in seconds and smaller, agreeing with lane A's
@@ -306,12 +316,12 @@ check-timestamp =
      && clock (timestamp-until-span b a) 0 0 (-90123) (-500) 0 0
      && clock (timestamp-since-span b a) 0 0 90123 500 0 0
      && clock (timestamp-since-span a b) 0 0 (-90123) (-500) 0 0
-     && span-is-zero (timestamp-until-span a a)
+     && span/is-zero (timestamp-until-span a a)
      && clock (timestamp-until-span (ts (-1) 999999999) (ts 0 1)) 0 0 0 0 0 2
-     && span-to-duration (timestamp-until-span a b) == timestamp-until a b
-     && span-to-duration (timestamp-until-span min-timestamp max-timestamp) == timestamp-until min-timestamp max-timestamp
-     && span-to-duration (timestamp-since-span min-timestamp max-timestamp) == timestamp-since min-timestamp max-timestamp
-     && span-seconds (timestamp-until-span min-timestamp max-timestamp) == 631107230401
+     && to-duration (timestamp-until-span a b) == timestamp/until a b
+     && to-duration (timestamp-until-span timestamp/min timestamp/max) == timestamp/until timestamp/min timestamp/max
+     && to-duration (timestamp-since-span timestamp/min timestamp/max) == timestamp/since timestamp/min timestamp/max
+     && seconds (timestamp-until-span timestamp/min timestamp/max) == 631107230401
      && tsr-is (timestamp-add-span (timestamp-until-span a b) a) 1704157323 500000000
   then 0 else 32
 
@@ -335,26 +345,26 @@ check-month-ends =
      && sp-is (date-until-with month (ymd 2024 3 31) (ymd 2024 2 29)) 0 (-1) 0 0 0 0 0 0 0 0
      && sp-is (date-since-with month (ymd 2024 3 31) (ymd 2024 2 29)) 0 1 0 0 0 0 0 0 0 0
      && sp-is (date-until-with month (ymd 2024 2 29) (ymd 2024 3 31)) 0 1 0 2 0 0 0 0 0 0
-     && d-is (date-add-span (span-of-months 1) (ymd 2024 2 29)) 2024 3 29
-     && d-is (date-add-span (span-of-months (-1)) (ymd 2024 3 31)) 2024 2 29
+     && d-is (date-add-span (of-months 1) (ymd 2024 2 29)) 2024 3 29
+     && d-is (date-add-span (of-months (-1)) (ymd 2024 3 31)) 2024 2 29
      && sp-is (date-until-with month (ymd 2024 5 31) (ymd 2024 6 30)) 0 0 0 30 0 0 0 0 0 0
      && sp-is (date-until-with month (ymd 2024 6 30) (ymd 2024 5 31)) 0 0 0 (-30) 0 0 0 0 0 0
      && sp-is (date-until-with month (ymd 2024 5 30) (ymd 2024 6 30)) 0 1 0 0 0 0 0 0 0 0
-     && d-is (date-add-span (span-of-months 1) (ymd 2024 5 31)) 2024 6 30
+     && d-is (date-add-span (of-months 1) (ymd 2024 5 31)) 2024 6 30
   then 0 else 64
 
 -- 128: the whole range.
 check-range: Int
 check-range =
   let whole = datetime-until DT/min-datetime DT/max-datetime in
-  if fields (date-until D/min-date D/max-date) 0 0 0 7304483 0 0 0 0 0 0
-     && fields (date-until D/max-date D/min-date) 0 0 0 (-7304483) 0 0 0 0 0 0
-     && fields (date-since D/min-date D/max-date) 0 0 0 (-7304483) 0 0 0 0 0 0
+  if fields (date-until D/min D/max) 0 0 0 7304483 0 0 0 0 0 0
+     && fields (date-until D/max D/min) 0 0 0 (-7304483) 0 0 0 0 0 0
+     && fields (date-since D/min D/max) 0 0 0 (-7304483) 0 0 0 0 0 0
      && fields whole 0 0 0 7304483 23 59 59 999 999 999
      && fields (datetime-until DT/max-datetime DT/min-datetime) 0 0 0 (-7304483) (-23) (-59) (-59) (-999) (-999) (-999)
      && same-datetime (datetime-add-span whole DT/min-datetime) DT/max-datetime
      && same-datetime (datetime-sub-span whole DT/max-datetime) DT/min-datetime
-     && same-date (date-add-span (date-until D/min-date D/max-date) D/min-date) D/max-date
+     && same-date (date-add-span (date-until D/min D/max) D/min) D/max
   then 0 else 128
 
 main: Int

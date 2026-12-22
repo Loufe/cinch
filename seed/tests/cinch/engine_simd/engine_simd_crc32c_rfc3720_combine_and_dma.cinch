@@ -1,4 +1,5 @@
 
+import engine/simd/crc32c as crc32c
 import data/bytes as bytes
 import data/nat as nat
 import data/bool
@@ -7,7 +8,7 @@ import data/machine
 import data/nat hiding (rem)
 import prim/atomic
 import engine/types
-import engine/simd/crc32c
+import engine/simd/crc32c (finish, update-bytes, bytes, update-dma, combine)
 
 fill-const: Bytes -> Nat -> U8 -> Unit
 fill-const b i v =
@@ -48,20 +49,20 @@ copy-to-dma b base i =
 check-rfc3720: Bool
 check-rfc3720 =
   let empty = new 0 in
-  let check-empty = eq-u32 (crc32c-bytes empty) 0x00000000 in
+  let check-empty = eq-u32 (bytes empty) 0x00000000 in
   let digits = from-u8s [49, 50, 51, 52, 53, 54, 55, 56, 57] in
-  let check-digits = eq-u32 (crc32c-bytes digits) 0xE3069283 in
+  let check-digits = eq-u32 (bytes digits) 0xE3069283 in
   let zeros32 = new 32 in
-  let check-zeros = eq-u32 (crc32c-bytes zeros32) 0x8A9136AA in
+  let check-zeros = eq-u32 (bytes zeros32) 0x8A9136AA in
   let ones32 = new 32 in
   let _ = fill-const ones32 0 0xFF in
-  let check-ones = eq-u32 (crc32c-bytes ones32) 0x62A8AB43 in
+  let check-ones = eq-u32 (bytes ones32) 0x62A8AB43 in
   let asc32 = new 32 in
   let _ = fill-asc asc32 0 in
-  let check-asc = eq-u32 (crc32c-bytes asc32) 0x46DD794E in
+  let check-asc = eq-u32 (bytes asc32) 0x46DD794E in
   let desc32 = new 32 in
   let _ = fill-desc desc32 0 in
-  let check-desc = eq-u32 (crc32c-bytes desc32) 0x113FDB5C in
+  let check-desc = eq-u32 (bytes desc32) 0x113FDB5C in
   check-empty && check-digits && check-zeros && check-ones && check-asc && check-desc
 
 -- Verify `crc32c-combine` AND chunked `crc32c-update-bytes` match single-pass across every split 0..96.
@@ -71,10 +72,10 @@ check-combine-splits b full split =
   if split > n then True
   else
     let rem = n - split in
-    let c1 = crc32c-finish (crc32c-update-bytes crc32c-init b 0 split) in
-    let c2 = crc32c-finish (crc32c-update-bytes crc32c-init b split rem) in
-    let combined = crc32c-combine c1 c2 (wrapping-i64-to-u64 (to-i64 rem)) in
-    let streamed = crc32c-finish (crc32c-update-bytes (crc32c-update-bytes crc32c-init b 0 split) b split rem) in
+    let c1 = finish (update-bytes crc32c/init b 0 split) in
+    let c2 = finish (update-bytes crc32c/init b split rem) in
+    let combined = combine c1 c2 (wrapping-i64-to-u64 (to-i64 rem)) in
+    let streamed = finish (update-bytes (update-bytes crc32c/init b 0 split) b split rem) in
     if eq-u32 combined full && eq-u32 streamed full then
       check-combine-splits b full (split + 1)
     else False
@@ -85,9 +86,9 @@ check-dma-lengths b dma len =
   if len > 129 then True
   else do
     let off = nat/rem len 16
-    let cb = crc32c-finish (crc32c-update-bytes crc32c-init b off len)
-    cd-raw <- crc32c-update-dma crc32c-init (wrapping-add-i64 dma (to-i64 off)) (wrapping-i64-to-u32 (to-i64 len))
-    let cd = crc32c-finish cd-raw
+    let cb = finish (update-bytes crc32c/init b off len)
+    cd-raw <- update-dma crc32c/init (wrapping-add-i64 dma (to-i64 off)) (wrapping-i64-to-u32 (to-i64 len))
+    let cd = finish cd-raw
     if eq-u32 cb cd then check-dma-lengths b dma (len + 1) else False
 
 main: [IO, MVar] Int
@@ -96,7 +97,7 @@ main =
   else
     let buf96 = new 96 in
     let _ = fill-prng buf96 0 0xCAFEBABE in
-    let full96 = crc32c-bytes buf96 in
+    let full96 = bytes buf96 in
     if not (check-combine-splits buf96 full96 0) then 2
     else do
       let page = new 4096
@@ -106,15 +107,15 @@ main =
         else do
           let dma = wrapping-u64-to-i64 dma-u64
           _ <- copy-to-dma page dma 0
-          let c-page-b = crc32c-bytes page
-          cd-page-raw <- crc32c-update-dma crc32c-init dma 4096
-          let c-page-d = crc32c-finish cd-page-raw
+          let c-page-b = bytes page
+          cd-page-raw <- update-dma crc32c/init dma 4096
+          let c-page-d = finish cd-page-raw
           -- Also test `crc32c-combine` on a 4096-byte page split at 1337 / 2759.
-          p1-raw <- crc32c-update-dma crc32c-init dma 1337
-          p2-raw <- crc32c-update-dma crc32c-init (wrapping-add-i64 dma 1337) 2759
-          let p1 = crc32c-finish p1-raw
-          let p2 = crc32c-finish p2-raw
-          let p-comb = crc32c-combine p1 p2 2759
+          p1-raw <- update-dma crc32c/init dma 1337
+          p2-raw <- update-dma crc32c/init (wrapping-add-i64 dma 1337) 2759
+          let p1 = finish p1-raw
+          let p2 = finish p2-raw
+          let p-comb = combine p1 p2 2759
           ok-lens <- check-dma-lengths page dma 0
           _ <- engine-dma-free dma-u64 4096
           if not (eq-u32 c-page-b c-page-d) then 4

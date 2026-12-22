@@ -4,13 +4,14 @@
 -- constructors, pattern field extraction, and dictionary slots observe
 -- reduced concrete word classes (`Col ctx a -> I32`, etc.).
 
+import data/hash-map as hash-map
 import data/list as list
 import data/option as option
 import cinch/nominal (GlobalSymbol)
 import text/lex/token (Span)
 import algebra/semigroup
 import category/foldable (any, elem)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import text/scan (string-split-on, string-starts-with)
 import data/string (byte-length, slice)
 import data/list (drop, take)
@@ -250,7 +251,7 @@ compute-fam-datas-step is-fam datas acc = case datas of
     let (acc1, changed1) = compute-fam-datas-step is-fam rest acc in
     if map-lookup-bool name acc1 then (acc1, changed1)
     else if ctors-mention-type (\n -> is-fam n || map-lookup-bool n acc1) (core-data-constructors d)
-      then (hash-map-insert name True acc1, True)
+      then (hash-map/insert name True acc1, True)
       else (acc1, changed1)
 
 #[diverges]
@@ -264,7 +265,7 @@ compute-fam-datas-loop fuel is-fam datas acc =
 compute-fam-datas: list/List TypeFamilyRuleSet -> list/List CoreData -> HashMap String Bool
 compute-fam-datas families datas =
   let is-fam = (\n -> is-promoted-fn-name n || (case lookup-type-family n families of Some _ -> True; None -> False)) in
-  compute-fam-datas-loop (length-nat datas + 1) is-fam datas hash-map-empty
+  compute-fam-datas-loop (length-nat datas + 1) is-fam datas empty
 
 -- ------------------------------------------------------------------
 -- AST dependency scanning for definitions and instances
@@ -431,9 +432,9 @@ mark-step-instances ty-pred insts mi md = case insts of
   [] -> (mi, False)
   inst : rest ->
     let (mi1, changed1) = mark-step-instances ty-pred rest mi md in
-    if not (mark-generic-instance inst) || (case hash-map-lookup (inst.name) mi1 of Some _ -> True; None -> False) then (mi1, changed1)
-    else if instance-mentions ty-pred (\n -> case hash-map-lookup n mi1 of Some _ -> True; None -> False) (\n -> case hash-map-lookup n md of Some _ -> True; None -> False) inst
-      then (hash-map-insert (inst.name) inst mi1, True)
+    if not (mark-generic-instance inst) || (case hash-map/lookup (inst.name) mi1 of Some _ -> True; None -> False) then (mi1, changed1)
+    else if instance-mentions ty-pred (\n -> case hash-map/lookup n mi1 of Some _ -> True; None -> False) (\n -> case hash-map/lookup n md of Some _ -> True; None -> False) inst
+      then (hash-map/insert (inst.name) inst mi1, True)
       else (mi1, changed1)
 
 mark-step-defs: (String -> Bool) -> list/List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreDefinition, Bool)
@@ -441,9 +442,9 @@ mark-step-defs ty-pred defs mi md = case defs of
   [] -> (md, False)
   d : rest ->
     let (md1, changed1) = mark-step-defs ty-pred rest mi md in
-    if not (mark-generic-def d) || (case hash-map-lookup (d.name) md1 of Some _ -> True; None -> False) then (md1, changed1)
-    else if definition-mentions ty-pred (\n -> case hash-map-lookup n mi of Some _ -> True; None -> False) (\n -> case hash-map-lookup n md1 of Some _ -> True; None -> False) d
-      then (hash-map-insert (d.name) d md1, True)
+    if not (mark-generic-def d) || (case hash-map/lookup (d.name) md1 of Some _ -> True; None -> False) then (md1, changed1)
+    else if definition-mentions ty-pred (\n -> case hash-map/lookup n mi of Some _ -> True; None -> False) (\n -> case hash-map/lookup n md1 of Some _ -> True; None -> False) d
+      then (hash-map/insert (d.name) d md1, True)
       else (md1, changed1)
 
 #[diverges]
@@ -568,7 +569,7 @@ enqueue-inst st spec-name orig-inst opts =
       full-name = cat [spec-name, s]
   in if map-lookup-bool full-name (st.seen) then (st, full-name)
   else
-    let next-seen = hash-map-insert full-name True (st.seen)
+    let next-seen = hash-map/insert full-name True (st.seen)
         task = InstSpecTask full-name s orig-inst opts
     in (SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) next-seen (task : (st.inst-queue)) (st.def-queue), full-name)
 
@@ -578,7 +579,7 @@ enqueue-def st def-name orig-d opts =
       full-name = cat [def-name, s]
   in if map-lookup-bool full-name (st.seen) then (st, full-name)
   else
-    let next-seen = hash-map-insert full-name True (st.seen)
+    let next-seen = hash-map/insert full-name True (st.seen)
         task = DefSpecTask full-name orig-d opts
     in (SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) next-seen (st.inst-queue) (task : (st.def-queue)), full-name)
 
@@ -607,7 +608,7 @@ rewrite-evidence local-renames st ev = case ev of
   CEInstance sp ty name actuals args ->
     let (st1, args1) = rewrite-evidence local-renames st args in
     if list-null actuals then (st1, CEInstance sp ty name actuals args1)
-    else case hash-map-lookup name (st1.marked-insts) of
+    else case hash-map/lookup name (st1.marked-insts) of
       None -> (st1, CEInstance sp ty name actuals args1)
       Some orig-inst ->
         if length-nat actuals /= length-nat (scheme-params (orig-inst.scheme)) then (st1, CEInstance sp ty name actuals args1)
@@ -628,12 +629,12 @@ rewrite-evidences local-renames st evs = case evs of
 
 rewrite-def-call: HashMap String (String, list/List (Option UType)) -> SpecState -> String -> list/List UType -> (SpecState, String, list/List UType)
 rewrite-def-call local-renames st name actuals =
-  case hash-map-lookup name local-renames of
+  case hash-map/lookup name local-renames of
     Some (renamed, opts) ->
       if length-nat actuals >= length-nat opts then (st, renamed, remaining-actuals actuals opts)
       else (st, renamed, actuals)
     None -> if list-null actuals then (st, name, actuals)
-      else case hash-map-lookup name (st.marked-defs) of
+      else case hash-map/lookup name (st.marked-defs) of
         None -> (st, name, actuals)
         Some orig-d ->
           if length-nat actuals > length-nat (scheme-params (orig-d.scheme)) then (st, name, actuals)
@@ -806,7 +807,7 @@ rewrite-definitions: SpecState -> list/List CoreDefinition -> (SpecState, list/L
 rewrite-definitions st defs = case defs of
   [] -> (st, [])
   d : rest ->
-    let (st1, d1) = rewrite-definition hash-map-empty st d in
+    let (st1, d1) = rewrite-definition empty st d in
     let (st2, rest1) = rewrite-definitions st1 rest in
     (st2, d1 : rest1)
 
@@ -822,7 +823,7 @@ rewrite-instance: SpecState -> CoreInstance -> (SpecState, CoreInstance)
 rewrite-instance st inst =
   let inst-norm = (\ty -> if type-mentions (st.is-fam-fn) ty then normalize (st.fam-store) ty else ty) in
   let sc1 = if scheme-mentions (st.is-fam-fn) (inst.scheme) then map-scheme-types inst-norm (inst.scheme) else inst.scheme in
-  let (st1, fields1) = rewrite-fields hash-map-empty st (inst.fields) in
+  let (st1, fields1) = rewrite-fields empty st (inst.fields) in
   (st1, CoreInstance (inst.s) (inst.name) (inst.flag) sc1 fields1)
 
 rewrite-instances: SpecState -> list/List CoreInstance -> (SpecState, list/List CoreInstance)
@@ -838,7 +839,7 @@ sibling-renames suffix opts fields acc = case fields of
   [] -> acc
   f : rest ->
     let dname = (f.field-definition).name in
-    sibling-renames suffix opts rest (hash-map-insert dname (cat [dname, suffix], opts) acc)
+    sibling-renames suffix opts rest (hash-map/insert dname (cat [dname, suffix], opts) acc)
 
 build-spec-inst: SpecState -> InstSpecTask -> (SpecState, CoreInstance)
 build-spec-inst st task =
@@ -850,7 +851,7 @@ build-spec-inst st task =
   let inst-bpairs = pair-closed-bound inst-qs opts in
   let inst-subst = (\ty -> normalize fam-st (substitute-bound inst-bpairs ty)) in
   let new-inst-scheme = specialize-scheme-prefix inst-subst opts (inst.scheme) in
-  let renames = sibling-renames suffix opts (inst.fields) hash-map-empty in
+  let renames = sibling-renames suffix opts (inst.fields) empty in
   let spec-fields = list/map (\f ->
         let d = f.field-definition
             d1 = specialize-def-with fam-st inst-qs opts (cat [d.name, suffix]) d
@@ -861,7 +862,7 @@ build-spec-inst st task =
 build-spec-def: SpecState -> DefSpecTask -> (SpecState, CoreDefinition)
 build-spec-def st task =
   let d1 = specialize-def-with (st.fam-store) [] (task.actuals-opt) (task.spec-def-name) (task.orig-def) in
-  rewrite-definition hash-map-empty st d1
+  rewrite-definition empty st d1
 
 #[diverges]
 drain-worklist: Nat -> SpecState -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreInstance, list/List CoreDefinition)
@@ -888,9 +889,9 @@ specialize-family-layout datas families promoted instances definitions =
       let is-fam-fn = (\n -> is-promoted-fn-name n
             || (case lookup-type-family n families of Some _ -> True; None -> False)) in
       let is-fam-or-data = (\n -> is-fam-fn n || map-lookup-bool n fam-datas) in
-      let (marked-insts, marked-defs) = mark-loop (length-nat instances + length-nat definitions + 2) is-fam-or-data instances definitions hash-map-empty hash-map-empty in
+      let (marked-insts, marked-defs) = mark-loop (length-nat instances + length-nat definitions + 2) is-fam-or-data instances definitions empty empty in
       let fam-st = with-families-and-promoted families promoted (empty-store "type-family") in
-      let st0 = SpecState fam-st is-fam-fn marked-insts marked-defs hash-map-empty [] [] in
+      let st0 = SpecState fam-st is-fam-fn marked-insts marked-defs empty [] [] in
       let (st1, rewritten-insts) = rewrite-instances st0 instances in
       let (st2, rewritten-defs) = rewrite-definitions st1 definitions in
       let (extra-insts, extra-defs) = drain-worklist 2048 st2 [] [] in

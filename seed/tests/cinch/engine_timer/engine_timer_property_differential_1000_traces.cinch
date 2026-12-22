@@ -4,7 +4,7 @@ import data/bool
 import data/list
 import data/machine
 import data/nat hiding (rem)
-import data/non-zero
+import data/non-zero (nat)
 import data/option hiding (map)
 import data/result hiding (from, map)
 import effect/test/property
@@ -111,13 +111,13 @@ ref-partition-due cutoff xs due-cnt due-sum keep = case xs of
         ref-partition-due cutoff rest due-cnt due-sum (Cons e keep)
 
 -- Check wheel invariants against reference model after every single step.
-check-invariants: TimerWheel -> U64 -> List RefEntry -> [MVar] Bool
+check-invariants: Wheel -> U64 -> List RefEntry -> [MVar] Bool
 check-invariants tw now refs =
-  let wheel-cnt = timer-wheel-active-count tw in
+  let wheel-cnt = wheel-active-count tw in
   let ref-cnt = ref-len refs in
   if ne-u32 wheel-cnt ref-cnt then False
   else
-    case (timer-wheel-next-deadline-ms tw, ref-min-deadline refs) of
+    case (wheel-next-deadline-ms tw, ref-min-deadline refs) of
       (None, None) -> True
       (Some d, Some rmin) ->
         -- Wheel wake boundary must never oversleep past true minimum deadline,
@@ -141,7 +141,7 @@ on-prop-fire scratch tok =
 
 -- Scratch DMA page (2 U64 slots: +0 fired_count, +8 fired_token_sum) so the
 -- advance callback checks exact fired set & monotonicity with zero boxing.
-run-trace-ops: TimerWheel -> U64 -> U64 -> U32 -> List RefEntry -> List U64 -> List DiffOp -> [MVar] Bool
+run-trace-ops: Wheel -> U64 -> U64 -> U32 -> List RefEntry -> List U64 -> List DiffOp -> [MVar] Bool
 run-trace-ops tw scratch now next-id refs stale ops =
   if not (check-invariants tw now refs) then False
   else case ops of
@@ -150,7 +150,7 @@ run-trace-ops tw scratch now next-id refs stale ops =
       let far = wrapping-add-u64 now 300000 in
       let _ = raw-store-u64 (wrapping-u64-to-i64 scratch) 0 in
       let _ = raw-store-u64 (wrapping-u64-to-i64 (wrapping-add-u64 scratch 8)) 0 in
-      let fired = timer-wheel-advance tw far (on-prop-fire scratch) in
+      let fired = wheel-advance tw far (on-prop-fire scratch) in
       case ref-partition-due far refs 0 0 Nil of
         (exp-cnt, exp-sum, rem) ->
           let got-cnt = raw-load-u64 (wrapping-u64-to-i64 scratch) in
@@ -158,14 +158,14 @@ run-trace-ops tw scratch now next-id refs stale ops =
           eq-u32 fired exp-cnt
             && eq-u64 got-cnt (u32-to-u64 exp-cnt)
             && eq-u64 got-sum exp-sum
-            && eq-u32 (timer-wheel-active-count tw) 0
+            && eq-u32 (wheel-active-count tw) 0
             && eq-u32 (ref-len rem) 0
     Cons op rest -> case op of
       OpSchedule d-nat ->
         let delta = nat-to-u64-clamp d-nat in
         let dl = wrapping-add-u64 now delta in
         let tok = io-token-pack 1 7 next-id in
-        let h = timer-wheel-schedule tw dl tok in
+        let h = wheel-schedule tw dl tok in
         if gen-handle-is-null h then False
         else
           let refs2 = Cons (RefEntry next-id dl h.gen-handle-raw) refs in
@@ -176,19 +176,19 @@ run-trace-ops tw scratch now next-id refs stale ops =
           -- Also verify cancelling a stale handle (if any) cleanly returns False.
           let stale-ok = (case stale of
             Nil -> True
-            Cons sh _ -> not (timer-wheel-cancel tw (GenHandle sh))) in
+            Cons sh _ -> not (wheel-cancel tw (GenHandle sh))) in
           if not stale-ok then False
           else run-trace-ops tw scratch now next-id refs stale rest
         else
-          let idx = (case non-zero-nat (u32-to-nat n) of
+          let idx = (case nat (u32-to-nat n) of
             Some nz -> nat/rem pick nz
             None -> 0) in
           case ref-nth idx refs of
             None -> False
             Some (RefEntry id _ h-raw) ->
               let h = GenHandle h-raw in
-              let ok1 = timer-wheel-cancel tw h in
-              let ok2 = timer-wheel-cancel tw h in
+              let ok1 = wheel-cancel tw h in
+              let ok2 = wheel-cancel tw h in
               if not ok1 || ok2 then False
               else
                 let refs2 = ref-remove-id id refs in
@@ -198,7 +198,7 @@ run-trace-ops tw scratch now next-id refs stale ops =
         if eq-u32 n 0 then
           run-trace-ops tw scratch now next-id refs stale rest
         else
-          let idx = (case non-zero-nat (u32-to-nat n) of
+          let idx = (case nat (u32-to-nat n) of
             Some nz -> nat/rem pick nz
             None -> 0) in
           case ref-nth idx refs of
@@ -206,10 +206,10 @@ run-trace-ops tw scratch now next-id refs stale ops =
             Some (RefEntry id _ old-raw) ->
               let old-h = GenHandle old-raw in
               let new-dl = wrapping-add-u64 now (nat-to-u64-clamp d-nat) in
-              let new-h = timer-wheel-reschedule tw old-h new-dl in
+              let new-h = wheel-reschedule tw old-h new-dl in
               if gen-handle-is-null new-h then False
               -- Old handle must now be stale!
-              else if timer-wheel-cancel tw old-h then False
+              else if wheel-cancel tw old-h then False
               else
                 let refs2 = ref-replace id new-dl new-h.gen-handle-raw refs in
                 run-trace-ops tw scratch now next-id refs2 (Cons old-raw stale) rest
@@ -217,7 +217,7 @@ run-trace-ops tw scratch now next-id refs stale ops =
         let cutoff = wrapping-add-u64 now (nat-to-u64-clamp step-nat) in
         let _ = raw-store-u64 (wrapping-u64-to-i64 scratch) 0 in
         let _ = raw-store-u64 (wrapping-u64-to-i64 (wrapping-add-u64 scratch 8)) 0 in
-        let fired = timer-wheel-advance tw cutoff (on-prop-fire scratch) in
+        let fired = wheel-advance tw cutoff (on-prop-fire scratch) in
         case ref-partition-due cutoff refs 0 0 Nil of
           (exp-cnt, exp-sum, rem) ->
             let got-cnt = raw-load-u64 (wrapping-u64-to-i64 scratch) in
@@ -254,14 +254,14 @@ nat-byte-to-u64: Nat -> U64 -> U64
 nat-byte-to-u64 n acc =
   if n == 0 then acc else nat-byte-to-u64 (n - 1) (wrapping-add-u64 acc 1)
 
-run-prop-trials: TimerWheel -> U64 -> Nat -> Nat -> PropSeed -> [MVar] Bool
+run-prop-trials: Wheel -> U64 -> Nat -> Nat -> PropSeed -> [MVar] Bool
 run-prop-trials tw scratch done total seed =
   if done >= total then True
   else
     case gen-run-live seed 256 gen-trace of
       None -> False
       Some (ops, _, seed2) ->
-        let start-now = timer-wheel-now-ms tw in
+        let start-now = wheel-now-ms tw in
         if not (run-trace-ops tw scratch start-now 1 Nil Nil ops) then False
         else run-prop-trials tw scratch (done + 1) total seed2
 
@@ -270,13 +270,13 @@ main =
   let scratch = engine-dma-alloc 4096 4096 in
   if eq-u64 scratch 0 then 1
   else
-    case timer-wheel-new 256 1000 of
+    case wheel-new 256 1000 of
       None ->
         let _ = engine-dma-free scratch 4096 in
         2
       Some tw ->
         -- 1,024 randomized Property differential traces against the live DMA wheel!
         let ok = run-prop-trials tw scratch 0 1024 (prop-seed 20261128) in
-        let _ = timer-wheel-destroy tw in
+        let _ = wheel-destroy tw in
         let _ = engine-dma-free scratch 4096 in
         if ok then 0 else 3

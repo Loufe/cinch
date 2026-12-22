@@ -4,6 +4,7 @@
 -- Keeps value representations, table stores, diagnostics, and AST rendering
 -- helpers isolated from parsing, table population, and evaluation engines.
 
+import data/hash-map as hash-map
 import data/char as char
 import cinch/ast as ast
 import algebra/semigroup ((<>))
@@ -11,7 +12,7 @@ import cinch/ast (DGeneratedGroup, Decl, DFun, DMeta, EAlt, EAnn, EApp, EArg, EB
 import cinch/report (Diagnostic)
 import data/bool (not)
 import data/char (code)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/int
 import data/list (List, Nil, Cons, map, reverse, last, length-nat, find, lookup, any, foldl)
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
@@ -21,7 +22,7 @@ import data/string (compare)
 import prim/machine (gt-i64, lt-i64)
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
-import text/lex (span-col, line)
+import text/lex (span-col)
 import text/lex/token (Span)
 import text/scan (string-drop, join, string-split-on, string-starts-with)
 import text/show (char-string, int-to-string, nat-to-string)
@@ -97,7 +98,7 @@ data MetaRunOutput = {
 }
 
 empty-table-store: MetaTableStore
-empty-table-store = MetaTableStore hash-map-empty
+empty-table-store = MetaTableStore empty
 
 -- | Normalize `meta.fields`, `local/PgTypeFact`, etc. into canonical table names.
 normalize-table-name: String -> String
@@ -109,12 +110,12 @@ normalize-table-name raw =
   else slashed
 
 table-rows: String -> MetaTableStore -> List (List (String, MetaVal))
-table-rows name (MetaTableStore tbl) = case hash-map-lookup (normalize-table-name name) tbl of
+table-rows name (MetaTableStore tbl) = case hash-map/lookup (normalize-table-name name) tbl of
   Some rows -> reverse rows.newest
   None ->
     -- Also check unqualified short name (last `/`-segment) for user tables.
     let short = last-seg (string-split-on "/" (normalize-table-name name)) in
-    case find-short-table short (hash-map-to-list tbl) of
+    case find-short-table short (to-list tbl) of
       Some rows -> rows
       None -> []
 
@@ -130,18 +131,18 @@ find-short-table short entries = case find (\(k, _) -> last-seg (string-split-on
 table-insert-row: String -> List (String, MetaVal) -> MetaTableStore -> MetaTableStore
 table-insert-row name row (MetaTableStore tbl) =
   let key = normalize-table-name name in
-  let current = case hash-map-lookup key tbl of
+  let current = case hash-map/lookup key tbl of
         Some rs -> rs
-        None -> MetaRows [] hash-map-empty 0 in
+        None -> MetaRows [] empty 0 in
   -- Int and Nat with the same value compare equal and render alike.
   -- Delimiter collisions and opaque fields are resolved by meta-row-eq.
   let index = join "/" (map (\(_, v) -> meta-val-render v) row) in
-  let candidates = from [] (hash-map-lookup index current.buckets) in
+  let candidates = from [] (hash-map/lookup index current.buckets) in
   if any (meta-row-eq row) candidates then MetaTableStore tbl
   else
-    let updated = hash-map-insert index (row : candidates) current.buckets
+    let updated = hash-map/insert index (row : candidates) current.buckets
         rows = MetaRows (row : current.newest) updated (current.row-count + 1)
-    in MetaTableStore (hash-map-insert key rows tbl)
+    in MetaTableStore (hash-map/insert key rows tbl)
 
 table-insert-rows: String -> List (List (String, MetaVal)) -> MetaTableStore -> MetaTableStore
 table-insert-rows name rows store = foldl (\acc r -> table-insert-row name r acc) store rows
@@ -149,11 +150,11 @@ table-insert-rows name rows store = foldl (\acc r -> table-insert-row name r acc
 table-replace-rows: String -> List (List (String, MetaVal)) -> MetaTableStore -> MetaTableStore
 table-replace-rows name rows (MetaTableStore tbl) =
   let key = normalize-table-name name
-      cleared = MetaTableStore (hash-map-insert key (MetaRows [] hash-map-empty 0) tbl)
+      cleared = MetaTableStore (hash-map/insert key (MetaRows [] empty 0) tbl)
   in table-insert-rows name rows cleared
 
 table-total-rows: MetaTableStore -> Nat
-table-total-rows (MetaTableStore tbl) = foldl (\acc (_, rows) -> acc + rows.row-count) 0 (hash-map-to-list tbl)
+table-total-rows (MetaTableStore tbl) = foldl (\acc (_, rows) -> acc + rows.row-count) 0 (to-list tbl)
 
 #[diverges]
 meta-row-eq: List (String, MetaVal) -> List (String, MetaVal) -> Bool

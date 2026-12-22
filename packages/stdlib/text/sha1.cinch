@@ -15,22 +15,22 @@ import data/machine hiding (BigEndian, LittleEndian)
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
 import data/wide
 import text/binary
 
-export sha1-size, sha1-block-size, sha1-sum
-export Sha1State, sha1-state, sha1-state-update, sha1-state-reset, sha1-state-size, sha1-state-block-size
-export sha1-state-sum, sha1-state-append, sha1-state-save, sha1-state-append-save, sha1-state-load
-export Sha1StateError, InvalidSha1StateIdentifier, InvalidSha1StateSize, sha1-state-error-message
+export size, block-size, sum
+export State, state, state-update, state-reset, state-size, state-block-size
+export state-sum, state-append, state-save, state-append-save, state-load
+export StateError, InvalidSha1StateIdentifier, InvalidSha1StateSize, state-error-message
 
 -- | Digest size in bytes, always 20.
-sha1-size: U64
-sha1-size = 20
+size: U64
+size = 20
 
 -- | Compression block size in bytes, always 64.
-sha1-block-size: U64
-sha1-block-size = 64
+block-size: U64
+block-size = 64
 
 -- | Private chaining value: five unsigned 32-bit words a through e.
 data Sha1Words
@@ -38,21 +38,21 @@ data Sha1Words
   | Words160: U32 -> U32 -> U32 -> U32 -> U32 -> Sha1Words
 
 -- | An immutable wrapping byte count, copied partial block and chaining value.
-data Sha1State
+data State
   -- | Private pending bytes have length count modulo 64, always below one full block.
-  | State160: U64 -> Bytes -> Sha1Words -> Sha1State
+  | State160: U64 -> Bytes -> Sha1Words -> State
 
 -- | The standard initial chaining value.
 initial-words: Sha1Words
 initial-words = Words160 1732584193 4023233417 2562383102 271733878 3285377520
 
 -- | Initial state with no pending bytes.
-sha1-state: Sha1State
-sha1-state = State160 0 (new 0) initial-words
+state: State
+state = State160 0 (new 0) initial-words
 
 -- | Compute a fresh 20-byte network-order digest of a complete input.
-sha1-sum: Bytes -> Bytes
-sha1-sum input =
+sum: Bytes -> Bytes
+sum input =
   let
     n = bytes/len input
     count = wrapping-i64-to-u64 (to-i64 n)
@@ -62,8 +62,8 @@ sha1-sum input =
 
 -- | Consume a complete chunk without mutating any previous state or retaining the input buffer.
 -- Empty chunks preserve the supplied state. Counts use explicit unsigned 64-bit wrapping.
-sha1-state-update: Sha1State -> Bytes -> Sha1State
-sha1-state-update state input = with (add = WrappingAddU64) in
+state-update: State -> Bytes -> State
+state-update state input = with (add = WrappingAddU64) in
   if bytes/len input == 0 then state else case state of
     State160 count pending words ->
       let
@@ -82,7 +82,7 @@ sha1-state-update state input = with (add = WrappingAddU64) in
       else state
 
 -- | Process every complete suffix block and retain only a fresh final partial block.
-process-from: U64 -> Sha1Words -> Bytes -> Nat -> Sha1State
+process-from: U64 -> Sha1Words -> Bytes -> Nat -> State
 process-from total words input start =
   if start <= bytes/len input then
     let
@@ -123,16 +123,16 @@ join first last = do
   out
 
 -- | Return the initial state, preserving the supplied state.
-sha1-state-reset: Sha1State -> Sha1State
-sha1-state-reset state = sha1-state
+state-reset: State -> State
+state-reset state = text/sha1/state
 
 -- | Digest size in bytes, always 20.
-sha1-state-size: Sha1State -> U64
-sha1-state-size state = sha1-size
+state-size: State -> U64
+state-size state = size
 
 -- | Compression block size in bytes, always 64.
-sha1-state-block-size: Sha1State -> U64
-sha1-state-block-size state = sha1-block-size
+state-block-size: State -> U64
+state-block-size state = block-size
 
 -- | Choose one or two complete finalization blocks: the 0x80 mark and 8 length bytes must fit.
 padding-size: Nat -> InRange 64 128 Nat
@@ -147,7 +147,7 @@ finish-interval count input start n words =
       padding = new size
     copy-range padding input 0 start n
     bytes/set padding n 128
-    ignore (binary-put-u64 BigEndian padding (size - 8) (count << 3))
+    ignore (put-u64 BigEndian padding (size - 8) (count << 3))
     blocks-from words padding 0
   else words
 
@@ -173,18 +173,18 @@ render words = do
   out
 
 -- | Return the network-order digest in fresh storage without changing the state.
-sha1-state-sum: Sha1State -> Bytes
-sha1-state-sum state = case state of
+state-sum: State -> Bytes
+state-sum state = case state of
   State160 count pending words -> render (finish-interval count pending 0 (bytes/len pending) words)
 
 -- | Append the digest to a copied prefix, preserving the state and caller buffer.
-sha1-state-append: Bytes -> Sha1State -> Bytes
-sha1-state-append prefix state = join prefix (sha1-state-sum state)
+state-append: Bytes -> State -> Bytes
+state-append prefix state = join prefix (state-sum state)
 
 -- | Return 96 checkpoint bytes: ASCII sha, version byte 1, chaining words, zero-padded tail and count.
 -- Every numeric field uses network order.
-sha1-state-save: Sha1State -> Bytes
-sha1-state-save state = case state of
+state-save: State -> Bytes
+state-save state = case state of
   State160 count pending words -> do
     let out = new 96
     bytes/set out 0 115
@@ -193,23 +193,23 @@ sha1-state-save state = case state of
     bytes/set out 3 1
     put-words out 4 words
     if bytes/len pending < 64 then copy-range out pending 24 0 (bytes/len pending) else ()
-    ignore (binary-put-u64 BigEndian out 88 count)
+    ignore (put-u64 BigEndian out 88 count)
     out
 
 -- | Append the complete checkpoint to a copied prefix without mutating either input.
-sha1-state-append-save: Bytes -> Sha1State -> Bytes
-sha1-state-append-save prefix state = join prefix (sha1-state-save state)
+state-append-save: Bytes -> State -> Bytes
+state-append-save prefix state = join prefix (state-save state)
 
 -- | A checkpoint's identifier or exact byte length is invalid.
-data Sha1StateError
+data StateError
   -- | The four-byte sha/version identifier is absent or does not match.
-  | InvalidSha1StateIdentifier: Sha1StateError
+  | InvalidSha1StateIdentifier: StateError
   -- | Expected complete checkpoint length and actual input length, in that order.
-  | InvalidSha1StateSize: U64 -> U64 -> Sha1StateError
+  | InvalidSha1StateSize: U64 -> U64 -> StateError
 
 -- | Render identifier errors or complete required and actual checkpoint byte lengths.
-sha1-state-error-message: Sha1StateError -> String
-sha1-state-error-message error = case error of
+state-error-message: StateError -> String
+state-error-message error = case error of
   InvalidSha1StateIdentifier -> "SHA-1 state identifier is invalid"
   InvalidSha1StateSize expected actual -> concat "SHA-1 state requires " (concat (from-u64 expected) (concat " bytes; received " (from-u64 actual)))
 
@@ -219,13 +219,13 @@ read-word input pos = if pos + 4 <= bytes/len input then wire-word (load-le32 in
 
 -- | Restore every chaining and count bit, copying only the live partial block into private storage.
 -- Identifier checks precede exact-size checks; unused tail bytes are ignored and saved as zeros.
-sha1-state-load: Bytes -> Result Sha1StateError Sha1State
-sha1-state-load input =
+state-load: Bytes -> Result StateError State
+state-load input =
   let len = len-i64 input in
   if 4 <= len then
     if eq-u8 (get-u8-at input 0) 115 && eq-u8 (get-u8-at input 1) 104 && eq-u8 (get-u8-at input 2) 97 && eq-u8 (get-u8-at input 3) 1 then
       let actual = wrapping-i64-to-u64 len in
-      if eq-i64 len 96 then case binary-read-u64 BigEndian input 88 of
+      if eq-i64 len 96 then case read-u64 BigEndian input 88 of
         Err error -> Err (InvalidSha1StateSize 96 actual)
         Ok count ->
           let

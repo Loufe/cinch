@@ -1,8 +1,10 @@
 -- | PEM owned snapshots, persistent metadata, deterministic output and bounded writer continuations.
+import text/pem as text-pem
+import effect/stream as stream
 import data/string as string
-import text/pem hiding (pem-write)
-import effect/pem (pem-write)
-import effect/stream
+import text/pem hiding (write, block, header)
+import effect/pem as effect-pem
+import effect/stream (ByteWriter, ShortWrite, InvalidCount, Closed, writer)
 import effect/io
 import data/bytes
 import data/bytes/word
@@ -12,7 +14,7 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
 -- | Compare exact binary contents through the public byte interface.
 same: Bytes -> Bytes -> Bool
@@ -23,78 +25,78 @@ fill: Bytes -> Nat -> Unit
 fill source at = if at < len source then let changed = set source at 255 in fill source (at + 1) else ()
 
 -- | Check an exact canonical encoding without confusing a validation refusal with empty output.
-encoding: PemBlock -> Bytes -> Bool
-encoding block expected = case pem-encode-bytes block of Err error -> False; Ok actual -> same actual expected
+encoding: Block -> Bytes -> Bool
+encoding block expected = case encode-bytes block of Err error -> False; Ok actual -> same actual expected
 
 -- | Observe a fresh optional header value and distinguish a missing key from an empty value.
-value: PemBlock -> Bytes -> Bytes -> Bool
+value: Block -> Bytes -> Bytes -> Bool
 value block key expected = case pem-find-header block key of None -> False; Some actual -> same actual expected
 
 -- | The immutable block remains stable after every caller input and returned byte copy is mutated.
 owners: Unit -> Bool
 owners unit = let label = to-bytes "TEST" in let key = to-bytes "K" in
   let raw = to-bytes "V" in let payload = to-bytes "abc" in
-  let header = pem-header key raw in let block = pem-block label [header] payload in
+  let header = text-pem/header key raw in let block = text-pem/block label [header] payload in
   let expected = to-bytes "-----BEGIN TEST-----\nK: V\n\nYWJj\n-----END TEST-----\n" in
   let a = fill label 0 in let b = fill key 0 in let c = fill raw 0 in let d = fill payload 0 in
   let initial = encoding block expected in
-  let x = fill (pem-block-type block) 0 in let y = fill (pem-block-bytes block) 0 in
-  let z = fill (pem-header-key header) 0 in let q = fill (pem-header-value header) 0 in
+  let x = fill (pem-block-type block) 0 in let y = fill (block-bytes block) 0 in
+  let z = fill (header-key header) 0 in let q = fill (header-value header) 0 in
   let observed = case pem-find-header block (to-bytes "K") of None -> False; Some bytes -> let changed = fill bytes 0 in True in
   initial && observed && encoding block expected
     && value block (to-bytes "K") (to-bytes "V")
 
 -- | Persistent field updates share only private immutable storage and preserve all prior block values.
 updates: Unit -> Bool
-updates unit = let base = pem-block (to-bytes "OLD") [pem-header (to-bytes "K") (to-bytes "one"), pem-header (to-bytes "K") (to-bytes "two")] (to-bytes "abc") in
-  let changed = pem-with-header base (pem-header (to-bytes "K") (to-bytes "three")) in
-  let removed = pem-without-header changed (to-bytes "K") in
+updates unit = let base = text-pem/block (to-bytes "OLD") [text-pem/header (to-bytes "K") (to-bytes "one"), text-pem/header (to-bytes "K") (to-bytes "two")] (to-bytes "abc") in
+  let changed = with-header base (text-pem/header (to-bytes "K") (to-bytes "three")) in
+  let removed = without-header changed (to-bytes "K") in
   let label = to-bytes "NEW" in let payload = to-bytes "def" in
-  let typed = pem-with-type changed label in let updated = pem-with-bytes typed payload in
-  let cleared = pem-with-headers updated Nil in let a = fill label 0 in let b = fill payload 0 in
+  let typed = with-type changed label in let updated = with-bytes typed payload in
+  let cleared = with-headers updated Nil in let a = fill label 0 in let b = fill payload 0 in
   value base (to-bytes "K") (to-bytes "two")
     && value changed (to-bytes "K") (to-bytes "three")
     && (case pem-find-header removed (to-bytes "K") of None -> True; Some bytes -> False)
     && same (pem-block-type base) (to-bytes "OLD")
-    && same (pem-block-bytes base) (to-bytes "abc")
+    && same (block-bytes base) (to-bytes "abc")
     && same (pem-block-type updated) (to-bytes "NEW")
-    && same (pem-block-bytes updated) (to-bytes "def")
+    && same (block-bytes updated) (to-bytes "def")
     && encoding cleared (to-bytes "-----BEGIN NEW-----\nZGVm\n-----END NEW-----\n")
 
 -- | Generate many equal-precedence metadata pairs at runtime without a deep literal constructor AST.
-many-headers: Nat -> List PemHeader -> List PemHeader
+many-headers: Nat -> List Header -> List Header
 many-headers count result = if count > 0 then
   let next = count - 1 in let name = to-bytes (string/concat "k" (nat-to-string next)) in
-  many-headers next (Cons (pem-header name name) result)
+  many-headers next (Cons (text-pem/header name name) result)
   else result
 
 -- | Canonicalization, lookup, insertion and deletion retain bounded call depth for large metadata sets.
 large-headers: Unit -> Bool
 large-headers unit = let entries = many-headers 1000 Nil in
-  let block = pem-block (to-bytes "MANY") entries (new 0) in
-  let added = pem-with-header block (pem-header (to-bytes "zzzz") (to-bytes "last")) in
-  let removed = pem-without-header added (to-bytes "zzzz") in
+  let block = text-pem/block (to-bytes "MANY") entries (new 0) in
+  let added = with-header block (text-pem/header (to-bytes "zzzz") (to-bytes "last")) in
+  let removed = without-header added (to-bytes "zzzz") in
   value block (to-bytes "k999") (to-bytes "k999")
     && value added (to-bytes "zzzz") (to-bytes "last")
     && (case pem-find-header removed (to-bytes "zzzz") of None -> True; Some bytes -> False)
     && large-roundtrip block
 
 -- | Check the independently observable large metadata lookup after a complete encoded roundtrip.
-large-roundtrip: PemBlock -> Bool
-large-roundtrip block = case pem-encode-bytes block of
+large-roundtrip: Block -> Bool
+large-roundtrip block = case encode-bytes block of
   Err error -> False
-  Ok encoded -> case pem-decode encoded of
+  Ok encoded -> case decode encoded of
     (None, rest) -> False
     (Some decoded, rest) -> len rest == 0 && value decoded (to-bytes "k999") (to-bytes "k999")
 
 -- | Read a bounded test counter; all fixtures remain below the unsigned32-bit limit.
 counter: Bytes -> Nat -> Nat
-counter state at = if at + 4 <= len state then u32-to-nat (bytes-read-le32 state (to-i64 at)) else 0
+counter state at = if at + 4 <= len state then u32-to-nat (read-le32 state (to-i64 at)) else 0
 
 -- | Update a test counter with checked ordinary byte writes through the public word home.
 set-counter: Bytes -> Nat -> Nat -> Unit
 set-counter state at value = if at + 4 <= len state && value <= 4294967295 then
-  let wide = to-i64 value in let raw = wrapping-i64-to-u32 wide in bytes-write-le32 state (to-i64 at) raw
+  let wide = to-i64 value in let raw = wrapping-i64-to-u32 wide in write-le32 state (to-i64 at) raw
   else ()
 
 -- | Copy one accepted prefix into externally inspectable test storage.
@@ -105,7 +107,7 @@ accept output input at count = if at + count <= len output && count <= len input
 
 -- | Callback sink with visible progress, retained-offer mutation and explicit post-failure continuations.
 test-sink: forall r. (io: Io r) => Bytes -> Bytes -> Nat -> Nat -> Nat -> Option Bytes -> ByteWriter
-test-sink output state limit budget mode previous = stream-writer (\input ->
+test-sink output state limit budget mode previous = writer (\input ->
   let prior = case previous of None -> (); Some bytes -> fill bytes 0 in
   let calls = counter state 4 in let called = set-counter state 4 (calls + 1) in
   let position = counter state 0 in let total = len input in
@@ -114,13 +116,13 @@ test-sink output state limit budget mode previous = stream-writer (\input ->
   else if mode == 2 then
     let next = test-sink output state limit 4294967295 0 (Some input) in (Ok (wrapping-add-u64 (wrapping-i64-to-u64 (len-i64 input)) 1), next)
   else if position >= budget then
-    let next = test-sink output state limit 4294967295 0 (Some input) in (Err (StreamClosed "pem-budget"), next)
+    let next = test-sink output state limit 4294967295 0 (Some input) in (Err (Closed "pem-budget"), next)
   else
     let available = budget - position in let take = if total < limit then total else limit in
     let count = if take < available then take else available in
     let copied = accept output input position count in let written = set-counter state 0 (position + count) in
     if count < take then
-      let next = test-sink output state limit 4294967295 0 (Some input) in (Err (StreamClosed "pem-budget"), next)
+      let next = test-sink output state limit 4294967295 0 (Some input) in (Err (Closed "pem-budget"), next)
     else let next = test-sink output state limit budget 0 (Some input) in (Ok (case checked-to-i64 count of Some c -> wrapping-i64-to-u64 c; None -> 0), next))
 
 -- | Compare only the confirmed prefix, preserving distinct untouched suffix bytes.
@@ -131,29 +133,29 @@ prefix actual expected at count = if at < count then
 
 -- | Exercise positive short writes and retained earlier offers without exposing block-owned bytes.
 short-writer: forall r. (io: Io r) => Nat -> Nat -> [IO] Bool
-short-writer limit size = let payload = new size in let block = pem-block (to-bytes "TEST") Nil payload in
-  case pem-encode-bytes block of
+short-writer limit size = let payload = new size in let block = text-pem/block (to-bytes "TEST") Nil payload in
+  case encode-bytes block of
     Err error -> False
     Ok expected -> let output = new (len expected + 1) in let state = new 8 in
       let sink = test-sink output state limit 4294967295 0 None in
-      case pem-write sink block of
+      case text-pem/write sink block of
         (Err error, next) -> False
         (Ok unit, next) -> counter state 0 == len expected
           && prefix output expected 0 (len expected) && encoding block expected
 
 -- | A budget failure preserves its exact prefix and returns a continuation that can accept later data.
 failed-writer: forall r. (io: Io r) => Nat -> [IO] Bool
-failed-writer budget = let block = pem-block (to-bytes "TEST") Nil (to-bytes "abcdef") in
-  case pem-encode-bytes block of
+failed-writer budget = let block = text-pem/block (to-bytes "TEST") Nil (to-bytes "abcdef") in
+  case encode-bytes block of
     Err error -> False
     Ok expected -> let known = same expected (to-bytes "-----BEGIN TEST-----\nYWJjZGVm\n-----END TEST-----\n") in
       let output = new (len expected + 2) in let state = new 8 in
       let sink = test-sink output state 4294967295 budget 0 None in
-      case pem-write sink block of
+      case text-pem/write sink block of
         (Ok unit, next) -> known && budget >= len expected && counter state 0 == len expected && prefix output expected 0 (len expected)
         (Err error, next) ->
           let position = counter state 0 in let initial = known && budget < len expected && position == budget && prefix output expected 0 position in
-          case stream-write next (to-bytes "!") of
+          case stream/write next (to-bytes "!") of
             (Err failure, advanced) -> False
             (Ok count, advanced) -> initial && count == 1 && counter state 0 == position + 1
 
@@ -164,33 +166,33 @@ failures budget = if budget < 51 then
   else True
 
 -- | Retain distinct zero-progress and impossible-count transport refusals.
-expected-error: Nat -> PemError -> Bool
+expected-error: Nat -> Error -> Bool
 expected-error mode error = case error of
-  PemInvalidHeaderKey index -> False
-  PemOutputError failure -> case failure of
-    StreamShortWrite expected actual -> mode == 1 && actual == 0
-    StreamInvalidCount expected actual -> mode == 2 && actual > expected
+  InvalidHeaderKey index -> False
+  OutputError failure -> case failure of
+    ShortWrite expected actual -> mode == 1 && actual == 0
+    InvalidCount expected actual -> mode == 2 && actual > expected
     other -> False
 
 -- | Zero/invalid-count sink results retain their advanced continuation without writing a false prefix.
 bad-writer: forall r. (io: Io r) => Nat -> [IO] Bool
 bad-writer mode = let output = new 100 in let state = new 8 in
-  let block = pem-block (to-bytes "TEST") Nil (new 0) in
-  case pem-write (test-sink output state 100 4294967295 mode None) block of
+  let block = text-pem/block (to-bytes "TEST") Nil (new 0) in
+  case text-pem/write (test-sink output state 100 4294967295 mode None) block of
     (Ok unit, next) -> False
     (Err error, next) -> let before = counter state 0 in
       let correct = expected-error mode error in
-      case stream-write next (to-bytes "!") of
+      case stream/write next (to-bytes "!") of
         (Err failure, advanced) -> False
         (Ok count, advanced) -> correct && before == 0 && count == 1 && counter state 0 == 1
 
 -- | Invalid metadata refuses all output before calling even a failing or retaining sink.
 invalid-writer: forall r. (io: Io r) => [IO] Bool
 invalid-writer unit = let output = new 100 in let state = new 8 in
-  let block = pem-block (new 0) [pem-header (to-bytes "bad:key") (new 0)] (new 0) in
-  case pem-write (test-sink output state 100 0 0 None) block of
+  let block = text-pem/block (new 0) [text-pem/header (to-bytes "bad:key") (new 0)] (new 0) in
+  case text-pem/write (test-sink output state 100 0 0 None) block of
     (Ok ignored, next) -> False
-    (Err error, next) -> (case error of PemInvalidHeaderKey index -> index == 0; PemOutputError failure -> False)
+    (Err error, next) -> (case error of InvalidHeaderKey index -> index == 0; OutputError failure -> False)
       && counter state 4 == 0 && counter state 0 == 0
 
 -- | Validate ownership, persistent map operations, output failures and both tiny/large short-write pipelines.

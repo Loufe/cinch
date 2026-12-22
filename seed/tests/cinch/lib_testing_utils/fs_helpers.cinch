@@ -1,4 +1,6 @@
 -- | Consumer harness for Effect.Test.Fs reference vectors.
+import effect/test/fs as fs
+import effect/test/io as io
 import algebra/semigroup
 import data/bool
 import data/bytes
@@ -7,10 +9,15 @@ import data/machine
 import data/nat hiding (sub)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/stream
-import effect/test/fs
-import effect/test/io
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/stream as stream
+import effect/test/fs (
+  mode-dir, map-file, map-dir, map-file-mode, map-file-mod-time, map-file-is-dir, file-info-name,
+  file-info-size, file-info-mode, file-info-mod-time, file-info-is-dir, MapDirEntry, dir-entry-name,
+  dir-entry-is-dir, dir-entry-type, dir-entry-info, MapFsError, InvalidPath, NotFound, IsDirectory,
+  NotDirectory, BadPattern, map-fs-error-message, MapFs, map-fs-empty, map-fs-insert, map-fs-read-file,
+  map-fs-stat, map-fs-read-dir, map-fs-glob, map-fs-sub, map-fs-open-reader)
+import effect/test/io (one-byte-reader)
 
 -- | Compare Bytes with a UTF-8 String.
 bytes-eq-str: Bytes -> String -> Bool
@@ -19,11 +26,11 @@ bytes-eq-str b s = eq-i64 (compare b (to-bytes s)) 0
 -- | Map MapFsError to fixture error classification string.
 fs-err-tag: MapFsError -> String
 fs-err-tag e = case e of
-  FsInvalidPath _ -> "invalid"
-  FsNotFound _ -> "not_found"
-  FsIsDirectory _ -> "is_dir"
-  FsNotDirectory _ -> "not_dir"
-  FsBadPattern _ -> "bad_pattern"
+  InvalidPath _ -> "invalid"
+  NotFound _ -> "not_found"
+  IsDirectory _ -> "is_dir"
+  NotDirectory _ -> "not_dir"
+  BadPattern _ -> "bad_pattern"
 
 -- | Verify map-fs-read-file vector.
 check-read-file: MapFs -> String -> String -> String -> Bool
@@ -89,7 +96,7 @@ check-sub fs dir wants sample-path sample-data want-err = case map-fs-sub fs dir
 
 -- | Verify test-fs vector.
 check-test-fs: MapFs -> List String -> Bool -> Bool
-check-test-fs fs expected should-pass = case test-fs fs expected of
+check-test-fs fs expected should-pass = case fs/fs fs expected of
   Ok _ -> should-pass
   Err _ -> not should-pass
 
@@ -111,7 +118,7 @@ check-fs-extra fixture =
   let dir-ok =
         map-file-is-dir dir-f &&
         eq-i64 (map-file-mod-time dir-f) 1700000099 &&
-        eq-u32 (bit-and-u32 (map-file-mode dir-f) fs-mode-dir) fs-mode-dir in
+        eq-u32 (bit-and-u32 (map-file-mode dir-f) mode-dir) mode-dir in
   let fs2 = map-fs-insert fs1 "d" dir-f in
   let info-ok = case map-fs-stat fs2 "d" of
         Ok st -> eq-i64 (file-info-mod-time st) 1700000099 && file-info-is-dir st
@@ -119,22 +126,22 @@ check-fs-extra fixture =
   let entry-ok = case map-fs-read-dir fs2 "." of
         Ok (Cons e1 (Cons e2 Nil)) ->
           dir-entry-name e1 == "d" &&
-          eq-u32 (dir-entry-type e1) fs-mode-dir &&
+          eq-u32 (dir-entry-type e1) mode-dir &&
           file-info-is-dir (dir-entry-info e1) &&
           dir-entry-name e2 == "f.txt" &&
           eq-u32 (dir-entry-type e2) 0
         _ -> False in
   let sub-errs-ok =
-        (case map-fs-sub fixture "README.md" of Err (FsNotDirectory _) -> True; _ -> False) &&
-        (case map-fs-sub fixture "missing" of Err (FsNotFound _) -> True; _ -> False) in
+        (case map-fs-sub fixture "README.md" of Err (NotDirectory _) -> True; _ -> False) &&
+        (case map-fs-sub fixture "missing" of Err (NotFound _) -> True; _ -> False) in
   let bad-fs = map-fs-insert map-fs-empty "/illegal" (map-file (to-bytes "x")) in
-  let bad-key-ok = case test-fs bad-fs Nil of Err _ -> True; Ok _ -> False in
+  let bad-key-ok = case fs/fs bad-fs Nil of Err _ -> True; Ok _ -> False in
   let msgs-ok =
-        map-fs-error-message (FsInvalidPath "x") /= "" &&
-        map-fs-error-message (FsNotFound "x") /= "" &&
-        map-fs-error-message (FsIsDirectory "x") /= "" &&
-        map-fs-error-message (FsNotDirectory "x") /= "" &&
-        map-fs-error-message (FsBadPattern "[") /= "" in
+        map-fs-error-message (InvalidPath "x") /= "" &&
+        map-fs-error-message (NotFound "x") /= "" &&
+        map-fs-error-message (IsDirectory "x") /= "" &&
+        map-fs-error-message (NotDirectory "x") /= "" &&
+        map-fs-error-message (BadPattern "[") /= "" in
   snap-ok && dir-ok && info-ok && entry-ok && sub-errs-ok && bad-key-ok && msgs-ok
 
 -- | Verify map-fs-open-reader interoperates with Effect.Test.Io test-reader and reports errors cleanly.
@@ -142,16 +149,16 @@ check-fs-stream-interop: forall r. MapFs -> [IO r] Bool
 check-fs-stream-interop fixture = do
   ok-read <- case map-fs-open-reader fixture "a/b/c.txt" of
     Err _ -> False
-    Ok r -> case test-reader (one-byte-reader r) (to-bytes "hello") of
+    Ok r -> case io/reader (one-byte-reader r) (to-bytes "hello") of
       Ok _ -> True
       Err _ -> False
   let err-dir = case map-fs-open-reader fixture "a" of
-        Err (FsIsDirectory _) -> True
+        Err (IsDirectory _) -> True
         _ -> False
   let err-miss = case map-fs-open-reader fixture "nope" of
-        Err (FsNotFound _) -> True
+        Err (NotFound _) -> True
         _ -> False
   let err-inv = case map-fs-open-reader fixture "/nope" of
-        Err (FsInvalidPath _) -> True
+        Err (InvalidPath _) -> True
         _ -> False
   ok-read && err-dir && err-miss && err-inv

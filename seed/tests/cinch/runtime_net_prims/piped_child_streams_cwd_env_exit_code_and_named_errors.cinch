@@ -1,21 +1,24 @@
 
 
+import effect/process as process
 import data/string as string
 import data/bytes
 import data/list
 import data/nat
 import data/option hiding (from-list, map)
-import data/path
+import data/path (Path, from-string)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/process
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/process (
+  Error, NotFound, InvalidArgument, IoError, command, command-with-env, Child, Stream, Stdout, Stderr,
+  child-write-stdin, child-close-stdin, child-read, child-wait, child-close)
 
 -- Read one output pipe to its end, accumulating the text it produced.
-read-pipe: forall r. Child -> Stream -> String -> [IO r] Result ProcessError String
+read-pipe: forall r. Child -> Stream -> String -> [IO r] Result Error String
 read-pipe c s acc = case child-read c s 4096 of
   Err e -> Err e
   Ok b -> case from-bytes b of
-    None -> Err ProcessIoError
+    None -> Err IoError
     Some t -> case byte-length t == 0 of
       True -> Ok acc
       False -> read-pipe c s (string/concat acc t)
@@ -25,7 +28,7 @@ read-pipe c s acc = case child-read c s 4096 of
 check-streams: forall r. Path -> Path -> [IO r] Int
 check-streams sh scratch =
   let probe = command-with-env sh (Cons "-c" (Cons "echo \"$PROBE\"; cat; echo err >&2; echo here > cwd-check.txt" Nil)) (Cons ("PROBE", "visible") Nil) in
-  case process-spawn (Some scratch) probe of
+  case process/spawn (Some scratch) probe of
     Err e -> 1
     Ok c -> case child-write-stdin c (to-bytes "payload\n") of
       Err e -> 2
@@ -49,26 +52,26 @@ check-streams sh scratch =
                         Err e -> 11
                         Ok u -> case child-read c Stdout 16 of
                           Err e -> case e of
-                            ProcessInvalidArgument -> 0
+                            InvalidArgument -> 0
                             _ -> 12
                           Ok b -> 13
 
 -- A program that does not exist is `ProcessNotFound`, and an argument
 -- list the NUL encoding cannot carry is refused rather than dropped.
 check-named-errors: forall r. Path -> [IO r] Int
-check-named-errors sh = case process-spawn None (command (path-from-string "/nonexistent/cinch-program") Nil) of
+check-named-errors sh = case process/spawn None (command (from-string "/nonexistent/cinch-program") Nil) of
   Ok c -> 16
   Err e -> case e of
-    ProcessNotFound -> case process-spawn None (command sh (Cons "a" (Cons "" (Cons "b" Nil)))) of
+    NotFound -> case process/spawn None (command sh (Cons "a" (Cons "" (Cons "b" Nil)))) of
       Ok c -> 17
       Err e2 -> case e2 of
-        ProcessInvalidArgument -> 0
+        InvalidArgument -> 0
         _ -> 18
     _ -> 19
 
 main: [IO r] Int
-main = let sh = path-from-string "/bin/sh" in
-  let scratch = path-from-string __DIR__ in
+main = let sh = from-string "/bin/sh" in
+  let scratch = from-string __DIR__ in
   case check-streams sh scratch of
     c1 -> case check-named-errors sh of
       c2 -> c1 + c2

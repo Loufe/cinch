@@ -1,5 +1,6 @@
 -- Eliminate a closed deep handler by interpreting its replies in
 -- a private copy of the recursive computation. Never change its public ABI.
+import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition)
@@ -14,7 +15,7 @@ import cinch/type/subst (same-shape)
 import cinch/nominal (global-data-core-cons, global-data-core-nil)
 import cinch/type/syntax (core-list-type, KType, UCon, UArg, UEnd, UFun, UFunEff, URow, UType)
 import data/list (foldr, all, any, length-nat, concat-map)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap)
 import cinch/runtime-ir/expr (checked-binary)
 import cinch/runtime-ir/plan (Writer, pattern-type)
 import text/lex/token (Span)
@@ -175,7 +176,7 @@ counted w loop d closure args = case (d.clauses, loop.operations, pe-freshen-ter
 -- only builds a partial application. No user code runs before k.
 static-pair: HashMap String CoreDefinition -> CoreTerm -> Bool
 static-pair defs head = case head of
-  CUse _ _ (GlobalSymbol name) "value" [] -> (case hash-map-lookup name defs of
+  CUse _ _ (GlobalSymbol name) "value" [] -> (case hash-map/lookup name defs of
     Some d -> (case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
       ([CoreClause _ [CPVar _ _ _ _, CPVar _ _ _ _] _], [], [], [], [], []) -> not (pe-has-usage-arrow (scheme-body d.scheme))
       _ -> False)
@@ -276,7 +277,7 @@ actuals callback ps xs env = case (ps, xs) of
           CUse _ (UFun _ _) _ "value" [] -> key == callback
           CUse _ (UFunEff _ _ _) _ "value" [] -> key == callback
           _ -> False
-    in if value then actuals callback pats rest (hash-map-insert key x env) else None
+    in if value then actuals callback pats rest (hash-map/insert key x env) else None
   _ -> None
 
 forward: HashMap Nat CoreTerm -> list/List CoreTerm -> Option (list/List CoreTerm)
@@ -284,7 +285,7 @@ forward env args = case args of
   [] -> Some []
   first : rest ->
     let arg = case first of
-          CLocal _ _ key _ [] -> hash-map-lookup key env
+          CLocal _ _ key _ [] -> hash-map/lookup key env
           CInt _ _ _ -> Some first
           _ -> None
     in case (arg, forward env rest) of
@@ -293,14 +294,14 @@ forward env args = case args of
 
 expose: HashMap String CoreDefinition -> CoreTerm -> CoreTerm
 expose defs original = case pe-spine original [] of
-  (CUse _ _ (GlobalSymbol name) "value" [], inputs) -> (case hash-map-lookup name defs of
+  (CUse _ _ (GlobalSymbol name) "value" [], inputs) -> (case hash-map/lookup name defs of
     Some d -> (case (d.clauses, d.givens, d.openings, d.private-types, scheme-params d.scheme, scheme-requirements d.scheme) of
       ([CoreClause _ ps (CHandle sp ty label row call h)], [], [], [], [], [])
           | not (pe-has-usage-arrow (scheme-body d.scheme)) && same-shape ty (core-type original) ->
         (case pe-spine call [] of
-          (CLocal loc ft key _ [], args) -> (case actuals key ps inputs hash-map-empty of
+          (CLocal loc ft key _ [], args) -> (case actuals key ps inputs hash-map/empty of
             None -> original
-            Some env -> (case (hash-map-lookup key env, forward env args) of
+            Some env -> (case (hash-map/lookup key env, forward env args) of
             (Some f, Some values) -> (case pe-rebuild-spine loc f values of
               Some inner -> CHandle sp ty label row inner h
               None -> original)
@@ -314,7 +315,7 @@ specialize-call: (Unit -> Writer) -> list/List CoreEffect -> HashMap String Core
 specialize-call w effects defs target body =
   let candidate = expose defs body in case candidate of
     CHandle _ _ _ _ call h -> (case pe-spine call [] of
-      (CUse _ _ (GlobalSymbol name) "value" [], _) -> (case hash-map-lookup name defs of
+      (CUse _ _ (GlobalSymbol name) "value" [], _) -> (case hash-map/lookup name defs of
         Some source -> worker defs w effects target source candidate
         None -> None)
       _ -> None)
@@ -340,8 +341,8 @@ rewrite-entry w effects defs d = case (d.clauses, d.givens, d.openings, d.privat
 index: list/List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
 index ds acc = case ds of
   [] -> acc
-  d : rest -> index rest (hash-map-insert d.name d acc)
+  d : rest -> index rest (hash-map/insert d.name d acc)
 
 specialize-handlers: Bool -> (Unit -> Writer) -> list/List CoreEffect -> list/List CoreDefinition -> list/List CoreDefinition
 specialize-handlers enabled w effects ds =
-  if enabled then concat-map (rewrite-entry w effects (index ds hash-map-empty)) ds else ds
+  if enabled then concat-map (rewrite-entry w effects (index ds hash-map/empty)) ds else ds

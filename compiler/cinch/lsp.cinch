@@ -16,6 +16,9 @@
 --   - textDocument/completion
 --   - textDocument/semanticTokens/full
 
+import data/hash-map as hash-map
+import text/lex as lex
+import data/path as path
 import data/list as list
 import data/char as char
 import data/bytes as bytes
@@ -56,22 +59,22 @@ import cinch/type (Scheme, Requirement, scheme-params, scheme-requirements, sche
 import data/bool
 import data/bytes (compare, copy-range, get, len, new)
 import data/char (code, from-code, is-ascii-alpha, is-ascii-digit)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete)
+import data/hash-map (HashMap)
 import data/list (foldl, map, reverse, sort-by, any, filter, lookup, nth)
 import data/machine (eq-u64)
 import data/nat (from-int, to-int, saturating-sub)
 import data/option (Option, Some, None)
 import data/ordering (Ordering, LT, EQ, GT)
-import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/path (dirname, from-string, to-string)
 import data/result (Result, Ok, Err)
 import data/string (empty, pack, char-at, concat, concat-all, from-bytes, from-u64, join, length, slice, to-bytes, unpack)
-import effect/fs (fs-read)
-import effect/process (command, process-run)
+import effect/fs (read)
+import effect/process (command, run)
 import prim/machine (lt-i64)
-import text/lex (Span, span-start, span-end, line, span-col, LToken, lt-span, lt-token, lt-virtual,
+import text/lex (Span, span-start, span-end, span-col, LToken, lt-span, lt-token, lt-virtual,
                  Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr, TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF,
-                 Lexed, LexedTokens, LexedFail, lex-source)
-import text/parse (ParseOutcome, Parsed, Failed, ParseErrorBundle, ParseError, EFail, EUnexpected, bundle-errors, error-span, error-messages, render-item)
+                 Lexed, Tokens, Fail)
+import text/parse (Outcome, Parsed, Failed, ErrorBundle, Error, EFail, EUnexpected, bundle-errors, error-span, error-messages, render-item)
 import text/scan (string-contains, string-downcase-ascii, string-drop, string-ends-with, string-lines, string-starts-with, string-strip, string-take)
 import text/show (int-to-string, nat-to-string)
 
@@ -133,7 +136,7 @@ data LspState = {
 }
 empty-lsp-state: list/List LoadedInterface -> Bool -> LspState
 empty-lsp-state ifaces explicit =
-  LspState "" "" ifaces explicit [] [] [] [] hash-map-empty hash-map-empty [] False
+  LspState "" "" ifaces explicit [] [] [] [] hash-map/empty hash-map/empty [] False
 
 -- ------------------------------------------------------------- JSON helpers
 
@@ -417,7 +420,7 @@ byte-offset-to-line-col bs limit idx line col =
 
 unband-span-start: Span -> list/List FileBand -> Option (String, Nat, Nat)
 unband-span-start sp bands =
-  let raw-line = u64-to-nat-clamped (line sp)
+  let raw-line = u64-to-nat-clamped (lex/span-line sp)
       raw-col = u64-to-nat-clamped (span-col sp)
       start-off = u64-to-nat-clamped (span-start sp)
   in case find-band-for-line raw-line bands of
@@ -431,7 +434,7 @@ unband-span-start sp bands =
 
 unband-span-range: Span -> list/List FileBand -> Option (FileBand, Nat, Nat, Nat, Nat)
 unband-span-range sp bands =
-  let raw-line = u64-to-nat-clamped (line sp)
+  let raw-line = u64-to-nat-clamped (lex/span-line sp)
       col0 = u64-to-nat-clamped (span-col sp)
       raw-col = if col0 == 0 then 1 else col0
       start-off = u64-to-nat-clamped (span-start sp)
@@ -496,7 +499,7 @@ tok-end-pos bs tok =
       end-off = u64-to-nat-clamped (span-end sp)
   in if end-off > start-off && end-off <= bytes/len bs then
     byte-offset-to-line-col bs end-off 0 1 1
-  else (u64-to-nat-clamped (line sp), u64-to-nat-clamped (span-col sp) + token-char-len (lt-token tok))
+  else (u64-to-nat-clamped (lex/span-line sp), u64-to-nat-clamped (span-col sp) + token-char-len (lt-token tok))
 
 is-tok-var: String -> LToken -> Bool
 is-tok-var wanted t = case lt-token t of TVar s -> s == wanted; other -> False
@@ -539,7 +542,7 @@ scan-tactic-step-end: list/List LToken -> LToken -> (LToken, list/List LToken)
 scan-tactic-step-end toks last-tok = case toks of
   [] -> (last-tok, [])
   t : rest ->
-    if not (eq-u64 (line (lt-span t)) (line (lt-span last-tok))) then (last-tok, toks)
+    if not (eq-u64 (lex/span-line (lt-span t)) (lex/span-line (lt-span last-tok))) then (last-tok, toks)
     else if is-tok-punct "(" t then
       let (end-t, after) = skip-balanced-delim "(" ")" 1 rest t in
       scan-tactic-step-end after end-t
@@ -569,7 +572,7 @@ scan-by-alt-chain toks last-tok = case toks of
 
 scan-by-from: LToken -> list/List LToken -> Bytes -> (Nat, Nat, Nat, Nat)
 scan-by-from by-tok after-by bs =
-  let sl = u64-to-nat-clamped (line (lt-span by-tok))
+  let sl = u64-to-nat-clamped (lex/span-line (lt-span by-tok))
       sc = u64-to-nat-clamped (span-col (lt-span by-tok))
   in case after-by of
     brace : rest | is-tok-punct "{" brace ->
@@ -586,7 +589,7 @@ find-token-at-pos prev toks cur-line col = case toks of
   [] -> None
   t : rest ->
     let sp = lt-span t in
-    if u64-to-nat-clamped (line sp) == cur-line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
+    if u64-to-nat-clamped (lex/span-line sp) == cur-line && u64-to-nat-clamped (span-col sp) == col then Some (prev, t, rest)
     else find-token-at-pos (t : prev) rest cur-line col
 
 expand-goal-range: GoalSiteKind -> String -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
@@ -595,9 +598,9 @@ expand-goal-range site-kind text sl sc el ec = case site-kind of
   SiteValueHole -> (sl, sc, sl, sc + 1)
   other ->
     let bs = to-bytes text in
-    case lex-source bs of
-      LexedFail _ _ -> (sl, sc, el, ec)
-      LexedTokens raw ->
+    case lex/source bs of
+      Fail _ _ -> (sl, sc, el, ec)
+      Tokens raw ->
         let toks = non-virtual-tokens raw in
         case find-token-at-pos [] toks sl sc of
           None -> (sl, sc, el, ec)
@@ -623,7 +626,7 @@ expand-goal-range site-kind text sl sc el ec = case site-kind of
 format-local-pos: Span -> list/List FileBand -> String
 format-local-pos sp bands = case unband-span-start sp bands of
   Some (_, l, c) -> concat-all [nat-to-string l, ":", nat-to-string c]
-  None -> concat-all [from-u64 (line sp), ":", from-u64 (span-col sp)]
+  None -> concat-all [from-u64 (lex/span-line sp), ":", from-u64 (span-col sp)]
 
 unband-hyp: list/List FileBand -> GoalHypothesis -> GoalHypothesis
 unband-hyp bands h = case h.hyp-status of
@@ -808,8 +811,8 @@ index-checked-schemes slots bs acc = case bs of
     else
       let txt = render-scheme-text slots (checked-scheme b)
           bare = diagnostic-member-name name
-          a1 = hash-map-insert name txt acc
-          a2 = hash-map-insert bare txt a1
+          a1 = hash-map/insert name txt acc
+          a2 = hash-map/insert bare txt a1
       in index-checked-schemes slots rest a2
 
 index-interface-schemes: list/List LoadedInterface -> HashMap String String -> HashMap String String
@@ -821,8 +824,8 @@ index-imported-values: list/List ImportedValue -> HashMap String String -> HashM
 index-imported-values vals acc = case vals of
   [] -> acc
   v : rest ->
-    let a1 = hash-map-insert (v.name) (v.scheme) acc
-        a2 = hash-map-insert (v.symbol) (v.scheme) a1
+    let a1 = hash-map/insert (v.name) (v.scheme) acc
+        a2 = hash-map/insert (v.symbol) (v.scheme) a1
     in index-imported-values rest a2
 
 -- -------------------------------------------------------- workspace check
@@ -834,14 +837,14 @@ diag-from-compiler bands d = case unband-span-start (d.span) bands of
     let fallback = case bands of b : _ -> b.band-file; [] -> "" in
     LspDiag fallback 1 1 1 2 1 (d.message)
 
-parse-error-text: ParseError -> String
+parse-error-text: Error -> String
 parse-error-text e = case e of
   EFail _ msg -> msg
   EUnexpected _ found expected -> case found of
     Some item -> concat "unexpected " (render-item item)
     None -> "parse error"
 
-diags-from-parse-errors: list/List FileBand -> list/List ParseError -> list/List LspDiag
+diags-from-parse-errors: list/List FileBand -> list/List Error -> list/List LspDiag
 diags-from-parse-errors bands errs = case errs of
   [] -> []
   e : rest ->
@@ -888,17 +891,17 @@ data SurfaceIndex = {
 
 add-source-item: String -> SurfaceIndex -> Surface -> SurfaceIndex
 add-source-item file acc item =
-  let line = u64-to-nat-clamped (line item.site)
+  let line = u64-to-nat-clamped (lex/span-line item.site)
       col = u64-to-nat-clamped (span-col item.site)
       key = site-key file line col
   in if item.kind == "value" then
-    SurfaceIndex { ..acc, signatures = hash-map-insert key (item.name, item.spelling) acc.signatures }
+    SurfaceIndex { ..acc, signatures = hash-map/insert key (item.name, item.spelling) acc.signatures }
   else SurfaceIndex { ..acc, aliases = SymDef file "" item.name 25 "type" line col item.spelling : acc.aliases }
 
 source-defs: list/List (String, String) -> list/List SymDef -> list/List SymDef
 source-defs docs defs =
-  let index = foldl add-doc (SurfaceIndex hash-map-empty []) docs
-      decorate = \d -> case hash-map-lookup (site-key d.def-file d.def-line d.def-col) index.signatures of
+  let index = foldl add-doc (SurfaceIndex hash-map/empty []) docs
+      decorate = \d -> case hash-map/lookup (site-key d.def-file d.def-line d.def-col) index.signatures of
         Some (name, sig) | name == d.def-name -> SymDef { ..d, def-sig = sig }
         _ -> d
   in index.aliases <> map decorate defs
@@ -909,7 +912,7 @@ source-defs docs defs =
 prefer-written: list/List SymDef -> HashMap String String -> HashMap String String
 prefer-written defs checked = foldl (\acc d ->
   if d.def-sig == "" || (d.def-kind /= 3 && d.def-module /= "") then acc
-  else hash-map-insert d.def-name d.def-sig acc) checked defs
+  else hash-map/insert d.def-name d.def-sig acc) checked defs
 
 filter-local-type-diags: list/List Diagnostic -> list/List Diagnostic
 filter-local-type-diags ds = case ds of
@@ -923,7 +926,7 @@ reanalyze: LspState -> LspState
 reanalyze st =
   let docs = st.lsp-docs
       ifaces = st.lsp-interfaces
-      base-schemes = index-interface-schemes ifaces hash-map-empty
+      base-schemes = index-interface-schemes ifaces hash-map/empty
   in case docs of
     [] -> LspState (st.lsp-root-uri) (st.lsp-root-path) ifaces (st.lsp-explicit-ifaces) [] [] [] [] base-schemes (st.lsp-fingerprints) [] (st.lsp-shutdown)
     _ : _ ->
@@ -1112,9 +1115,9 @@ hover-at st file line col =
             None ->
               let scheme-opt = case find-def-by-name file ident st.lsp-defs of
                     Some d | d.def-file == file && d.def-sig /= "" -> Some d.def-sig
-                    other -> case hash-map-lookup ident st.lsp-schemes of
+                    other -> case hash-map/lookup ident st.lsp-schemes of
                       Some s -> Some s
-                      None -> case hash-map-lookup bare st.lsp-schemes of
+                      None -> case hash-map/lookup bare st.lsp-schemes of
                         Some s -> Some s
                         None -> case other of
                           Some d | d.def-sig /= "" -> Some d.def-sig
@@ -1153,11 +1156,11 @@ collect-def-completions prefix defs schemes seen acc = case defs of
   [] -> (seen, acc)
   d : rest ->
     let lbl = d.def-name in
-    if not (generated-name lbl) && (length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
-      let detail = case hash-map-lookup lbl schemes of
+    if not (generated-name lbl) && (length prefix == 0 || string-starts-with prefix lbl) && (case hash-map/lookup lbl seen of None -> True; Some _ -> False) then
+      let detail = case hash-map/lookup lbl schemes of
             Some s -> s
             None -> d.def-sig in
-      collect-def-completions prefix rest schemes (hash-map-insert lbl 1 seen) ((CompItem lbl (d.def-kind) detail) : acc)
+      collect-def-completions prefix rest schemes (hash-map/insert lbl 1 seen) ((CompItem lbl (d.def-kind) detail) : acc)
     else collect-def-completions prefix rest schemes seen acc
 
 collect-iface-completions: String -> list/List LoadedInterface -> HashMap String Nat -> list/List CompItem -> list/List CompItem
@@ -1172,8 +1175,8 @@ collect-ival-completions prefix vals seen acc = case vals of
   [] -> (seen, acc)
   v : rest ->
     let lbl = v.name in
-    if not (generated-name lbl) && (length prefix == 0 || string-starts-with prefix lbl) && (case hash-map-lookup lbl seen of None -> True; Some _ -> False) then
-      collect-ival-completions prefix rest (hash-map-insert lbl 1 seen) ((CompItem lbl 3 (v.scheme)) : acc)
+    if not (generated-name lbl) && (length prefix == 0 || string-starts-with prefix lbl) && (case hash-map/lookup lbl seen of None -> True; Some _ -> False) then
+      collect-ival-completions prefix rest (hash-map/insert lbl 1 seen) ((CompItem lbl 3 (v.scheme)) : acc)
     else collect-ival-completions prefix rest seen acc
 
 comp-item-json: CompItem -> Json
@@ -1188,7 +1191,7 @@ completions-at st file line col =
         Some text -> prefix-before-pos text line col
         None -> "" in
   let bare-prefix = bare-ident raw-prefix in
-  let (seen1, acc1) = collect-def-completions bare-prefix (st.lsp-defs) (st.lsp-schemes) hash-map-empty [] in
+  let (seen1, acc1) = collect-def-completions bare-prefix (st.lsp-defs) (st.lsp-schemes) hash-map/empty [] in
   let all = collect-iface-completions bare-prefix (st.lsp-interfaces) seen1 acc1
       sorted = sort-by (\a b -> compare-str (a.comp-label) (b.comp-label)) all
   in JObj "isIncomplete" (JBool False)
@@ -1229,7 +1232,7 @@ classify-sem-tokens toks defs acc = case toks of
     if lt-virtual t then classify-sem-tokens rest defs acc
     else
       let sp = lt-span t
-          l = u64-to-nat-clamped (line sp)
+          l = u64-to-nat-clamped (lex/span-line sp)
           c = u64-to-nat-clamped (span-col sp)
       in case lt-token t of
         TWord w -> classify-sem-tokens rest defs ((SemTok l c (length w) 0) : acc)
@@ -1325,9 +1328,9 @@ semantic-tokens-for: LspState -> String -> Json
 semantic-tokens-for st file = case lookup file (st.lsp-docs) of
   None -> JObj "data" JArrEnd JObjEnd
   Some text ->
-    let lex-toks = case lex-source (to-bytes text) of
-          LexedTokens raw -> classify-sem-tokens raw (st.lsp-defs) []
-          LexedFail _ _ -> [] in
+    let lex-toks = case lex/source (to-bytes text) of
+          Tokens raw -> classify-sem-tokens raw (st.lsp-defs) []
+          Fail _ _ -> [] in
     let comments = scan-line-comments (string-lines text) 1 []
         all = sort-by compare-sem-tok (lex-toks <> comments)
         encoded = encode-sem-tokens all 0 0 []
@@ -1460,23 +1463,23 @@ lsp-ancestor-bases: String -> Nat -> list/List String -> list/List String
 lsp-ancestor-bases dir depth acc =
   if depth == 0 then reverse acc
   else
-    let c1 = path-to-string (path-join (path-from-string dir) (path-from-string "build/bootstrap/stage3/base.cpk"))
-        c2 = path-to-string (path-join (path-from-string dir) (path-from-string "build/modules/base.cpk"))
-        c3 = path-to-string (path-join (path-from-string dir) (path-from-string "base.cpk"))
+    let c1 = to-string (path/join (from-string dir) (from-string "build/bootstrap/stage3/base.cpk"))
+        c2 = to-string (path/join (from-string dir) (from-string "build/modules/base.cpk"))
+        c3 = to-string (path/join (from-string dir) (from-string "base.cpk"))
         next-acc = c3 : c2 : c1 : acc
     in if dir == "." || dir == "/" || dir == "" then reverse next-acc
        else
-         let up = path-dirname (path-from-string dir) in
+         let up = dirname (from-string dir) in
          if up == dir then reverse next-acc
          else lsp-ancestor-bases up (saturating-sub depth 1) next-acc
 
 lsp-exe-bases: [IO] list/List String
 lsp-exe-bases =
-  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+  case run (command (from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
     Ok (0, bs) -> case from-bytes bs of
       Some raw ->
         let exe = string-strip raw in
-        if exe == "" then [] else lsp-ancestor-bases (path-dirname (path-from-string exe)) 8 []
+        if exe == "" then [] else lsp-ancestor-bases (dirname (from-string exe)) 8 []
       None -> []
     _ -> []
 
@@ -1487,7 +1490,7 @@ same-surface: list/List Surface -> list/List Surface -> Bool
 same-surface before after = case (before, after) of
   ([], []) -> True
   (a : xs, b : ys) -> a.name == b.name && a.spelling == b.spelling &&
-    eq-u64 (line a.site) (line b.site) && eq-u64 (span-col a.site) (span-col b.site) &&
+    eq-u64 (lex/span-line a.site) (lex/span-line b.site) && eq-u64 (span-col a.site) (span-col b.site) &&
     same-surface xs ys
   _ -> False
 
@@ -1502,8 +1505,8 @@ lsp-semantic-fingerprint key text = case parse-program key (to-bytes text) of
 
 update-fingerprint: String -> Option (String, String) -> HashMap String (String, String) -> HashMap String (String, String)
 update-fingerprint key fp-opt fps = case fp-opt of
-  Some fp -> hash-map-insert key fp fps
-  None -> hash-map-delete key fps
+  Some fp -> hash-map/insert key fp fps
+  None -> hash-map/delete key fps
 
 handle-message: LspState -> Bytes -> [IO] (LspState, list/List Json, Bool)
 handle-message st body = case parse-json "<lsp>" body of
@@ -1527,7 +1530,7 @@ handle-message st body = case parse-json "<lsp>" body of
                           <> exe-cands
                           <> ["build/bootstrap/stage3/base.cpk", "../build/bootstrap/stage3/base.cpk", "base.cpk"]
                     try-load-first-interfaces candidates
-      let next = LspState root-uri root-path ifaces (st.lsp-explicit-ifaces) (st.lsp-docs) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (index-interface-schemes ifaces hash-map-empty) (st.lsp-fingerprints) (st.lsp-machines) False
+      let next = LspState root-uri root-path ifaces (st.lsp-explicit-ifaces) (st.lsp-docs) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (index-interface-schemes ifaces hash-map/empty) (st.lsp-fingerprints) (st.lsp-machines) False
       (next, [result-response id-opt initialize-result], False)
     else if method == "initialized" || method == "workspace/didChangeConfiguration" then
       (st, [], False)
@@ -1562,7 +1565,7 @@ handle-message st body = case parse-json "<lsp>" body of
         let st1 = LspState (st.lsp-root-uri) (st.lsp-root-path) (st.lsp-interfaces) (st.lsp-explicit-ifaces) (upsert-doc key text (st.lsp-docs)) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (st.lsp-schemes) fps1 (st.lsp-machines) (st.lsp-shutdown) in
         if is-core-uri key then (st1, [publish-single-note st1 key text], False)
         else
-          let same-semantic = case (hash-map-lookup key (st.lsp-fingerprints), new-fp) of
+          let same-semantic = case (hash-map/lookup key (st.lsp-fingerprints), new-fp) of
                 (Some (t1, b1), Some (t2, b2)) | t1 == t2 && b1 == b2 -> case prev-text of
                   Some old -> same-surface (surface-items old) (surface-items text)
                   None -> False
@@ -1574,7 +1577,7 @@ handle-message st body = case parse-json "<lsp>" body of
     else if method == "textDocument/didClose" then
       let uri = extract-doc-uri params
           key = key-of-uri st uri
-          fps1 = hash-map-delete key (st.lsp-fingerprints)
+          fps1 = hash-map/delete key (st.lsp-fingerprints)
           st1 = LspState (st.lsp-root-uri) (st.lsp-root-path) (st.lsp-interfaces) (st.lsp-explicit-ifaces) (remove-doc key (st.lsp-docs)) (st.lsp-diags) (st.lsp-goals) (st.lsp-defs) (st.lsp-schemes) fps1 (st.lsp-machines) (st.lsp-shutdown)
           st2 = reanalyze st1
       in (st2, [diagnostics-note uri []], False)
@@ -1765,7 +1768,7 @@ run-proof-state-cli manifest-opt extra-args =
     None -> do
       _ <- ioWrite (to-bytes "usage: cinch proof-state <file.cinch> [--line N] [--json] [--interfaces MANIFEST]\n")
       1
-    Some file-path -> case fs-read (path-from-string file-path) of
+    Some file-path -> case read (from-string file-path) of
       Err _ -> do
         _ <- ioWrite (to-bytes (concat-all ["proof-state: cannot read ", file-path, "\n"]))
         1
@@ -1781,7 +1784,7 @@ run-proof-state-cli manifest-opt extra-args =
                 None -> ([], False)
           case loaded-pair of
             (ifaces, explicit) -> do
-              let st0 = LspState "" "" ifaces explicit [(file-path, src)] [] [] [] hash-map-empty hash-map-empty [] False
+              let st0 = LspState "" "" ifaces explicit [(file-path, src)] [] [] [] hash-map/empty hash-map/empty [] False
               let st1 = reanalyze st0
               let matched = filter-goals-line (parsed.ps-line) (st1.lsp-goals)
               case parsed.ps-json of

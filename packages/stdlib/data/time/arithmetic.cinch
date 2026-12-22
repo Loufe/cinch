@@ -90,6 +90,9 @@
 --     `Span Clock` for times and timestamps), so each type has its own
 --     function.
 
+import data/time/span as span
+import data/time/timestamp as timestamp
+import data/time/unit as unit
 import data/bool as bool
 import data/machine
 import data/wide
@@ -99,10 +102,16 @@ import data/ordering
 import algebra/arithmetic
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/timestamp
-import data/time/span
+import data/time/unit (
+  TimeUnit, Year, Day, Hour, Second, Nanosecond, rank, larger-of, is-calendar, RoundMode, Trunc,
+  HalfExpand, round-mode-negate, round-i128, round-i128-as-if-positive, round-increment-ok,
+  timestamp-increment-ok, LargestOption, RoundingOptions)
+import data/time/duration (total-nanos)
+import data/time/timestamp (Timestamp, from-unix-nanos-i128, to-unix-nanos)
+import data/time/span (
+  Span, Class, Clock, Calendar, Error, UnitLimit, NeedsAnchor, BadUnits, BadIncrement, OutOfRange,
+  with-days, to-calendar, time-nanos, to-duration-checked, add-to-date, add-to-datetime,
+  difference-civil, difference-nanos)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
@@ -112,16 +121,16 @@ import data/time/date-time as DT
 
 export date-add-span, date-sub-span
 export datetime-add-span, datetime-sub-span
-export time-add-span-wrapping, time-sub-span-wrapping
+export add-span-wrapping, sub-span-wrapping
 export timestamp-add-span, timestamp-sub-span
 export Difference, difference-default, difference-largest
 export date-until, date-since, date-until-with, date-since-with
 export datetime-until, datetime-since, datetime-until-with, datetime-since-with
-export time-until, time-since, time-until-with, time-since-with
+export until, since, until-with, since-with
 export timestamp-until-span, timestamp-since-span
 export timestamp-until-span-with, timestamp-since-span-with
 export Round, round-default, round-to
-export time-round, datetime-round, timestamp-round
+export round, datetime-round, timestamp-round
 
 
 -- -----------------------------------------------------------------
@@ -145,20 +154,20 @@ rem-day a = case checked-rem-i128 a day-ns of
 -- The date `s` after `x` (header: largest unit first, the day
 -- constrained, the clock units balanced into whole days). `None`
 -- when the result leaves -9999-01-01..=9999-12-31.
-date-add-span: forall (c: SpanClass). Span c -> Date -> Option Date
-date-add-span s x = span-add-to-date s x
+date-add-span: forall (c: Class). Span c -> Date -> Option Date
+date-add-span s x = add-to-date s x
 
-date-sub-span: forall (c: SpanClass). Span c -> Date -> Option Date
-date-sub-span s x = span-add-to-date (span-negate s) x
+date-sub-span: forall (c: Class). Span c -> Date -> Option Date
+date-sub-span s x = add-to-date (span/negate s) x
 
 -- The date-time `s` after `x`: 2024-02-01T17:30 plus 1 month 1 hour
 -- 30 minutes is 2024-03-01T19:00. `None` when the date leaves the
 -- range.
-datetime-add-span: forall (c: SpanClass). Span c -> DateTime -> Option DateTime
-datetime-add-span s x = span-add-to-datetime s x
+datetime-add-span: forall (c: Class). Span c -> DateTime -> Option DateTime
+datetime-add-span s x = add-to-datetime s x
 
-datetime-sub-span: forall (c: SpanClass). Span c -> DateTime -> Option DateTime
-datetime-sub-span s x = span-add-to-datetime (span-negate s) x
+datetime-sub-span: forall (c: Class). Span c -> DateTime -> Option DateTime
+datetime-sub-span s x = add-to-datetime (span/negate s) x
 
 -- The time of day `s` after `t`, wrapping around midnight. The
 -- span's calendar units (days and larger) are ignored, as Temporal
@@ -167,26 +176,26 @@ datetime-sub-span s x = span-add-to-datetime (span-negate s) x
 -- The clock nanoseconds (below 1.3e21) are reduced modulo one day
 -- first, so the count handed to lane B's wrapping addition is within
 -- +-86399999999999 and the narrowing is exact.
-time-add-span-wrapping: forall (c: SpanClass). Span c -> TimeOfDay -> TimeOfDay
-time-add-span-wrapping s t = case T/add-nanos-wrapping (wrapping-i128-to-i64 (rem-day (span-time-nanos s))) t of
+add-span-wrapping: forall (c: Class). Span c -> TimeOfDay -> TimeOfDay
+add-span-wrapping s t = case T/add-nanos-wrapping (wrapping-i128-to-i64 (rem-day (time-nanos s))) t of
   (_, r) -> r
 
-time-sub-span-wrapping: forall (c: SpanClass). Span c -> TimeOfDay -> TimeOfDay
-time-sub-span-wrapping s t = time-add-span-wrapping (span-negate s) t
+sub-span-wrapping: forall (c: Class). Span c -> TimeOfDay -> TimeOfDay
+sub-span-wrapping s t = add-span-wrapping (span/negate s) t
 
 -- The instant `s` after `t`. Only clock units are allowed
 -- (Instant.prototype.add).
 --   Err SpanNeedsAnchor  a day or larger unit of `s` is non-zero
 --   Err SpanOutOfRange   the result leaves the timestamp range
-timestamp-add-span: forall (c: SpanClass). Span c -> Timestamp -> Result SpanError Timestamp
-timestamp-add-span s t = case span-to-duration-checked s of
-  None -> Err SpanNeedsAnchor
-  Some d -> case timestamp-checked-add t d of
-    None -> Err SpanOutOfRange
+timestamp-add-span: forall (c: Class). Span c -> Timestamp -> Result Error Timestamp
+timestamp-add-span s t = case to-duration-checked s of
+  None -> Err NeedsAnchor
+  Some d -> case timestamp/checked-add t d of
+    None -> Err OutOfRange
     Some r -> Ok r
 
-timestamp-sub-span: forall (c: SpanClass). Span c -> Timestamp -> Result SpanError Timestamp
-timestamp-sub-span s t = timestamp-add-span (span-negate s) t
+timestamp-sub-span: forall (c: Class). Span c -> Timestamp -> Result Error Timestamp
+timestamp-sub-span s t = timestamp-add-span (span/negate s) t
 
 -- -----------------------------------------------------------------
 -- Difference options (T7).
@@ -224,7 +233,7 @@ data Settings
   | MkSettings: TimeUnit -> TimeUnit -> I64 -> RoundMode -> Settings
 
 in-group: TimeUnit -> TimeUnit -> TimeUnit -> Bool
-in-group lo hi u = unit-rank u >= unit-rank lo && unit-rank u <= unit-rank hi
+in-group lo hi u = rank u >= rank lo && rank u <= rank hi
 
 -- GetDifferenceSettings. `lo..=hi` is the unit group the operand type
 -- allows, `fallback` its default smallest unit, `floor-largest` its
@@ -233,7 +242,7 @@ in-group lo hi u = unit-rank u >= unit-rank lo && unit-rank u <= unit-rank hi
 --                     smaller than the smallest
 -- (The increment is validated by the engine, against the smallest
 -- unit.)
-settings: Bool -> TimeUnit -> TimeUnit -> TimeUnit -> TimeUnit -> Difference -> Result SpanError Settings
+settings: Bool -> TimeUnit -> TimeUnit -> TimeUnit -> TimeUnit -> Difference -> Result Error Settings
 settings negate lo hi fallback floor-largest o = case o of
   MkDifference l s inc mode ->
     let smallest = case s of
@@ -241,15 +250,15 @@ settings negate lo hi fallback floor-largest o = case o of
                      None -> fallback in
     let largest = case l of
                     Some u -> u
-                    None -> unit-larger-of floor-largest smallest in
-    if bool/not (in-group lo hi smallest) || bool/not (in-group lo hi largest) then Err SpanBadUnits
-    else if unit-rank largest < unit-rank smallest then Err SpanBadUnits
+                    None -> larger-of floor-largest smallest in
+    if bool/not (in-group lo hi smallest) || bool/not (in-group lo hi largest) then Err BadUnits
+    else if rank largest < rank smallest then Err BadUnits
     else Ok (MkSettings largest smallest inc (if negate then round-mode-negate mode else mode))
 
-negated: forall (c: SpanClass). Result SpanError (Span c) -> Result SpanError (Span c)
+negated: forall (c: Class). Result Error (Span c) -> Result Error (Span c)
 negated r = case r of
   Err e -> Err e
-  Ok s -> Ok (span-negate s)
+  Ok s -> Ok (span/negate s)
 
 -- -----------------------------------------------------------------
 -- Dates.
@@ -259,20 +268,20 @@ negated r = case r of
 -- Total: the whole range is 7304483 days, inside the day limit, so
 -- the `None` arm is unreachable.
 date-until: Date -> Date -> Span Calendar
-date-until a b = case span-with-days (D/diff-days a b) span-zero of
+date-until a b = case with-days (D/diff-days a b) span/zero of
   Some s -> s
-  None -> span-to-calendar span-zero
+  None -> to-calendar span/zero
 
 -- The days since `b`, to `a`: the negation of `date-until a b`.
 date-since: Date -> Date -> Span Calendar
-date-since a b = span-negate (date-until a b)
+date-since a b = span/negate (date-until a b)
 
-date-difference: Bool -> Difference -> Date -> Date -> Result SpanError (Span Calendar)
+date-difference: Bool -> Difference -> Date -> Date -> Result Error (Span Calendar)
 date-difference negate o a b = case settings negate Day Year Day Day o of
   Err e -> Err e
   Ok st -> case st of
     MkSettings largest smallest inc mode ->
-      span-difference-civil largest smallest inc mode (DT/from-date a) (DT/from-date b)
+      difference-civil largest smallest inc mode (DT/from-date a) (DT/from-date b)
 
 -- The span from `a` to `b` under the options. Units are `Day` to
 -- `Year`; the default smallest unit is `Day`.
@@ -282,10 +291,10 @@ date-difference negate o a b = case settings negate Day Year Day Day o of
 --   Err SpanBadIncrement  the increment is below 1 or above
 --                         1000000000
 --   Err SpanOutOfRange    a rounding candidate leaves the date range
-date-until-with: Difference -> Date -> Date -> Result SpanError (Span Calendar)
+date-until-with: Difference -> Date -> Date -> Result Error (Span Calendar)
 date-until-with o a b = date-difference False o a b
 
-date-since-with: Difference -> Date -> Date -> Result SpanError (Span Calendar)
+date-since-with: Difference -> Date -> Date -> Result Error (Span Calendar)
 date-since-with o a b = negated (date-difference True o a b)
 
 -- -----------------------------------------------------------------
@@ -298,18 +307,18 @@ date-since-with o a b = negated (date-difference True o a b)
 -- 7304483 days and less than a day of clock units, all inside their
 -- limits, and nothing is rounded, so the `Err` arm is unreachable.
 datetime-until: DateTime -> DateTime -> Span Calendar
-datetime-until a b = case span-difference-civil Day Nanosecond 1 Trunc a b of
+datetime-until a b = case difference-civil Day Nanosecond 1 Trunc a b of
   Ok s -> s
-  Err _ -> span-to-calendar span-zero
+  Err _ -> to-calendar span/zero
 
 datetime-since: DateTime -> DateTime -> Span Calendar
-datetime-since a b = span-negate (datetime-until a b)
+datetime-since a b = span/negate (datetime-until a b)
 
-datetime-difference: Bool -> Difference -> DateTime -> DateTime -> Result SpanError (Span Calendar)
+datetime-difference: Bool -> Difference -> DateTime -> DateTime -> Result Error (Span Calendar)
 datetime-difference negate o a b = case settings negate Nanosecond Year Nanosecond Day o of
   Err e -> Err e
   Ok st -> case st of
-    MkSettings largest smallest inc mode -> span-difference-civil largest smallest inc mode a b
+    MkSettings largest smallest inc mode -> difference-civil largest smallest inc mode a b
 
 -- The span from `a` to `b` under the options; every unit is allowed.
 --   Err SpanBadUnits      largest below smallest
@@ -317,10 +326,10 @@ datetime-difference negate o a b = case settings negate Nanosecond Year Nanoseco
 --                         smallest unit
 --   Err SpanOutOfRange    a rounding candidate leaves the date range
 --   Err SpanUnitLimit     a unit of the result passes its limit
-datetime-until-with: Difference -> DateTime -> DateTime -> Result SpanError (Span Calendar)
+datetime-until-with: Difference -> DateTime -> DateTime -> Result Error (Span Calendar)
 datetime-until-with o a b = datetime-difference False o a b
 
-datetime-since-with: Difference -> DateTime -> DateTime -> Result SpanError (Span Calendar)
+datetime-since-with: Difference -> DateTime -> DateTime -> Result Error (Span Calendar)
 datetime-since-with o a b = negated (datetime-difference True o a b)
 
 -- -----------------------------------------------------------------
@@ -330,30 +339,30 @@ datetime-since-with o a b = negated (datetime-difference True o a b)
 -- The span from `a` to `b` within one day, in hours and smaller;
 -- negative when `b` is the earlier time (no wrapping). Total: less
 -- than 24 hours, so the `Err` arm is unreachable.
-time-until: TimeOfDay -> TimeOfDay -> Span Clock
-time-until a b = case span-difference-nanos Hour Nanosecond 1 Trunc (i64-to-i128 (T/diff-nanos a b)) of
+until: TimeOfDay -> TimeOfDay -> Span Clock
+until a b = case difference-nanos Hour Nanosecond 1 Trunc (i64-to-i128 (T/diff-nanos a b)) of
   Ok s -> s
-  Err _ -> span-zero
+  Err _ -> span/zero
 
-time-since: TimeOfDay -> TimeOfDay -> Span Clock
-time-since a b = span-negate (time-until a b)
+since: TimeOfDay -> TimeOfDay -> Span Clock
+since a b = span/negate (until a b)
 
-nanos-difference: Bool -> TimeUnit -> Difference -> I128 -> Result SpanError (Span Clock)
+nanos-difference: Bool -> TimeUnit -> Difference -> I128 -> Result Error (Span Clock)
 nanos-difference negate floor-largest o nanos = case settings negate Nanosecond Hour Nanosecond floor-largest o of
   Err e -> Err e
   Ok st -> case st of
-    MkSettings largest smallest inc mode -> span-difference-nanos largest smallest inc mode nanos
+    MkSettings largest smallest inc mode -> difference-nanos largest smallest inc mode nanos
 
 -- Units are `Nanosecond` to `Hour`; the default largest unit is
 -- `Hour`.
 --   Err SpanBadUnits      a calendar unit, or largest below smallest
 --   Err SpanBadIncrement  the increment is not valid for the
 --                         smallest unit
-time-until-with: Difference -> TimeOfDay -> TimeOfDay -> Result SpanError (Span Clock)
-time-until-with o a b = nanos-difference False Hour o (i64-to-i128 (T/diff-nanos a b))
+until-with: Difference -> TimeOfDay -> TimeOfDay -> Result Error (Span Clock)
+until-with o a b = nanos-difference False Hour o (i64-to-i128 (T/diff-nanos a b))
 
-time-since-with: Difference -> TimeOfDay -> TimeOfDay -> Result SpanError (Span Clock)
-time-since-with o a b = negated (nanos-difference True Hour o (i64-to-i128 (T/diff-nanos a b)))
+since-with: Difference -> TimeOfDay -> TimeOfDay -> Result Error (Span Clock)
+since-with o a b = negated (nanos-difference True Hour o (i64-to-i128 (T/diff-nanos a b)))
 
 -- -----------------------------------------------------------------
 -- Timestamps.
@@ -364,12 +373,12 @@ time-since-with o a b = negated (nanos-difference True Hour o (i64-to-i128 (T/di
 -- 631107417600 seconds, the second limit, so the `Err` arm is
 -- unreachable.
 timestamp-until-span: Timestamp -> Timestamp -> Span Clock
-timestamp-until-span a b = case span-difference-nanos Second Nanosecond 1 Trunc (duration-total-nanos (timestamp-until a b)) of
+timestamp-until-span a b = case difference-nanos Second Nanosecond 1 Trunc (total-nanos (timestamp/until a b)) of
   Ok s -> s
-  Err _ -> span-zero
+  Err _ -> span/zero
 
 timestamp-since-span: Timestamp -> Timestamp -> Span Clock
-timestamp-since-span a b = span-negate (timestamp-until-span a b)
+timestamp-since-span a b = span/negate (timestamp-until-span a b)
 
 -- Units are `Nanosecond` to `Hour`; the default largest unit is
 -- `Second`.
@@ -379,11 +388,11 @@ timestamp-since-span a b = span-negate (timestamp-until-span a b)
 --   Err SpanUnitLimit     a unit of the result passes its limit
 --                         (the whole range in nanoseconds does not
 --                         fit the nanosecond unit)
-timestamp-until-span-with: Difference -> Timestamp -> Timestamp -> Result SpanError (Span Clock)
-timestamp-until-span-with o a b = nanos-difference False Second o (duration-total-nanos (timestamp-until a b))
+timestamp-until-span-with: Difference -> Timestamp -> Timestamp -> Result Error (Span Clock)
+timestamp-until-span-with o a b = nanos-difference False Second o (total-nanos (timestamp/until a b))
 
-timestamp-since-span-with: Difference -> Timestamp -> Timestamp -> Result SpanError (Span Clock)
-timestamp-since-span-with o a b = negated (nanos-difference True Second o (duration-total-nanos (timestamp-until a b)))
+timestamp-since-span-with: Difference -> Timestamp -> Timestamp -> Result Error (Span Clock)
+timestamp-since-span-with o a b = negated (nanos-difference True Second o (total-nanos (timestamp/until a b)))
 
 -- -----------------------------------------------------------------
 -- Rounding values.
@@ -416,17 +425,17 @@ instance RoundingOptions_Round: RoundingOptions Round
 -- The quantum is at most one day and divides it, and the input is
 -- below one day, so the kernel cannot refuse; its `None` arm is
 -- mapped to a refusal anyway.
-round-of-day: Bool -> Round -> TimeOfDay -> Result SpanError I128
+round-of-day: Bool -> Round -> TimeOfDay -> Result Error I128
 round-of-day allow-day o t = case o of
   MkRound unit inc mode ->
-    if unit-is-calendar unit && bool/not (allow-day && unit-eq unit Day) then Err SpanBadUnits
-    else if bool/not (unit-round-increment-ok unit inc) then Err SpanBadIncrement
+    if is-calendar unit && bool/not (allow-day && unit/eq unit Day) then Err BadUnits
+    else if bool/not (round-increment-ok unit inc) then Err BadIncrement
     else
-      let len = case unit-nanos unit of
+      let len = case unit/nanos unit of
                   Some n -> n
                   None -> day-ns in
       case round-i128 mode (wrapping-mul-i128 len (i64-to-i128 inc)) (i64-to-i128 (T/to-nanos-of-day t)) of
-        None -> Err SpanUnitLimit
+        None -> Err UnitLimit
         Some r -> Ok r
 
 -- A rounded count of at most one day as a time of day: exactly one
@@ -442,8 +451,8 @@ wrapped-time r = case T/from-nanos-of-day (wrapping-i128-to-i64 (rem-day r)) of
 --   Err SpanBadUnits      a calendar unit
 --   Err SpanBadIncrement  the increment does not divide the next
 --                         larger unit, or equals it
-time-round: Round -> TimeOfDay -> Result SpanError TimeOfDay
-time-round o t = case round-of-day False o t of
+round: Round -> TimeOfDay -> Result Error TimeOfDay
+round o t = case round-of-day False o t of
   Err e -> Err e
   Ok r -> Ok (wrapped-time r)
 
@@ -454,13 +463,13 @@ time-round o t = case round-of-day False o t of
 --   Err SpanBadIncrement  as for `time-round`; for `Day`, anything
 --                         but 1
 --   Err SpanOutOfRange    the carry leaves the date range
-datetime-round: Round -> DateTime -> Result SpanError DateTime
-datetime-round o x = case round-of-day True o (DT/time-part x) of
+datetime-round: Round -> DateTime -> Result Error DateTime
+datetime-round o x = case round-of-day True o (DT/part x) of
   Err e -> Err e
   Ok r ->
     if lt-i128 r day-ns then Ok (DT/datetime (DT/date-part x) (wrapped-time r))
     else case D/tomorrow (DT/date-part x) of
-      None -> Err SpanOutOfRange
+      None -> Err OutOfRange
       Some d -> Ok (DT/datetime d T/midnight)
 
 -- Round an instant (Instant.prototype.round). The increment, in its
@@ -474,14 +483,14 @@ datetime-round o x = case round-of-day True o (DT/time-part x) of
 -- The quantum is at most 86400e9 and the count within +-3.8e20, so
 -- the kernel cannot refuse; its `None` arm is mapped to a refusal
 -- anyway.
-timestamp-round: Round -> Timestamp -> Result SpanError Timestamp
+timestamp-round: Round -> Timestamp -> Result Error Timestamp
 timestamp-round o t = case o of
-  MkRound unit inc mode -> case unit-nanos unit of
-    None -> Err SpanBadUnits
+  MkRound unit inc mode -> case unit/nanos unit of
+    None -> Err BadUnits
     Some len ->
-      if bool/not (unit-timestamp-increment-ok unit inc) then Err SpanBadIncrement
-      else case round-i128-as-if-positive mode (wrapping-mul-i128 len (i64-to-i128 inc)) (timestamp-to-unix-nanos t) of
-        None -> Err SpanUnitLimit
-        Some r -> case timestamp-from-unix-nanos-i128 r of
-          None -> Err SpanOutOfRange
+      if bool/not (timestamp-increment-ok unit inc) then Err BadIncrement
+      else case round-i128-as-if-positive mode (wrapping-mul-i128 len (i64-to-i128 inc)) (to-unix-nanos t) of
+        None -> Err UnitLimit
+        Some r -> case from-unix-nanos-i128 r of
+          None -> Err OutOfRange
           Some v -> Ok v

@@ -9,33 +9,33 @@ import data/machine hiding (BigEndian, LittleEndian)
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join, slice)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join, slice)
 import data/wide
 import prim/wide (cpu-has-sha3, cpu-has-avx512, clmul-u64-hi, clmul-u64-lo-hi, simd-eor3-u128)
 import text/binary
 
-export crc32-size
-export Crc32Table, crc32-table, crc32-table-entry, crc32-table-entries
-export crc32-table-sum, crc32-table-update
-export Crc32State, crc32-state, crc32-state-update, crc32-state-reset
-export crc32-state-size, crc32-state-block-size, crc32-state-word
-export crc32-state-sum, crc32-state-append, crc32-state-save, crc32-state-append-save, crc32-state-load
-export Crc32StateError, InvalidCrc32StateIdentifier, InvalidCrc32StateSize, Crc32StateTableMismatch, crc32-state-error-message
+export size
+export Table, table, table-entry, table-entries
+export table-sum, table-update
+export State, state, state-update, state-reset
+export state-size, state-block-size, state-word
+export state-sum, state-append, state-save, state-append-save, state-load
+export StateError, InvalidCrc32StateIdentifier, InvalidCrc32StateSize, StateTableMismatch, state-error-message
 
 
 -- | Number of bytes in a CRC-32 digest.
-crc32-size: Nat
-crc32-size = 4
+size: Nat
+size = 4
 
 -- | Private little-endian Slice-by-8 tables (8 x 256 U32 = 8192 bytes),
 -- IEEE checkpoint fingerprint of table 0, and reflected polynomial.
-data Crc32Table
+data Table
   -- | Private owned Slice-by-8 storage, table-0 fingerprint, and reflected polynomial.
-  | CrcTable: Bytes -> U32 -> U32 -> Crc32Table
+  | CrcTable: Bytes -> U32 -> U32 -> Table
 
 -- | Prepare all 8 x 256 Slice-by-8 entries for any reflected polynomial.
-crc32-table: U32 -> Crc32Table
-crc32-table poly = do
+table: U32 -> Table
+table poly = do
   let
     storage = new 8192
     checksum = fill-table storage poly 0 (not (0: U32))
@@ -48,7 +48,7 @@ fill-table storage poly index acc =
   let pos = index * 4 in
   if index < 256 && pos + 4 <= len storage then do
     let word = advance poly (wrapping-i64-to-u32 (to-i64 index)) 8
-    bytes-write-le32 storage (to-i64 pos) word
+    write-le32 storage (to-i64 pos) word
     fill-table storage poly (index + 1) (fingerprint-word acc word)
   else acc
 
@@ -65,7 +65,7 @@ fill-slices storage slice index =
       prev = table-word storage prev-off
       low = u8-to-nat (wrapping-u32-to-u8 prev)
       next = (prev >> 8) ^ table-word storage (low * 4)
-    if cur-off + 4 <= len storage then bytes-write-le32 storage (to-i64 cur-off) next else ()
+    if cur-off + 4 <= len storage then write-le32 storage (to-i64 cur-off) next else ()
     fill-slices storage slice (index + 1)
 
 -- | Apply a reflected polynomial for the requested number of bits.
@@ -90,36 +90,36 @@ fingerprint-word acc word =
 
 -- | Read a complete little-endian entry from private table storage.
 table-word: Bytes -> Nat -> U32
-table-word storage pos = if pos + 4 <= len storage then bytes-read-le32 storage (to-i64 pos) else 0
+table-word storage pos = if pos + 4 <= len storage then read-le32 storage (to-i64 pos) else 0
 
 -- | Observe a base entry at an index in 0..255; other indices return None.
-crc32-table-entry: Crc32Table -> Nat -> Option U32
-crc32-table-entry table index =
+table-entry: Table -> Nat -> Option U32
+table-entry table index =
   if index < 256 then case table of
     CrcTable storage sum _ -> Some (table-word storage (index * 4))
   else None
 
 -- | Return all 256 base entries in index order without exposing the owned backing bytes.
-crc32-table-entries: Crc32Table -> list/List U32
-crc32-table-entries table = entries table 0
+table-entries: Table -> list/List U32
+table-entries table = entries table 0
 
 -- | Collect the bounded base-table view; scalar values cannot alias mutable storage.
-entries: Crc32Table -> Nat -> list/List U32
+entries: Table -> Nat -> list/List U32
 entries table index =
-  if index < 256 then case crc32-table-entry table index of
+  if index < 256 then case table-entry table index of
     Some word -> list/Cons word (entries table (index + 1))
     None -> list/Nil
   else list/Nil
 
 -- | Checksum all bytes from the initial zero state with a reusable prepared table.
-crc32-table-sum: Crc32Table -> Bytes -> U32
-crc32-table-sum table input = crc32-table-update table 0 input
+table-sum: Table -> Bytes -> U32
+table-sum table input = table-update table 0 input
 
 -- | Continue any finished checksum using a prepared polynomial table.
 -- Empty input preserves every supplied bit; inputs and table storage are never modified.
 #[multiversion]
-crc32-table-update: Crc32Table -> U32 -> Bytes -> U32
-crc32-table-update table previous input = case table of
+table-update: Table -> U32 -> Bytes -> U32
+table-update table previous input = case table of
   CrcTable storage _ poly ->
     let
       acc0 = not previous
@@ -332,37 +332,37 @@ update-from storage input pos acc =
   else acc
 
 -- | An immutable checksum accumulator retaining its immutable prepared table.
-data Crc32State
+data State
   -- | Private table and complete finished checksum word.
-  | CrcState: Crc32Table -> U32 -> Crc32State
+  | CrcState: Table -> U32 -> State
 
 -- | Start an accumulator at zero with the supplied prepared table.
-crc32-state: Crc32Table -> Crc32State
-crc32-state table = CrcState table 0
+state: Table -> State
+state table = CrcState table 0
 
 -- | Consume a chunk without changing any earlier state, input buffer or table.
-crc32-state-update: Crc32State -> Bytes -> Crc32State
-crc32-state-update state input = case state of CrcState table word -> CrcState table (crc32-table-update table word input)
+state-update: State -> Bytes -> State
+state-update state input = case state of CrcState table word -> CrcState table (table-update table word input)
 
 -- | Return a zero accumulator retaining the same prepared polynomial table.
-crc32-state-reset: Crc32State -> Crc32State
-crc32-state-reset state = case state of CrcState table word -> CrcState table 0
+state-reset: State -> State
+state-reset state = case state of CrcState table word -> CrcState table 0
 
 -- | Digest size in bytes, always four.
-crc32-state-size: Crc32State -> Nat
-crc32-state-size state = crc32-size
+state-size: State -> Nat
+state-size state = size
 
 -- | Input block size in bytes, always one; updates accept any chunk length.
-crc32-state-block-size: Crc32State -> Nat
-crc32-state-block-size state = 1
+state-block-size: State -> Nat
+state-block-size state = 1
 
 -- | Observe the complete numeric checksum without advancing or resetting.
-crc32-state-word: Crc32State -> U32
-crc32-state-word state = case state of CrcState table word -> word
+state-word: State -> U32
+state-word state = case state of CrcState table word -> word
 
 -- | Return four fresh digest bytes in network order without changing the state.
-crc32-state-sum: Crc32State -> Bytes
-crc32-state-sum state = binary-u32 BigEndian (crc32-state-word state)
+state-sum: State -> Bytes
+state-sum state = u32 BigEndian (state-word state)
 
 -- | Join two byte intervals in fresh storage without retaining mutable aliases.
 join: Bytes -> Bytes -> Bytes
@@ -375,49 +375,49 @@ join first last = do
   out
 
 -- | Append the network-order digest to a copied prefix without changing either argument.
-crc32-state-append: Bytes -> Crc32State -> Bytes
-crc32-state-append prefix state = join prefix (crc32-state-sum state)
+state-append: Bytes -> State -> Bytes
+state-append prefix state = join prefix (state-sum state)
 
 -- | Return a twelve-byte checkpoint: ASCII crc, version 1, table fingerprint and checksum.
 -- Both words use network order. The fingerprint identifies the complete base table.
-crc32-state-save: Crc32State -> Bytes
-crc32-state-save state = case state of
+state-save: State -> Bytes
+state-save state = case state of
   CrcState table word -> case table of
-    CrcTable storage sum _ -> join (from-u8s [99, 114, 99, 1]) (join (binary-u32 BigEndian sum) (binary-u32 BigEndian word))
+    CrcTable storage sum _ -> join (from-u8s [99, 114, 99, 1]) (join (u32 BigEndian sum) (u32 BigEndian word))
 
 -- | Append a complete checkpoint to a copied prefix, preserving the state.
-crc32-state-append-save: Bytes -> Crc32State -> Bytes
-crc32-state-append-save prefix state = join prefix (crc32-state-save state)
+state-append-save: Bytes -> State -> Bytes
+state-append-save prefix state = join prefix (state-save state)
 
 -- | A checkpoint's identifier, exact byte size or prepared table does not match.
-data Crc32StateError
+data StateError
   -- | The four-byte crc/version identifier is absent or does not match.
-  | InvalidCrc32StateIdentifier: Crc32StateError
+  | InvalidCrc32StateIdentifier: StateError
   -- | Expected complete checkpoint size and actual input length.
-  | InvalidCrc32StateSize: Nat -> Nat -> Crc32StateError
+  | InvalidCrc32StateSize: Nat -> Nat -> StateError
   -- | Expected table fingerprint and actual checkpoint fingerprint, in that order.
-  | Crc32StateTableMismatch: U32 -> U32 -> Crc32StateError
+  | StateTableMismatch: U32 -> U32 -> StateError
 
 -- | Render a checkpoint diagnostic, including complete expected and actual byte lengths.
-crc32-state-error-message: Crc32StateError -> String
-crc32-state-error-message error = case error of
+state-error-message: StateError -> String
+state-error-message error = case error of
   InvalidCrc32StateIdentifier -> "CRC-32 state identifier is invalid"
   InvalidCrc32StateSize expected actual -> concat "CRC-32 state requires " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
-  Crc32StateTableMismatch expected actual -> "CRC-32 state table does not match"
+  StateTableMismatch expected actual -> "CRC-32 state table does not match"
 
 -- | Restore a checkpoint against the supplied immutable table without retaining input bytes.
 -- Identifier checks precede exact-size checks, which precede table matching. Every checksum word is accepted.
-crc32-state-load: Crc32Table -> Bytes -> Result Crc32StateError Crc32State
-crc32-state-load table input =
+state-load: Table -> Bytes -> Result StateError State
+state-load table input =
   if 4 <= len input then
     if get input 0 == 99 && get input 1 == 114 && get input 2 == 99 && get input 3 == 1 then
-      if len input == 12 then case binary-read-u32 BigEndian input 4 of
+      if len input == 12 then case read-u32 BigEndian input 4 of
         Ok actual -> case table of
           CrcTable storage expected _ ->
-            if actual == expected then case binary-read-u32 BigEndian input 8 of
+            if actual == expected then case read-u32 BigEndian input 8 of
               Ok word -> Ok (CrcState table word)
               Err error -> Err (InvalidCrc32StateSize 12 (len input))
-            else Err (Crc32StateTableMismatch expected actual)
+            else Err (StateTableMismatch expected actual)
         Err error -> Err (InvalidCrc32StateSize 12 (len input))
       else Err (InvalidCrc32StateSize 12 (len input))
     else Err InvalidCrc32StateIdentifier

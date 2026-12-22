@@ -18,19 +18,19 @@ import prim/atomic
 import prim/simd-ext
 import prim/wide (cpu-has-sme, cpu-has-sve, cpu-has-avx512, cpu-has-avx2, wide-xor-mask-dma)
 
-export ws-mask-rotate
-export ws-mask-bytes-in-place
-export ws-mask-bytes-in-place-at-phase
-export ws-mask-dma-in-place
-export ws-mask-dma-in-place-at-phase
+export ws-rotate
+export ws-bytes-in-place
+export ws-bytes-in-place-at-phase
+export ws-dma-in-place
+export ws-dma-in-place-at-phase
 
 -- | Rotate a little-endian 4-byte WebSocket masking key `[m0, m1, m2, m3]` by
 -- `advance` bytes so streaming/chunked masking preserves exact RFC 6455 key phase:
 -- `m'[i] = m[(i + advance) mod 4]`.
 #[inline(always)]
 #[no-alloc]
-ws-mask-rotate: U32 -> U32 -> U32
-ws-mask-rotate mask advance =
+ws-rotate: U32 -> U32 -> U32
+ws-rotate mask advance =
   let shift = wrapping-shl-u32 (bit-and-u32 advance 3) 3 in
   rotate-right-u32 mask shift
 
@@ -90,8 +90,8 @@ ws-mask-bytes-loop16 b pos lim16 lim4 end mask128 mask =
 -- | Mask/unmask `b[off..off+len)` (clamped to `bytes-len b`) in place with the
 -- little-endian 4-byte WebSocket `mask`. Involution: applying twice restores `b`.
 #[no-alloc]
-ws-mask-bytes-in-place: Bytes -> U64 -> U64 -> U32 -> Unit
-ws-mask-bytes-in-place b off len mask =
+ws-bytes-in-place: Bytes -> U64 -> U64 -> U32 -> Unit
+ws-bytes-in-place b off len mask =
   let bl-u = wrapping-i64-to-u64 (len-i64 b) in
   let start-u = if le-u64 off bl-u then off else bl-u in
   let rem = wrapping-sub-u64 bl-u start-u in
@@ -112,17 +112,17 @@ ws-mask-bytes-in-place b off len mask =
 -- | Phase-aware streaming variant: rotates `mask` by `phase`, masks `b[off..off+len)`
 -- in place, and returns the rotated mask key ready for the next contiguous chunk.
 #[no-alloc]
-ws-mask-bytes-in-place-at-phase: Bytes -> U64 -> U64 -> U32 -> U32 -> U32
-ws-mask-bytes-in-place-at-phase b off len mask phase =
-  let rotated = ws-mask-rotate mask phase in
+ws-bytes-in-place-at-phase: Bytes -> U64 -> U64 -> U32 -> U32 -> U32
+ws-bytes-in-place-at-phase b off len mask phase =
+  let rotated = ws-rotate mask phase in
   let bl = len-i64 b in
   let bl-u = wrapping-i64-to-u64 bl in
   if lt-u64 off bl-u then
     let rem = wrapping-sub-u64 bl-u off in
     let actual = if le-u64 len rem then len else rem in
     if gt-u64 actual 0 then
-      let _ = ws-mask-bytes-in-place b off actual rotated in
-      ws-mask-rotate rotated (wrapping-u64-to-u32 (bit-and-u64 actual 3))
+      let _ = ws-bytes-in-place b off actual rotated in
+      ws-rotate rotated (wrapping-u64-to-u32 (bit-and-u64 actual 3))
     else rotated
   else rotated
 
@@ -208,8 +208,8 @@ ws-mask-dma-wide addr len mask =
 -- tail intact for small buffers and baseline CPUs.
 #[multiversion]
 #[no-alloc]
-ws-mask-dma-in-place: I64 -> U32 -> U32 -> [MVar] Unit
-ws-mask-dma-in-place addr len mask =
+ws-dma-in-place: I64 -> U32 -> U32 -> [MVar] Unit
+ws-dma-in-place addr len mask =
   if eq-u32 len 0 then ()
   else if ge-u32 len 256 then
     if ne-u32 (cpu-has-sve 0) 0 then
@@ -235,8 +235,8 @@ ws-mask-dma-in-place addr len mask =
 -- | Phase-aware DMA variant: rotates `mask` by `phase`, masks `len` bytes at `addr`
 -- in place, and returns the rotated mask key ready for the next contiguous chunk.
 #[no-alloc]
-ws-mask-dma-in-place-at-phase: I64 -> U32 -> U32 -> U32 -> [MVar] U32
-ws-mask-dma-in-place-at-phase addr len mask phase = do
-  let rotated = ws-mask-rotate mask phase
-  _ <- ws-mask-dma-in-place addr len rotated
-  ws-mask-rotate rotated len
+ws-dma-in-place-at-phase: I64 -> U32 -> U32 -> U32 -> [MVar] U32
+ws-dma-in-place-at-phase addr len mask phase = do
+  let rotated = ws-rotate mask phase
+  _ <- ws-dma-in-place addr len rotated
+  ws-rotate rotated len

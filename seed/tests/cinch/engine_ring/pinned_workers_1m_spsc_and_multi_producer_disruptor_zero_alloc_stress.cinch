@@ -1,10 +1,16 @@
 
+import engine/ring/spsc as spsc
+import engine/ring/disruptor as disruptor
 import data/list
 import data/machine
 import data/option hiding (map)
 import engine/types
-import engine/ring/spsc
-import engine/ring/disruptor
+import engine/ring/spsc (
+  Ring, base-addr, pop-envelope-is-some, store-msg-envelope, load-msg-envelope, try-push,
+  try-pop-unboxed, try-push-batch, try-pop-batch)
+import engine/ring/disruptor (
+  Multi, Disruptor, SequenceBarrier, WaitStrategy, BusySpin, AdaptivePark, slot-addr,
+  claim-seq-blocking, publish-seq, read-slot, commit-consumer, barrier-new, barrier-wait-for)
 import prim/atomic
 
 foreign import ccall "ring_get_clo_spsc_prod" getCloSpscProd: [IO] I64
@@ -23,12 +29,12 @@ total-one-m: U64
 total-one-m = 1000000
 
 #[diverges]
-push-one-m-loop: SpscRing -> U64 -> [MVar] Unit
+push-one-m-loop: Ring -> U64 -> [MVar] Unit
 push-one-m-loop r seq =
   if ge-u64 seq total-one-m then ()
   else
     let msg = MsgEnvelope 1 0 1 seq (wrapping-mul-u64 seq 7) (bit-xor-u64 seq 0x5A5A5A5A) 0 0 0 0 in
-    if spsc-try-push r msg then
+    if try-push r msg then
       push-one-m-loop r (wrapping-add-u64 seq 1)
     else do
       _ <- cpu-pause ()
@@ -37,7 +43,7 @@ push-one-m-loop r seq =
 #[diverges]
 worker-spsc-prod-one-m: I64 -> [IO, MVar] I64
 worker-spsc-prod-one-m base = do
-  r <- spsc-from-raw base
+  r <- spsc/from-raw base
   _ <- engine-thread-counters-reset ()
   _ <- push-one-m-loop r 0
   allocs <- engine-thread-alloc-count ()
@@ -47,11 +53,11 @@ worker-spsc-prod-one-m base = do
     else 1000000
 
 #[diverges]
-pop-one-m-loop: SpscRing -> U64 -> U64 -> [MVar] I64
+pop-one-m-loop: Ring -> U64 -> U64 -> [MVar] I64
 pop-one-m-loop r expected checksum =
   if ge-u64 expected total-one-m then wrapping-u64-to-i64 checksum
   else do
-    pop <- spsc-try-pop-unboxed r
+    pop <- try-pop-unboxed r
     if pop-envelope-is-some pop then
       if ne-u64 pop.pop-seq expected then -201
         else if ne-u64 pop.pop-w0 (wrapping-mul-u64 expected 7) then -202
@@ -64,7 +70,7 @@ pop-one-m-loop r expected checksum =
 #[diverges]
 worker-spsc-cons-one-m: I64 -> [IO, MVar] I64
 worker-spsc-cons-one-m base = do
-  r <- spsc-from-raw base
+  r <- spsc/from-raw base
   _ <- engine-thread-counters-reset ()
   sum <- pop-one-m-loop r 0 0
   allocs <- engine-thread-alloc-count ()
@@ -92,11 +98,11 @@ fill-batch-buf buf base-seq i n =
     fill-batch-buf buf base-seq (wrapping-add-u64 i 1) n
 
 #[diverges]
-push-batch-exact: SpscRing -> I64 -> U64 -> [MVar] Unit
+push-batch-exact: Ring -> I64 -> U64 -> [MVar] Unit
 push-batch-exact r buf rem =
   if eq-u64 rem 0 then ()
   else do
-    pushed <- spsc-try-push-batch r buf rem
+    pushed <- try-push-batch r buf rem
     if eq-u64 pushed 0 then do
       _ <- cpu-pause ()
       push-batch-exact r buf rem
@@ -105,7 +111,7 @@ push-batch-exact r buf rem =
         push-batch-exact r next-buf (wrapping-sub-u64 rem pushed)
 
 #[diverges]
-batch-prod-loop: SpscRing -> I64 -> U64 -> [MVar] Unit
+batch-prod-loop: Ring -> I64 -> U64 -> [MVar] Unit
 batch-prod-loop r scratch seq =
   if ge-u64 seq total-one-m then ()
   else do
@@ -118,7 +124,7 @@ batch-prod-loop r scratch seq =
 #[diverges]
 worker-batch-prod-one-m: I64 -> [IO, MVar] I64
 worker-batch-prod-one-m base = do
-  r <- spsc-from-raw base
+  r <- spsc/from-raw base
   scratch-u <- engine-dma-alloc 4096 4096
   if eq-u64 scratch-u 0 then -300
     else do
@@ -144,13 +150,13 @@ verify-batch-buf buf expected i n acc =
       else verify-batch-buf buf expected (wrapping-add-u64 i 1) n (wrapping-add-u64 acc m.msg-seq)
 
 #[diverges]
-batch-cons-loop: SpscRing -> I64 -> U64 -> U64 -> [MVar] I64
+batch-cons-loop: Ring -> I64 -> U64 -> U64 -> [MVar] I64
 batch-cons-loop r scratch expected acc =
   if ge-u64 expected total-one-m then wrapping-u64-to-i64 acc
   else do
     let rem = wrapping-sub-u64 total-one-m expected
     let want = if lt-u64 rem 64 then rem else 64
-    popped <- spsc-try-pop-batch r scratch want
+    popped <- try-pop-batch r scratch want
     if eq-u64 popped 0 then do
       _ <- cpu-pause ()
       batch-cons-loop r scratch expected acc
@@ -162,7 +168,7 @@ batch-cons-loop r scratch expected acc =
 #[diverges]
 worker-batch-cons-one-m: I64 -> [IO, MVar] I64
 worker-batch-cons-one-m base = do
-  r <- spsc-from-raw base
+  r <- spsc/from-raw base
   scratch-u <- engine-dma-alloc 4096 4096
   if eq-u64 scratch-u 0 then -320
     else do
@@ -201,17 +207,17 @@ mp-prod-loop: Disruptor -> U32 -> U64 -> [MVar] Unit
 mp-prod-loop d pid i =
   if ge-u64 i mp-per-prod then ()
   else do
-    seq <- disruptor-claim-seq-blocking d WaitBusySpin
-    let addr = disruptor-slot-addr d seq
+    seq <- claim-seq-blocking d BusySpin
+    let addr = slot-addr d seq
     let msg = MsgEnvelope pid 0 2 (wrapping-i64-to-u64 seq) i 0 0 0 0 0
     _ <- store-msg-envelope addr msg
-    _ <- disruptor-publish-seq d seq
+    _ <- publish-seq d seq
     mp-prod-loop d pid (wrapping-add-u64 i 1)
 
 #[diverges]
 worker-mp-prod: I64 -> U32 -> [IO, MVar] I64
 worker-mp-prod base pid = do
-  d <- disruptor-from-raw base
+  d <- disruptor/from-raw base
   _ <- engine-thread-counters-reset ()
   _ <- mp-prod-loop d pid 0
   allocs <- engine-thread-alloc-count ()
@@ -234,7 +240,7 @@ mp-drain-range d cur hi sum-a sum-b =
     -- Pack combined verification checksum `(sum-a + sum-b)`
     wrapping-u64-to-i64 (wrapping-add-u64 sum-a sum-b)
   else do
-    m <- disruptor-read-slot d cur
+    m <- read-slot d cur
     if ne-u64 m.msg-seq (wrapping-i64-to-u64 cur) then -410
       else if eq-u32 m.msg-kind 1 then
         mp-drain-range d (wrapping-add-i64 cur 1) hi (wrapping-add-u64 sum-a m.msg-w0) sum-b
@@ -252,15 +258,15 @@ mp-cons-loop bar d strat next-seq total-payload =
     delta <- mp-drain-range d next-seq last 0 0
     if lt-i64 delta 0 then delta
       else do
-        _ <- disruptor-commit-consumer d last
+        _ <- commit-consumer d last
         mp-cons-loop bar d strat (wrapping-add-i64 last 1) (wrapping-add-u64 total-payload (wrapping-i64-to-u64 delta))
 
 #[diverges]
 worker-mp-cons: I64 -> [IO, MVar] I64
 worker-mp-cons base = do
-  d <- disruptor-from-raw base
+  d <- disruptor/from-raw base
   let bar = barrier-new d Nil
-  let strat = WaitAdaptivePark 32
+  let strat = AdaptivePark 32
   _ <- engine-thread-counters-reset ()
   total <- mp-cons-loop bar d strat 0 0
   allocs <- engine-thread-alloc-count ()
@@ -285,47 +291,47 @@ expected-mp-sum = 9999900000
 main: [IO, MVar] Int
 main =
   -- 1. Single-item 1M SPSC stress
-  case spsc-new 4096 of
+  case spsc/new 4096 of
     None -> 1
     Some r1 -> do
       clo-p1 <- getCloSpscProd ()
       clo-c1 <- getCloSpscCons ()
-      wp1 <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-p1) (spsc-base-addr r1)
-      wc1 <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-c1) (spsc-base-addr r1)
+      wp1 <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-p1) (base-addr r1)
+      wc1 <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-c1) (base-addr r1)
       rp1 <- engine-join wp1
       rc1 <- engine-join wc1
-      _ <- spsc-destroy r1
+      _ <- spsc/destroy r1
       if ne-i64 rp1 1000000 then 2
         else if ne-i64 rc1 expected-sum-one-m then 3
         else
           -- 2. Batched 1M SPSC stress
-          case spsc-new 4096 of
+          case spsc/new 4096 of
             None -> 4
             Some r2 -> do
               clo-bp <- getCloBatchProd ()
               clo-bc <- getCloBatchCons ()
-              wp2 <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-bp) (spsc-base-addr r2)
-              wc2 <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-bc) (spsc-base-addr r2)
+              wp2 <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-bp) (base-addr r2)
+              wc2 <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-bc) (base-addr r2)
               rp2 <- engine-join wp2
               rc2 <- engine-join wc2
-              _ <- spsc-destroy r2
+              _ <- spsc/destroy r2
               if ne-i64 rp2 1000000 then 5
                 else if ne-i64 rc2 expected-sum-one-m then 6
                 else
                   -- 3. Multi-producer Disruptor stress (2 producers -> 1 consumer, WaitAdaptivePark)
-                  case disruptor-new 4096 ProducerMulti of
+                  case disruptor/new 4096 Multi of
                     None -> 7
                     Some d -> do
                       clo-mpa <- getCloMpProdA ()
                       clo-mpb <- getCloMpProdB ()
                       clo-mpc <- getCloMpCons ()
-                      wpa <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-mpa) d.dis-base
-                      wpb <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-mpb) d.dis-base
-                      wmc <- engine-spawn-pinned (core-id 2) (wrapping-i64-to-u64 clo-mpc) d.dis-base
+                      wpa <- engine-spawn-pinned (core-id 0) (wrapping-i64-to-u64 clo-mpa) d.base
+                      wpb <- engine-spawn-pinned (core-id 1) (wrapping-i64-to-u64 clo-mpb) d.base
+                      wmc <- engine-spawn-pinned (core-id 2) (wrapping-i64-to-u64 clo-mpc) d.base
                       rpa <- engine-join wpa
                       rpb <- engine-join wpb
                       rmc <- engine-join wmc
-                      _ <- disruptor-destroy d
+                      _ <- disruptor/destroy d
                       if ne-i64 rpa 100000 then 8
                         else if ne-i64 rpb 100000 then 9
                         else if ne-i64 rmc expected-mp-sum then 10

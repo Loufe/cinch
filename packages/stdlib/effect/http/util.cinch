@@ -9,20 +9,23 @@
 -- `X-Forwarded-*` headers, applying optional request rewrites and response modifiers, and
 -- plugging directly into `Effect.Http.Server` handlers and `ServeMux`.
 
+import text/http as text-http
+import crypto/tls as crypto-tls
+import effect/http as effect-http
 import data/string as string
-import crypto/tls
+import crypto/tls (config-default)
 import data/bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/list
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/http
-import effect/http/server
-import effect/tls
-import text/http
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/http (render-error, MkHttpRequest, Response, status, reason, request, request-tls)
+import effect/http/server (Handler)
+import effect/tls as effect-tls
+import text/http hiding (ProtoError, Map, Version)
 import text/show (nat-to-string)
 
 export dump-request, dump-response
@@ -159,7 +162,7 @@ find-last-byte b v end =
 -- ---------------------------------------------------------------------
 
 -- | Compute the request-target string for a wire request dump.
-dump-request-target: HttpWireRequest -> String
+dump-request-target: WireRequest -> String
 dump-request-target req =
   let raw = req-request-uri req in
   if raw /= "" then raw
@@ -170,13 +173,13 @@ dump-request-target req =
     if q == "" then p else concat-all [p, "?", q]
 
 -- | Check whether a header map carries a `Transfer-Encoding` header.
-has-transfer-encoding: HttpHeader -> Bool
-has-transfer-encoding hd = case http-header-get hd "Transfer-Encoding" of
+has-transfer-encoding: Header -> Bool
+has-transfer-encoding hd = case header-get hd "Transfer-Encoding" of
   Some _ -> True
   None -> False
 
 -- | Render an `HttpWireRequest` in RFC 7230 HTTP/1.1 wire format, including body bytes when `include-body` is `True`.
-dump-request: HttpWireRequest -> Bool -> Bytes
+dump-request: WireRequest -> Bool -> Bytes
 dump-request req include-body =
   let m = req-method req in
   let req-uri = dump-request-target req in
@@ -185,36 +188,36 @@ dump-request req include-body =
   let body = req-body req in
   let h0 = req-headers req in
   let h1 = (if req-host req == "" then h0
-    else case http-header-get h0 "Host" of
+    else case header-get h0 "Host" of
       Some _ -> h0
-      None -> http-header-set h0 "Host" (req-host req)) in
+      None -> header-set h0 "Host" (req-host req)) in
   let h2 = (if len body > 0 && not (has-transfer-encoding h1) then
-      case http-header-get h1 "Content-Length" of
+      case header-get h1 "Content-Length" of
         Some _ -> h1
-        None -> http-header-set h1 "Content-Length" (nat-to-string (len body))
+        None -> header-set h1 "Content-Length" (nat-to-string (len body))
     else h1) in
-  let head-bytes = bytes-concat [to-bytes line, http-header-render h2] in
-  if include-body && len body > 0 then bytes-concat [head-bytes, body]
+  let head-bytes = build/concat [to-bytes line, header-render h2] in
+  if include-body && len body > 0 then build/concat [head-bytes, body]
   else head-bytes
 
 -- | Render an `HttpWireResponse` in RFC 7230 HTTP/1.1 wire format, including body bytes when `include-body` is `True`.
-dump-response: HttpWireResponse -> Bool -> Bytes
+dump-response: WireResponse -> Bool -> Bytes
 dump-response resp include-body =
   let code = resp-status resp in
   let rs0 = resp-reason resp in
-  let rs = if rs0 == "" then http-status-text code else rs0 in
-  let ver = http-version-string (HttpVersion (resp-proto-major resp) (resp-proto-minor resp)) in
+  let rs = if rs0 == "" then status-text code else rs0 in
+  let ver = version-string (text-http/Version (resp-proto-major resp) (resp-proto-minor resp)) in
   let status-line = (if rs == "" then concat-all [ver, " ", nat-to-string code, "\r\n"]
     else concat-all [ver, " ", nat-to-string code, " ", rs, "\r\n"]) in
   let body = resp-body resp in
   let bodyless = (code >= 100 && code <= 199) || code == 204 || code == 304 in
   let h0 = resp-headers resp in
   let h1 = (if bodyless || has-transfer-encoding h0 then h0
-    else case http-header-get h0 "Content-Length" of
+    else case header-get h0 "Content-Length" of
       Some _ -> h0
-      None -> http-header-set h0 "Content-Length" (nat-to-string (len body))) in
-  let head-bytes = bytes-concat [to-bytes status-line, http-header-render h1] in
-  if include-body && not bodyless && len body > 0 then bytes-concat [head-bytes, body]
+      None -> header-set h0 "Content-Length" (nat-to-string (len body))) in
+  let head-bytes = build/concat [to-bytes status-line, header-render h1] in
+  if include-body && not bodyless && len body > 0 then build/concat [head-bytes, body]
   else head-bytes
 
 -- ---------------------------------------------------------------------
@@ -224,7 +227,7 @@ dump-response resp include-body =
 -- | Encode `payload` into HTTP/1.1 chunked transfer-encoding using chunks of at most `chunk-size` bytes
 -- (`0` defaults to `4096`).
 chunked-encode: Bytes -> Nat -> Bytes
-chunked-encode payload chunk-size = http-chunk-encode payload chunk-size
+chunked-encode payload chunk-size = chunk-encode payload chunk-size
 
 -- | Find the index of the next `\r\n` sequence at or after `i`.
 find-crlf: Bytes -> Nat -> Option Nat
@@ -260,51 +263,51 @@ chunk-size-hex-part line = case find-byte line 59 0 of
     slice-range line 0 end
 
 -- | Decode an HTTP/1.1 chunked transfer-encoded payload with strict hex and CRLF validation.
-chunked-decode: Bytes -> Result HttpProtoError Bytes
+chunked-decode: Bytes -> Result text-http/ProtoError Bytes
 chunked-decode input = chunked-decode-loop input 0 Nil
 
 -- | Tail-recursive strict chunk decoder.
 #[diverges]
-chunked-decode-loop: Bytes -> Nat -> List Bytes -> Result HttpProtoError Bytes
+chunked-decode-loop: Bytes -> Nat -> List Bytes -> Result text-http/ProtoError Bytes
 chunked-decode-loop input pos acc =
   let n = len input in
-  if pos >= n then Err HttpProtoIncomplete
+  if pos >= n then Err ProtoIncomplete
   else case find-crlf input pos of
     None ->
       case find-byte input 10 pos of
-        Some _ -> Err (HttpProtoBadChunk "missing CR before LF in chunk size line")
-        None -> Err HttpProtoIncomplete
+        Some _ -> Err (ProtoBadChunk "missing CR before LF in chunk size line")
+        None -> Err ProtoIncomplete
     Some crlf-pos ->
       let size-line = slice-range input pos crlf-pos in
       let hex-part = chunk-size-hex-part size-line in
       let after-line = crlf-pos + 2 in
       case parse-hex-strict hex-part of
-        None -> Err (HttpProtoBadChunk (bytes-text size-line))
+        None -> Err (ProtoBadChunk (bytes-text size-line))
         Some sz ->
-          if sz == 0 then decode-trailers-strict input after-line (bytes-concat (reverse acc))
-          else if after-line + sz + 2 > n then Err HttpProtoIncomplete
+          if sz == 0 then decode-trailers-strict input after-line (build/concat (reverse acc))
+          else if after-line + sz + 2 > n then Err ProtoIncomplete
           else if byte-at input (after-line + sz) == 13 && byte-at input (after-line + sz + 1) == 10 then
             let piece = slice-range input after-line (after-line + sz) in
             chunked-decode-loop input (after-line + sz + 2) (Cons piece acc)
-          else Err (HttpProtoBadChunk "missing CRLF after chunk payload")
+          else Err (ProtoBadChunk "missing CRLF after chunk payload")
 
 -- | Consume optional CRLF-terminated trailer lines and final empty CRLF line after the zero chunk.
 #[diverges]
-decode-trailers-strict: Bytes -> Nat -> Bytes -> Result HttpProtoError Bytes
+decode-trailers-strict: Bytes -> Nat -> Bytes -> Result text-http/ProtoError Bytes
 decode-trailers-strict input pos body =
   let n = len input in
-  if pos >= n then Err HttpProtoIncomplete
+  if pos >= n then Err ProtoIncomplete
   else if byte-at input pos == 13 && pos + 1 < n && byte-at input (pos + 1) == 10 then
     if pos + 2 == n then Ok body
-    else Err (HttpProtoBadChunk "unexpected trailing bytes after final chunk")
+    else Err (ProtoBadChunk "unexpected trailing bytes after final chunk")
   else case find-crlf input pos of
-    None -> Err (HttpProtoBadChunk "unterminated chunk trailer line")
+    None -> Err (ProtoBadChunk "unterminated chunk trailer line")
     Some crlf-pos ->
       let line = slice-range input pos crlf-pos in
       case find-byte line 58 0 of
-        None -> Err (HttpProtoBadChunk (string/concat "malformed chunk trailer: " (bytes-text line)))
+        None -> Err (ProtoBadChunk (string/concat "malformed chunk trailer: " (bytes-text line)))
         Some colon ->
-          if colon == 0 then Err (HttpProtoBadChunk "empty chunk trailer field name")
+          if colon == 0 then Err (ProtoBadChunk "empty chunk trailer field name")
           else decode-trailers-strict input (crlf-pos + 2) body
 
 -- ---------------------------------------------------------------------
@@ -397,7 +400,7 @@ proxy-target-base-path t = case t of ProxyTarget _ _ _ bp -> bp
 data ReverseProxy (r: Region)
   -- | Proxy configuration: upstream target, optional request rewriter, optional response modifier,
   -- optional error handler, optional TLS 1.3 configuration, and optional client IP override.
-  | ReverseProxy: ProxyTarget -> Option (HttpWireRequest -> HttpWireRequest) -> Option (HttpWireResponse -> HttpWireResponse) -> Option (String -> HttpWireResponse) -> Option TlsConfig -> Option String -> ReverseProxy r
+  | ReverseProxy: ProxyTarget -> Option (WireRequest -> WireRequest) -> Option (WireResponse -> WireResponse) -> Option (String -> WireResponse) -> Option crypto-tls/Config -> Option String -> ReverseProxy r
 
 -- | Create a single-host `ReverseProxy` forwarding to `scheme://host:port<base-path>`.
 reverse-proxy-single-host: forall r. String -> String -> Nat -> String -> ReverseProxy r
@@ -409,22 +412,22 @@ reverse-proxy-target: forall r. ReverseProxy r -> ProxyTarget
 reverse-proxy-target p = case p of ReverseProxy t _ _ _ _ _ -> t
 
 -- | Attach a request rewrite function invoked on each outbound proxy request before forwarding.
-reverse-proxy-with-rewrite: forall r. ReverseProxy r -> (HttpWireRequest -> HttpWireRequest) -> ReverseProxy r
+reverse-proxy-with-rewrite: forall r. ReverseProxy r -> (WireRequest -> WireRequest) -> ReverseProxy r
 reverse-proxy-with-rewrite p fn = case p of
   ReverseProxy t _ mr eh tls cip -> ReverseProxy t (Some fn) mr eh tls cip
 
 -- | Attach a response modifier invoked on each upstream response after hop-by-hop stripping.
-reverse-proxy-with-modify-response: forall r. ReverseProxy r -> (HttpWireResponse -> HttpWireResponse) -> ReverseProxy r
+reverse-proxy-with-modify-response: forall r. ReverseProxy r -> (WireResponse -> WireResponse) -> ReverseProxy r
 reverse-proxy-with-modify-response p fn = case p of
   ReverseProxy t rw _ eh tls cip -> ReverseProxy t rw (Some fn) eh tls cip
 
 -- | Attach a custom error handler mapping an upstream failure diagnostic to an `HttpWireResponse`.
-reverse-proxy-with-error-handler: forall r. ReverseProxy r -> (String -> HttpWireResponse) -> ReverseProxy r
+reverse-proxy-with-error-handler: forall r. ReverseProxy r -> (String -> WireResponse) -> ReverseProxy r
 reverse-proxy-with-error-handler p fn = case p of
   ReverseProxy t rw mr _ tls cip -> ReverseProxy t rw mr (Some fn) tls cip
 
 -- | Attach a TLS 1.3 `TlsConfig` used when forwarding to `https` upstream targets.
-reverse-proxy-with-tls: forall r. ReverseProxy r -> TlsConfig -> ReverseProxy r
+reverse-proxy-with-tls: forall r. ReverseProxy r -> crypto-tls/Config -> ReverseProxy r
 reverse-proxy-with-tls p cfg = case p of
   ReverseProxy t rw mr eh _ cip -> ReverseProxy t rw mr eh (Some cfg) cip
 
@@ -500,7 +503,7 @@ has-host-pair pairs = case pairs of
     (k, _) -> if ascii-lower k == "host" then True else has-host-pair rest
 
 -- | Extract the path-and-query request-target from an outbound `HttpWireRequest`.
-outbound-request-target: HttpWireRequest -> String
+outbound-request-target: WireRequest -> String
 outbound-request-target req =
   let raw = req-request-uri req in
   if raw == "" then
@@ -515,7 +518,7 @@ outbound-request-target req =
 
 -- | Prepare the outbound `HttpWireRequest` by stripping hop-by-hop headers, joining the target path,
 -- populating `Host` and `X-Forwarded-*` headers, and running any configured request rewriter.
-prepare-proxy-request: forall r. ReverseProxy r -> HttpWireRequest -> HttpWireRequest
+prepare-proxy-request: forall r. ReverseProxy r -> WireRequest -> WireRequest
 prepare-proxy-request proxy req = case proxy of
   ReverseProxy dest rw _ _ _ cip ->
     let scheme = proxy-target-scheme dest in
@@ -536,36 +539,36 @@ prepare-proxy-request proxy req = case proxy of
     let orig-proto = (case req-header req "X-Forwarded-Proto" of
       Some p -> p
       None -> if starts-with-text (req-request-uri req) "https://" then "https" else "http") in
-    let cleaned-pairs = strip-hop-by-hop-headers (http-header-to-pairs (req-headers req)) in
-    let h0 = http-header-from-pairs cleaned-pairs in
+    let cleaned-pairs = strip-hop-by-hop-headers (header-to-pairs (req-headers req)) in
+    let h0 = header-from-pairs cleaned-pairs in
     let xff = build-xff-value orig-xff client-ip in
-    let h1 = if xff == "" then h0 else http-header-set h0 "X-Forwarded-For" xff in
+    let h1 = if xff == "" then h0 else header-set h0 "X-Forwarded-For" xff in
     let h2 = (if orig-host == "" then h1
-      else case http-header-get h1 "X-Forwarded-Host" of
+      else case header-get h1 "X-Forwarded-Host" of
         Some _ -> h1
-        None -> http-header-set h1 "X-Forwarded-Host" orig-host) in
-    let h3 = http-header-set h2 "X-Forwarded-Proto" orig-proto in
+        None -> header-set h1 "X-Forwarded-Host" orig-host) in
+    let h3 = header-set h2 "X-Forwarded-Proto" orig-proto in
     let target-host = format-target-host scheme host port in
-    let base-req = http-new-request (req-method req) full-target (req-body req) in
+    let base-req = new-request (req-method req) full-target (req-body req) in
     let out0 = req-with-headers (req-with-host base-req target-host) h3 in
     case rw of
       None -> out0
       Some fn -> fn out0
 
 -- | Invoke the proxy's error handler or return a default 502 Bad Gateway response.
-proxy-error-response: forall r. ReverseProxy r -> String -> HttpWireResponse
+proxy-error-response: forall r. ReverseProxy r -> String -> WireResponse
 proxy-error-response proxy msg = case proxy of
   ReverseProxy _ _ _ eh _ _ -> case eh of
     Some fn -> fn msg
-    None -> http-response-error status-bad-gateway msg
+    None -> response-error status-bad-gateway msg
 
 -- | Finalize an upstream `HttpResponse` by stripping hop-by-hop headers and invoking `modify-response`.
-finalize-proxy-response: forall r. ReverseProxy r -> HttpResponse -> HttpWireResponse
+finalize-proxy-response: forall r. ReverseProxy r -> Response -> WireResponse
 finalize-proxy-response proxy eff-resp = case proxy of
   ReverseProxy _ _ mr _ _ _ ->
-    let cleaned-pairs = strip-hop-by-hop-headers (http-headers eff-resp) in
-    let hd = http-header-from-pairs cleaned-pairs in
-    let resp0 = resp-with-reason (http-response-new (http-status eff-resp) hd (http-body eff-resp)) (http-reason eff-resp) in
+    let cleaned-pairs = strip-hop-by-hop-headers (effect-http/headers eff-resp) in
+    let hd = header-from-pairs cleaned-pairs in
+    let resp0 = resp-with-reason (response-new (status eff-resp) hd (effect-http/body eff-resp)) (reason eff-resp) in
     case mr of
       None -> resp0
       Some fn -> fn resp0
@@ -573,11 +576,11 @@ finalize-proxy-response proxy eff-resp = case proxy of
 -- | Forward an incoming `HttpWireRequest` to the configured upstream (HTTP or TLS 1.3 HTTPS),
 -- stripping hop-by-hop headers in both directions, applying rewrite and response-modifier hooks,
 -- and returning a 502 Bad Gateway (or custom error-handler) response on upstream failure.
-reverse-proxy-forward: forall r. ReverseProxy r -> HttpWireRequest -> [IO] HttpWireResponse
+reverse-proxy-forward: forall r. ReverseProxy r -> WireRequest -> [IO] WireResponse
 reverse-proxy-forward proxy req = reverse-proxy-forward-tls proxy req
 
 -- | Forward an incoming `HttpWireRequest` to an HTTP or TLS 1.3 HTTPS upstream target.
-reverse-proxy-forward-tls: forall r. ReverseProxy r -> HttpWireRequest -> [IO] HttpWireResponse
+reverse-proxy-forward-tls: forall r. ReverseProxy r -> WireRequest -> [IO] WireResponse
 reverse-proxy-forward-tls proxy req = case proxy of
   ReverseProxy dest _ _ _ tls-opt _ ->
     let scheme = proxy-target-scheme dest in
@@ -585,21 +588,21 @@ reverse-proxy-forward-tls proxy req = case proxy of
     let port = proxy-target-port dest in
     let out-req = prepare-proxy-request proxy req in
     let send-target = outbound-request-target out-req in
-    let raw-pairs = filter-proxy-send-headers (http-header-to-pairs (req-headers out-req)) Nil in
+    let raw-pairs = filter-proxy-send-headers (header-to-pairs (req-headers out-req)) Nil in
     let send-pairs = ensure-host-header (req-host out-req) raw-pairs in
     let body-opt = if len (req-body out-req) == 0 then None else Some (req-body out-req) in
     let eff-req = MkHttpRequest (req-method out-req) host port send-target send-pairs body-opt in
     if scheme == "http" then
-      case http-request eff-req of
-        Err he -> proxy-error-response proxy (render-http-error he)
+      case request eff-req of
+        Err he -> proxy-error-response proxy (render-error he)
         Ok eff-resp -> finalize-proxy-response proxy eff-resp
     else if scheme == "https" then
-      let cfg = case tls-opt of Some c -> c; None -> tls-config-default in
-      case http-request-tls cfg eff-req of
-        Err he -> proxy-error-response proxy (render-http-error he)
+      let cfg = case tls-opt of Some c -> c; None -> config-default in
+      case request-tls cfg eff-req of
+        Err he -> proxy-error-response proxy (render-error he)
         Ok eff-resp -> finalize-proxy-response proxy eff-resp
     else proxy-error-response proxy (string/concat "reverse proxy: unsupported target scheme: " scheme)
 
 -- | Adapt a `ReverseProxy` into an `HttpHandler` that plugs directly into `Effect.Http.Server` and `ServeMux`.
-reverse-proxy-handler: forall r. ReverseProxy r -> HttpHandler
-reverse-proxy-handler proxy = HttpHandler (\req -> reverse-proxy-forward proxy req)
+reverse-proxy-handler: forall r. ReverseProxy r -> Handler
+reverse-proxy-handler proxy = Handler (\req -> reverse-proxy-forward proxy req)

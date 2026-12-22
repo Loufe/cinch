@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/string as string
@@ -36,8 +37,8 @@ import cinch/nominal (interface-global)
 import cinch/document
 import text/lex/token (Span)
 import algebra/semigroup
-import data/array
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/array as array
+import data/hash-map (HashMap)
 import cinch/temporal-mc/types (MkMcContext)
 import cinch/represent (ReprSpec, prepare-represent-decls, repr-spec-implicit-pairs)
 import cinch/mutation-core (concrete-law-givens, finite-domain)
@@ -525,7 +526,7 @@ report-law-observations classes kinds sp owner name families env sampler diction
         Err reason -> (unchecked-law reason, st)
         Ok generators ->
           let scope = with-checked-body-bindings (env-body-context env) (make-proof-scope [] [])
-              context = MkMcContext owner definitions datas instances scope hash-map-empty
+              context = MkMcContext owner definitions datas instances scope hash-map/empty
           in case run-sampled-law context dictionary givens patterns generators left right of
             Err message -> (unchecked-law ("native generated law evaluation failed: " <> message), st)
             Ok (True, detail) -> (detail, st)
@@ -688,7 +689,7 @@ data PreparedContracts = {
   field7: Option InstanceBodyPlans,
 }
 projected-nominals: HashMap String (list/List Json) -> String -> Json -> list/List Json
-projected-nominals indexed name doc = case hash-map-lookup name indexed of
+projected-nominals indexed name doc = case hash-map/lookup name indexed of
   Some rows -> rows
   None -> contract-usage-nominals doc
 
@@ -699,7 +700,7 @@ known-usage-row row prepared = case prepared of
 
 prepared-usage-read: HashMap String (list/List PreparedUsageRow) -> (String -> Option Kind) -> Json -> Result String UsageShape
 prepared-usage-read indexed kinds row = case field "identity" row of
-  JStr name -> (case hash-map-lookup name indexed of
+  JStr name -> (case hash-map/lookup name indexed of
     Some rows -> (case known-usage-row row rows of Some read -> read kinds; None -> read-usage-shape kinds row)
     None -> read-usage-shape kinds row)
   other -> read-usage-shape kinds row
@@ -708,11 +709,11 @@ index-prepared-usage: UsageCache -> list/List Json -> HashMap String (list/List 
 index-prepared-usage cache rows indexed retained = case rows of
   [] -> (indexed, reverse retained)
   row : rest -> case field "identity" row of
-    JStr name -> let prior = (case hash-map-lookup name indexed of Some found -> found; None -> []) in
+    JStr name -> let prior = (case hash-map/lookup name indexed of Some found -> found; None -> []) in
       (case known-usage-row row prior of
         Some read -> index-prepared-usage cache rest indexed retained
         None -> let ready = PreparedUsageRow row (usage-decoder cache name row) in
-          index-prepared-usage cache rest (hash-map-insert name (ready : prior) indexed) (row : retained))
+          index-prepared-usage cache rest (hash-map/insert name (ready : prior) indexed) (row : retained))
     other -> index-prepared-usage cache rest indexed (row : retained)
 
 -- The resolver keeps the original interface order. Retain the first exact
@@ -723,7 +724,7 @@ prepare-contract-usage: UsageCache -> list/List Decl -> NominalIndex -> (HashMap
 prepare-contract-usage cache declarations nominals state = case (declarations, state) of
   ((DInterface sp home hash doc) : rest, (indexed, distinct)) ->
     (case index-prepared-usage cache (projected-usage nominals home doc) indexed [] of
-      (recipes, rows) -> prepare-contract-usage cache rest nominals (recipes, hash-map-insert home rows distinct))
+      (recipes, rows) -> prepare-contract-usage cache rest nominals (recipes, hash-map/insert home rows distinct))
   (other : rest, current) -> prepare-contract-usage cache rest nominals current
   ([], current) -> current
 
@@ -784,7 +785,7 @@ source-native-proof-result-prop kinds syntax = case syntax of
 source-native-proof-prop-signatures: TypeContext -> list/List Decl -> HashMap String Bool -> HashMap String Bool
 source-native-proof-prop-signatures kinds declarations index = case declarations of
   [] -> index
-  DSig sp name syntax : rest -> source-native-proof-prop-signatures kinds rest (hash-map-insert name (source-native-proof-result-prop kinds syntax) index)
+  DSig sp name syntax : rest -> source-native-proof-prop-signatures kinds rest (hash-map/insert name (source-native-proof-result-prop kinds syntax) index)
   DProof sp declaration : rest -> source-native-proof-prop-signatures kinds (declaration : rest) index
   other : rest -> source-native-proof-prop-signatures kinds rest index
 #[diverges]
@@ -818,15 +819,15 @@ source-native-proof-declarations kinds prop-signatures declarations = case decla
     (if source-native-proof-result-prop kinds syntax then declaration-references [DSig sp name syntax] else source-native-proof-type-predicate-refs kinds syntax)
     <> source-native-proof-declarations kinds prop-signatures rest
   (DFun sp name clauses) : rest ->
-    (if (case hash-map-lookup name prop-signatures of Some True -> True; other -> False) then declaration-references [DFun sp name clauses] else [])
+    (if (case hash-map/lookup name prop-signatures of Some True -> True; other -> False) then declaration-references [DFun sp name clauses] else [])
     <> source-native-proof-declarations kinds prop-signatures rest
   other : rest -> source-native-proof-declarations kinds prop-signatures rest
 #[diverges]
 source-native-proof-refinements: TypeContext -> list/List String -> HashMap String Bool -> list/List String
 source-native-proof-refinements kinds pending seen = case pending of
   [] -> []
-  name : rest -> if (case hash-map-lookup name seen of Some visited -> True; None -> False) then source-native-proof-refinements kinds rest seen else
-    let visited = hash-map-insert name True seen in case find-refinement name kinds of
+  name : rest -> if (case hash-map/lookup name seen of Some visited -> True; None -> False) then source-native-proof-refinements kinds rest seen else
+    let visited = hash-map/insert name True seen in case find-refinement name kinds of
       Some declaration -> let references = declaration-references [declaration] in references <> source-native-proof-refinements kinds (references <> rest) visited
       None -> source-native-proof-refinements kinds rest visited
 source-native-proof-type-names: list/List Decl -> HashMap String Bool -> HashMap String Bool
@@ -842,23 +843,23 @@ source-native-proof-type-names declarations names = case declarations of
         DClass sp name params members -> Some name
         DTypeFamily sp name params kind closed equations -> Some name
         other -> None) in
-    source-native-proof-type-names rest (case type-name of Some name -> hash-map-insert name True names; None -> names)
+    source-native-proof-type-names rest (case type-name of Some name -> hash-map/insert name True names; None -> names)
 -- Follow only actual local definitions reached by a proof demand. A helper's
 -- scalar signature does not make its imported primitive calls irrelevant.
 source-native-proof-functions: list/List Decl -> HashMap String (list/List String) -> HashMap String (list/List String)
 source-native-proof-functions declarations index = case declarations of
   [] -> index
   (DFun sp name clauses) : rest ->
-    let prior = case hash-map-lookup name index of Some references -> references; None -> [] in
-    source-native-proof-functions rest (hash-map-insert name (prior <> declaration-references [DFun sp name clauses]) index)
+    let prior = case hash-map/lookup name index of Some references -> references; None -> [] in
+    source-native-proof-functions rest (hash-map/insert name (prior <> declaration-references [DFun sp name clauses]) index)
   other : rest -> source-native-proof-functions rest index
 #[diverges]
 source-native-proof-reference-closure: list/List String -> HashMap String (list/List String) -> HashMap String Bool -> list/List String
 source-native-proof-reference-closure pending functions seen = case pending of
   [] -> []
   name : rest -> if referenced name seen then source-native-proof-reference-closure rest functions seen else
-    let visited = hash-map-insert name True seen in
-    case hash-map-lookup name functions of
+    let visited = hash-map/insert name True seen in
+    case hash-map/lookup name functions of
       Some references -> references <> source-native-proof-reference-closure (references <> rest) functions visited
       None -> source-native-proof-reference-closure rest functions visited
 -- Proof dependency materialization restarts ordinary module preparation.
@@ -869,7 +870,7 @@ source-native-proof-claimed-types: list/List Decl -> HashMap String Bool -> Hash
 source-native-proof-claimed-types declarations claimed = case declarations of
   [] -> claimed
   DSource sp "#mutation-native-type" metadata : rest -> case field "identity" metadata of
-    JStr name -> source-native-proof-claimed-types rest (hash-map-insert name True claimed)
+    JStr name -> source-native-proof-claimed-types rest (hash-map/insert name True claimed)
     other -> source-native-proof-claimed-types rest claimed
   other : rest -> source-native-proof-claimed-types rest claimed
 source-native-proof-data-kinds: HashMap String Bool -> list/List Decl -> TypeContext -> KindIndex -> TypeContext -> TypeContext
@@ -885,7 +886,7 @@ source-native-proof-kind-imports: ElaborationImports -> list/List Decl -> list/L
 source-native-proof-kind-imports imports materialized added checked = case imports of
   ElaborationImports admitted signatures syntax ordered families nominals reader (seed, instances) ->
     let base = (case seed of Some ready -> ready; None -> imported-carrier-kinds materialized primitive-kinds) in
-    let claimed = source-native-proof-claimed-types added hash-map-empty in
+    let claimed = source-native-proof-claimed-types added hash-map/empty in
     let carried = (case checked of
           TypeContext handling declarations aliases active observations effects classes payloads fams ->
             source-native-proof-data-kinds claimed added checked (declarations.kind-index) base) in
@@ -928,15 +929,15 @@ prepare-native-proof-module collect-goals imports label current = case current o
     if store-error-count st /= 0 then current
     else if bool/not (has-native-proof-trigger kinds declarations || has-native-proof-trigger kinds specifications) then current
     else
-      let prop-signatures = source-native-proof-prop-signatures kinds specifications (source-native-proof-prop-signatures kinds declarations hash-map-empty)
+      let prop-signatures = source-native-proof-prop-signatures kinds specifications (source-native-proof-prop-signatures kinds declarations hash-map/empty)
           direct = source-native-proof-declarations kinds prop-signatures declarations <> source-native-proof-declarations kinds prop-signatures specifications
       in case direct of
         [] -> current
         other ->
-          let functions = source-native-proof-functions (declarations <> specifications) hash-map-empty
-              reached = direct <> source-native-proof-reference-closure direct functions hash-map-empty
-              references = reference-index (reached <> source-native-proof-refinements kinds reached hash-map-empty)
-              types = source-native-proof-type-names declarations hash-map-empty
+          let functions = source-native-proof-functions (declarations <> specifications) hash-map/empty
+              reached = direct <> source-native-proof-reference-closure direct functions hash-map/empty
+              references = reference-index (reached <> source-native-proof-refinements kinds reached hash-map/empty)
+              types = source-native-proof-type-names declarations hash-map/empty
               roots = native-referenced-roots (\name -> referenced name references && bool/not (referenced name types) && bool/not (string-length-binding name kinds) && bool/not (byte-length-binding name kinds)) declarations
           in case roots of
             [] -> current
@@ -950,10 +951,10 @@ collect-corec-flags: list/List Decl -> HashMap String Bool -> HashMap String Boo
 collect-corec-flags ds c-map p-map = case ds of
   [] -> (c-map, p-map)
   (DCorec _ (DProof _ body)) : rest ->
-    let next-p = case decl-name body of Some name -> hash-map-insert name True p-map; None -> p-map in
+    let next-p = case decl-name body of Some name -> hash-map/insert name True p-map; None -> p-map in
     collect-corec-flags rest c-map next-p
   (DCorec _ body) : rest ->
-    let next-c = case decl-name body of Some name -> hash-map-insert name True c-map; None -> c-map in
+    let next-c = case decl-name body of Some name -> hash-map/insert name True c-map; None -> c-map in
     collect-corec-flags rest next-c p-map
   other : rest -> collect-corec-flags rest c-map p-map
 
@@ -967,24 +968,24 @@ prepare-module-with-goals-mode allow-native-proof collect-goals imports label or
   let (interfaces, rows, parsed, foreign-rows, ordered-classes, headers, total-instances) = (case imports of
     ElaborationImports admitted signatures (syntax, foreign-index) ordered families (nominal-rows, distinct) read-usage (seed, instances) ->
       (admitted, signatures, syntax, foreign-index, ordered, seed, instances)) in
-  let (corec-map, corec-proof-map) = collect-corec-flags original hash-map-empty hash-map-empty in
+  let (corec-map, corec-proof-map) = collect-corec-flags original hash-map/empty hash-map/empty in
   let has-codata = codata-present original in
   let unmarked0 = if has-codata then unwrap-corec-declarations original else original in
-  let unmarked = attach-proof-equations (proof-signatures (proof-declarations unmarked0) hash-map-empty) unmarked0 in
+  let unmarked = attach-proof-equations (proof-signatures (proof-declarations unmarked0) hash-map/empty) unmarked0 in
   let (specs, declarations) = split-specifications (specification-names unmarked) unmarked in
   let unkinded = if record-definitions-present declarations then record-declarations (record-shapes declarations) declarations else declarations in
   let (repr-prepared, repr-specs, repr-prep-errs) = prepare-represent-decls unkinded in
   let initial = add-diagnostics repr-prep-errs (with-active-reprs (repr-spec-implicit-pairs repr-specs) (with-goal-collection collect-goals (empty-store label))) in
   let (transitions, transition-store) = source-native-transition-contracts None original initial in
   let guarded = if has-codata then check-codata-bodies (codata-headers original) (codata-cycle-index original) original transition-store else transition-store in
-  let (refinements, contracts) = check-imported-refinements repr-prepared hash-map-empty guarded in
+  let (refinements, contracts) = check-imported-refinements repr-prepared hash-map/empty guarded in
   -- Every data head registers before any constructor type converts
   -- (`collect-kinds`), so a data declaration may name one written later;
   -- `register` judges each declaration's strongly connected group
   -- (core specification section 2, mutual inductive groups).
   let carrier-kinds = (case headers of Some ready -> ready; None -> imported-carrier-kinds repr-prepared primitive-kinds) in
   -- Preserve the canonical import syntax and foreign index in this lineage.
-  let foreign-index = (case foreign-rows of Some ready -> ready; None -> index-foreign-declarations repr-prepared hash-map-empty) in
+  let foreign-index = (case foreign-rows of Some ready -> ready; None -> index-foreign-declarations repr-prepared hash-map/empty) in
   let base-kinds = context-with-corec-flags corec-map corec-proof-map (context-with-native-transitions transitions (context-with-import-indexes parsed foreign-index carrier-kinds)) in
   let (ds, plan, classes, method-kinds, method-store) = prepare-source-declarations imports True [] repr-prepared base-kinds contracts in
   let flagged-kinds = context-with-corec-flags corec-map corec-proof-map method-kinds
@@ -1066,15 +1067,15 @@ data CodataHeaders = {
 }
 codata-headers: list/List Decl -> CodataHeaders
 codata-headers ds = case ds of
-  [] -> CodataHeaders hash-map-empty hash-map-empty hash-map-empty
+  [] -> CodataHeaders hash-map/empty hash-map/empty hash-map/empty
   declaration : rest -> case codata-headers rest of
     CodataHeaders signatures marked records ->
       let flags = case declaration of
             DCorec sp (DProof _ _) -> marked
-            DCorec sp body -> (case decl-name body of Some name -> hash-map-insert name True marked; None -> marked)
+            DCorec sp body -> (case decl-name body of Some name -> hash-map/insert name True marked; None -> marked)
             other -> marked in
       case unwrap-corec declaration of
-        DSig sp name syntax -> CodataHeaders (hash-map-insert name syntax signatures) flags records
+        DSig sp name syntax -> CodataHeaders (hash-map/insert name syntax signatures) flags records
         other -> CodataHeaders signatures flags (add-record-shape declaration records)
 
 codata-call-graphs: list/List Decl -> HashMap String (list/List String) -> HashMap String (list/List String) -> list/List String -> (HashMap String (list/List String), HashMap String (list/List String), list/List String)
@@ -1083,13 +1084,13 @@ codata-call-graphs ds forward backward vertices = case ds of
   declaration : rest -> case unwrap-corec declaration of
     DFun sp name clauses ->
       let references = declaration-references [declaration] in
-      codata-call-graphs rest (hash-map-insert name (references <> graph-neighbors forward name) forward)
+      codata-call-graphs rest (hash-map/insert name (references <> graph-neighbors forward name) forward)
         (reverse-graph-edges name references backward) (name : vertices)
     other -> codata-call-graphs rest forward backward vertices
 
 -- A singleton is recursive only when it has an edge to itself.
 codata-cycle-index: list/List Decl -> HashMap String (Nat, Bool)
-codata-cycle-index ds = case codata-call-graphs ds hash-map-empty hash-map-empty [] of
+codata-cycle-index ds = case codata-call-graphs ds hash-map/empty hash-map/empty [] of
   (forward, backward, vertices) -> index-codata-cycles forward backward vertices
 constructs-observations: String -> Expr -> Bool
 constructs-observations owner expression = case expression of
@@ -1148,7 +1149,7 @@ later-observation label fields = case fields of
 guarded-recursive-reference: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> ObservationPosition -> GuardFlow -> Expr -> Option (Span, String)
 guarded-recursive-reference records group productive diverges position flow expression =
   case expression of
-    ERecord sp name values -> (case hash-map-lookup name records of
+    ERecord sp name values -> (case hash-map/lookup name records of
       Some (RecordShape owner labels (Some fields)) ->
         guarded-observation-fields records group productive diverges
           (is-codata-flow owner flow || is-delayed-result flow) fields values
@@ -1281,10 +1282,10 @@ check-codata-bodies headers graph pending st = case pending of
     CodataHeaders signatures marked records ->
       let checked = case unwrap-corec declaration of
             DFun sp name clauses ->
-              let productive = case hash-map-lookup name marked of Some present -> True; None -> False in
-              let result = case hash-map-lookup name signatures of Some syntax -> codata-return syntax False; None -> (None, False) in
+              let productive = case hash-map/lookup name marked of Some present -> True; None -> False in
+              let result = case hash-map/lookup name signatures of Some syntax -> codata-return syntax False; None -> (None, False) in
               (case result of
-                (Some owner, diverges) -> case hash-map-lookup owner records of
+                (Some owner, diverges) -> case hash-map/lookup owner records of
                   Some (RecordShape actual fields (Some observations)) ->
                     checked-codata-clauses records (codata-cycle-member graph name) productive diverges owner clauses st
                   other -> if productive then add-error sp "a corec definition must return codata" st else st
@@ -1299,7 +1300,7 @@ check-upgrade-declarations kinds env decls st = case decls of
   other : rest -> check-upgrade-declarations kinds env rest st
 
 upgrade-record-info: TypeContext -> list/List CheckedBinding -> Store -> String -> Option (list/List (String, UType), UType)
-upgrade-record-info kinds env st sym = case hash-map-lookup sym (context-records kinds) of
+upgrade-record-info kinds env st sym = case hash-map/lookup sym (context-records kinds) of
   None -> None
   Some (RecordShape name fields observations) ->
     case lookup-binding (record-storage-name (is-some observations) sym) env of

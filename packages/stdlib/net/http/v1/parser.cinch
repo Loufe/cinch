@@ -34,20 +34,28 @@ import data/nat hiding (rem)
 import data/wide
 import engine/simd/scan
 import engine/types
-import net/http/types
+import net/http/types (
+  method-code-get, method-code-head, method-code-post, method-code-put, method-code-delete,
+  method-code-connect, method-code-options, method-code-trace, method-code-patch, method-code-custom,
+  version-code-http10, version-code-http11, hdr-unknown, hdr-accept, hdr-accept-encoding,
+  hdr-cache-control, hdr-connection, hdr-content-encoding, hdr-content-length, hdr-content-type,
+  hdr-cookie, hdr-date, hdr-etag, hdr-expect, hdr-host, hdr-location, hdr-server, hdr-set-cookie,
+  hdr-transfer-encoding, hdr-user-agent, hdr-vary, known-header-bit, known-header-match-dma,
+  HeaderPair, header-pair-make, header-pair-empty, RequestHead, req-flag-keep-alive, req-flag-chunked,
+  req-flag-has-cl, req-flag-expect-continue, req-flag-upgrade)
 import prim/atomic
 import prim/simd-ext
 
 -- Parser limits & wire status codes
-export h1-max-headers, h1-header-pair-stride, h1-max-method-len, h1-max-target-len
-export h1-ok, h1-need-more
-export h1-err-bad-method, h1-err-bad-target, h1-err-bad-version
-export h1-err-bare-cr, h1-err-bare-lf, h1-err-obs-fold
-export h1-err-space-before-colon, h1-err-bad-header-name, h1-err-bad-header-value
-export h1-err-too-many-headers, h1-err-smuggling-te-cl, h1-err-duplicate-cl
-export h1-err-bad-cl, h1-err-bad-te, h1-err-missing-host, h1-err-duplicate-host
-export h1-err-bad-chunk-size, h1-err-bad-chunk-crlf, h1-err-bad-trailer
-export h1-err-bad-status-code, h1-err-bad-reason
+export max-headers, header-pair-stride, max-method-len, max-target-len
+export ok, need-more
+export err-bad-method, err-bad-target, err-bad-version
+export err-bare-cr, err-bare-lf, err-obs-fold
+export err-space-before-colon, err-bad-header-name, err-bad-header-value
+export err-too-many-headers, err-smuggling-te-cl, err-duplicate-cl
+export err-bad-cl, err-bad-te, err-missing-host, err-duplicate-host
+export err-bad-chunk-size, err-bad-chunk-crlf, err-bad-trailer
+export err-bad-status-code, err-bad-reason
 
 -- Auto-niched parse status enum & helpers
 export H1ParseStatus, H1Ok, H1NeedMore
@@ -57,8 +65,8 @@ export ErrTooManyHeaders, ErrSmugglingTeCl, ErrDuplicateCl, ErrBadCl
 export ErrBadTe, ErrMissingHost, ErrDuplicateHost
 export ErrBadChunkSize, ErrBadChunkCrlf, ErrBadTrailer
 export ErrBadStatusCode, ErrBadReason
-export h1-status-to-u8, h1-status-from-u8, h1-status-eq
-export h1-status-is-ok, h1-status-is-need-more, h1-status-is-error
+export status-to-u8, status-from-u8, status-eq
+export status-is-ok, status-is-need-more, status-is-error
 
 -- Zero-copy POD RequestView, ResponseView, ChunkSizeResult, TrailersResult & DMA header storage
 export RequestView (..), request-view-empty, request-view-err, request-view-to-head
@@ -73,15 +81,15 @@ export resp-body-kind-none, resp-body-kind-fixed, resp-body-kind-chunked, resp-b
 export ResponseView (..), response-view-empty, response-view-err
 export response-view-has-header, response-view-has-flag
 export response-view-header-at, response-view-header-name-span, response-view-header-value-span
-export response-view-reason-span, h1-response-is-bodyless-status
-export h1-store-header-pair, h1-load-header-pair
+export response-view-reason-span, response-is-bodyless-status
+export store-header-pair, load-header-pair
 export ChunkSizeResult (..), chunk-size-result-err
 export TrailersResult (..), trailers-result-err
 
 -- Core #[no-alloc] DMA incremental SIMD parsers + Bytes convenience entry point
-export h1-parse-request-dma, h1-parse-request-bytes
-export h1-parse-response-dma, h1-parse-response-bytes
-export h1-parse-chunk-size, h1-parse-chunk-crlf, h1-parse-trailers
+export parse-request-dma, parse-request-bytes
+export parse-response-dma, parse-response-bytes
+export parse-chunk-size, parse-chunk-crlf, parse-trailers
 
 -- =========================================================================
 -- 0. Internal #[no-alloc] boolean & byte helpers
@@ -147,115 +155,115 @@ pack-le4 c0 c1 c2 c3 =
 
 -- | Maximum inline headers accepted per HTTP/1.1 request head.
 #[no-alloc]
-h1-max-headers: U32
-h1-max-headers = 64
+max-headers: U32
+max-headers = 64
 
 -- | Exact byte stride of one packed `HeaderPair` in DMA storage.
 #[no-alloc]
-h1-header-pair-stride: U32
-h1-header-pair-stride = 20
+header-pair-stride: U32
+header-pair-stride = 20
 
 -- | Maximum accepted HTTP method token length in bytes.
 #[no-alloc]
-h1-max-method-len: U32
-h1-max-method-len = 32
+max-method-len: U32
+max-method-len = 32
 
 -- | Maximum accepted HTTP request-target length in bytes.
 #[no-alloc]
-h1-max-target-len: U32
-h1-max-target-len = 8192
+max-target-len: U32
+max-target-len = 8192
 
 #[no-alloc]
-h1-ok: U8
-h1-ok = 0
+ok: U8
+ok = 0
 
 #[no-alloc]
-h1-need-more: U8
-h1-need-more = 1
+need-more: U8
+need-more = 1
 
 #[no-alloc]
-h1-err-bad-method: U8
-h1-err-bad-method = 2
+err-bad-method: U8
+err-bad-method = 2
 
 #[no-alloc]
-h1-err-bad-target: U8
-h1-err-bad-target = 3
+err-bad-target: U8
+err-bad-target = 3
 
 #[no-alloc]
-h1-err-bad-version: U8
-h1-err-bad-version = 4
+err-bad-version: U8
+err-bad-version = 4
 
 #[no-alloc]
-h1-err-bare-cr: U8
-h1-err-bare-cr = 5
+err-bare-cr: U8
+err-bare-cr = 5
 
 #[no-alloc]
-h1-err-bare-lf: U8
-h1-err-bare-lf = 6
+err-bare-lf: U8
+err-bare-lf = 6
 
 #[no-alloc]
-h1-err-obs-fold: U8
-h1-err-obs-fold = 7
+err-obs-fold: U8
+err-obs-fold = 7
 
 #[no-alloc]
-h1-err-space-before-colon: U8
-h1-err-space-before-colon = 8
+err-space-before-colon: U8
+err-space-before-colon = 8
 
 #[no-alloc]
-h1-err-bad-header-name: U8
-h1-err-bad-header-name = 9
+err-bad-header-name: U8
+err-bad-header-name = 9
 
 #[no-alloc]
-h1-err-bad-header-value: U8
-h1-err-bad-header-value = 10
+err-bad-header-value: U8
+err-bad-header-value = 10
 
 #[no-alloc]
-h1-err-too-many-headers: U8
-h1-err-too-many-headers = 11
+err-too-many-headers: U8
+err-too-many-headers = 11
 
 #[no-alloc]
-h1-err-smuggling-te-cl: U8
-h1-err-smuggling-te-cl = 12
+err-smuggling-te-cl: U8
+err-smuggling-te-cl = 12
 
 #[no-alloc]
-h1-err-duplicate-cl: U8
-h1-err-duplicate-cl = 13
+err-duplicate-cl: U8
+err-duplicate-cl = 13
 
 #[no-alloc]
-h1-err-bad-cl: U8
-h1-err-bad-cl = 14
+err-bad-cl: U8
+err-bad-cl = 14
 
 #[no-alloc]
-h1-err-bad-te: U8
-h1-err-bad-te = 15
+err-bad-te: U8
+err-bad-te = 15
 
 #[no-alloc]
-h1-err-missing-host: U8
-h1-err-missing-host = 16
+err-missing-host: U8
+err-missing-host = 16
 
 #[no-alloc]
-h1-err-duplicate-host: U8
-h1-err-duplicate-host = 17
+err-duplicate-host: U8
+err-duplicate-host = 17
 
 #[no-alloc]
-h1-err-bad-chunk-size: U8
-h1-err-bad-chunk-size = 18
+err-bad-chunk-size: U8
+err-bad-chunk-size = 18
 
 #[no-alloc]
-h1-err-bad-chunk-crlf: U8
-h1-err-bad-chunk-crlf = 19
+err-bad-chunk-crlf: U8
+err-bad-chunk-crlf = 19
 
 #[no-alloc]
-h1-err-bad-trailer: U8
-h1-err-bad-trailer = 20
+err-bad-trailer: U8
+err-bad-trailer = 20
 
 #[no-alloc]
-h1-err-bad-status-code: U8
-h1-err-bad-status-code = 21
+err-bad-status-code: U8
+err-bad-status-code = 21
 
 #[no-alloc]
-h1-err-bad-reason: U8
-h1-err-bad-reason = 22
+err-bad-reason: U8
+err-bad-reason = 22
 
 -- | Canonical HTTP/1.1 parse outcome and RFC 9112 error vocabulary
 -- (auto-niched single-word enum).
@@ -285,34 +293,34 @@ data H1ParseStatus
   | ErrBadReason: H1ParseStatus
 
 #[no-alloc]
-h1-status-to-u8: H1ParseStatus -> U8
-h1-status-to-u8 st = case st of
-  H1Ok -> h1-ok
-  H1NeedMore -> h1-need-more
-  ErrBadMethod -> h1-err-bad-method
-  ErrBadTarget -> h1-err-bad-target
-  ErrBadVersion -> h1-err-bad-version
-  ErrBareCr -> h1-err-bare-cr
-  ErrBareLf -> h1-err-bare-lf
-  ErrObsFold -> h1-err-obs-fold
-  ErrSpaceBeforeColon -> h1-err-space-before-colon
-  ErrBadHeaderName -> h1-err-bad-header-name
-  ErrBadHeaderValue -> h1-err-bad-header-value
-  ErrTooManyHeaders -> h1-err-too-many-headers
-  ErrSmugglingTeCl -> h1-err-smuggling-te-cl
-  ErrDuplicateCl -> h1-err-duplicate-cl
-  ErrBadCl -> h1-err-bad-cl
-  ErrBadTe -> h1-err-bad-te
-  ErrMissingHost -> h1-err-missing-host
-  ErrDuplicateHost -> h1-err-duplicate-host
-  ErrBadChunkSize -> h1-err-bad-chunk-size
-  ErrBadChunkCrlf -> h1-err-bad-chunk-crlf
-  ErrBadTrailer -> h1-err-bad-trailer
-  ErrBadStatusCode -> h1-err-bad-status-code
-  ErrBadReason -> h1-err-bad-reason
+status-to-u8: H1ParseStatus -> U8
+status-to-u8 st = case st of
+  H1Ok -> ok
+  H1NeedMore -> need-more
+  ErrBadMethod -> err-bad-method
+  ErrBadTarget -> err-bad-target
+  ErrBadVersion -> err-bad-version
+  ErrBareCr -> err-bare-cr
+  ErrBareLf -> err-bare-lf
+  ErrObsFold -> err-obs-fold
+  ErrSpaceBeforeColon -> err-space-before-colon
+  ErrBadHeaderName -> err-bad-header-name
+  ErrBadHeaderValue -> err-bad-header-value
+  ErrTooManyHeaders -> err-too-many-headers
+  ErrSmugglingTeCl -> err-smuggling-te-cl
+  ErrDuplicateCl -> err-duplicate-cl
+  ErrBadCl -> err-bad-cl
+  ErrBadTe -> err-bad-te
+  ErrMissingHost -> err-missing-host
+  ErrDuplicateHost -> err-duplicate-host
+  ErrBadChunkSize -> err-bad-chunk-size
+  ErrBadChunkCrlf -> err-bad-chunk-crlf
+  ErrBadTrailer -> err-bad-trailer
+  ErrBadStatusCode -> err-bad-status-code
+  ErrBadReason -> err-bad-reason
 
-h1-status-from-u8: U8 -> H1ParseStatus
-h1-status-from-u8 c =
+status-from-u8: U8 -> H1ParseStatus
+status-from-u8 c =
   if eq-u8 c 0 then H1Ok
   else if eq-u8 c 1 then H1NeedMore
   else if eq-u8 c 2 then ErrBadMethod
@@ -339,23 +347,23 @@ h1-status-from-u8 c =
 
 #[inline(always)]
 #[no-alloc]
-h1-status-eq: H1ParseStatus -> H1ParseStatus -> Bool
-h1-status-eq a b = eq-u8 (h1-status-to-u8 a) (h1-status-to-u8 b)
+status-eq: H1ParseStatus -> H1ParseStatus -> Bool
+status-eq a b = eq-u8 (status-to-u8 a) (status-to-u8 b)
 
 #[inline(always)]
 #[no-alloc]
-h1-status-is-ok: U8 -> Bool
-h1-status-is-ok c = eq-u8 c h1-ok
+status-is-ok: U8 -> Bool
+status-is-ok c = eq-u8 c ok
 
 #[inline(always)]
 #[no-alloc]
-h1-status-is-need-more: U8 -> Bool
-h1-status-is-need-more c = eq-u8 c h1-need-more
+status-is-need-more: U8 -> Bool
+status-is-need-more c = eq-u8 c need-more
 
 #[inline(always)]
 #[no-alloc]
-h1-status-is-error: U8 -> Bool
-h1-status-is-error c = ge-u8 c h1-err-bad-method
+status-is-error: U8 -> Bool
+status-is-error c = ge-u8 c err-bad-method
 
 -- =========================================================================
 -- 2. Zero-Copy POD Result Records & DMA HeaderPair Array Helpers
@@ -365,31 +373,31 @@ h1-status-is-error c = ge-u8 c h1-err-bad-method
 -- directly inside the caller's DMA receive buffer.
 #[repr(C, value)]
 data RequestView = {
-  rv-status: U8,
-  rv-method: U8,
-  rv-version: U8,
-  rv-pad0: U8,
-  rv-header-count: U16,
-  rv-pad1: U16,
-  rv-flags: U32,
-  rv-buf-id: U32,
-  rv-consumed: U32,
-  rv-method-off: U32,
-  rv-method-len: U32,
-  rv-path-off: U32,
-  rv-path-len: U32,
-  rv-query-off: U32,
-  rv-query-len: U32,
-  rv-body-off: U32,
-  rv-body-len: U64,
-  rv-known-mask: U64,
-  rv-headers-addr: I64,
+  status: U8,
+  method: U8,
+  version: U8,
+  pad0: U8,
+  header-count: U16,
+  pad1: U16,
+  flags: U32,
+  buf-id: U32,
+  consumed: U32,
+  method-off: U32,
+  method-len: U32,
+  path-off: U32,
+  path-len: U32,
+  query-off: U32,
+  query-len: U32,
+  body-off: U32,
+  body-len: U64,
+  known-mask: U64,
+  headers-addr: I64,
 
 }
 #[inline(always)]
 #[no-alloc]
 request-view-empty: Unit -> RequestView
-request-view-empty _ = RequestView h1-need-more 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+request-view-empty _ = RequestView need-more 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
@@ -402,69 +410,69 @@ request-view-err code = RequestView code 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 request-view-to-head: RequestView -> RequestHead
 request-view-to-head rv =
   RequestHead
-    rv.rv-method
-    rv.rv-version
-    rv.rv-header-count
-    rv.rv-flags
-    rv.rv-path-off
-    rv.rv-path-len
-    rv.rv-query-off
-    rv.rv-query-len
-    rv.rv-body-off
-    rv.rv-body-len
-    rv.rv-known-mask
+    rv.method
+    rv.version
+    rv.header-count
+    rv.flags
+    rv.path-off
+    rv.path-len
+    rv.query-off
+    rv.query-len
+    rv.body-off
+    rv.body-len
+    rv.known-mask
 
 -- | O(1) 1-instruction `KnownHeader` presence test on `RequestView`.
 #[inline(always)]
 #[no-alloc]
 request-view-has-header: RequestView -> U8 -> Bool
 request-view-has-header rv hdr =
-  ne-u64 (bit-and-u64 rv.rv-known-mask (known-header-bit hdr)) 0
+  ne-u64 (bit-and-u64 rv.known-mask (known-header-bit hdr)) 0
 
 -- | O(1) 1-instruction request flag test (`req-flag-*`) on `RequestView`.
 #[inline(always)]
 #[no-alloc]
 request-view-has-flag: RequestView -> U32 -> Bool
 request-view-has-flag rv fl =
-  ne-u32 (bit-and-u32 rv.rv-flags fl) 0
+  ne-u32 (bit-and-u32 rv.flags fl) 0
 
 -- | Zero-copy `ByteSpan` for the parsed method slice in the DMA buffer.
 #[inline(always)]
 #[no-alloc]
 request-view-method-span: RequestView -> ByteSpan
-request-view-method-span rv = byte-span-make rv.rv-buf-id rv.rv-method-off rv.rv-method-len 0
+request-view-method-span rv = byte-span-make rv.buf-id rv.method-off rv.method-len 0
 
 -- | Zero-copy `ByteSpan` for the parsed path slice in the DMA buffer.
 #[inline(always)]
 #[no-alloc]
 request-view-path-span: RequestView -> ByteSpan
-request-view-path-span rv = byte-span-make rv.rv-buf-id rv.rv-path-off rv.rv-path-len 0
+request-view-path-span rv = byte-span-make rv.buf-id rv.path-off rv.path-len 0
 
 -- | Zero-copy `ByteSpan` for the parsed query slice (excluding `?`).
 #[inline(always)]
 #[no-alloc]
 request-view-query-span: RequestView -> ByteSpan
-request-view-query-span rv = byte-span-make rv.rv-buf-id rv.rv-query-off rv.rv-query-len 0
+request-view-query-span rv = byte-span-make rv.buf-id rv.query-off rv.query-len 0
 
 -- | Store one 20-byte `HeaderPair` at slot `idx` of a DMA header array.
 #[inline(always)]
 #[no-alloc]
-h1-store-header-pair: I64 -> U32 -> HeaderPair -> [MVar] Unit
-h1-store-header-pair hdrs-addr idx hp = do
-  let off = wrapping-mul-u32 idx h1-header-pair-stride
+store-header-pair: I64 -> U32 -> HeaderPair -> [MVar] Unit
+store-header-pair hdrs-addr idx hp = do
+  let off = wrapping-mul-u32 idx header-pair-stride
   let p = wrapping-add-i64 hdrs-addr (u32-to-i64 off)
-  let w0 = bit-or-u64 (u8-to-u64 hp.hp-known) (wrapping-shl-u64 (u32-to-u64 hp.hp-name-off) 32)
-  let w1 = bit-or-u64 (u32-to-u64 hp.hp-name-len) (wrapping-shl-u64 (u32-to-u64 hp.hp-val-off) 32)
+  let w0 = bit-or-u64 (u8-to-u64 hp.known) (wrapping-shl-u64 (u32-to-u64 hp.name-off) 32)
+  let w1 = bit-or-u64 (u32-to-u64 hp.name-len) (wrapping-shl-u64 (u32-to-u64 hp.val-off) 32)
   _ <- raw-store-u64 p w0
   _ <- raw-store-u64 (wrapping-add-i64 p 8) w1
-  raw-store-u32 (wrapping-add-i64 p 16) hp.hp-val-len
+  raw-store-u32 (wrapping-add-i64 p 16) hp.val-len
 
 -- | Load one 20-byte `HeaderPair` from slot `idx` of a DMA header array.
 #[inline(always)]
 #[no-alloc]
-h1-load-header-pair: I64 -> U32 -> [MVar] HeaderPair
-h1-load-header-pair hdrs-addr idx = do
-  let off = wrapping-mul-u32 idx h1-header-pair-stride
+load-header-pair: I64 -> U32 -> [MVar] HeaderPair
+load-header-pair hdrs-addr idx = do
+  let off = wrapping-mul-u32 idx header-pair-stride
   let p = wrapping-add-i64 hdrs-addr (u32-to-i64 off)
   raw-k <- raw-load-u32 p
   let known = wrapping-u32-to-u8 raw-k
@@ -479,24 +487,24 @@ h1-load-header-pair hdrs-addr idx = do
 #[no-alloc]
 request-view-header-at: RequestView -> U16 -> [MVar] HeaderPair
 request-view-header-at rv idx =
-  if either (eq-i64 rv.rv-headers-addr 0) (ge-u16 idx rv.rv-header-count) then
+  if either (eq-i64 rv.headers-addr 0) (ge-u16 idx rv.header-count) then
     header-pair-empty ()
   else
-    h1-load-header-pair rv.rv-headers-addr (u16-to-u32 idx)
+    load-header-pair rv.headers-addr (u16-to-u32 idx)
 
 -- | Zero-copy `ByteSpan` for a header's name slice inside `rv`'s DMA buffer.
 #[inline(always)]
 #[no-alloc]
 request-view-header-name-span: RequestView -> HeaderPair -> ByteSpan
 request-view-header-name-span rv hp =
-  byte-span-make rv.rv-buf-id hp.hp-name-off hp.hp-name-len 0
+  byte-span-make rv.buf-id hp.name-off hp.name-len 0
 
 -- | Zero-copy `ByteSpan` for a header's value slice inside `rv`'s DMA buffer.
 #[inline(always)]
 #[no-alloc]
 request-view-header-value-span: RequestView -> HeaderPair -> ByteSpan
 request-view-header-value-span rv hp =
-  byte-span-make rv.rv-buf-id hp.hp-val-off hp.hp-val-len 0
+  byte-span-make rv.buf-id hp.val-off hp.val-len 0
 
 -- | Response flags bitmask constants (`U16`) for `ResponseView.respv-flags`.
 #[no-alloc]
@@ -589,7 +597,7 @@ data ResponseView = {
 #[inline(always)]
 #[no-alloc]
 response-view-empty: Unit -> ResponseView
-response-view-empty _ = ResponseView h1-need-more 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+response-view-empty _ = ResponseView need-more 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 
 #[inline(always)]
 #[no-alloc]
@@ -600,8 +608,8 @@ response-view-err code = ResponseView code 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0
 -- (`1xx`, `204 No Content`, or `304 Not Modified`).
 #[inline(always)]
 #[no-alloc]
-h1-response-is-bodyless-status: U16 -> Bool
-h1-response-is-bodyless-status code =
+response-is-bodyless-status: U16 -> Bool
+response-is-bodyless-status code =
   either
     (both (ge-u16 code 100) (le-u16 code 199))
     (either (eq-u16 code 204) (eq-u16 code 304))
@@ -628,21 +636,21 @@ response-view-header-at rv idx =
   if either (eq-i64 rv.respv-headers-addr 0) (ge-u16 idx rv.respv-header-count) then
     header-pair-empty ()
   else
-    h1-load-header-pair rv.respv-headers-addr (u16-to-u32 idx)
+    load-header-pair rv.respv-headers-addr (u16-to-u32 idx)
 
 -- | Zero-copy `ByteSpan` for a header's name slice inside `rv`'s DMA buffer.
 #[inline(always)]
 #[no-alloc]
 response-view-header-name-span: ResponseView -> HeaderPair -> ByteSpan
 response-view-header-name-span rv hp =
-  byte-span-make rv.respv-buf-id hp.hp-name-off hp.hp-name-len 0
+  byte-span-make rv.respv-buf-id hp.name-off hp.name-len 0
 
 -- | Zero-copy `ByteSpan` for a header's value slice inside `rv`'s DMA buffer.
 #[inline(always)]
 #[no-alloc]
 response-view-header-value-span: ResponseView -> HeaderPair -> ByteSpan
 response-view-header-value-span rv hp =
-  byte-span-make rv.respv-buf-id hp.hp-val-off hp.hp-val-len 0
+  byte-span-make rv.respv-buf-id hp.val-off hp.val-len 0
 
 -- | Zero-copy `ByteSpan` for the parsed status reason-phrase slice.
 #[inline(always)]
@@ -667,10 +675,10 @@ chunk-size-result-err code = ChunkSizeResult code 0 0
 -- | Result of parsing an HTTP/1.1 chunked trailer block (16-byte register-fit POD).
 #[repr(C, value)]
 data TrailersResult = {
-  tr-status: U8,
-  tr-count: U16,
-  tr-consumed: U32,
-  tr-reserved: U64,
+  status: U8,
+  count: U16,
+  consumed: U32,
+  reserved: U64,
 
 }
 #[inline(always)]
@@ -789,7 +797,7 @@ scan-tchar-loop16 base pos end =
   let rem = wrapping-sub-u32 end pos in
   if ge-u32 rem 16 then do
     chunk <- raw-load-u128 (wrapping-add-i64 base (u32-to-i64 pos))
-    let bad = simd-mask-http-tchar-invalid chunk
+    let bad = mask-http-tchar-invalid chunk
     case eq-u32 bad 0 of
       True -> scan-tchar-loop16 base (wrapping-add-u32 pos 16) end
       False -> wrapping-add-u32 pos (trailing-zeros-u32 bad)
@@ -1108,30 +1116,30 @@ match-method-dma base off len =
 check-version-prefix: I64 -> U32 -> U32 -> U32 -> [MVar] U8
 check-version-prefix base v-start end idx =
   let pos = wrapping-add-u32 v-start idx in
-  if ge-u32 pos end then h1-need-more
+  if ge-u32 pos end then need-more
   else do
     ch <- load-u8-at base pos
     case eq-u32 idx 0 of
-      True -> if eq-u8 ch 72 then check-version-prefix base v-start end 1 else h1-err-bad-version
+      True -> if eq-u8 ch 72 then check-version-prefix base v-start end 1 else err-bad-version
       False -> case eq-u32 idx 1 of
-        True -> if eq-u8 ch 84 then check-version-prefix base v-start end 2 else h1-err-bad-version
+        True -> if eq-u8 ch 84 then check-version-prefix base v-start end 2 else err-bad-version
         False -> case eq-u32 idx 2 of
-          True -> if eq-u8 ch 84 then check-version-prefix base v-start end 3 else h1-err-bad-version
+          True -> if eq-u8 ch 84 then check-version-prefix base v-start end 3 else err-bad-version
           False -> case eq-u32 idx 3 of
-            True -> if eq-u8 ch 80 then check-version-prefix base v-start end 4 else h1-err-bad-version
+            True -> if eq-u8 ch 80 then check-version-prefix base v-start end 4 else err-bad-version
             False -> case eq-u32 idx 4 of
-              True -> if eq-u8 ch 47 then check-version-prefix base v-start end 5 else h1-err-bad-version
+              True -> if eq-u8 ch 47 then check-version-prefix base v-start end 5 else err-bad-version
               False -> case eq-u32 idx 5 of
-                True -> if eq-u8 ch 49 then check-version-prefix base v-start end 6 else h1-err-bad-version
+                True -> if eq-u8 ch 49 then check-version-prefix base v-start end 6 else err-bad-version
                 False -> case eq-u32 idx 6 of
-                  True -> if eq-u8 ch 46 then check-version-prefix base v-start end 7 else h1-err-bad-version
+                  True -> if eq-u8 ch 46 then check-version-prefix base v-start end 7 else err-bad-version
                   False -> case eq-u32 idx 7 of
-                    True -> if either (eq-u8 ch 49) (eq-u8 ch 48) then check-version-prefix base v-start end 8 else h1-err-bad-version
+                    True -> if either (eq-u8 ch 49) (eq-u8 ch 48) then check-version-prefix base v-start end 8 else err-bad-version
                     False -> case eq-u32 idx 8 of
                       True -> case eq-u8 ch 13 of
                         True -> check-version-prefix base v-start end 9
-                        False -> if eq-u8 ch 10 then h1-err-bare-lf else h1-err-bad-version
-                      False -> if eq-u8 ch 10 then h1-ok else h1-err-bare-cr
+                        False -> if eq-u8 ch 10 then err-bare-lf else err-bad-version
+                      False -> if eq-u8 ch 10 then ok else err-bare-cr
 
 -- =========================================================================
 -- 4. Semantic Header Value Parsers (CL, TE, Connection, Expect, Host)
@@ -1161,15 +1169,15 @@ trim-ows-back base start pos =
 #[no-alloc]
 classify-fv-error: I64 -> U32 -> U32 -> [MVar] U8
 classify-fv-error base pos end =
-  if ge-u32 pos end then h1-err-bad-header-value
+  if ge-u32 pos end then err-bad-header-value
   else do
     ch <- load-u8-at base pos
     case eq-u8 ch 10 of
-      True -> h1-err-bare-lf
+      True -> err-bare-lf
       False -> case eq-u8 ch 127 of
-        True -> h1-err-bad-header-value
+        True -> err-bad-header-value
         False -> case both (lt-u8 ch 32) (both (ne-u8 ch 9) (ne-u8 ch 13)) of
-          True -> h1-err-bad-header-value
+          True -> err-bad-header-value
           False -> classify-fv-error base (wrapping-add-u32 pos 1) end
 
 -- | Strict `Content-Length` decimal parser with overflow check.
@@ -1514,22 +1522,22 @@ hsa-err code = HeaderScanAcc code 0 0 0 0 0 0 0 0 0
 #[no-alloc]
 classify-hdr-name-err: I64 -> U32 -> U32 -> U32 -> [MVar] U8
 classify-hdr-name-err base pos n-end end =
-  if eq-u32 n-end pos then h1-err-bad-header-name
+  if eq-u32 n-end pos then err-bad-header-name
   else do
     sep <- load-u8-at base n-end
     case is-ows sep of
-      True -> h1-err-space-before-colon
+      True -> err-space-before-colon
       False -> case eq-u8 sep 10 of
-        True -> h1-err-bare-lf
+        True -> err-bare-lf
         False -> case eq-u8 sep 13 of
           True -> do
             let n1 = wrapping-add-u32 n-end 1
             case lt-u32 n1 end of
               True -> do
                 b-n1 <- load-u8-at base n1
-                if ne-u8 b-n1 10 then h1-err-bare-cr else h1-err-bad-header-name
-              False -> h1-err-bad-header-name
-          False -> h1-err-bad-header-name
+                if ne-u8 b-n1 10 then err-bare-cr else err-bad-header-name
+              False -> err-bad-header-name
+          False -> err-bad-header-name
 
 -- Cold slow path for header-name scanning when the 16B SWAR fast path does not
 -- directly hit a valid non-empty `':'`. Returns `>= 0` (verified `n-end` at `':'`),
@@ -1540,7 +1548,7 @@ scan-hname-slow: I64 -> U32 -> U32 -> U32 -> [MVar] I32
 scan-hname-slow base pos start end = do
   n-end <- scan-tchar-loop16 base start end
   case ge-u32 n-end end of
-    True -> wrapping-sub-i32 0 (u8-to-i32 h1-need-more)
+    True -> wrapping-sub-i32 0 (u8-to-i32 need-more)
     False -> do
       sep <- load-u8-at base n-end
       case both (eq-u8 sep 58) (gt-u32 n-end pos) of
@@ -1560,12 +1568,12 @@ scan-hname-slow base pos start end = do
 handle-semantic-cold: I64 -> U32 -> U32 -> U8 -> U64 -> [MVar] U64
 handle-semantic-cold base val-start val-end known st1 =
   if eq-u8 known hdr-transfer-encoding then
-    if ne-u64 (bit-and-u64 st1 0x10000) 0 then wrapping-shl-u64 (u8-to-u64 h1-err-smuggling-te-cl) 56
+    if ne-u64 (bit-and-u64 st1 0x10000) 0 then wrapping-shl-u64 (u8-to-u64 err-smuggling-te-cl) 56
     else do
       let cur-te = wrapping-u64-to-u8 st1
       next-te <- parse-te-list base val-start val-end cur-te
       case eq-u8 next-te 3 of
-        True -> wrapping-shl-u64 (u8-to-u64 h1-err-bad-te) 56
+        True -> wrapping-shl-u64 (u8-to-u64 err-bad-te) 56
         False -> bit-or-u64 (bit-and-u64 st1 0xFFFFFFFFFFFFFF00) (u8-to-u64 next-te)
   else if eq-u8 known hdr-expect then
     let val-len = wrapping-sub-u32 val-end val-start in
@@ -1682,7 +1690,7 @@ drain-burst3 base hdrs-ptr line-abs cb-safe cr-m m1-next m2-meta known-mask =
     let next-cr-m = bit-and-u64 cr-m (wrapping-sub-u64 cr-m 1) in
     let cr-abs = wrapping-add-u32 chunk-base cr-off in
     if eq-u32 cr-abs line-abs then
-      pack-fast-res h1-ok (wrapping-add-u32 line-abs 2) m2-meta known-mask
+      pack-fast-res ok (wrapping-add-u32 line-abs 2) m2-meta known-mask
     else do
       last <- load-u8-at base (wrapping-sub-u32 cr-abs 1)
       case le-u8 last 32 of
@@ -1705,7 +1713,7 @@ drain-burst3 base hdrs-ptr line-abs cb-safe cr-m m1-next m2-meta known-mask =
               True -> case both (eq-u64 (bit-and-u64 w0u 0x0000FFFFFFFFFFFF) 0x0000001A54534F48)
                                 (both (ge-u32 line-len 7) (gt-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 w0 48)) 32)) of
                 True -> case ne-u64 (bit-and-u64 m2-meta 0x200000) 0 of
-                  True -> pack-fast-res h1-err-duplicate-host line-abs m2-meta known-mask
+                  True -> pack-fast-res err-duplicate-host line-abs m2-meta known-mask
                   False -> do
                     let val-start = wrapping-add-u32 line-abs 6
                     hv-ok <- host-val-neon-ok base val-start cr-abs
@@ -1764,13 +1772,13 @@ drain-burst3 base hdrs-ptr line-abs cb-safe cr-m m1-next m2-meta known-mask =
                           drain-burst3 base next-ptr next-line cb-safe next-cr-m m1-next meta1 (bit-or-u64 known-mask 0x400000)
                         False -> case both (eq-u64 w1u 0x001A4854474E454C) (eq-u32 line-len 17) of
                           True -> case ne-u64 (bit-and-u64 m2-meta 0x100000) 0 of
-                            True -> pack-fast-res h1-err-duplicate-cl line-abs m2-meta known-mask
+                            True -> pack-fast-res err-duplicate-cl line-abs m2-meta known-mask
                             False -> do
                               let val-start = wrapping-add-u32 line-abs 16
                               db <- load-u8-at base val-start
                               let d = wrapping-sub-u8 db 48
                               case gt-u8 d 9 of
-                                True -> pack-fast-res h1-err-bad-cl line-abs m2-meta known-mask
+                                True -> pack-fast-res err-bad-cl line-abs m2-meta known-mask
                                 False -> do
                                   _ <- h1-store-pair-ptr hdrs-ptr hdr-content-length line-abs 14 val-start 1
                                   let meta2 = bit-or-u64 (bit-or-u64 meta1 0x100000) (wrapping-shl-u64 (u8-to-u64 d) 16)
@@ -1828,16 +1836,16 @@ parse-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta known-mask =
     if ge-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 meta-ns 24)) 32 then
       pack-fast-res 254 line-abs meta-ns known-mask
     else if ge-u32 scan-pos end then
-      if eq-u32 scan-pos line-abs then pack-fast-res h1-need-more line-abs meta-ns known-mask
+      if eq-u32 scan-pos line-abs then pack-fast-res need-more line-abs meta-ns known-mask
       else pack-fast-res 254 line-abs meta-ns known-mask
     else
       let rem = wrapping-sub-u32 end scan-pos in
       if both (eq-u32 scan-pos line-abs) (eq-u8 (load-u8-at base scan-pos) 13) then
         let next = wrapping-add-u32 scan-pos 1 in
-        if ge-u32 next end then pack-fast-res h1-need-more line-abs meta-ns known-mask
+        if ge-u32 next end then pack-fast-res need-more line-abs meta-ns known-mask
         else if eq-u8 (load-u8-at base next) 10 then
-          pack-fast-res h1-ok (wrapping-add-u32 scan-pos 2) meta-ns known-mask
-        else pack-fast-res h1-err-bare-cr line-abs meta-ns known-mask
+          pack-fast-res ok (wrapping-add-u32 scan-pos 2) meta-ns known-mask
+        else pack-fast-res err-bare-cr line-abs meta-ns known-mask
       else if ge-u32 rem 65 then do
         m <- scan-chunk64-cr base scan-pos 1
         case le-u64 (wrapping-add-u64 m 1) 1 of
@@ -1875,7 +1883,7 @@ parse-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta known-mask =
     let next-cr-m = bit-and-u64 cr-m (wrapping-sub-u64 cr-m 1) in
     let cr-abs = wrapping-add-u32 chunk-base cr-off in
     if eq-u32 cr-abs line-abs then
-      pack-fast-res h1-ok (wrapping-add-u32 line-abs 2) hdr-meta known-mask
+      pack-fast-res ok (wrapping-add-u32 line-abs 2) hdr-meta known-mask
     else do
       last <- load-u8-at base (wrapping-sub-u32 cr-abs 1)
       case le-u8 last 32 of
@@ -1897,7 +1905,7 @@ parse-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta known-mask =
               True -> case both (eq-u64 (bit-and-u64 w0u 0x0000FFFFFFFFFFFF) 0x0000001A54534F48)
                                 (both (ge-u32 line-len 7) (gt-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 w0 48)) 32)) of
                 True -> case ne-u64 (bit-and-u64 hdr-meta 0x200000) 0 of
-                  True -> pack-fast-res h1-err-duplicate-host line-abs hdr-meta known-mask
+                  True -> pack-fast-res err-duplicate-host line-abs hdr-meta known-mask
                   False -> do
                     let val-start = wrapping-add-u32 line-abs 6
                     hv-ok <- host-val-neon-ok base val-start cr-abs
@@ -1956,13 +1964,13 @@ parse-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta known-mask =
                           parse-headers-fast64 base scan-end next-cr-m next-ptr next-line meta1 (bit-or-u64 known-mask 0x400000)
                         False -> case both (eq-u64 w1u 0x001A4854474E454C) (eq-u32 line-len 17) of
                           True -> case ne-u64 (bit-and-u64 hdr-meta 0x100000) 0 of
-                            True -> pack-fast-res h1-err-duplicate-cl line-abs hdr-meta known-mask
+                            True -> pack-fast-res err-duplicate-cl line-abs hdr-meta known-mask
                             False -> do
                               let val-start = wrapping-add-u32 line-abs 16
                               db <- load-u8-at base val-start
                               let d = wrapping-sub-u8 db 48
                               case gt-u8 d 9 of
-                                True -> pack-fast-res h1-err-bad-cl line-abs hdr-meta known-mask
+                                True -> pack-fast-res err-bad-cl line-abs hdr-meta known-mask
                                 False -> do
                                   _ <- h1-store-pair-ptr hdrs-ptr hdr-content-length line-abs 14 val-start 1
                                   let meta2 = bit-or-u64 (bit-or-u64 meta1 0x100000) (wrapping-shl-u64 (u8-to-u64 d) 16)
@@ -2011,7 +2019,7 @@ parse-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta known-mask =
 #[diverges]
 parse-headers-loop: I64 -> U32 -> U32 -> I64 -> U64 -> U64 -> U64 -> [MVar] HeaderScanAcc
 parse-headers-loop base spos end hdrs-out sstate scl smask =
-  if ge-u32 spos end then hsa-err h1-need-more
+  if ge-u32 spos end then hsa-err need-more
   else do
     c0 <- load-u8-at base spos
     case le-u8 c0 32 of
@@ -2019,13 +2027,13 @@ parse-headers-loop base spos end hdrs-out sstate scl smask =
         True -> do
           let next = wrapping-add-u32 spos 1
           case ge-u32 next end of
-            True -> hsa-err h1-need-more
+            True -> hsa-err need-more
             False -> do
               b-next <- load-u8-at base next
               case eq-u8 b-next 10 of
                 True ->
                   HeaderScanAcc
-                    h1-ok
+                    ok
                     (wrapping-u64-to-u8 sstate)
                     (wrapping-u64-to-u8 (wrapping-shr-u64 sstate 8))
                     (wrapping-u64-to-u8 (wrapping-shr-u64 sstate 16))
@@ -2035,10 +2043,10 @@ parse-headers-loop base spos end hdrs-out sstate scl smask =
                     0
                     scl
                     smask
-                False -> hsa-err h1-err-bare-cr
+                False -> hsa-err err-bare-cr
         False -> case eq-u8 c0 10 of
-          True -> hsa-err h1-err-bare-lf
-          False -> if is-ows c0 then hsa-err h1-err-obs-fold else hsa-err h1-err-bad-header-name
+          True -> hsa-err err-bare-lf
+          False -> if is-ows c0 then hsa-err err-obs-fold else hsa-err err-bad-header-name
       False -> do
         n-end-i32 <- scan-hname-slow base spos spos end
         case lt-i32 n-end-i32 0 of
@@ -2048,36 +2056,36 @@ parse-headers-loop base spos end hdrs-out sstate scl smask =
             let name-len = wrapping-sub-u32 n-end spos
             let after-colon = wrapping-add-u32 n-end 1
             case ge-u32 after-colon end of
-              True -> hsa-err h1-need-more
+              True -> hsa-err need-more
               False -> do
                 val-start <- skip-ows-fwd base after-colon end
                 case ge-u32 val-start end of
-                  True -> hsa-err h1-need-more
+                  True -> hsa-err need-more
                   False -> do
                     fv-res <- scan-fv-fast base val-start end
                     case lt-i32 fv-res 0 of
                       True -> case eq-i32 fv-res -1 of
-                        True -> hsa-err h1-need-more
-                        False -> if eq-i32 fv-res -3 then hsa-err h1-err-bare-lf else hsa-err h1-err-bad-header-value
+                        True -> hsa-err need-more
+                        False -> if eq-i32 fv-res -3 then hsa-err err-bare-lf else hsa-err err-bad-header-value
                       False -> do
                         let cr-pos = wrapping-i32-to-u32 fv-res
                         let lf-pos = wrapping-add-u32 cr-pos 1
                         case ge-u32 lf-pos end of
-                          True -> hsa-err h1-need-more
+                          True -> hsa-err need-more
                           False -> do
                             b-lf <- load-u8-at base lf-pos
                             case ne-u8 b-lf 10 of
-                              True -> hsa-err h1-err-bare-cr
+                              True -> hsa-err err-bare-cr
                               False -> do
                                 let cur-cnt = wrapping-u64-to-u32 (wrapping-shr-u64 sstate 32)
-                                case ge-u32 cur-cnt h1-max-headers of
-                                  True -> hsa-err h1-err-too-many-headers
+                                case ge-u32 cur-cnt max-headers of
+                                  True -> hsa-err err-too-many-headers
                                   False -> do
                                     val-end <- trim-ows-back base val-start cr-pos
                                     let val-len = wrapping-sub-u32 val-end val-start
                                     known <- match-known-fallback (wrapping-add-i64 base (u32-to-i64 spos)) name-len
                                     _ <- case ne-i64 hdrs-out 0 of
-                                      True -> h1-store-header-pair hdrs-out cur-cnt (header-pair-make known spos name-len val-start val-len)
+                                      True -> store-header-pair hdrs-out cur-cnt (header-pair-make known spos name-len val-start val-len)
                                       False -> ()
                                     let kbit = known-header-bit known
                                     let next-mask = bit-or-u64 smask kbit
@@ -2089,11 +2097,11 @@ parse-headers-loop base spos end hdrs-out sstate scl smask =
                                         True -> do
                                           let hcnt = wrapping-u64-to-u8 (wrapping-shr-u64 st1 24)
                                           case ge-u8 hcnt 1 of
-                                            True -> hsa-err h1-err-duplicate-host
+                                            True -> hsa-err err-duplicate-host
                                             False -> do
                                               hv-ok <- host-val-is-valid base val-start val-end
                                               case not-b hv-ok of
-                                                True -> hsa-err h1-err-bad-header-value
+                                                True -> hsa-err err-bad-header-value
                                                 False -> parse-headers-loop base next-pos end hdrs-out (wrapping-add-u64 st1 0x1000000) scl next-mask
                                         False -> case eq-u8 known hdr-connection of
                                           True -> do
@@ -2103,13 +2111,13 @@ parse-headers-loop base spos end hdrs-out sstate scl smask =
                                             parse-headers-loop base next-pos end hdrs-out st2 scl next-mask
                                           False -> case eq-u8 known hdr-content-length of
                                             True -> case ne-u64 (bit-and-u64 st1 0xFF) 0 of
-                                              True -> hsa-err h1-err-smuggling-te-cl
+                                              True -> hsa-err err-smuggling-te-cl
                                               False -> case ne-u64 (bit-and-u64 st1 0x10000) 0 of
-                                                True -> hsa-err h1-err-duplicate-cl
+                                                True -> hsa-err err-duplicate-cl
                                                 False -> do
                                                   cl <- parse-content-length base val-start val-end
                                                   case eq-u8 cl.clp-ok 0 of
-                                                    True -> hsa-err h1-err-bad-cl
+                                                    True -> hsa-err err-bad-cl
                                                     False -> parse-headers-loop base next-pos end hdrs-out (bit-or-u64 st1 0x10000) cl.clp-val next-mask
                                             False -> do
                                               st2 <- handle-semantic-cold base val-start val-end known st1
@@ -2130,36 +2138,36 @@ parse-method-slow: I64 -> U32 -> U32 -> [MVar] U64
 parse-method-slow base start end = do
   m-end <- scan-tchar-loop16 base start end
   let m-len = wrapping-sub-u32 m-end start
-  case gt-u32 m-len h1-max-method-len of
-    True -> wrapping-shl-u64 (u8-to-u64 h1-err-bad-method) 40
+  case gt-u32 m-len max-method-len of
+    True -> wrapping-shl-u64 (u8-to-u64 err-bad-method) 40
     False -> case ge-u32 m-end end of
-      True -> wrapping-shl-u64 (u8-to-u64 h1-need-more) 40
+      True -> wrapping-shl-u64 (u8-to-u64 need-more) 40
       False -> do
         m-delim <- load-u8-at base m-end
         case eq-u32 m-len 0 of
           True -> case eq-u8 m-delim 10 of
-            True -> wrapping-shl-u64 (u8-to-u64 h1-err-bare-lf) 40
+            True -> wrapping-shl-u64 (u8-to-u64 err-bare-lf) 40
             False -> case eq-u8 m-delim 13 of
               True -> do
                 let n1 = wrapping-add-u32 m-end 1
                 case ge-u32 n1 end of
-                  True -> wrapping-shl-u64 (u8-to-u64 h1-need-more) 40
+                  True -> wrapping-shl-u64 (u8-to-u64 need-more) 40
                   False -> do
                     b-n1 <- load-u8-at base n1
-                    if eq-u8 b-n1 10 then wrapping-shl-u64 (u8-to-u64 h1-err-bad-method) 40 else wrapping-shl-u64 (u8-to-u64 h1-err-bare-cr) 40
-              False -> wrapping-shl-u64 (u8-to-u64 h1-err-bad-method) 40
+                    if eq-u8 b-n1 10 then wrapping-shl-u64 (u8-to-u64 err-bad-method) 40 else wrapping-shl-u64 (u8-to-u64 err-bare-cr) 40
+              False -> wrapping-shl-u64 (u8-to-u64 err-bad-method) 40
           False -> case ne-u8 m-delim 32 of
             True -> case eq-u8 m-delim 10 of
-              True -> wrapping-shl-u64 (u8-to-u64 h1-err-bare-lf) 40
+              True -> wrapping-shl-u64 (u8-to-u64 err-bare-lf) 40
               False -> case eq-u8 m-delim 13 of
                 True -> do
                   let n1 = wrapping-add-u32 m-end 1
                   case lt-u32 n1 end of
                     True -> do
                       b-n1 <- load-u8-at base n1
-                      if ne-u8 b-n1 10 then wrapping-shl-u64 (u8-to-u64 h1-err-bare-cr) 40 else wrapping-shl-u64 (u8-to-u64 h1-err-bad-method) 40
-                    False -> wrapping-shl-u64 (u8-to-u64 h1-err-bad-method) 40
-                False -> wrapping-shl-u64 (u8-to-u64 h1-err-bad-method) 40
+                      if ne-u8 b-n1 10 then wrapping-shl-u64 (u8-to-u64 err-bare-cr) 40 else wrapping-shl-u64 (u8-to-u64 err-bad-method) 40
+                    False -> wrapping-shl-u64 (u8-to-u64 err-bad-method) 40
+                False -> wrapping-shl-u64 (u8-to-u64 err-bad-method) 40
             False -> do
               mc <- match-method-dma base start m-len
               bit-or-u64 (wrapping-shl-u64 (u8-to-u64 mc) 32) (u32-to-u64 m-len)
@@ -2171,16 +2179,16 @@ classify-target-err: I64 -> U32 -> U32 -> [MVar] U8
 classify-target-err base t-end end = do
   t-delim <- load-u8-at base t-end
   case eq-u8 t-delim 10 of
-    True -> h1-err-bare-lf
+    True -> err-bare-lf
     False -> case eq-u8 t-delim 13 of
       True -> do
         let n1 = wrapping-add-u32 t-end 1
         case lt-u32 n1 end of
           True -> do
             b-n1 <- load-u8-at base n1
-            if ne-u8 b-n1 10 then h1-err-bare-cr else h1-err-bad-target
-          False -> h1-err-bad-target
-      False -> h1-err-bad-target
+            if ne-u8 b-n1 10 then err-bare-cr else err-bad-target
+          False -> err-bad-target
+      False -> err-bad-target
 
 -- Cold slow path for HTTP/1.0 or malformed version / short buffers.
 -- Returns `0` for HTTP/1.0 OK, or `h1-need-more` / `h1-err-*` error code.
@@ -2195,7 +2203,7 @@ check-version-slow base v-start end =
     w0 <- raw-load-u64 vp
     w2 <- raw-load-u32 (wrapping-add-i64 vp 6)
     case both (eq-u64 w0 0x302E312F50545448) (eq-u32 w2 0x0A0D302E) of
-      True -> h1-ok
+      True -> ok
       False -> check-version-prefix base v-start end 0
 
 -- Parallel 160B (64+64+32) one-shot burst scanner & header-block entry point.
@@ -2282,19 +2290,19 @@ parse-headers-entry base hdr-start end hdrs-out =
 finish-request-slow: I64 -> U32 -> U32 -> U32 -> I64 -> U8 -> U8 -> U32 -> U32 -> U32 -> U32 -> U32 -> U64 -> U64 -> U64 -> [MVar] RequestView
 finish-request-slow base start end buf-id hdrs-out method-code ver-code m-len t-start t-end q-pos resume-pos sstate scl smask = do
   hres <- parse-headers-loop base resume-pos end hdrs-out sstate scl smask
-  case ne-u8 hres.hsa-status h1-ok of
+  case ne-u8 hres.hsa-status ok of
     True -> request-view-err hres.hsa-status
     False -> do
       let has-cl = ne-u8 (bit-and-u8 hres.hsa-extra-flags 1) 0
       let has-te = ne-u8 hres.hsa-te-state 0
       case both has-cl has-te of
-        True -> request-view-err h1-err-smuggling-te-cl
+        True -> request-view-err err-smuggling-te-cl
         False -> case both has-te (eq-u8 ver-code version-code-http10) of
-          True -> request-view-err h1-err-bad-te
+          True -> request-view-err err-bad-te
           False -> case both has-te (ne-u8 hres.hsa-te-state 2) of
-            True -> request-view-err h1-err-bad-te
+            True -> request-view-err err-bad-te
             False -> case both (eq-u8 ver-code version-code-http11) (eq-u16 hres.hsa-host-count 0) of
-              True -> request-view-err h1-err-missing-host
+              True -> request-view-err err-missing-host
               False -> do
                 let t-len = wrapping-sub-u32 t-end t-start
                 let has-q = ne-u32 q-pos 0xFFFFFFFF
@@ -2317,7 +2325,7 @@ finish-request-slow base start end buf-id hdrs-out method-code ver-code m-len t-
                 let consumed = wrapping-sub-u32 body-off start
                 let body-len = if has-cl then hres.hsa-cl-val else 0
                 RequestView
-                  h1-ok
+                  ok
                   method-code
                   ver-code
                   0
@@ -2349,9 +2357,9 @@ finish-request-slow base start end buf-id hdrs-out method-code ver-code m-len t-
 --     when more data arrives (zero copying).
 --   * `rv-status >= 2`: strict RFC 9112 syntax or smuggling error.
 #[no-alloc]
-h1-parse-request-dma: I64 -> U32 -> U32 -> U32 -> I64 -> [MVar] RequestView
-h1-parse-request-dma base start end buf-id hdrs-out =
-  if ge-u32 start end then request-view-err h1-need-more
+parse-request-dma: I64 -> U32 -> U32 -> U32 -> I64 -> [MVar] RequestView
+parse-request-dma base start end buf-id hdrs-out =
+  if ge-u32 start end then request-view-err need-more
   else do
     let rem0 = wrapping-sub-u32 end start
     -- Fast SWAR method dispatch for GET/POST/HEAD/PUT (1 load + 1 cmp for GET).
@@ -2374,24 +2382,24 @@ h1-parse-request-dma base start end buf-id hdrs-out =
               False -> parse-method-slow base start end
       False -> parse-method-slow base start end
     let m-status = wrapping-u64-to-u8 (wrapping-shr-u64 mpack 40)
-    case ne-u8 m-status h1-ok of
+    case ne-u8 m-status ok of
       True -> request-view-err m-status
       False -> do
         let method-code = wrapping-u64-to-u8 (wrapping-shr-u64 mpack 32)
         let m-len = wrapping-u64-to-u32 mpack
         let t-start = wrapping-add-u32 (wrapping-add-u32 start m-len) 1
         case ge-u32 t-start end of
-          True -> request-view-err h1-need-more
+          True -> request-view-err need-more
           False -> do
             -- Single-pass 64B parallel NEON target + '?' scanner.
             tpack <- scan-target-q64 base t-start end
             let t-end = wrapping-u64-to-u32 tpack
             let q-pos = wrapping-u64-to-u32 (wrapping-shr-u64 tpack 32)
             let t-len = wrapping-sub-u32 t-end t-start
-            case gt-u32 t-len h1-max-target-len of
-              True -> request-view-err h1-err-bad-target
+            case gt-u32 t-len max-target-len of
+              True -> request-view-err err-bad-target
               False -> case ge-u32 t-end end of
-                True -> request-view-err h1-need-more
+                True -> request-view-err need-more
                 False -> do
                   -- Fused 2-load check for " HTTP/1.1\r\n" (validates space + HTTP/1.1 + CRLF at once!).
                   let sp-rem = wrapping-sub-u32 end t-end
@@ -2409,9 +2417,9 @@ h1-parse-request-dma base start end buf-id hdrs-out =
                       let flo = wrapping-u128-to-u64 fres
                       let fhi = wrapping-u128-to-u64 (wrapping-shr-u128 fres 64)
                       let fstatus = wrapping-u64-to-u8 flo
-                      case eq-u8 fstatus h1-ok of
+                      case eq-u8 fstatus ok of
                         True -> case eq-u64 (bit-and-u64 flo 0x200000) 0 of
-                          True -> request-view-err h1-err-missing-host
+                          True -> request-view-err err-missing-host
                           False -> do
                             let has-cl = ne-u64 (bit-and-u64 flo 0x100000) 0
                             let body-len = if has-cl then bit-and-u64 (wrapping-shr-u64 flo 16) 15 else 0
@@ -2426,7 +2434,7 @@ h1-parse-request-dma base start end buf-id hdrs-out =
                             let query-off = if has-q then wrapping-add-u32 q-pos 1 else t-end
                             let query-len = if has-q then wrapping-sub-u32 t-end query-off else 0
                             RequestView
-                              h1-ok
+                              ok
                               method-code
                               version-code-http11
                               0
@@ -2469,7 +2477,7 @@ h1-parse-request-dma base start end buf-id hdrs-out =
                           False -> do
                             let v-start = wrapping-add-u32 t-end 1
                             ver-res <- check-version-slow base v-start end
-                            case ne-u8 ver-res h1-ok of
+                            case ne-u8 ver-res ok of
                               True -> request-view-err ver-res
                               False -> do
                                 let hdr-start = wrapping-add-u32 v-start 10
@@ -2477,11 +2485,11 @@ h1-parse-request-dma base start end buf-id hdrs-out =
 
 -- | Convenience wrapper parsing a `Bytes` slice `[start, end)` via the exact
 -- same zero-alloc SIMD DMA parser (`hdrs-out` may be `0`).
-h1-parse-request-bytes: Bytes -> U32 -> U32 -> I64 -> [MVar] RequestView
-h1-parse-request-bytes b start end hdrs-out = do
+parse-request-bytes: Bytes -> U32 -> U32 -> I64 -> [MVar] RequestView
+parse-request-bytes b start end hdrs-out = do
   let n = wrapping-i64-to-u32 (len-i64 b)
   let clamped-end = if lt-u32 end n then end else n
-  rv <- h1-parse-request-dma (bytes-data b) start clamped-end 0 hdrs-out
+  rv <- parse-request-dma (bytes-data b) start clamped-end 0 hdrs-out
   -- Anchor `b` until parse completes.
   let _keep = len-i64 b
   rv
@@ -2506,10 +2514,10 @@ hex-digit-val ch =
 finish-chunk-size-crlf: I64 -> U32 -> U32 -> U32 -> U64 -> [MVar] ChunkSizeResult
 finish-chunk-size-crlf base start cr-pos end acc =
   let lf-pos = wrapping-add-u32 cr-pos 1 in
-  if ge-u32 lf-pos end then chunk-size-result-err h1-need-more
+  if ge-u32 lf-pos end then chunk-size-result-err need-more
   else if eq-u8 (load-u8-at base lf-pos) 10 then
-    ChunkSizeResult h1-ok (wrapping-sub-u32 (wrapping-add-u32 cr-pos 2) start) acc
-  else chunk-size-result-err h1-err-bare-cr
+    ChunkSizeResult ok (wrapping-sub-u32 (wrapping-add-u32 cr-pos 2) start) acc
+  else chunk-size-result-err err-bare-cr
 
 -- | Scan RFC 9110 §5.6.4 `quoted-string` starting immediately after the opening `"`.
 -- Returns next byte offset after closing `"`, or `-1` (need more), `-2` (bare LF), `-3` (bad syntax).
@@ -2550,31 +2558,31 @@ parse-chunk-ext-loop: I64 -> U32 -> U32 -> U32 -> U64 -> [MVar] ChunkSizeResult
 parse-chunk-ext-loop base start pos end acc = do
   p <- skip-ows-fwd base pos end
   case ge-u32 p end of
-    True -> chunk-size-result-err h1-need-more
+    True -> chunk-size-result-err need-more
     False -> do
       ch <- load-u8-at base p
       case eq-u8 ch 13 of
         True -> finish-chunk-size-crlf base start p end acc
         False -> case eq-u8 ch 10 of
-          True -> chunk-size-result-err h1-err-bare-lf
+          True -> chunk-size-result-err err-bare-lf
           False -> case ne-u8 ch 59 of
-            True -> chunk-size-result-err h1-err-bad-chunk-size
+            True -> chunk-size-result-err err-bad-chunk-size
             False -> do
               name-start <- skip-ows-fwd base (wrapping-add-u32 p 1) end
               case ge-u32 name-start end of
-                True -> chunk-size-result-err h1-need-more
+                True -> chunk-size-result-err need-more
                 False -> do
-                  name-end <- dma-scan-http-token base name-start end
+                  name-end <- dma-http-token base name-start end
                   case ge-u32 name-end end of
-                    True -> chunk-size-result-err h1-need-more
+                    True -> chunk-size-result-err need-more
                     False -> case eq-u32 name-end name-start of
                       True -> do
                         nc <- load-u8-at base name-start
-                        if eq-u8 nc 10 then chunk-size-result-err h1-err-bare-lf else chunk-size-result-err h1-err-bad-chunk-size
+                        if eq-u8 nc 10 then chunk-size-result-err err-bare-lf else chunk-size-result-err err-bad-chunk-size
                       False -> do
                         after-name <- skip-ows-fwd base name-end end
                         case ge-u32 after-name end of
-                          True -> chunk-size-result-err h1-need-more
+                          True -> chunk-size-result-err need-more
                           False -> do
                             eq-ch <- load-u8-at base after-name
                             case ne-u8 eq-ch 61 of
@@ -2582,48 +2590,48 @@ parse-chunk-ext-loop base start pos end acc = do
                               False -> do
                                 val-start <- skip-ows-fwd base (wrapping-add-u32 after-name 1) end
                                 case ge-u32 val-start end of
-                                  True -> chunk-size-result-err h1-need-more
+                                  True -> chunk-size-result-err need-more
                                   False -> do
                                     vc <- load-u8-at base val-start
                                     case eq-u8 vc 34 of
                                       True -> do
                                         qres <- scan-chunk-ext-quoted base (wrapping-add-u32 val-start 1) end
                                         case eq-i32 qres -1 of
-                                          True -> chunk-size-result-err h1-need-more
+                                          True -> chunk-size-result-err need-more
                                           False -> case eq-i32 qres -2 of
-                                            True -> chunk-size-result-err h1-err-bare-lf
+                                            True -> chunk-size-result-err err-bare-lf
                                             False -> case lt-i32 qres 0 of
-                                              True -> chunk-size-result-err h1-err-bad-chunk-size
+                                              True -> chunk-size-result-err err-bad-chunk-size
                                               False -> parse-chunk-ext-loop base start (wrapping-i32-to-u32 qres) end acc
                                       False -> do
-                                        val-end <- dma-scan-http-token base val-start end
+                                        val-end <- dma-http-token base val-start end
                                         case ge-u32 val-end end of
-                                          True -> chunk-size-result-err h1-need-more
+                                          True -> chunk-size-result-err need-more
                                           False -> case eq-u32 val-end val-start of
-                                            True -> if eq-u8 vc 10 then chunk-size-result-err h1-err-bare-lf else chunk-size-result-err h1-err-bad-chunk-size
+                                            True -> if eq-u8 vc 10 then chunk-size-result-err err-bare-lf else chunk-size-result-err err-bad-chunk-size
                                             False -> parse-chunk-ext-loop base start val-end end acc
 
 #[no-alloc]
 finish-chunk-after-hex: I64 -> U32 -> U32 -> U32 -> U64 -> U8 -> [MVar] ChunkSizeResult
 finish-chunk-after-hex base start pos end acc ch =
   if eq-u8 ch 13 then finish-chunk-size-crlf base start pos end acc
-  else if eq-u8 ch 10 then chunk-size-result-err h1-err-bare-lf
+  else if eq-u8 ch 10 then chunk-size-result-err err-bare-lf
   else do
     -- RFC 9112 §7.1.1: optional BWS followed strictly by `;` chunk-ext.
     ext-pos <- skip-ows-fwd base pos end
     case ge-u32 ext-pos end of
-      True -> chunk-size-result-err h1-need-more
+      True -> chunk-size-result-err need-more
       False -> do
         b-ext <- load-u8-at base ext-pos
         case ne-u8 b-ext 59 of
-          True -> chunk-size-result-err h1-err-bad-chunk-size
+          True -> chunk-size-result-err err-bad-chunk-size
           False -> parse-chunk-ext-loop base start ext-pos end acc
 
 #[no-alloc]
 #[diverges]
 parse-chunk-hex: I64 -> U32 -> U32 -> U32 -> U64 -> U32 -> [MVar] ChunkSizeResult
 parse-chunk-hex base start pos end acc digits =
-  if ge-u32 pos end then chunk-size-result-err h1-need-more
+  if ge-u32 pos end then chunk-size-result-err need-more
   else do
     ch <- load-u8-at base pos
     let hv = hex-digit-val ch
@@ -2631,20 +2639,20 @@ parse-chunk-hex base start pos end acc digits =
       True ->
         -- Reject U64 overflow strictly (if top 4 bits of `acc` are non-zero, shift overflows).
         case gt-u64 acc 0x0FFFFFFFFFFFFFFF of
-          True -> chunk-size-result-err h1-err-bad-chunk-size
+          True -> chunk-size-result-err err-bad-chunk-size
           False -> do
             let next-acc = bit-or-u64 (wrapping-shl-u64 acc 4) (u8-to-u64 hv)
             parse-chunk-hex base start (wrapping-add-u32 pos 1) end next-acc (wrapping-add-u32 digits 1)
       False -> case eq-u32 digits 0 of
-        True -> if eq-u8 ch 10 then chunk-size-result-err h1-err-bare-lf else chunk-size-result-err h1-err-bad-chunk-size
+        True -> if eq-u8 ch 10 then chunk-size-result-err err-bare-lf else chunk-size-result-err err-bad-chunk-size
         False -> finish-chunk-after-hex base start pos end acc ch
 
 -- | Parse an HTTP/1.1 chunk-size line (`1*HEXDIG [ chunk-ext ] CRLF`) from DMA
 -- region `[base + start, base + end)`. Zero heap allocations.
 #[no-alloc]
-h1-parse-chunk-size: I64 -> U32 -> U32 -> [MVar] ChunkSizeResult
-h1-parse-chunk-size base start end =
-  if ge-u32 start end then chunk-size-result-err h1-need-more
+parse-chunk-size: I64 -> U32 -> U32 -> [MVar] ChunkSizeResult
+parse-chunk-size base start end =
+  if ge-u32 start end then chunk-size-result-err need-more
   else parse-chunk-hex base start start end 0 0
 
 -- | Validate the mandatory trailing `CRLF` (`\r\n`) immediately after a chunk's
@@ -2652,21 +2660,21 @@ h1-parse-chunk-size base start end =
 -- Returns `h1-ok` (2 bytes consumed), `h1-need-more`, `h1-err-bare-lf`, or
 -- `h1-err-bad-chunk-crlf`.
 #[no-alloc]
-h1-parse-chunk-crlf: I64 -> U32 -> U32 -> [MVar] U8
-h1-parse-chunk-crlf base start end =
+parse-chunk-crlf: I64 -> U32 -> U32 -> [MVar] U8
+parse-chunk-crlf base start end =
   let rem = wrapping-sub-u32 end start in
-  if eq-u32 rem 0 then h1-need-more
+  if eq-u32 rem 0 then need-more
   else do
     b0 <- load-u8-at base start
     case eq-u8 b0 10 of
-      True -> h1-err-bare-lf
+      True -> err-bare-lf
       False -> case ne-u8 b0 13 of
-        True -> h1-err-bad-chunk-crlf
+        True -> err-bad-chunk-crlf
         False -> case lt-u32 rem 2 of
-          True -> h1-need-more
+          True -> need-more
           False -> do
             b1 <- load-u8-at base (wrapping-add-u32 start 1)
-            if eq-u8 b1 10 then h1-ok else h1-err-bad-chunk-crlf
+            if eq-u8 b1 10 then ok else err-bad-chunk-crlf
 
 -- | Parse an HTTP/1.1 chunked trailer block (`*( field-line CRLF ) CRLF`) from
 -- DMA region `[base + start, base + end)`, rejecting obs-fold, bare CR/LF,
@@ -2676,51 +2684,51 @@ h1-parse-chunk-crlf base start end =
 #[diverges]
 parse-trailers-loop: I64 -> U32 -> U32 -> U32 -> U32 -> U16 -> [MVar] TrailersResult
 parse-trailers-loop base start pos end max-tr cnt =
-  if ge-u32 pos end then trailers-result-err h1-need-more
+  if ge-u32 pos end then trailers-result-err need-more
   else do
     c0 <- load-u8-at base pos
     case eq-u8 c0 13 of
       True -> do
         let lf-pos = wrapping-add-u32 pos 1
         case ge-u32 lf-pos end of
-          True -> trailers-result-err h1-need-more
+          True -> trailers-result-err need-more
           False -> do
             b-lf <- load-u8-at base lf-pos
             case eq-u8 b-lf 10 of
-              True -> TrailersResult h1-ok cnt (wrapping-sub-u32 (wrapping-add-u32 pos 2) start) 0
-              False -> trailers-result-err h1-err-bare-cr
+              True -> TrailersResult ok cnt (wrapping-sub-u32 (wrapping-add-u32 pos 2) start) 0
+              False -> trailers-result-err err-bare-cr
       False -> case eq-u8 c0 10 of
-        True -> trailers-result-err h1-err-bare-lf
+        True -> trailers-result-err err-bare-lf
         False -> case is-ows c0 of
-          True -> trailers-result-err h1-err-obs-fold
+          True -> trailers-result-err err-obs-fold
           False -> case ge-u32 (u16-to-u32 cnt) max-tr of
-            True -> trailers-result-err h1-err-too-many-headers
+            True -> trailers-result-err err-too-many-headers
             False -> do
-              n-end <- dma-scan-http-token base pos end
+              n-end <- dma-http-token base pos end
               case ge-u32 n-end end of
-                True -> trailers-result-err h1-need-more
+                True -> trailers-result-err need-more
                 False -> case eq-u32 n-end pos of
-                  True -> trailers-result-err h1-err-bad-trailer
+                  True -> trailers-result-err err-bad-trailer
                   False -> do
                     sep <- load-u8-at base n-end
                     case is-ows sep of
-                      True -> trailers-result-err h1-err-space-before-colon
+                      True -> trailers-result-err err-space-before-colon
                       False -> case ne-u8 sep 58 of
-                        True -> trailers-result-err h1-err-bad-trailer
+                        True -> trailers-result-err err-bad-trailer
                         False -> do
                           let name-len = wrapping-sub-u32 n-end pos
                           known <- known-header-match-dma (wrapping-add-i64 base (u32-to-i64 pos)) name-len
                           -- RFC 9110 §6.5.1: forbid framing/routing headers in trailers.
                           case either (eq-u8 known hdr-content-length) (either (eq-u8 known hdr-transfer-encoding) (eq-u8 known hdr-host)) of
-                            True -> trailers-result-err h1-err-bad-trailer
+                            True -> trailers-result-err err-bad-trailer
                             False -> do
                               val-start <- skip-ows-fwd base (wrapping-add-u32 n-end 1) end
                               case ge-u32 val-start end of
-                                True -> trailers-result-err h1-need-more
+                                True -> trailers-result-err need-more
                                 False -> do
-                                  fv <- dma-scan-field-value base val-start end
+                                  fv <- dma-field-value base val-start end
                                   case eq-i32 fv -1 of
-                                    True -> trailers-result-err h1-need-more
+                                    True -> trailers-result-err need-more
                                     False -> case eq-i32 fv -2 of
                                       True -> do
                                         fverr <- classify-fv-error base val-start end
@@ -2729,17 +2737,17 @@ parse-trailers-loop base start pos end max-tr cnt =
                                         let cr-pos = wrapping-i32-to-u32 fv
                                         let lf-pos = wrapping-add-u32 cr-pos 1
                                         case ge-u32 lf-pos end of
-                                          True -> trailers-result-err h1-need-more
+                                          True -> trailers-result-err need-more
                                           False -> do
                                             b-lf <- load-u8-at base lf-pos
                                             case ne-u8 b-lf 10 of
-                                              True -> trailers-result-err h1-err-bare-cr
+                                              True -> trailers-result-err err-bare-cr
                                               False -> parse-trailers-loop base start (wrapping-add-u32 cr-pos 2) end max-tr (wrapping-add-u16 cnt 1)
 
 #[no-alloc]
-h1-parse-trailers: I64 -> U32 -> U32 -> U32 -> [MVar] TrailersResult
-h1-parse-trailers base start end max-trailers =
-  if ge-u32 start end then trailers-result-err h1-need-more
+parse-trailers: I64 -> U32 -> U32 -> U32 -> [MVar] TrailersResult
+parse-trailers base start end max-trailers =
+  if ge-u32 start end then trailers-result-err need-more
   else parse-trailers-loop base start start end max-trailers 0
 
 -- =========================================================================
@@ -2851,16 +2859,16 @@ parse-resp-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta cl-val k
     if ge-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 meta-ns 24)) 32 then
       hsa-from-resp-fast 254 line-abs meta-ns cl-val known-mask
     else if ge-u32 scan-pos end then
-      if eq-u32 scan-pos line-abs then hsa-from-resp-fast h1-need-more line-abs meta-ns cl-val known-mask
+      if eq-u32 scan-pos line-abs then hsa-from-resp-fast need-more line-abs meta-ns cl-val known-mask
       else hsa-from-resp-fast 254 line-abs meta-ns cl-val known-mask
     else
       let rem = wrapping-sub-u32 end scan-pos in
       if both (eq-u32 scan-pos line-abs) (eq-u8 (load-u8-at base scan-pos) 13) then
         let next = wrapping-add-u32 scan-pos 1 in
-        if ge-u32 next end then hsa-from-resp-fast h1-need-more line-abs meta-ns cl-val known-mask
+        if ge-u32 next end then hsa-from-resp-fast need-more line-abs meta-ns cl-val known-mask
         else if eq-u8 (load-u8-at base next) 10 then
-          hsa-from-resp-fast h1-ok (wrapping-add-u32 scan-pos 2) meta-ns cl-val known-mask
-        else hsa-from-resp-fast h1-err-bare-cr line-abs meta-ns cl-val known-mask
+          hsa-from-resp-fast ok (wrapping-add-u32 scan-pos 2) meta-ns cl-val known-mask
+        else hsa-from-resp-fast err-bare-cr line-abs meta-ns cl-val known-mask
       else if ge-u32 rem 65 then do
         m <- scan-resp-chunk64 base scan-pos 1
         case le-u64 (wrapping-add-u64 m 1) 1 of
@@ -2898,7 +2906,7 @@ parse-resp-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta cl-val k
     let next-cr-m = bit-and-u64 cr-m (wrapping-sub-u64 cr-m 1) in
     let cr-abs = wrapping-add-u32 chunk-base cr-off in
     if eq-u32 cr-abs line-abs then
-      hsa-from-resp-fast h1-ok (wrapping-add-u32 line-abs 2) hdr-meta cl-val known-mask
+      hsa-from-resp-fast ok (wrapping-add-u32 line-abs 2) hdr-meta cl-val known-mask
     else do
       last <- load-u8-at base (wrapping-sub-u32 cr-abs 1)
       case le-u8 last 32 of
@@ -2925,15 +2933,15 @@ parse-resp-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta cl-val k
                     parse-resp-headers-fast64 base scan-end next-cr-m next-ptr next-line meta1 cl-val (bit-or-u64 known-mask 0x400000)
                   False -> case both (eq-u64 w1u 0x001A4854474E454C) (both (ge-u32 line-len 17) (le-u32 line-len 21)) of
                     True -> case ne-u64 (bit-and-u64 hdr-meta 0xFF) 0 of
-                      True -> hsa-from-resp-fast h1-err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
+                      True -> hsa-from-resp-fast err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
                       False -> case ne-u64 (bit-and-u64 hdr-meta 0x10000) 0 of
-                        True -> hsa-from-resp-fast h1-err-duplicate-cl line-abs hdr-meta cl-val known-mask
+                        True -> hsa-from-resp-fast err-duplicate-cl line-abs hdr-meta cl-val known-mask
                         False -> do
                           let val-start = wrapping-add-u32 line-abs 16
                           let val-len = wrapping-sub-u32 line-len 16
                           parsed-cl <- parse-cl-short base val-start val-len
                           case lt-i64 parsed-cl 0 of
-                            True -> hsa-from-resp-fast h1-err-bad-cl line-abs hdr-meta cl-val known-mask
+                            True -> hsa-from-resp-fast err-bad-cl line-abs hdr-meta cl-val known-mask
                             False -> do
                               _ <- h1-store-pair-ptr hdrs-ptr hdr-content-length line-abs 14 val-start val-len
                               parse-resp-headers-fast64 base scan-end next-cr-m next-ptr next-line (bit-or-u64 meta1 0x10000) (wrapping-i64-to-u64 parsed-cl) (bit-or-u64 known-mask 0x80000)
@@ -3029,9 +3037,9 @@ parse-resp-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta cl-val k
                               let chku = bit-and-u64 chkr 0x00DFDFDFDFDFDFDF
                               case both (eq-u32 tail4u 0x43001A47) (eq-u64 chku 0x0044454B4E554843) of
                                 True -> case ne-u64 (bit-and-u64 hdr-meta 0x10000) 0 of
-                                  True -> hsa-from-resp-fast h1-err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
+                                  True -> hsa-from-resp-fast err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
                                   False -> case ne-u64 (bit-and-u64 hdr-meta 0xFF) 0 of
-                                    True -> hsa-from-resp-fast h1-err-bad-te line-abs hdr-meta cl-val known-mask
+                                    True -> hsa-from-resp-fast err-bad-te line-abs hdr-meta cl-val known-mask
                                     False -> do
                                       _ <- h1-store-pair-ptr hdrs-ptr hdr-transfer-encoding line-abs 17 (wrapping-add-u32 line-abs 19) 7
                                       parse-resp-headers-fast64 base scan-end next-cr-m next-ptr next-line (bit-or-u64 meta1 2) cl-val (bit-or-u64 known-mask 0x0040000000000000)
@@ -3071,7 +3079,7 @@ parse-resp-headers-fast64 base scan-end cr-m hdrs-ptr line-abs hdr-meta cl-val k
 #[diverges]
 parse-resp-headers-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U64 -> U64 -> U64 -> [MVar] HeaderScanAcc
 parse-resp-headers-loop base spos end hdrs-out max-hdrs sstate scl smask =
-  if ge-u32 spos end then hsa-err h1-need-more
+  if ge-u32 spos end then hsa-err need-more
   else do
     c0 <- load-u8-at base spos
     case le-u8 c0 32 of
@@ -3079,13 +3087,13 @@ parse-resp-headers-loop base spos end hdrs-out max-hdrs sstate scl smask =
         True -> do
           let next = wrapping-add-u32 spos 1
           case ge-u32 next end of
-            True -> hsa-err h1-need-more
+            True -> hsa-err need-more
             False -> do
               b-next <- load-u8-at base next
               case eq-u8 b-next 10 of
                 True ->
                   HeaderScanAcc
-                    h1-ok
+                    ok
                     (wrapping-u64-to-u8 sstate)
                     (wrapping-u64-to-u8 (wrapping-shr-u64 sstate 8))
                     (wrapping-u64-to-u8 (wrapping-shr-u64 sstate 16))
@@ -3095,10 +3103,10 @@ parse-resp-headers-loop base spos end hdrs-out max-hdrs sstate scl smask =
                     0
                     scl
                     smask
-                False -> hsa-err h1-err-bare-cr
+                False -> hsa-err err-bare-cr
         False -> case eq-u8 c0 10 of
-          True -> hsa-err h1-err-bare-lf
-          False -> if is-ows c0 then hsa-err h1-err-obs-fold else hsa-err h1-err-bad-header-name
+          True -> hsa-err err-bare-lf
+          False -> if is-ows c0 then hsa-err err-obs-fold else hsa-err err-bad-header-name
       False -> do
         n-end-i32 <- scan-hname-slow base spos spos end
         case lt-i32 n-end-i32 0 of
@@ -3108,36 +3116,36 @@ parse-resp-headers-loop base spos end hdrs-out max-hdrs sstate scl smask =
             let name-len = wrapping-sub-u32 n-end spos
             let after-colon = wrapping-add-u32 n-end 1
             case ge-u32 after-colon end of
-              True -> hsa-err h1-need-more
+              True -> hsa-err need-more
               False -> do
                 val-start <- skip-ows-fwd base after-colon end
                 case ge-u32 val-start end of
-                  True -> hsa-err h1-need-more
+                  True -> hsa-err need-more
                   False -> do
                     fv-res <- scan-fv-fast base val-start end
                     case lt-i32 fv-res 0 of
                       True -> case eq-i32 fv-res -1 of
-                        True -> hsa-err h1-need-more
-                        False -> if eq-i32 fv-res -3 then hsa-err h1-err-bare-lf else hsa-err h1-err-bad-header-value
+                        True -> hsa-err need-more
+                        False -> if eq-i32 fv-res -3 then hsa-err err-bare-lf else hsa-err err-bad-header-value
                       False -> do
                         let cr-pos = wrapping-i32-to-u32 fv-res
                         let lf-pos = wrapping-add-u32 cr-pos 1
                         case ge-u32 lf-pos end of
-                          True -> hsa-err h1-need-more
+                          True -> hsa-err need-more
                           False -> do
                             b-lf <- load-u8-at base lf-pos
                             case ne-u8 b-lf 10 of
-                              True -> hsa-err h1-err-bare-cr
+                              True -> hsa-err err-bare-cr
                               False -> do
                                 let cur-cnt = wrapping-u64-to-u32 (wrapping-shr-u64 sstate 32)
                                 case ge-u32 cur-cnt max-hdrs of
-                                  True -> hsa-err h1-err-too-many-headers
+                                  True -> hsa-err err-too-many-headers
                                   False -> do
                                     val-end <- trim-ows-back base val-start cr-pos
                                     let val-len = wrapping-sub-u32 val-end val-start
                                     known <- match-known-fallback (wrapping-add-i64 base (u32-to-i64 spos)) name-len
                                     _ <- case ne-i64 hdrs-out 0 of
-                                      True -> h1-store-header-pair hdrs-out cur-cnt (header-pair-make known spos name-len val-start val-len)
+                                      True -> store-header-pair hdrs-out cur-cnt (header-pair-make known spos name-len val-start val-len)
                                       False -> ()
                                     let kbit = known-header-bit known
                                     let next-mask = bit-or-u64 smask kbit
@@ -3153,13 +3161,13 @@ parse-resp-headers-loop base spos end hdrs-out max-hdrs sstate scl smask =
                                           parse-resp-headers-loop base next-pos end hdrs-out max-hdrs st2 scl next-mask
                                         False -> case eq-u8 known hdr-content-length of
                                           True -> case ne-u64 (bit-and-u64 st1 0xFF) 0 of
-                                            True -> hsa-err h1-err-smuggling-te-cl
+                                            True -> hsa-err err-smuggling-te-cl
                                             False -> case ne-u64 (bit-and-u64 st1 0x10000) 0 of
-                                              True -> hsa-err h1-err-duplicate-cl
+                                              True -> hsa-err err-duplicate-cl
                                               False -> do
                                                 cl <- parse-content-length base val-start val-end
                                                 case eq-u8 cl.clp-ok 0 of
-                                                  True -> hsa-err h1-err-bad-cl
+                                                  True -> hsa-err err-bad-cl
                                                   False -> parse-resp-headers-loop base next-pos end hdrs-out max-hdrs (bit-or-u64 st1 0x10000) cl.clp-val next-mask
                                           False -> do
                                             st2 <- handle-semantic-cold base val-start val-end known st1
@@ -3174,16 +3182,16 @@ parse-resp-headers-loop base spos end hdrs-out max-hdrs sstate scl smask =
 #[no-alloc]
 finalize-response-view: HeaderScanAcc -> U8 -> U16 -> U32 -> U32 -> I64 -> Bool -> ResponseView
 finalize-response-view hres ver-code status-code reason-off reason-len hdrs-out is-head-req =
-  if ne-u8 hres.hsa-status h1-ok then
+  if ne-u8 hres.hsa-status ok then
     response-view-err hres.hsa-status
   else
     let has-cl = ne-u8 (bit-and-u8 hres.hsa-extra-flags 1) 0 in
     let has-te = ne-u8 hres.hsa-te-state 0 in
-    if both has-cl has-te then response-view-err h1-err-smuggling-te-cl
-    else if both has-te (eq-u8 ver-code version-code-http10) then response-view-err h1-err-bad-te
-    else if both has-te (ne-u8 hres.hsa-te-state 2) then response-view-err h1-err-bad-te
+    if both has-cl has-te then response-view-err err-smuggling-te-cl
+    else if both has-te (eq-u8 ver-code version-code-http10) then response-view-err err-bad-te
+    else if both has-te (ne-u8 hres.hsa-te-state 2) then response-view-err err-bad-te
     else
-      let is-bodyless = either is-head-req (h1-response-is-bodyless-status status-code) in
+      let is-bodyless = either is-head-req (response-is-bodyless-status status-code) in
       let body-kind = (
         if is-bodyless then resp-body-kind-none
         else if has-te then resp-body-kind-chunked
@@ -3214,7 +3222,7 @@ finalize-response-view hres ver-code status-code reason-off reason-len hdrs-out 
       let f11 = if ne-u64 (bit-and-u64 km 0x0008000000000000) 0 then bit-or-u16 f10 resp-flag-has-set-cookie else f10 in
       let cl-val = if has-cl then hres.hsa-cl-val else 0 in
       ResponseView
-        h1-ok
+        ok
         ver-code
         body-kind
         0
@@ -3262,38 +3270,38 @@ status-line-err code = StatusLineRes code 1 0 0 0 0
 #[no-alloc]
 check-resp-version-prefix: I64 -> U32 -> U32 -> [MVar] U8
 check-resp-version-prefix base len idx =
-  if ge-u32 idx len then h1-need-more
+  if ge-u32 idx len then need-more
   else do
     ch <- load-u8-at base idx
     case eq-u32 idx 0 of
       True -> case eq-u8 ch 72 of
         True -> check-resp-version-prefix base len 1
-        False -> if eq-u8 ch 10 then h1-err-bare-lf else h1-err-bad-version
+        False -> if eq-u8 ch 10 then err-bare-lf else err-bad-version
       False -> case eq-u32 idx 1 of
-        True -> if eq-u8 ch 84 then check-resp-version-prefix base len 2 else h1-err-bad-version
+        True -> if eq-u8 ch 84 then check-resp-version-prefix base len 2 else err-bad-version
         False -> case eq-u32 idx 2 of
-          True -> if eq-u8 ch 84 then check-resp-version-prefix base len 3 else h1-err-bad-version
+          True -> if eq-u8 ch 84 then check-resp-version-prefix base len 3 else err-bad-version
           False -> case eq-u32 idx 3 of
-            True -> if eq-u8 ch 80 then check-resp-version-prefix base len 4 else h1-err-bad-version
+            True -> if eq-u8 ch 80 then check-resp-version-prefix base len 4 else err-bad-version
             False -> case eq-u32 idx 4 of
-              True -> if eq-u8 ch 47 then check-resp-version-prefix base len 5 else h1-err-bad-version
+              True -> if eq-u8 ch 47 then check-resp-version-prefix base len 5 else err-bad-version
               False -> case eq-u32 idx 5 of
-                True -> if eq-u8 ch 49 then check-resp-version-prefix base len 6 else h1-err-bad-version
+                True -> if eq-u8 ch 49 then check-resp-version-prefix base len 6 else err-bad-version
                 False -> case eq-u32 idx 6 of
-                  True -> if eq-u8 ch 46 then check-resp-version-prefix base len 7 else h1-err-bad-version
+                  True -> if eq-u8 ch 46 then check-resp-version-prefix base len 7 else err-bad-version
                   False -> case eq-u32 idx 7 of
-                    True -> if either (eq-u8 ch 49) (eq-u8 ch 48) then check-resp-version-prefix base len 8 else h1-err-bad-version
+                    True -> if either (eq-u8 ch 49) (eq-u8 ch 48) then check-resp-version-prefix base len 8 else err-bad-version
                     False -> case eq-u8 ch 32 of
-                      True -> h1-ok
+                      True -> ok
                       False -> case eq-u8 ch 10 of
-                        True -> h1-err-bare-lf
+                        True -> err-bare-lf
                         False -> case eq-u8 ch 13 of
                           True -> case lt-u32 9 len of
                             True -> do
                               b9 <- load-u8-at base 9
-                              if ne-u8 b9 10 then h1-err-bare-cr else h1-err-bad-version
-                            False -> h1-need-more
-                          False -> h1-err-bad-version
+                              if ne-u8 b9 10 then err-bare-cr else err-bad-version
+                            False -> need-more
+                          False -> err-bad-version
 
 -- | General RFC 9112 §4 status-line parser for all HTTP/1.1 & HTTP/1.0 responses
 -- outside the `"HTTP/1.1 200 OK\r\n"` fast path.
@@ -3317,69 +3325,69 @@ parse-status-line-slow base len =
         b8 <- load-u8-at base 8
         case ne-u8 b8 32 of
           True -> case eq-u8 b8 10 of
-            True -> status-line-err h1-err-bare-lf
+            True -> status-line-err err-bare-lf
             False -> case eq-u8 b8 13 of
               True -> case lt-u32 9 len of
                 True -> do
                   b9 <- load-u8-at base 9
-                  if ne-u8 b9 10 then status-line-err h1-err-bare-cr else status-line-err h1-err-bad-version
-                False -> status-line-err h1-need-more
-              False -> status-line-err h1-err-bad-version
+                  if ne-u8 b9 10 then status-line-err err-bare-cr else status-line-err err-bad-version
+                False -> status-line-err need-more
+              False -> status-line-err err-bad-version
           False -> case lt-u32 len 10 of
-            True -> status-line-err h1-need-more
+            True -> status-line-err need-more
             False -> do
               c0 <- load-u8-at base 9
               let d0 = wrapping-sub-u8 c0 48
               case gt-u8 d0 9 of
-                True -> if eq-u8 c0 10 then status-line-err h1-err-bare-lf else status-line-err h1-err-bad-status-code
+                True -> if eq-u8 c0 10 then status-line-err err-bare-lf else status-line-err err-bad-status-code
                 False -> case lt-u32 len 11 of
-                  True -> status-line-err h1-need-more
+                  True -> status-line-err need-more
                   False -> do
                     c1 <- load-u8-at base 10
                     let d1 = wrapping-sub-u8 c1 48
                     case gt-u8 d1 9 of
-                      True -> if eq-u8 c1 10 then status-line-err h1-err-bare-lf else status-line-err h1-err-bad-status-code
+                      True -> if eq-u8 c1 10 then status-line-err err-bare-lf else status-line-err err-bad-status-code
                       False -> case lt-u32 len 12 of
-                        True -> status-line-err h1-need-more
+                        True -> status-line-err need-more
                         False -> do
                           c2 <- load-u8-at base 11
                           let d2 = wrapping-sub-u8 c2 48
                           case gt-u8 d2 9 of
-                            True -> if eq-u8 c2 10 then status-line-err h1-err-bare-lf else status-line-err h1-err-bad-status-code
+                            True -> if eq-u8 c2 10 then status-line-err err-bare-lf else status-line-err err-bad-status-code
                             False -> do
                               let code = wrapping-add-u16 (wrapping-add-u16 (wrapping-mul-u16 (u8-to-u16 d0) 100) (wrapping-mul-u16 (u8-to-u16 d1) 10)) (u8-to-u16 d2)
                               case either (lt-u16 code 100) (gt-u16 code 599) of
-                                True -> status-line-err h1-err-bad-status-code
+                                True -> status-line-err err-bad-status-code
                                 False -> case lt-u32 len 13 of
-                                  True -> status-line-err h1-need-more
+                                  True -> status-line-err need-more
                                   False -> do
                                     b12 <- load-u8-at base 12
                                     case eq-u8 b12 13 of
                                       True -> case lt-u32 len 14 of
-                                        True -> status-line-err h1-need-more
+                                        True -> status-line-err need-more
                                         False -> do
                                           b13 <- load-u8-at base 13
-                                          if eq-u8 b13 10 then StatusLineRes h1-ok ver-code code 12 0 14 else status-line-err h1-err-bare-cr
+                                          if eq-u8 b13 10 then StatusLineRes ok ver-code code 12 0 14 else status-line-err err-bare-cr
                                       False -> case eq-u8 b12 10 of
-                                        True -> status-line-err h1-err-bare-lf
+                                        True -> status-line-err err-bare-lf
                                         False -> case ne-u8 b12 32 of
-                                          True -> status-line-err h1-err-bad-status-code
+                                          True -> status-line-err err-bad-status-code
                                           False -> do
                                             fv <- scan-fv-fast base 13 len
                                             case lt-i32 fv 0 of
                                               True -> case eq-i32 fv -1 of
-                                                True -> status-line-err h1-need-more
-                                                False -> if eq-i32 fv -3 then status-line-err h1-err-bare-lf else status-line-err h1-err-bad-reason
+                                                True -> status-line-err need-more
+                                                False -> if eq-i32 fv -3 then status-line-err err-bare-lf else status-line-err err-bad-reason
                                               False -> do
                                                 let cr-pos = wrapping-i32-to-u32 fv
                                                 let lf-pos = wrapping-add-u32 cr-pos 1
                                                 case ge-u32 lf-pos len of
-                                                  True -> status-line-err h1-need-more
+                                                  True -> status-line-err need-more
                                                   False -> do
                                                     b-lf <- load-u8-at base lf-pos
                                                     case ne-u8 b-lf 10 of
-                                                      True -> status-line-err h1-err-bare-cr
-                                                      False -> StatusLineRes h1-ok ver-code code 13 (wrapping-sub-u32 cr-pos 13) (wrapping-add-u32 cr-pos 2)
+                                                      True -> status-line-err err-bare-cr
+                                                      False -> StatusLineRes ok ver-code code 13 (wrapping-sub-u32 cr-pos 13) (wrapping-add-u32 cr-pos 2)
 
 -- | Pure-scalar, zero-call, zero-NEON-spill 3-chunk burst response header drainer.
 -- Handles responses with header blocks in `65..192B` (total responses `82..209B`)
@@ -3410,7 +3418,7 @@ drain-resp-burst3 base hdrs-ptr pos-pack cr-m m1-next m2-next cl-meta known-mask
     let next-cr-m = bit-and-u64 cr-m (wrapping-sub-u64 cr-m 1) in
     let cr-abs = wrapping-add-u32 chunk-base cr-off in
     if eq-u32 cr-abs line-abs then
-      hsa-from-resp-fast h1-ok (wrapping-add-u32 line-abs 2) hdr-meta cl-val known-mask
+      hsa-from-resp-fast ok (wrapping-add-u32 line-abs 2) hdr-meta cl-val known-mask
     else do
       last <- load-u8-at base (wrapping-sub-u32 cr-abs 1)
       case le-u8 last 32 of
@@ -3438,15 +3446,15 @@ drain-resp-burst3 base hdrs-ptr pos-pack cr-m m1-next m2-next cl-meta known-mask
                     drain-resp-burst3 base next-ptr next-pp next-cr-m m1-next m2-next cm1 (bit-or-u64 known-mask 0x400000)
                   False -> case both (eq-u64 w1u 0x001A4854474E454C) (both (ge-u32 line-len 17) (le-u32 line-len 21)) of
                     True -> case ne-u64 (bit-and-u64 hdr-meta 0xFF) 0 of
-                      True -> hsa-from-resp-fast h1-err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
+                      True -> hsa-from-resp-fast err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
                       False -> case ne-u64 (bit-and-u64 hdr-meta 0x10000) 0 of
-                        True -> hsa-from-resp-fast h1-err-duplicate-cl line-abs hdr-meta cl-val known-mask
+                        True -> hsa-from-resp-fast err-duplicate-cl line-abs hdr-meta cl-val known-mask
                         False -> do
                           let val-start = wrapping-add-u32 line-abs 16
                           let val-len = wrapping-sub-u32 line-len 16
                           parsed-cl <- parse-cl-short base val-start val-len
                           case lt-i64 parsed-cl 0 of
-                            True -> hsa-from-resp-fast h1-err-bad-cl line-abs hdr-meta cl-val known-mask
+                            True -> hsa-from-resp-fast err-bad-cl line-abs hdr-meta cl-val known-mask
                             False -> do
                               _ <- h1-store-pair-ptr hdrs-ptr hdr-content-length line-abs 14 val-start val-len
                               let cm2 = bit-or-u64 (bit-or-u64 (bit-and-u64 cm1 0xFFFFFFFF) 0x10000) (wrapping-shl-u64 (wrapping-i64-to-u64 parsed-cl) 32)
@@ -3543,9 +3551,9 @@ drain-resp-burst3 base hdrs-ptr pos-pack cr-m m1-next m2-next cl-meta known-mask
                               let chku = bit-and-u64 chkr 0x00DFDFDFDFDFDFDF
                               case both (eq-u32 tail4u 0x43001A47) (eq-u64 chku 0x0044454B4E554843) of
                                 True -> case ne-u64 (bit-and-u64 hdr-meta 0x10000) 0 of
-                                  True -> hsa-from-resp-fast h1-err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
+                                  True -> hsa-from-resp-fast err-smuggling-te-cl line-abs hdr-meta cl-val known-mask
                                   False -> case ne-u64 (bit-and-u64 hdr-meta 0xFF) 0 of
-                                    True -> hsa-from-resp-fast h1-err-bad-te line-abs hdr-meta cl-val known-mask
+                                    True -> hsa-from-resp-fast err-bad-te line-abs hdr-meta cl-val known-mask
                                     False -> do
                                       _ <- h1-store-pair-ptr hdrs-ptr hdr-transfer-encoding line-abs 17 (wrapping-add-u32 line-abs 19) 7
                                       drain-resp-burst3 base next-ptr next-pp next-cr-m m1-next m2-next (bit-or-u64 cm1 2) (bit-or-u64 known-mask 0x0040000000000000)
@@ -3718,7 +3726,7 @@ parse-resp-headers-entry base hdr-start end hdrs-out =
 #[no-alloc]
 parse-response-after-status: I64 -> U32 -> I64 -> U32 -> U8 -> U16 -> U32 -> U32 -> U32 -> Bool -> [MVar] ResponseView
 parse-response-after-status base len hdrs-out eff-max ver-code status-code reason-off reason-len hdr-start is-head-req =
-  if both (ne-i64 hdrs-out 0) (eq-u32 eff-max h1-max-headers) then do
+  if both (ne-i64 hdrs-out 0) (eq-u32 eff-max max-headers) then do
     hres <- parse-resp-headers-entry base hdr-start len hdrs-out
     case eq-u8 hres.hsa-status 254 of
       True -> do
@@ -3741,11 +3749,11 @@ parse-response-after-status base len hdrs-out eff-max ver-code status-code reaso
 -- bodyless framing for responses to `HEAD` requests (even when `Content-Length`
 -- or `Transfer-Encoding` is present).
 #[no-alloc]
-h1-parse-response-dma: I64 -> U32 -> I64 -> U16 -> Bool -> [MVar] ResponseView
-h1-parse-response-dma base len hdrs-out max-headers is-head-request =
-  if eq-u32 len 0 then response-view-err h1-need-more
+parse-response-dma: I64 -> U32 -> I64 -> U16 -> Bool -> [MVar] ResponseView
+parse-response-dma base len hdrs-out max-headers is-head-request =
+  if eq-u32 len 0 then response-view-err need-more
   else
-    let eff-max = if gt-u32 (u16-to-u32 max-headers) h1-max-headers then h1-max-headers else u16-to-u32 max-headers in
+    let eff-max = if gt-u32 (u16-to-u32 max-headers) net/http/v1/parser/max-headers then net/http/v1/parser/max-headers else u16-to-u32 max-headers in
     -- Fast 2-word SWAR path for "HTTP/1.1 200 OK\r\n" (17 bytes).
     if both (ge-u32 len 17)
             (both (eq-u64 (raw-load-u64 base) 0x312E312F50545448)
@@ -3754,15 +3762,15 @@ h1-parse-response-dma base len hdrs-out max-headers is-head-request =
       parse-response-after-status base len hdrs-out eff-max version-code-http11 200 13 2 17 is-head-request
     else do
       sl <- parse-status-line-slow base len
-      case ne-u8 sl.sl-status h1-ok of
+      case ne-u8 sl.sl-status ok of
         True -> response-view-err sl.sl-status
         False -> parse-response-after-status base len hdrs-out eff-max sl.sl-version sl.sl-code sl.sl-reason-off sl.sl-reason-len sl.sl-hdr-start is-head-request
 
 -- | Convenience wrapper parsing a `Bytes` buffer via the exact same zero-alloc
 -- SIMD DMA response parser (`hdrs-out` may be `0`).
-h1-parse-response-bytes: Bytes -> I64 -> U16 -> Bool -> [MVar] ResponseView
-h1-parse-response-bytes b hdrs-out max-headers is-head-request = do
+parse-response-bytes: Bytes -> I64 -> U16 -> Bool -> [MVar] ResponseView
+parse-response-bytes b hdrs-out max-headers is-head-request = do
   let n = wrapping-i64-to-u32 (len-i64 b)
-  rv <- h1-parse-response-dma (bytes-data b) n hdrs-out max-headers is-head-request
+  rv <- parse-response-dma (bytes-data b) n hdrs-out max-headers is-head-request
   let _keep = len-i64 b
   rv

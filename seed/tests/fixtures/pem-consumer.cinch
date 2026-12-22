@@ -1,5 +1,8 @@
 -- | Independent arbitrary-byte PEM framing, metadata, Base64 and exact-remainder observations.
-import text/pem
+import text/pem as pem
+import text/pem (
+  Block, Header, pem-block-type, block-bytes, block-headers, header-key, header-value,
+  InvalidHeaderKey, OutputError, decode, encode-bytes)
 import data/bytes
 import data/bytes/word
 import data/bool
@@ -9,8 +12,8 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/process
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/process as process
 
 -- | Compare all bytes without lossy text conversion.
 same: Bytes -> Bytes -> Bool
@@ -41,7 +44,7 @@ field source at = let end = field-end source at in
 -- | Read an exact little-endian fixture count rather than building deep refined literal lists.
 count-field: Bytes -> Nat -> (Nat, Nat)
 count-field source at = case field source at of
-  (bytes, next) -> if len bytes == 4 then (u32-to-nat (bytes-read-le32 bytes 0), next) else (0, next)
+  (bytes, next) -> if len bytes == 4 then (u32-to-nat (read-le32 bytes 0), next) else (0, next)
 
 -- | Read byte metadata flags without treating UTF-8 text validity as PEM validity.
 flag-field: Bytes -> Nat -> (Bool, Nat)
@@ -49,45 +52,45 @@ flag-field source at = case field source at of
   (bytes, next) -> (if len bytes == 1 then get bytes 0 == 1 else False, next)
 
 -- | Reconstruct exact independently observed metadata; public construction must preserve every byte.
-headers: Bytes -> Nat -> Nat -> List PemHeader -> (List PemHeader, Nat)
+headers: Bytes -> Nat -> Nat -> List Header -> (List Header, Nat)
 headers source at remaining result =
   if remaining > 0 then
     case field source at of
       (key, a) -> case field source a of
-        (value, b) -> headers source b (remaining - 1) (Cons (pem-header key value) result)
+        (value, b) -> headers source b (remaining - 1) (Cons (pem/header key value) result)
   else (result, at)
 
 -- | Read a complete label/header/payload observation with an explicit cursor.
-block-field: Bytes -> Nat -> (PemBlock, Nat)
+block-field: Bytes -> Nat -> (Block, Nat)
 block-field source at = case field source at of
   (label, a) -> case count-field source a of
     (count, b) -> case headers source b count Nil of
       (values, c) -> case field source c of
-        (payload, d) -> (pem-block label values payload, d)
+        (payload, d) -> (pem/block label values payload, d)
 
 -- | Compare every returned header key and value in canonical byte order.
-same-headers: List PemHeader -> List PemHeader -> Bool
+same-headers: List Header -> List Header -> Bool
 same-headers first second = case first of
   Nil -> case second of Nil -> True; Cons header rest -> False
   Cons a rest -> case second of
     Nil -> False
-    Cons b tail -> same (pem-header-key a) (pem-header-key b)
-      && same (pem-header-value a) (pem-header-value b) && same-headers rest tail
+    Cons b tail -> same (header-key a) (header-key b)
+      && same (header-value a) (header-value b) && same-headers rest tail
 
 -- | Observe every returned block capability rather than only payload decoding.
-same-block: PemBlock -> PemBlock -> Bool
+same-block: Block -> Block -> Bool
 same-block first second = same (pem-block-type first) (pem-block-type second)
-  && same (pem-block-bytes first) (pem-block-bytes second)
-  && same-headers (pem-block-headers first) (pem-block-headers second)
+  && same (block-bytes first) (block-bytes second)
+  && same-headers (block-headers first) (block-headers second)
 
 -- | Mutate caller storage to expose any accidental alias of decoded metadata or remainder.
 mutate: Bytes -> Nat -> Unit
 mutate source at = if at < len source then let changed = set source at 255 in mutate source (at + 1) else ()
 
 -- | Match the exact refusal class or canonical independently encoded bytes.
-encoded: PemBlock -> Bool -> Bytes -> Bool
-encoded block valid expected = case pem-encode-bytes block of
-  Err error -> if valid then False else (case error of PemInvalidHeaderKey index -> True; PemOutputError failure -> False)
+encoded: Block -> Bool -> Bytes -> Bool
+encoded block valid expected = case encode-bytes block of
+  Err error -> if valid then False else (case error of InvalidHeaderKey index -> True; OutputError failure -> False)
   Ok output -> if valid then same output expected else False
 
 -- | Check one encode observation twice, independently of later mutations of a returned buffer.
@@ -98,7 +101,7 @@ encode-row source at = case block-field source at of
       (expected, next) -> (encoded block valid expected, next)
 
 -- | Distinguish absence from an empty found block and preserve all fresh remainder bytes.
-decoded: Option PemBlock -> Bool -> PemBlock -> Bool
+decoded: Option Block -> Bool -> Block -> Bool
 decoded actual found expected = case actual of
   None -> not found
   Some block -> found && same-block block expected
@@ -109,7 +112,7 @@ decode-row source at = case field source at of
   (input, a) -> case flag-field source a of
     (found, b) -> case block-field source b of
       (expected, c) -> case field source c of
-        (rest, next) -> case pem-decode input of
+        (rest, next) -> case decode input of
           (actual, remainder) ->
             let initial = decoded actual found expected && same remainder rest in
             let changed = mutate input 0 in (initial && decoded actual found expected && same remainder rest, next)
@@ -484,7 +487,7 @@ unicode-data-pem-decode-offsets-page-d index = case index of
 
 -- | Select the complete normal corpus or one bounded diagnostic/poisoned page.
 main: [IO] Int
-main unit = with (io = newIO ()) in case process-args () of
+main unit = with (io = newIO ()) in case process/args () of
   Err error -> 2
   Ok args -> case args of
     Nil -> if all-groups 0 0 && all-groups 1 0 then 0 else 1

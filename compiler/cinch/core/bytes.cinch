@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bytes as bytes
 import cinch/nominal (GlobalSymbol)
@@ -17,7 +18,7 @@ import cinch/body-contract
 import cinch/guarded
 import cinch/export-type (export-global)
 import cinch/document
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, to-list)
 import data/list (all, any, filter, filter-map, foldr, map, reverse)
 import data/nat (to-int)
 import data/string (pack, compare, concat-all)
@@ -858,13 +859,13 @@ total-core-row bindings index definition = if not (core-definition-closed defini
 -- a probe. The table's value is the definition, so nothing about what a
 -- lookup answers moved; a name the list does not hold is still `None`.
 total-core-index: list/List CoreDefinition -> TotalCoreIndex
-total-core-index definitions = TotalCoreIndex (total-core-index-into definitions hash-map-empty)
+total-core-index definitions = TotalCoreIndex (total-core-index-into definitions hash-map/empty)
 total-core-index-into: list/List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
 total-core-index-into definitions table = case definitions of
   [] -> table
-  definition : rest -> total-core-index-into rest (hash-map-insert (definition.name) definition table)
+  definition : rest -> total-core-index-into rest (hash-map/insert (definition.name) definition table)
 total-core-indexed-definition: String -> TotalCoreIndex -> Option CoreDefinition
-total-core-indexed-definition name index = case index of TotalCoreIndex table -> hash-map-lookup name table
+total-core-indexed-definition name index = case index of TotalCoreIndex table -> hash-map/lookup name table
 
 -- The table's ordering, applied once instead of per row.
 --
@@ -920,24 +921,24 @@ total-core-table rows = total-core-collapse (total-core-ordered rows)
 -- Keep the first visit's row order so the stable sort and collapse still
 -- compare distinct rows that carry the same native identity.
 total-core-gather: list/List BodyBinding -> TotalCoreIndex -> String -> Option (list/List Json)
-total-core-gather bindings index name = case total-core-gather-into bindings index hash-map-empty hash-map-empty [] name of
+total-core-gather bindings index name = case total-core-gather-into bindings index hash-map/empty hash-map/empty [] name of
   Some (backwards, seen) -> Some (reverse backwards)
   None -> None
 #[diverges]
 total-core-gather-into: list/List BodyBinding -> TotalCoreIndex -> HashMap String () -> HashMap String () -> list/List Json -> String -> Option (list/List Json, HashMap String ())
 total-core-gather-into bindings index visiting seen tail name =
-  case hash-map-lookup name visiting of
+  case hash-map/lookup name visiting of
     Some active -> None
-    None -> case hash-map-lookup name seen of
+    None -> case hash-map/lookup name seen of
       Some done -> Some (tail, seen)
       None -> (case total-core-indexed-definition name index of
         Some definition -> (case total-core-row bindings index definition of
-          Some (row, references) -> (case total-core-gather-list-into bindings index (hash-map-insert name () visiting) seen tail references of
-            Some (rows, checked) -> Some (row : rows, hash-map-insert name () checked)
+          Some (row, references) -> (case total-core-gather-list-into bindings index (hash-map/insert name () visiting) seen tail references of
+            Some (rows, checked) -> Some (row : rows, hash-map/insert name () checked)
             None -> None)
           None -> None)
         None -> (case body-binding name bindings of
-          Some binding -> Some (total-core-document-into (total-core-members (total-core-field "definitions" (total-function-document (binding-function binding)))) tail, hash-map-insert name () seen)
+          Some binding -> Some (total-core-document-into (total-core-members (total-core-field "definitions" (total-function-document (binding-function binding)))) tail, hash-map/insert name () seen)
           None -> None))
 total-core-document-into: list/List Json -> list/List Json -> list/List Json
 total-core-document-into rows tail = case rows of
@@ -1039,52 +1040,52 @@ extend-core-source-primitives additions sources = case additions of
 extend-total-core-sources: list/List CoreDefinition -> TotalCoreSources -> Option TotalCoreSources
 extend-total-core-sources definitions sources = case definitions of
   [] -> Some sources
-  definition : rest -> case hash-map-lookup (definition.name) (sources.resolved) of
+  definition : rest -> case hash-map/lookup (definition.name) (sources.resolved) of
     Some prior -> None
     None -> case export-global (definition.name) of
       Err message -> None
-      Ok native -> case hash-map-lookup native (sources.exported) of
+      Ok native -> case hash-map/lookup native (sources.exported) of
         Some prior -> None
         None -> case sources of
           TotalCoreSources resolved exported (TotalCoreIndex index) primitives declarations profile ->
             extend-total-core-sources rest (TotalCoreSources
-              (hash-map-insert (definition.name) (definition, False) resolved)
-              (hash-map-insert native definition exported)
-              (TotalCoreIndex (hash-map-insert (definition.name) definition index))
+              (hash-map/insert (definition.name) (definition, False) resolved)
+              (hash-map/insert native definition exported)
+              (TotalCoreIndex (hash-map/insert (definition.name) definition index))
               primitives declarations profile)
 core-sources-data: TotalCoreSources -> list/List CoreData
 core-sources-data sources = sources.declarations
 -- Match the reduction lookup: ambiguous resolved names are not callable.
 core-sources-definitions: TotalCoreSources -> list/List CoreDefinition
-core-sources-definitions sources = core-source-definition-rows (hash-map-to-list (sources.resolved))
+core-sources-definitions sources = core-source-definition-rows (to-list (sources.resolved))
 core-source-definition-rows: list/List (String, (CoreDefinition, Bool)) -> list/List CoreDefinition
 core-source-definition-rows rows = filter-map (\(name, pair) -> case pair of (definition, duplicate) -> if duplicate then None else Some definition) rows
 total-core-sources: list/List CoreDefinition -> TotalCoreSources
 total-core-sources definitions =
-  index-source-definitions (reverse definitions) hash-map-empty hash-map-empty hash-map-empty
+  index-source-definitions (reverse definitions) hash-map/empty hash-map/empty hash-map/empty
 index-source-definitions: list/List CoreDefinition -> HashMap String (CoreDefinition, Bool) -> HashMap String CoreDefinition -> HashMap String CoreDefinition -> TotalCoreSources
 index-source-definitions definitions resolved native index = case definitions of
-  [] -> TotalCoreSources resolved native (TotalCoreIndex index) hash-map-empty [] None
+  [] -> TotalCoreSources resolved native (TotalCoreIndex index) hash-map/empty [] None
   definition : rest -> let name = definition.name in
-    let duplicate = case hash-map-lookup name resolved of Some entry -> True; None -> False in
+    let duplicate = case hash-map/lookup name resolved of Some entry -> True; None -> False in
     let exported = (case export-global name of
-      Ok spelling -> hash-map-insert spelling definition native
+      Ok spelling -> hash-map/insert spelling definition native
       Err error -> native) in
-    index-source-definitions rest (hash-map-insert name (definition, duplicate) resolved) exported
-      (if duplicate then index else hash-map-insert name definition index)
+    index-source-definitions rest (hash-map/insert name (definition, duplicate) resolved) exported
+      (if duplicate then index else hash-map/insert name definition index)
 replace-source-definition: TotalCoreSources -> CoreDefinition -> String -> TotalCoreSources
 replace-source-definition (TotalCoreSources resolved native (TotalCoreIndex index) primitives declarations profile) definition spelling =
   let name = definition.name in
-  let duplicate = case hash-map-lookup name resolved of Some (prior, repeated) -> repeated; None -> False in
-  let replace-native = (case hash-map-lookup spelling native of
+  let duplicate = case hash-map/lookup name resolved of Some (prior, repeated) -> repeated; None -> False in
+  let replace-native = (case hash-map/lookup spelling native of
     Some prior -> name == prior.name
     None -> True) in
-  TotalCoreSources (hash-map-insert name (definition, duplicate) resolved)
-    (if replace-native then hash-map-insert spelling definition native else native)
-    (TotalCoreIndex (if duplicate then index else hash-map-insert name definition index)) primitives declarations profile
+  TotalCoreSources (hash-map/insert name (definition, duplicate) resolved)
+    (if replace-native then hash-map/insert spelling definition native else native)
+    (TotalCoreIndex (if duplicate then index else hash-map/insert name definition index)) primitives declarations profile
 indexed-source-function: list/List BodyBinding -> TotalCoreSources -> list/List CoreData -> String -> Option TotalFunction
 indexed-source-function bindings source datas native = case source of
-  TotalCoreSources resolved exported index primitives declarations profile -> (case hash-map-lookup native exported of
+  TotalCoreSources resolved exported index primitives declarations profile -> (case hash-map/lookup native exported of
     Some definition -> source-function-for-definition bindings index datas definition native
     None -> None)
 source-function-for-definition: list/List BodyBinding -> TotalCoreIndex -> list/List CoreData -> CoreDefinition -> String -> Option TotalFunction
@@ -1366,12 +1367,12 @@ structural-core-selected names functions = filter (\first -> total-core-has (str
 structural-core-definition-index: list/List CoreDefinition -> HashMap String CoreDefinition -> Option (HashMap String CoreDefinition)
 structural-core-definition-index definitions table = case definitions of
   [] -> Some table
-  first : rest -> case hash-map-lookup (first.name) table of
+  first : rest -> case hash-map/lookup (first.name) table of
     Some prior -> None
-    None -> structural-core-definition-index rest (hash-map-insert (first.name) first table)
+    None -> structural-core-definition-index rest (hash-map/insert (first.name) first table)
 #[diverges]
 structural-core-reconstruct: HashMap String CoreDefinition -> ProofScope -> list/List String -> String -> Option (StructuralFunction UType)
-structural-core-reconstruct definitions gamma visiting name = if total-core-has name visiting then None else case hash-map-lookup name definitions of
+structural-core-reconstruct definitions gamma visiting name = if total-core-has name visiting then None else case hash-map/lookup name definitions of
   None -> None
   Some definition -> case structural-core-lower-clauses gamma (definition.clauses) of
     None -> None
@@ -1390,7 +1391,7 @@ structural-core-reachable definitions gamma visiting self names found = case nam
 structural-core-register-function: HashMap String CoreDefinition -> StructuralFunction UType -> BodyBindings -> BodyBindings
 structural-core-register-function definitions function context =
   let dependencies = structural-core-register-functions definitions (structural-dependencies function) context in
-  case hash-map-lookup (structural-identity function) definitions of
+  case hash-map/lookup (structural-identity function) definitions of
     Some definition -> case extend-structural-body (definition.name) (definition.scheme) (checked-structural-function function) dependencies of
       Some checked -> checked
       None -> dependencies
@@ -1409,19 +1410,19 @@ structural-core-register-definitions definitions gamma pending context = case pe
       Some function -> structural-core-register-definitions definitions gamma rest (structural-core-register-function definitions function context)
       None -> structural-core-register-definitions definitions gamma rest context
 structural-core-registry: list/List CoreDefinition -> BodyBindings -> BodyBindings
-structural-core-registry definitions context = case structural-core-definition-index definitions hash-map-empty of
+structural-core-registry definitions context = case structural-core-definition-index definitions hash-map/empty of
   Some indexed -> structural-core-register-definitions indexed (with-checked-body-bindings context (make-proof-scope [] [])) definitions context
   None -> context
 extend-structural-core-registry: TotalCoreIndex -> list/List CoreDefinition -> BodyBindings -> BodyBindings
 extend-structural-core-registry index definitions context = case index of
   TotalCoreIndex actual -> structural-core-register-definitions actual (with-checked-body-bindings context (make-proof-scope [] [])) definitions context
 structural-core-members-valid: HashMap String CoreDefinition -> ProofScope -> list/List (String, Scheme, StructuralFunction Json) -> Bool
-structural-core-members-valid definitions gamma members = all (\(name, sc, function) -> case (hash-map-lookup name definitions, structural-core-reconstruct definitions gamma [] name) of
+structural-core-members-valid definitions gamma members = all (\(name, sc, function) -> case (hash-map/lookup name definitions, structural-core-reconstruct definitions gamma [] name) of
     (Some definition, Some actual) -> body-schemes-equal sc (definition.scheme) && structural-scheme-matches sc function && structural-scheme-matches (definition.scheme) function
       && structural-function-equal function (checked-structural-function actual)
     other -> False) members
 structural-core-context-valid: list/List CoreDefinition -> BodyBindings -> Bool
-structural-core-context-valid definitions context = case structural-core-definition-index definitions hash-map-empty of
+structural-core-context-valid definitions context = case structural-core-definition-index definitions hash-map/empty of
   Some indexed -> structural-core-members-valid indexed (with-checked-body-bindings context (make-proof-scope [] [])) (structural-bindings context)
   None -> False
 
@@ -1459,11 +1460,11 @@ scope-without-proofs: ProofScope -> ProofScope
 scope-without-proofs gamma = case gamma of
   ProofScope types values proofs bodies guards effects sources observations -> ProofScope types values [] bodies guards effects sources (core-observations-without-proofs observations)
 core-proof-schemes-backed-in: HashMap String CoreDefinition -> list/List (String, Bool, Scheme) -> Bool
-core-proof-schemes-backed-in definitions lemmas = all (\(name, automatic, scheme) -> case hash-map-lookup name definitions of
+core-proof-schemes-backed-in definitions lemmas = all (\(name, automatic, scheme) -> case hash-map/lookup name definitions of
     Some definition -> not (core-definition-has-proof-todo definition) && scheme-concludes-prop scheme && body-schemes-equal scheme (definition.scheme)
     None -> False) lemmas
 core-proof-schemes-backed: list/List CoreDefinition -> list/List (String, Bool, Scheme) -> Bool
-core-proof-schemes-backed definitions lemmas = case structural-core-definition-index definitions hash-map-empty of
+core-proof-schemes-backed definitions lemmas = case structural-core-definition-index definitions hash-map/empty of
   Some indexed -> core-proof-schemes-backed-in indexed lemmas
   None -> False
 
@@ -1492,8 +1493,8 @@ core-index-primitives: list/List (String, Scheme, PrimitiveImplementation) -> Ha
 core-index-primitives primitives index = case primitives of
   [] -> index
   (name, scheme, implementation) : rest ->
-    let entry = (case hash-map-lookup name index of None -> ([scheme], implementation); Some (views, prior) -> (scheme : views, if primitive-implementation-equal prior implementation then prior else RuntimePrimitive "conflicting primitive implementations")) in
-    core-index-primitives rest (hash-map-insert name entry index)
+    let entry = (case hash-map/lookup name index of None -> ([scheme], implementation); Some (views, prior) -> (scheme : views, if primitive-implementation-equal prior implementation then prior else RuntimePrimitive "conflicting primitive implementations")) in
+    core-index-primitives rest (hash-map/insert name entry index)
 bv-goal-refusal: ProofScope -> list/List Proposition -> UType -> String
 bv-goal-refusal gamma facts expected = bv-goal-refusal-with-params gamma [] facts expected
 

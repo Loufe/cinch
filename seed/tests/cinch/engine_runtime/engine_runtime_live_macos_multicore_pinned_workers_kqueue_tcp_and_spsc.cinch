@@ -1,13 +1,22 @@
 
+import engine/reactor/darwin as darwin
+import engine/runtime as runtime
 import data/bool
 import data/machine
 import data/option
 import data/result hiding (from, map)
 import engine/mem/arena
-import engine/mem/dma-pool
-import engine/reactor/darwin
-import engine/ring/spsc
-import engine/runtime
+import engine/mem/dma-pool as dma-pool
+import engine/reactor/darwin (
+  ipv4-loopback, kq-fd, changelist-len, arm-read, arm-write, poll, tcp-listen-reuseport,
+  tcp-accept-nonblock, tcp-connect-nonblock, close-fd, recv-dma, send-dma, clock-monotonic-ns,
+  clock-wall-ns)
+import engine/ring/spsc as spsc
+import engine/runtime (
+  WorkerConfig, WorkerState, worker-state-destroy, worker-core-id, worker-timers,
+  worker-cqe-scratch-addr, worker-set-reactor-fd, worker-arena-alloc, worker-enqueue-msg,
+  RawTickHandler, run-raw, spawn-workers, request-shutdown, done-count, wait-all-ready, join-all,
+  worker-result, worker-slot-metrics, boot-init, boot-mark-ready, boot-publish-and-done, boot-user-ctx)
 import engine/timer
 import engine/types
 import prim/atomic
@@ -55,7 +64,7 @@ send-all-nb fd buf sent total budget =
   else if eq-u32 budget 0 then False
   else do
     let rem = wrapping-sub-u32 total sent
-    nw <- darwin-send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
+    nw <- send-dma fd (wrapping-add-i64 buf (u32-to-i64 sent)) rem
     if gt-i32 nw 0 then send-all-nb fd buf (wrapping-add-u32 sent (wrapping-i32-to-u32 nw)) total budget
       else if eq-i32 nw -35 || eq-i32 nw -4 then do
         _ <- cpu-pause ()
@@ -65,36 +74,36 @@ send-all-nb fd buf sent total budget =
 -- Core 0: Live Darwin kqueue TCP echo server + CoreMesh SPSC peer
 run-server-worker: I64 -> WorkerState -> I64 -> [IO, MVar] I64
 run-server-worker slot-addr ws coord =
-  case darwin-reactor-new 128 of
+  case darwin/new 128 of
     Err _ -> -10
     Ok drx ->
-      case darwin-tcp-listen-reuseport 0 64 of
+      case tcp-listen-reuseport 0 64 of
         Err _ -> do
-          _ <- darwin-reactor-destroy drx
+          _ <- darwin/destroy drx
           -11
         Ok (lfd, bound-port) -> do
           lslab-u <- engine-dma-alloc 4096 4096
           case eq-u64 lslab-u 0 of
             True -> do
-              _ <- darwin-close-fd lfd
-              _ <- darwin-reactor-destroy drx
+              _ <- close-fd lfd
+              _ <- darwin/destroy drx
               -12
             False -> do
               let lslab = wrapping-u64-to-i64 lslab-u
               let rx-buf = wrapping-add-i64 lslab 128
               _ <- raw-store-u32 lslab (wrapping-i32-to-u32 lfd.fd-raw)
               _ <- raw-store-u32 (wrapping-add-i64 lslab 4) (wrapping-i32-to-u32 (-1))
-              _ <- darwin-reactor-arm-read drx lfd (io-token-pack op-code-accept 1 1)
-              _ <- darwin-reactor-poll drx 0 (worker-cqe-scratch-addr ws) 16
-              _ <- worker-set-reactor-fd ws (darwin-reactor-kq-fd drx)
+              _ <- arm-read drx lfd (io-token-pack op-code-accept 1 1)
+              _ <- poll drx 0 (worker-cqe-scratch-addr ws) 16
+              _ <- worker-set-reactor-fd ws (kq-fd drx)
               -- Schedule a heartbeat timer 2ms out
-              mono0 <- darwin-clock-monotonic-ns ()
+              mono0 <- clock-monotonic-ns ()
               let now0 = div-u64 mono0 1000000
-              _ <- timer-wheel-schedule (worker-timers ws) (wrapping-add-u64 now0 2) (io-token-pack 7 1 55)
+              _ <- wheel-schedule (worker-timers ws) (wrapping-add-u64 now0 2) (io-token-pack 7 1 55)
               -- Enqueue SPSC announcement carrying our live bound TCP port to Core 1!
               let announce = msg-envelope-make 100 (core-id 0) (core-id 1) 1 (u16-to-u64 bound-port) 0 0 0 0 0
               _ <- worker-enqueue-msg ws (core-id 1) announce
-              _ <- runtime-boot-mark-ready slot-addr
+              _ <- boot-mark-ready slot-addr
               let hdl = RawTickHandler {
                 raw-on-msg = (\msg -> do
                   _ <- worker-arena-alloc ws 64 64
@@ -107,16 +116,16 @@ run-server-worker slot-addr ws coord =
                       ()),
                 raw-on-poll = (\timeout -> do
                   let cqe-buf = worker-cqe-scratch-addr ws
-                  nev <- darwin-reactor-poll drx (time-ns-value timeout) cqe-buf 32
+                  nev <- poll drx (time-ns-value timeout) cqe-buf 32
                   -- Try accepting if no client connected yet
                   cp0 <- raw-load-u32 (wrapping-add-i64 lslab 4)
                   let cur-peer = wrapping-u32-to-i32 cp0
                   peer-fd <- case lt-i32 cur-peer 0 of
                     True ->
-                      case darwin-tcp-accept-nonblock lfd of
+                      case tcp-accept-nonblock lfd of
                         Ok cfd -> do
                           _ <- raw-store-u32 (wrapping-add-i64 lslab 4) (wrapping-i32-to-u32 cfd.fd-raw)
-                          _ <- darwin-reactor-arm-read drx cfd (io-token-pack op-code-recv 1 2)
+                          _ <- arm-read drx cfd (io-token-pack op-code-recv 1 2)
                           cfd
                         Err _ -> fd-invalid ()
                     False -> fd-of cur-peer
@@ -126,7 +135,7 @@ run-server-worker slot-addr ws coord =
                     True -> do
                       got <- raw-load-u32 (wrapping-add-i64 lslab 12)
                       let rem = wrapping-sub-u32 32 got
-                      nr <- darwin-recv-dma peer-fd (wrapping-add-i64 rx-buf (u32-to-i64 got)) rem
+                      nr <- recv-dma peer-fd (wrapping-add-i64 rx-buf (u32-to-i64 got)) rem
                       case gt-i32 nr 0 of
                         False -> ()
                         True -> do
@@ -147,35 +156,35 @@ run-server-worker slot-addr ws coord =
                     raw-store-u64 (wrapping-add-i64 lslab 32) 1
                   else ()),
                 raw-on-flush = (\_ -> do
-                  cl <- darwin-reactor-changelist-len drx
+                  cl <- changelist-len drx
                   if gt-u32 cl 0 then do
-                    _ <- darwin-reactor-poll drx 0 (worker-cqe-scratch-addr ws) 16
+                    _ <- poll drx 0 (worker-cqe-scratch-addr ws) 16
                     cl
                     else 0),
-                raw-mono-ns = (\_ -> time-ns-of (darwin-clock-monotonic-ns ())),
-                raw-wall-ns = (\_ -> time-ns-of (darwin-clock-wall-ns ()))
+                raw-mono-ns = (\_ -> time-ns-of (clock-monotonic-ns ())),
+                raw-wall-ns = (\_ -> time-ns-of (clock-wall-ns ()))
               }
-              _ <- runtime-run-raw ws hdl 0
+              _ <- run-raw ws hdl 0
               pr0 <- raw-load-u32 (wrapping-add-i64 lslab 4)
               let peer-raw = wrapping-u32-to-i32 pr0
-              _ <- if ge-i32 peer-raw 0 then darwin-close-fd (fd-of peer-raw) else IoOk
-              _ <- darwin-close-fd lfd
-              _ <- darwin-reactor-destroy drx
+              _ <- if ge-i32 peer-raw 0 then close-fd (fd-of peer-raw) else IoOk
+              _ <- close-fd lfd
+              _ <- darwin/destroy drx
               tfire <- raw-load-u64 (wrapping-add-i64 lslab 32)
               _ <- engine-dma-free lslab-u 4096
-              _ <- runtime-boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 tfire)
+              _ <- boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 tfire)
               0
 
 -- Core 1: Live Darwin kqueue TCP echo client + CoreMesh SPSC peer
 run-client-worker: I64 -> WorkerState -> I64 -> [IO, MVar] I64
 run-client-worker slot-addr ws coord =
-  case darwin-reactor-new 128 of
+  case darwin/new 128 of
     Err _ -> -30
     Ok drx -> do
       lslab-u <- engine-dma-alloc 4096 4096
       case eq-u64 lslab-u 0 of
         True -> do
-          _ <- darwin-reactor-destroy drx
+          _ <- darwin/destroy drx
           -31
         False -> do
           let lslab = wrapping-u64-to-i64 lslab-u
@@ -183,20 +192,20 @@ run-client-worker slot-addr ws coord =
           let rx-buf = wrapping-add-i64 lslab 128
           _ <- raw-store-u32 (wrapping-add-i64 lslab 4) (wrapping-i32-to-u32 (-1))
           _ <- raw-store-u32 (wrapping-add-i64 lslab 8) 0
-          _ <- worker-set-reactor-fd ws (darwin-reactor-kq-fd drx)
-          _ <- runtime-boot-mark-ready slot-addr
+          _ <- worker-set-reactor-fd ws (kq-fd drx)
+          _ <- boot-mark-ready slot-addr
           let hdl = RawTickHandler {
             raw-on-msg = (\msg -> do
               _ <- worker-arena-alloc ws 64 64
               if eq-u32 msg.msg-kind 100 then
                 -- Received server's bound TCP port via CoreMesh SPSC! Connect via Darwin TCP!
                 let port = wrapping-u64-to-u16 msg.msg-w0 in
-                case darwin-tcp-connect-nonblock ipv4-loopback port of
+                case tcp-connect-nonblock ipv4-loopback port of
                   Err _ -> store-release-i64 (wrapping-add-i64 coord 32) -32
                   Ok cfd -> do
                     _ <- raw-store-u32 (wrapping-add-i64 lslab 4) (wrapping-i32-to-u32 cfd.fd-raw)
-                    _ <- darwin-reactor-arm-read drx cfd (io-token-pack op-code-recv 1 10)
-                    _ <- darwin-reactor-arm-write drx cfd (io-token-pack op-code-send 1 11)
+                    _ <- arm-read drx cfd (io-token-pack op-code-recv 1 10)
+                    _ <- arm-write drx cfd (io-token-pack op-code-send 1 11)
                     _ <- raw-store-u32 (wrapping-add-i64 lslab 8) 1
                     -- Also send an SPSC ping to Core 0!
                     let ping = msg-envelope-make 200 (core-id 1) (core-id 0) 1 41 0 0 0 0 0
@@ -211,7 +220,7 @@ run-client-worker slot-addr ws coord =
                 else ()),
             raw-on-poll = (\timeout -> do
               let cqe-buf = worker-cqe-scratch-addr ws
-              nev <- darwin-reactor-poll drx (time-ns-value timeout) cqe-buf 32
+              nev <- poll drx (time-ns-value timeout) cqe-buf 32
               st-mode <- raw-load-u32 (wrapping-add-i64 lslab 8)
               pr0 <- raw-load-u32 (wrapping-add-i64 lslab 4)
               let peer-raw = wrapping-u32-to-i32 pr0
@@ -219,7 +228,7 @@ run-client-worker slot-addr ws coord =
                 -- Send next 32B frame
                 seq <- raw-load-u64 (wrapping-add-i64 lslab 16)
                 _ <- fill-msg32 tx-buf seq
-                nw <- darwin-send-dma (fd-of peer-raw) tx-buf 32
+                nw <- send-dma (fd-of peer-raw) tx-buf 32
                 if eq-i32 nw 32 then do
                   _ <- raw-store-u32 (wrapping-add-i64 lslab 12) 0
                   raw-store-u32 (wrapping-add-i64 lslab 8) 2
@@ -234,7 +243,7 @@ run-client-worker slot-addr ws coord =
                   -- Receive 32B echo frame and verify bit-exact contents
                   got <- raw-load-u32 (wrapping-add-i64 lslab 12)
                   let rem = wrapping-sub-u32 32 got
-                  nr <- darwin-recv-dma (fd-of peer-raw) (wrapping-add-i64 rx-buf (u32-to-i64 got)) rem
+                  nr <- recv-dma (fd-of peer-raw) (wrapping-add-i64 rx-buf (u32-to-i64 got)) rem
                   case gt-i32 nr 0 of
                     False -> ()
                     True -> do
@@ -266,32 +275,32 @@ run-client-worker slot-addr ws coord =
               if gt-i32 nev 0 then wrapping-i32-to-u32 nev else 0),
             raw-on-timer = (\_ -> ()),
             raw-on-flush = (\_ -> do
-              cl <- darwin-reactor-changelist-len drx
+              cl <- changelist-len drx
               if gt-u32 cl 0 then do
-                _ <- darwin-reactor-poll drx 0 (worker-cqe-scratch-addr ws) 16
+                _ <- poll drx 0 (worker-cqe-scratch-addr ws) 16
                 cl
                 else 0),
-            raw-mono-ns = (\_ -> time-ns-of (darwin-clock-monotonic-ns ())),
-            raw-wall-ns = (\_ -> time-ns-of (darwin-clock-wall-ns ()))
+            raw-mono-ns = (\_ -> time-ns-of (clock-monotonic-ns ())),
+            raw-wall-ns = (\_ -> time-ns-of (clock-wall-ns ()))
           }
-          _ <- runtime-run-raw ws hdl 0
+          _ <- run-raw ws hdl 0
           pr0 <- raw-load-u32 (wrapping-add-i64 lslab 4)
           let peer-raw = wrapping-u32-to-i32 pr0
-          _ <- if ge-i32 peer-raw 0 then darwin-close-fd (fd-of peer-raw) else IoOk
-          _ <- darwin-reactor-destroy drx
+          _ <- if ge-i32 peer-raw 0 then close-fd (fd-of peer-raw) else IoOk
+          _ <- darwin/destroy drx
           done-echoes <- raw-load-u64 (wrapping-add-i64 lslab 16)
           _ <- engine-dma-free lslab-u 4096
-          _ <- runtime-boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 done-echoes)
+          _ <- boot-publish-and-done slot-addr ws 0 0 (wrapping-u64-to-i64 done-echoes)
           0
 
 worker-entry: I64 -> [IO, MVar] I64
 worker-entry slot-addr = do
-  mono0 <- darwin-clock-monotonic-ns ()
+  mono0 <- clock-monotonic-ns ()
   let now-ms = div-u64 mono0 1000000
-  case runtime-boot-init slot-addr now-ms of
+  case boot-init slot-addr now-ms of
     None -> -1
     Some ws -> do
-      coord <- runtime-boot-user-ctx slot-addr
+      coord <- boot-user-ctx slot-addr
       let cid = core-id-value (worker-core-id ws)
       rc <- if eq-u16 cid 0 then run-server-worker slot-addr ws coord else run-client-worker slot-addr ws coord
       _ <- worker-state-destroy ws
@@ -317,35 +326,35 @@ main = do
       let cfg = WorkerConfig 2 4096 8 32 32 32 256 4 16384 64 500000 coord
       clo0 <- getWorkerClo ()
       let clo = wrapping-i64-to-u64 clo0
-      case runtime-spawn-workers cfg clo of
+      case spawn-workers cfg clo of
         None -> do
           _ <- engine-dma-free coord-u 4096
           2
         Some rt -> do
-          rdy <- runtime-wait-all-ready rt 100000000
+          rdy <- wait-all-ready rt 100000000
           done-ok <- if rdy then wait-coord-done coord 200000000 else False
-          _ <- runtime-request-shutdown rt
-          join-rc <- runtime-join-all rt
-          r0 <- runtime-worker-result rt (core-id 0)
-          r1 <- runtime-worker-result rt (core-id 1)
-          m0 <- runtime-worker-slot-metrics rt (core-id 0)
-          m1 <- runtime-worker-slot-metrics rt (core-id 1)
-          done-cnt <- runtime-done-count rt
+          _ <- request-shutdown rt
+          join-rc <- join-all rt
+          r0 <- worker-result rt (core-id 0)
+          r1 <- worker-result rt (core-id 1)
+          m0 <- worker-slot-metrics rt (core-id 0)
+          m1 <- worker-slot-metrics rt (core-id 1)
+          done-cnt <- done-count rt
           srv-e <- load-acquire-i64 (wrapping-add-i64 coord 8)
           cli-e <- load-acquire-i64 (wrapping-add-i64 coord 16)
           pongs <- load-acquire-i64 (wrapping-add-i64 coord 24)
           err-c <- load-acquire-i64 (wrapping-add-i64 coord 32)
-          dest-err <- runtime-destroy rt
+          dest-err <- runtime/destroy rt
           _ <- engine-dma-free coord-u 4096
           if not rdy then 3
             else if not done-ok || ne-i64 err-c 0 then 4
             else if ne-i64 join-rc 0 || ne-i64 r0 0 || ne-i64 r1 0 then 5
             else if ne-u32 done-cnt 2 then 6
             else if ne-i64 srv-e 64 || ne-i64 cli-e 64 || ne-i64 pongs 1 then 7
-            else if eq-u64 m0.metric-ticks 0 || eq-u64 m1.metric-ticks 0 then 8
-            else if ne-u64 m0.metric-arena-resets m0.metric-ticks || ne-u64 m1.metric-arena-resets m1.metric-ticks then 9
-            else if eq-u64 m0.metric-msgs-drained 0 || eq-u64 m1.metric-msgs-drained 0 then 10
-            else if eq-u64 m0.metric-msgs-sent 0 || eq-u64 m1.metric-msgs-sent 0 then 11
-            else if eq-u64 m0.metric-cqes-reaped 0 || eq-u64 m1.metric-cqes-reaped 0 then 12
+            else if eq-u64 m0.ticks 0 || eq-u64 m1.ticks 0 then 8
+            else if ne-u64 m0.arena-resets m0.ticks || ne-u64 m1.arena-resets m1.ticks then 9
+            else if eq-u64 m0.msgs-drained 0 || eq-u64 m1.msgs-drained 0 then 10
+            else if eq-u64 m0.msgs-sent 0 || eq-u64 m1.msgs-sent 0 then 11
+            else if eq-u64 m0.cqes-reaped 0 || eq-u64 m1.cqes-reaped 0 then 12
             else if not (io-error-is-ok dest-err) then 13
             else 0

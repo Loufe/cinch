@@ -11,6 +11,7 @@
 -- pixel's quantization error to its neighbours (7/16 right, 3/16, 5/16 and
 -- 1/16 below). Every operation returns a fresh raster; inputs are unchanged.
 
+import image/raster as raster
 import data/nat as nat
 import data/bool as bool
 import data/bytes
@@ -20,25 +21,27 @@ import data/list hiding (sum)
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add, to-int)
 import data/wide (wrapping-u128-to-u32, wrapping-shr-u128, simd-u32x4-pack)
-import image/raster
+import image/raster (
+  PixelFormat, Gray8, Gray16, GrayAlpha8, GrayAlpha16, Rgb8, Rgb16, Rgba8, Rgba16, Indexed, Raster,
+  raster, format, width, height, stride, pixel-bytes, pixel)
 
-export DrawOp, DrawOver, DrawSrc, DrawRect (..), draw-rect, draw, draw-mask, draw-uniform, draw-floyd-steinberg
+export Op, Over, Src, Rect (..), rect, draw, mask, uniform, floyd-steinberg
 
 -- | How source pixels combine with the destination.
-data DrawOp
+data Op
   -- | The source composited over the destination.
-  | DrawOver: DrawOp
+  | Over: Op
   -- | The source replaces the destination.
-  | DrawSrc: DrawOp
+  | Src: Op
 
 -- | A rectangle: left, top, right and bottom (right and bottom exclusive); coordinates may be negative.
-data DrawRect
+data Rect
   -- | Corners in the order listed above.
-  | DrawRect: Int -> Int -> Int -> Int -> DrawRect
+  | Rect: Int -> Int -> Int -> Int -> Rect
 
 -- | Make a rectangle from its corners.
-draw-rect: Int -> Int -> Int -> Int -> DrawRect
-draw-rect x0 y0 x1 y1 = DrawRect x0 y0 x1 y1
+rect: Int -> Int -> Int -> Int -> Rect
+rect x0 y0 x1 y1 = Rect x0 y0 x1 y1
 
 -- | Where source pixels come from.
 data Source
@@ -48,16 +51,16 @@ data Source
   | SourceUniform: Nat -> Nat -> Nat -> Nat -> Source
 
 -- | Draw the source onto the destination within the rectangle, source point sp aligned with its corner.
-draw: Raster -> DrawRect -> Raster -> (Int, Int) -> DrawOp -> Raster
+draw: Raster -> Rect -> Raster -> (Int, Int) -> Op -> Raster
 draw dst r src sp op = composite dst r (SourceImage src) sp None (0, 0) op
 
 -- | Draw through a mask: the mask's alpha at point mp onward scales the source.
-draw-mask: Raster -> DrawRect -> Raster -> (Int, Int) -> Raster -> (Int, Int) -> DrawOp -> Raster
-draw-mask dst r src sp mask mp op = composite dst r (SourceImage src) sp (Some mask) mp op
+mask: Raster -> Rect -> Raster -> (Int, Int) -> Raster -> (Int, Int) -> Op -> Raster
+mask dst r src sp mask mp op = composite dst r (SourceImage src) sp (Some mask) mp op
 
 -- | Draw one non-premultiplied 8-bit color (red, green, blue, alpha) over the rectangle.
-draw-uniform: Raster -> DrawRect -> (Nat, Nat, Nat, Nat) -> DrawOp -> Raster
-draw-uniform dst r color op = case color of
+uniform: Raster -> Rect -> (Nat, Nat, Nat, Nat) -> Op -> Raster
+uniform dst r color op = case color of
   (cr, cg, cb, ca) ->
     let a = byte-of ca in
     composite dst r (SourceUniform (premul8 (byte-of cr) a) (premul8 (byte-of cg) a) (premul8 (byte-of cb) a) (a * 257)) (0, 0) None (0, 0) op
@@ -76,28 +79,28 @@ premul8 c a = nat/div (c * 257 * a) 255
 
 -- | Clip a rectangle to the destination, the source (placed at the corner minus sp) and the mask; the source and
 -- mask points move with the corner. None when nothing remains.
-clip: Raster -> DrawRect -> Source -> (Int, Int) -> Option Raster -> (Int, Int) -> Option (DrawRect, (Int, Int), (Int, Int))
+clip: Raster -> Rect -> Source -> (Int, Int) -> Option Raster -> (Int, Int) -> Option (Rect, (Int, Int), (Int, Int))
 clip dst r src sp mask mp = case r of
-  DrawRect x0 y0 x1 y1 -> case sp of
+  Rect x0 y0 x1 y1 -> case sp of
     (sx, sy) -> case mp of
       (mx, my) ->
-        let d = intersect r (DrawRect 0 0 (to-int (raster-width dst)) (to-int (raster-height dst))) in
+        let d = intersect r (Rect 0 0 (to-int (width dst)) (to-int (height dst))) in
         let s = case src of SourceImage img -> intersect d (shifted img (sub x0 sx) (sub y0 sy)); SourceUniform a b c e -> d in
         let m = case mask of Some img -> intersect s (shifted img (sub x0 mx) (sub y0 my)); None -> s in
         case m of
-          DrawRect a0 b0 a1 b1 ->
+          Rect a0 b0 a1 b1 ->
             if a0 >= a1 || b0 >= b1 then None
             else Some (m, (add sx (sub a0 x0), add sy (sub b0 y0)), (add mx (sub a0 x0), add my (sub b0 y0)))
 
 -- | A raster's bounds moved by an offset.
-shifted: Raster -> Int -> Int -> DrawRect
-shifted img dx dy = DrawRect dx dy (add dx (to-int (raster-width img))) (add dy (to-int (raster-height img)))
+shifted: Raster -> Int -> Int -> Rect
+shifted img dx dy = Rect dx dy (add dx (to-int (width img))) (add dy (to-int (height img)))
 
 -- | The intersection of two rectangles (possibly empty).
-intersect: DrawRect -> DrawRect -> DrawRect
+intersect: Rect -> Rect -> Rect
 intersect a b = case a of
-  DrawRect ax0 ay0 ax1 ay1 -> case b of
-    DrawRect bx0 by0 bx1 by1 -> DrawRect (max-int ax0 bx0) (max-int ay0 by0) (min-int ax1 bx1) (min-int ay1 by1)
+  Rect ax0 ay0 ax1 ay1 -> case b of
+    Rect bx0 by0 bx1 by1 -> Rect (max-int ax0 bx0) (max-int ay0 by0) (min-int ax1 bx1) (min-int ay1 by1)
 
 -- | The larger integer.
 max-int: Int -> Int -> Int
@@ -112,27 +115,27 @@ min-int a b = if a <= b then a else b
 -- ---------------------------------------------------------------------
 
 -- | Clip, copy the destination, and combine every pixel of the clipped rectangle.
-composite: Raster -> DrawRect -> Source -> (Int, Int) -> Option Raster -> (Int, Int) -> DrawOp -> Raster
+composite: Raster -> Rect -> Source -> (Int, Int) -> Option Raster -> (Int, Int) -> Op -> Raster
 composite dst r src sp mask mp op = case clip dst r src sp mask mp of
   None -> dst
   Some (c, sp2, mp2) ->
-    let out = copy (raster-pixels dst) in
-    let palette = palette-table (raster-palette dst) 0 Nil in
+    let out = copy (raster/pixels dst) in
+    let palette = palette-table (raster/palette dst) 0 Nil in
     case c of
-      DrawRect x0 y0 x1 y1 ->
+      Rect x0 y0 x1 y1 ->
         let done = rows dst out palette src mask op (to-nat x0) (to-nat x1) (to-nat y0) (to-nat y1) (pair-nat sp2) (pair-nat mp2) in
         rebuild dst out
 
 -- | A raster like dst over new pixels.
 rebuild: Raster -> Bytes -> Raster
-rebuild dst out = case raster (raster-format dst) (raster-width dst) (raster-height dst) out (raster-palette dst) of Some r -> r; None -> dst
+rebuild dst out = case raster (format dst) (width dst) (height dst) out (raster/palette dst) of Some r -> r; None -> dst
 
 -- | A clipped point as natural numbers.
 pair-nat: (Int, Int) -> (Nat, Nat)
 pair-nat p = case p of (x, y) -> (to-nat x, to-nat y)
 
 -- | Combine each row from y to y1.
-rows: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Source -> Option Raster -> DrawOp -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat) -> (Nat, Nat) -> Unit
+rows: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Source -> Option Raster -> Op -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat) -> (Nat, Nat) -> Unit
 rows dst out palette src mask op x0 x1 y y1 sp mp =
   if y >= y1 then ()
   else case sp of
@@ -145,15 +148,15 @@ rows dst out palette src mask op x0 x1 y y1 sp mp =
 -- | Fast rows without a mask; returns how many pixels it did. Src between rasters of one non-indexed format copies
 -- the stored bytes (no premultiplied round trip loses precision); Over of non-premultiplied 8-bit RGBA runs four
 -- pixels per vector step.
-vector-row: Raster -> Bytes -> Source -> Option Raster -> DrawOp -> Nat -> Nat -> Nat -> (Nat, Nat) -> Nat
+vector-row: Raster -> Bytes -> Source -> Option Raster -> Op -> Nat -> Nat -> Nat -> (Nat, Nat) -> Nat
 vector-row dst out src mask op x0 x1 y sp = case mask of
   Some m -> 0
   None -> case src of
     SourceUniform a b c d -> 0
     SourceImage img -> case sp of
       (sx, sy) -> case op of
-        DrawSrc -> if same-format (raster-format dst) (raster-format img) then copy-row out (raster-pixels img) (y * raster-stride dst + pixel-bytes (raster-format dst) * x0) (sy * raster-stride img + pixel-bytes (raster-format img) * sx) (minus x1 x0) (pixel-bytes (raster-format dst)) else 0
-        DrawOver -> if is-rgba8 (raster-format dst) && is-rgba8 (raster-format img) then quads out (raster-pixels img) (y * raster-stride dst + 4 * x0) (sy * raster-stride img + 4 * sx) (minus x1 x0) 0 else 0
+        Src -> if same-format (format dst) (format img) then copy-row out (raster/pixels img) (y * stride dst + pixel-bytes (format dst) * x0) (sy * stride img + pixel-bytes (format img) * sx) (minus x1 x0) (pixel-bytes (format dst)) else 0
+        Over -> if is-rgba8 (format dst) && is-rgba8 (format img) then quads out (raster/pixels img) (y * stride dst + 4 * x0) (sy * stride img + 4 * sx) (minus x1 x0) 0 else 0
 
 -- | Whether two formats are the same non-indexed format.
 same-format: PixelFormat -> PixelFormat -> Bool
@@ -185,7 +188,7 @@ quads out s d o n done =
     quads out s (d + 16) (o + 16) n (done + 4)
 
 -- | Combine single pixels from x to x1.
-pixels: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Source -> Option Raster -> DrawOp -> Nat -> Nat -> Nat -> (Nat, Nat) -> (Nat, Nat) -> Unit
+pixels: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Source -> Option Raster -> Op -> Nat -> Nat -> Nat -> (Nat, Nat) -> (Nat, Nat) -> Unit
 pixels dst out palette src mask op x x1 y sp mp =
   if x >= x1 then ()
   else case sp of
@@ -195,16 +198,16 @@ pixels dst out palette src mask op x x1 y sp mp =
         pixels dst out palette src mask op (x + 1) x1 y (sx + 1, sy) (mx + 1, my)
 
 -- | Combine one pixel with or without the mask.
-combine: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> DrawOp -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Option Raster -> Nat -> Nat -> Unit
+combine: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Op -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Option Raster -> Nat -> Nat -> Unit
 combine dst out palette op x y s mask mx my = case mask of
   None -> unmasked dst out palette op x y s
   Some m -> masked dst out palette op x y s (alpha16 (rgba64-at m mx my))
 
 -- | Without a mask: Src stores the source; Over stores d * (65535 - sA) / 65535 + s per channel.
-unmasked: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> DrawOp -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Unit
+unmasked: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Op -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Unit
 unmasked dst out palette op x y s = case op of
-  DrawSrc -> store dst out palette x y s
-  DrawOver -> case s of
+  Src -> store dst out palette x y s
+  Over -> case s of
     (sr, sg, sb, sa) -> case pixel-from dst out x y of
       (dr, dg, db, da) ->
         let a = minus 65535 sa in
@@ -212,12 +215,12 @@ unmasked dst out palette op x y s = case op of
 
 -- | With mask alpha ma: zero leaves Over alone and clears Src; full alpha with Src stores the source; otherwise
 -- Over stores (d * (65535 - sA * ma / 65535) + s * ma) / 65535 and Src stores s * ma / 65535.
-masked: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> DrawOp -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Nat -> Unit
+masked: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Op -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Nat -> Unit
 masked dst out palette op x y s ma =
-  if ma == 0 then (case op of DrawOver -> (); DrawSrc -> store dst out palette x y (0, 0, 0, 0))
+  if ma == 0 then (case op of Over -> (); Src -> store dst out palette x y (0, 0, 0, 0))
   else case op of
-    DrawSrc -> if ma == 65535 then store dst out palette x y s else (case s of (sr, sg, sb, sa) -> store dst out palette x y (nat/div (sr * ma) 65535, nat/div (sg * ma) 65535, nat/div (sb * ma) 65535, nat/div (sa * ma) 65535))
-    DrawOver -> case s of
+    Src -> if ma == 65535 then store dst out palette x y s else (case s of (sr, sg, sb, sa) -> store dst out palette x y (nat/div (sr * ma) 65535, nat/div (sg * ma) 65535, nat/div (sb * ma) 65535, nat/div (sa * ma) 65535))
+    Over -> case s of
       (sr, sg, sb, sa) -> case pixel-from dst out x y of
         (dr, dg, db, da) ->
           let a = minus 65535 (nat/div (sa * ma) 65535) in
@@ -236,9 +239,9 @@ source-at src x y = case src of
 -- | A raster pixel in 16-bit premultiplied form: 8-bit alpha scales by a / 255 after widening, 16-bit alpha by
 -- a / 65535, and formats without alpha are opaque.
 rgba64-at: Raster -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
-rgba64-at img x y = case raster-pixel img x y of
+rgba64-at img x y = case pixel img x y of
   None -> (0, 0, 0, 0)
-  Some (r, g, b, a) -> premultiply (raster-format img) r g b a
+  Some (r, g, b, a) -> premultiply (format img) r g b a
 
 -- | Premultiply widened channels for a format.
 premultiply: PixelFormat -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
@@ -253,7 +256,7 @@ eight-bit-alpha f = case f of Rgba8 -> True; GrayAlpha8 -> True; Indexed -> True
 
 -- | The destination pixel currently stored at (x, y), premultiplied.
 pixel-from: Raster -> Bytes -> Nat -> Nat -> (Nat, Nat, Nat, Nat)
-pixel-from dst out x y = case raster (raster-format dst) (raster-width dst) (raster-height dst) out (raster-palette dst) of
+pixel-from dst out x y = case raster (format dst) (width dst) (height dst) out (raster/palette dst) of
   Some r -> rgba64-at r x y
   None -> (0, 0, 0, 0)
 
@@ -261,8 +264,8 @@ pixel-from dst out x y = case raster (raster-format dst) (raster-width dst) (ras
 store: Raster -> Bytes -> List (Nat, Nat, Nat, Nat) -> Nat -> Nat -> (Nat, Nat, Nat, Nat) -> Unit
 store dst out palette x y c = case c of
   (r, g, b, a) ->
-    let f = raster-format dst in
-    let o = y * raster-stride dst + x * pixel-bytes f in
+    let f = format dst in
+    let o = y * stride dst + x * pixel-bytes f in
     case f of
       Gray8 -> put out o (nat/div (luma r g b) 16777216)
       Gray16 -> put16 out o (nat/div (luma r g b) 65536)
@@ -316,14 +319,14 @@ sq-diff x y = let d = if x >= y then x - y else y - x in nat/div (d * d) 4
 
 -- | Draw a source onto an indexed raster with Floyd-Steinberg error diffusion (Src compositing). Other rasters are
 -- returned unchanged.
-draw-floyd-steinberg: Raster -> DrawRect -> Raster -> (Int, Int) -> Raster
-draw-floyd-steinberg dst r src sp = case raster-format dst of
+floyd-steinberg: Raster -> Rect -> Raster -> (Int, Int) -> Raster
+floyd-steinberg dst r src sp = case format dst of
   Indexed -> (case clip dst r (SourceImage src) sp None (0, 0) of
     None -> dst
     Some (c, sp2, mp2) -> case c of
-      DrawRect x0 y0 x1 y1 ->
-        let out = copy (raster-pixels dst) in
-        let palette = palette-table (raster-palette dst) 0 Nil in
+      Rect x0 y0 x1 y1 ->
+        let out = copy (raster/pixels dst) in
+        let palette = palette-table (raster/palette dst) 0 Nil in
         let w = to-nat (sub x1 x0) in
         let left = to-nat x0 in
         let top = to-nat y0 in
@@ -365,7 +368,7 @@ dither-row dst out palette src x0 w y x sp cur rest n0 n1 n2 done =
         let ea = with-error a (fourth4 cur) in
         let best = nearest palette (to-nat er) (to-nat eg) (to-nat eb) (to-nat ea) in
         let chosen = nth-color palette best in
-        let w2 = put out (y * raster-stride dst + x0 + x) best in
+        let w2 = put out (y * stride dst + x0 + x) best in
         let e = (sub er (first4 chosen), sub eg (second4 chosen), sub eb (third4 chosen), sub ea (fourth4 chosen)) in
         let head-next = case rest of Cons h t -> h; Nil -> (0, 0, 0, 0) in
         let tail-next = case rest of Cons h t -> t; Nil -> Nil in

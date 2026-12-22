@@ -5,7 +5,7 @@ import data/bytes
 import data/int hiding (rem)
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
 import net/http/web-socket/frame
 import prim/atomic
@@ -65,12 +65,12 @@ run-utf8-cases blob pos idx total wire =
     let paddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 8))
     let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 8) plen
     let mask-key = wrapping-add-u32 0x13579BDF (wrapping-mul-u32 idx 2654435761)
-    wlen <- ws-frame-encode-masked-raw wire 8192 True ws-op-text mask-key paddr plen
+    wlen <- frame-encode-masked-raw wire 8192 True op-text mask-key paddr plen
     if eq-u32 wlen 0 then pack-res next-pos 100
       else do
-        ps <- ws-parser-init-server ws-default-max-frame-size
-        fr <- ws-parse-frame-dma ps wire 0 wlen
-        let ok = if ne-u32 valid 0 then eq-u8 fr.wfr-status ws-parse-ok && eq-u32 fr.wfr-payload-len plen else eq-u8 fr.wfr-status ws-parse-err-invalid-utf8 && eq-u16 fr.wfr-close-code ws-close-invalid-payload
+        ps <- parser-init-server default-max-frame-size
+        fr <- parse-frame-dma ps wire 0 wlen
+        let ok = if ne-u32 valid 0 then eq-u8 fr.status parse-ok && eq-u32 fr.payload-len plen else eq-u8 fr.status parse-err-invalid-utf8 && eq-u16 fr.close-code close-invalid-payload
         if not ok then pack-res next-pos (wrapping-add-u32 idx 1)
           else run-utf8-cases blob next-pos (wrapping-add-u32 idx 1) total wire
 
@@ -88,11 +88,11 @@ run-frag-seq blob pos rem frag-op utf8-st closed wire failed =
       run-frag-seq blob next-pos (wrapping-sub-u32 rem 1) frag-op utf8-st closed wire 1
       else do
         let fin = ne-u32 fin-u 0
-        wlen <- ws-frame-encode-masked-raw wire 8192 fin op 0x2468ACE1 paddr plen
-        let ps = WsParserState frag-op utf8-st 1 0 closed 0 0 ws-default-max-frame-size
-        fr <- ws-parse-frame-dma ps wire 0 wlen
-        if eq-u8 fr.wfr-status ws-parse-ok then
-          run-frag-seq blob next-pos (wrapping-sub-u32 rem 1) fr.wfr-next-frag-opcode fr.wfr-next-utf8-state fr.wfr-next-closed wire 0
+        wlen <- frame-encode-masked-raw wire 8192 fin op 0x2468ACE1 paddr plen
+        let ps = ParserState frag-op utf8-st 1 0 closed 0 0 default-max-frame-size
+        fr <- parse-frame-dma ps wire 0 wlen
+        if eq-u8 fr.status parse-ok then
+          run-frag-seq blob next-pos (wrapping-sub-u32 rem 1) fr.next-frag-opcode fr.next-utf8-state fr.next-closed wire 0
           else
             run-frag-seq blob next-pos (wrapping-sub-u32 rem 1) frag-op utf8-st closed wire 1
 
@@ -121,12 +121,12 @@ run-close-cases blob pos idx total wire =
     plen <- read-u32-le blob (wrapping-add-u32 pos 12)
     let paddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 16))
     let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 16) plen
-    wlen <- ws-frame-encode-masked-raw wire 8192 fin ws-op-close 0xCAFEBABE paddr plen
+    wlen <- frame-encode-masked-raw wire 8192 fin op-close 0xCAFEBABE paddr plen
     if eq-u32 wlen 0 then pack-res next-pos 240
       else do
-        ps <- ws-parser-init-server ws-default-max-frame-size
-        fr <- ws-parse-frame-dma ps wire 0 wlen
-        if ne-u8 fr.wfr-status exp-st || ne-u16 fr.wfr-close-code exp-code then
+        ps <- parser-init-server default-max-frame-size
+        fr <- parse-frame-dma ps wire 0 wlen
+        if ne-u8 fr.status exp-st || ne-u16 fr.close-code exp-code then
           pack-res next-pos (wrapping-add-u32 idx 180)
           else
             run-close-cases blob next-pos (wrapping-add-u32 idx 1) total wire

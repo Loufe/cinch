@@ -4,19 +4,19 @@ import data/nat as nat
 import algebra/arithmetic
 import data/bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/int
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, empty)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, empty)
 import text/zstd
 
 make-prose: U64 -> Bytes
 make-prose repeats =
   let unit = to-bytes "{\"event\":\"order.created\",\"region\":\"us-east-1\",\"items\":[{\"sku\":\"ABC-123\",\"qty\":4,\"price\":1999},{\"sku\":\"XYZ-999\",\"qty\":1,\"price\":4950}],\"note\":\"The quick brown fox jumps over the lazy dog!\"}\n" in
-  bytes-repeat repeats unit
+  build/repeat repeats unit
 
 -- | High-entropy-ish ASCII prose with biased symbol frequencies (exercises Huffman literals!).
 make-biased-ascii: Nat -> Bytes
@@ -65,7 +65,7 @@ bytes-eq a b = eq-i64 (compare a b) 0
 
 corrupt-last-byte: Bytes -> Bytes
 corrupt-last-byte src =
-  let copy = bytes-clone src in
+  let copy = build/clone src in
   let n = len-i64 copy in
   if 1 <= n then
     let p = wrapping-sub-i64 n 1 in
@@ -75,13 +75,13 @@ corrupt-last-byte src =
 
 check-zstd: Nat -> Bytes -> Bool
 check-zstd lv input =
-  let comp = zstd-compress-level lv input in
-  case zstd-frame-content-size comp of
+  let comp = compress-level lv input in
+  case frame-content-size comp of
     Err _ -> False
     Ok opt-sz ->
       let sz-ok = case opt-sz of Some s -> s == len input; None -> False in
       sz-ok && (
-        case zstd-decompress comp of
+        case decompress comp of
           Err _ -> False
           Ok dec -> bytes-eq input dec
       )
@@ -91,8 +91,8 @@ main =
   let empty = new 0 in
   let one = to-bytes "Z" in
   let short = to-bytes "hello zstd world!" in
-  let rle = bytes-repeat 5000 (to-bytes "A") in
-  let pat3 = bytes-repeat 2000 (to-bytes "ABC") in
+  let rle = build/repeat 5000 (to-bytes "A") in
+  let pat3 = build/repeat 2000 (to-bytes "ABC") in
   let prose-small = make-prose 40 in
   let prose-big = make-prose 1000 in -- ~195 KiB (multi-block >128 KiB!)
   let huff-small = make-biased-ascii 600 in  -- exercises 1-stream Huffman literals!
@@ -104,8 +104,8 @@ main =
   -- Official RFC 8878 RLE frame for 10 x 'a' (0x61): magic + FHD(0x20) + FCS(10) + RLE block(last=1, type=1, size=10 -> (10<<3)|3 = 0x53) + 0x61
   let golden-rle = from-u8s [0x28, 0xB5, 0x2F, 0xFD, 0x20, 0x0A, 0x53, 0x00, 0x00, 0x61] in
 
-  if not (case zstd-decompress golden-empty of Ok d -> len d == 0; Err _ -> False) then 10
-  else if not (case zstd-decompress golden-rle of Ok d -> bytes-eq d (to-bytes "aaaaaaaaaa"); Err _ -> False) then 11
+  if not (case decompress golden-empty of Ok d -> len d == 0; Err _ -> False) then 10
+  else if not (case decompress golden-rle of Ok d -> bytes-eq d (to-bytes "aaaaaaaaaa"); Err _ -> False) then 11
   -- Level 0 (Raw/RLE)
   else if not (check-zstd 0 empty) then 12
   else if not (check-zstd 0 prose-small) then 13
@@ -129,29 +129,29 @@ main =
   else if not (check-zstd 3 huff-big) then 37
   else if not (check-zstd 3 rand) then 38
   -- Verify genuine compression ratios (LZ77+FSE on prose AND Huffman on biased ASCII!)
-  else if not (len (zstd-compress prose-small) * 10 < len prose-small) then 40
-  else if not (len (zstd-compress huff-big) < len huff-big) then 41
+  else if not (len (compress prose-small) * 10 < len prose-small) then 40
+  else if not (len (compress huff-big) < len huff-big) then 41
   -- Without content size & without checksum (Window Descriptor path)
   else
-    let opts-minimal = ZstdOptions { level = 3, content-checksum = False, write-content-size = False } in
-    let c-min = zstd-compress-with opts-minimal prose-small in
-    if not (case zstd-decompress c-min of Ok d -> bytes-eq d prose-small; Err _ -> False) then 42
+    let opts-minimal = Options { level = 3, content-checksum = False, write-content-size = False } in
+    let c-min = compress-with opts-minimal prose-small in
+    if not (case decompress c-min of Ok d -> bytes-eq d prose-small; Err _ -> False) then 42
     else
       -- Multi-frame + skippable frame
-      let f1 = zstd-compress short in
+      let f1 = compress short in
       let skippable = from-u8s [0x50, 0x2A, 0x4D, 0x18, 0x04, 0x00, 0x00, 0x00, 0xCA, 0xFE, 0xBA, 0xBE] in
-      let f2 = zstd-compress huff-small in
-      let multi = bytes-concat [f1, skippable, f2] in
-      if not (case zstd-decompress multi of Ok d -> bytes-eq d (bytes-concat [short, huff-small]); Err _ -> False) then 43
+      let f2 = compress huff-small in
+      let multi = build/concat [f1, skippable, f2] in
+      if not (case decompress multi of Ok d -> bytes-eq d (build/concat [short, huff-small]); Err _ -> False) then 43
       -- Corrupted XXH64 content checksum
-      else if not (case zstd-decompress (corrupt-last-byte (zstd-compress prose-small)) of Err ZstdChecksumMismatch -> True; _ -> False) then 44
+      else if not (case decompress (corrupt-last-byte (compress prose-small)) of Err ChecksumMismatch -> True; _ -> False) then 44
       -- Output limit protection
-      else if not (case zstd-decompress-limit 100 (zstd-compress rle) of Err ZstdOutputLimitExceeded -> True; _ -> False) then 45
+      else if not (case decompress-limit 100 (compress rle) of Err OutputLimitExceeded -> True; _ -> False) then 45
       -- Invalid magic
-      else if not (case zstd-decompress (to-bytes "not zstd!") of Err ZstdInvalidMagic -> True; _ -> False) then 46
+      else if not (case decompress (to-bytes "not zstd!") of Err InvalidMagic -> True; _ -> False) then 46
       else
         -- RFC 8878 2-block frame exercising Direct Huffman + RLE_Mode seqs -> Treeless literals + Repeat_Mode seqs
         let golden-treeless = from-u8s [40, 181, 47, 253, 32, 16, 100, 0, 0, 66, 192, 0, 128, 16, 21, 1, 84, 4, 2, 1, 4, 61, 0, 0, 67, 64, 0, 28, 1, 252, 5] in
         let expected-treeless = from-u8s [0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0] in
-        if not (case zstd-decompress golden-treeless of Ok d -> bytes-eq d expected-treeless; Err _ -> False) then 47
+        if not (case decompress golden-treeless of Ok d -> bytes-eq d expected-treeless; Err _ -> False) then 47
         else 0

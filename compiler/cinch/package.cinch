@@ -1,6 +1,7 @@
 -- Typed interface packages. Packed body references keep the verified byte
 -- snapshot alive and never expose its address.
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/bytes as bytes
@@ -10,9 +11,9 @@ import cinch/interface (sha256-hex, fnv-byte, fnv-json-value, fnv-json-string, u
 import cinch/packed-body (Region, PackedSignature, package-offset, hold-package-source, CheckedBodyTable, PackedTerm, retain-checked-body-table, checked-body-id, checked-definition, checked-term)
 import cinch/package-hash (HashSummary, summarize-row, compose-hashes, apply-summary)
 import cinch/total-rules (valid-sort, decimal-number, operation-type)
-import data/array (array-append, array-from-list, array-get, array-length)
+import data/array as array
 import data/bytes (bytes-data, len, new)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import cinch/document
 import data/list (sort, foldl)
 import data/machine (u32-to-nat)
@@ -404,7 +405,7 @@ read-value view address strings definitions at limit depth table hash =
       3 -> read-number address definitions cursor limit False table hash
       4 -> if cursor + 4 > limit then ReadError "truncated text index" else
         (let id = word address cursor in
-          case array-get strings id of
+          case array/get strings id of
             None -> ReadError "text outside package string table"
             Some value -> ReadValue (case view of VerifyOnly -> JNull; _ -> JStr value) (cursor + 4) (digest-string address table hash id value) definitions)
       5 -> if cursor + 4 > limit then ReadError "truncated array header" else
@@ -484,7 +485,7 @@ read-object view address strings definitions left at limit depth previous items 
   if left == 0 then ReadValue (object-from-reverse items JObjEnd) at (digest-token table hash 125) definitions
   else if at + 4 > limit then ReadError "truncated field key" else
     (let id = word address at in
-      case array-get strings id of
+      case array/get strings id of
         None -> ReadError "field key outside package string table"
         Some name -> if out-of-order previous name then ReadError "unordered or duplicate structured contract field" else
           (let prefix = digest-token table (digest-string address table hash id name) 58 in
@@ -512,7 +513,7 @@ read-parameters address strings start end tail =
   if start >= end then Ok tail
   else if end < 4 then Err "truncated packed body parameter" else
     let previous = end - 4 in
-    case array-get strings (word address previous) of
+    case array/get strings (word address previous) of
       Some sort -> if valid-sort sort then read-parameters address strings start previous (sort : tail)
         else Err "invalid packed body parameter sort"
       None -> Err "packed body parameter outside package string table"
@@ -525,9 +526,9 @@ read-flat-signatures-f fuel address strings flat index previous rows =
   if fuel == 0 then Err "packed body signature limit exceeded"
   else case flat of
     FlatBodies bodies edges nodes operands ->
-      if index >= region-size bodies / 32 then Ok (array-from-list (reverse rows)) else
+      if index >= region-size bodies / 32 then Ok (array/from-list (reverse rows)) else
         let at = bodies.start + index * 32 in
-        case (array-get strings (word address at), array-get strings (word address (at + 4))) of
+        case (array/get strings (word address at), array/get strings (word address (at + 4))) of
           (Some identity, Some result) ->
             if string/length identity == 0 || out-of-order previous identity || word address (at + 28) /= 0 || bool/not (valid-sort result) then
               Err "invalid packed body definition row"
@@ -571,20 +572,20 @@ check-flat-term table scope cursor parent id depth targets = case table of
         0 | b == 0 && c == 0 -> (case body-slot a scope of
           Some sort -> finish-flat-term sort cursor id targets
           None -> Err "packed body local slot outside its scope")
-        1 | c == 0 -> (case (array-get strings a, array-get strings b) of
+        1 | c == 0 -> (case (array/get strings a, array/get strings b) of
           (Some sort, Some decimal) | decimal-number sort decimal ->
             finish-flat-term sort cursor id targets
           (Some sort, Some decimal) -> Err "invalid packed body number"
           other -> Err "packed body number outside package string table")
         2 | a <= 1 && b == 0 && c == 0 ->
           finish-flat-term "Bool" cursor id targets
-        3 -> (case array-get strings a of
+        3 -> (case array/get strings a of
           Some operation -> (case operation-type operation of
             Some (parameters, result) ->
               check-flat-application table scope cursor id left parameters result b c targets
             None -> Err "unknown packed body primitive")
           None -> Err "packed body primitive outside package string table")
-        4 -> (case array-get signatures a of
+        4 -> (case array/get signatures a of
           Some (PackedSignature callee parameters result root edges) ->
             check-flat-application table scope cursor id left parameters result b c (a : targets)
           None -> Err "packed body definition outside its section")
@@ -657,13 +658,13 @@ stack-body-edges address at end rest =
   else stack-body-edges address (at + 4) end ((EnterBody (word address at)) : rest)
 
 sig-step-budget: Array PackedSignature -> Nat
-sig-step-budget signatures = sig-step-budget-loop signatures 0 (array-length signatures)
+sig-step-budget signatures = sig-step-budget-loop signatures 0 (array/length signatures)
 
 #[decreases(total - i)]
 sig-step-budget-loop: Array PackedSignature -> Nat -> Nat -> Nat
 sig-step-budget-loop signatures i total =
   if i >= total then 1
-  else case array-get signatures i of
+  else case array/get signatures i of
     None -> 1
     Some (PackedSignature _ _ _ _ (Region _ len)) ->
       (len / 4 + 2) + sig-step-budget-loop signatures (i + 1) total
@@ -673,22 +674,22 @@ check-body-cycles-f: Nat -> I64 -> Array PackedSignature -> Nat -> list/List Pac
 check-body-cycles-f fuel address signatures next pending visited =
   if fuel == 0 then False
   else case pending of
-    [] -> if next >= array-length signatures then True
+    [] -> if next >= array/length signatures then True
       else check-body-cycles-f (fuel - 1) address signatures (next + 1) [EnterBody next] visited
-    (EnterBody id) : rest -> (case array-get signatures id of
+    (EnterBody id) : rest -> (case array/get signatures id of
       None -> False
       Some (PackedSignature identity parameters result root (Region start length)) ->
         if length == 0 then check-body-cycles-f (fuel - 1) address signatures next rest visited else
-        (case hash-map-lookup id visited of
+        (case hash-map/lookup id visited of
           Some done -> done == 1 && check-body-cycles-f (fuel - 1) address signatures next rest visited
           None -> check-body-cycles-f (fuel - 1) address signatures next
             (stack-body-edges address start (start + length) ((LeaveBody id) : rest))
-            (hash-map-insert id 0 visited)))
-    (LeaveBody id) : rest -> check-body-cycles-f (fuel - 1) address signatures next rest (hash-map-insert id 1 visited)
+            (hash-map/insert id 0 visited)))
+    (LeaveBody id) : rest -> check-body-cycles-f (fuel - 1) address signatures next rest (hash-map/insert id 1 visited)
 
 check-body-cycles: I64 -> Array PackedSignature -> Nat -> list/List PackedVisit -> HashMap Nat Nat -> Bool
 check-body-cycles address signatures next pending visited =
-  check-body-cycles-f (sig-step-budget signatures + array-length signatures + 4) address signatures next pending visited
+  check-body-cycles-f (sig-step-budget signatures + array/length signatures + 4) address signatures next pending visited
 
 parameter-document: list/List String -> Json -> Json
 parameter-document backwards tail = foldl (\acc sort -> JArr (JStr sort) acc) tail backwards
@@ -699,12 +700,12 @@ check-flat-rows-f fuel table index first =
   if fuel == 0 then Err "packed body row limit exceeded"
   else case table of
     PackedTable address strings nodes operands signatures ->
-      if index >= array-length signatures then
+      if index >= array/length signatures then
         (if first /= region-size nodes / 16 then Err "unreferenced packed body node"
-         else if bool/not (check-body-cycles address signatures 0 [] hash-map-empty) then Err "cyclic packed total-body graph"
+         else if bool/not (check-body-cycles address signatures 0 [] empty) then Err "cyclic packed total-body graph"
          else Ok ())
       else
-        (case array-get signatures index of
+        (case array/get signatures index of
           None -> Err "packed body definition outside its section"
           Some (PackedSignature identity parameters result root (Region edge-start edge-size)) ->
             (case check-flat-term table (body-scope-from-list parameters) first (region-size nodes / 16) root 256 [] of
@@ -717,7 +718,7 @@ check-flat-rows-f fuel table index first =
 check-flat-rows: PackedTable -> Nat -> Nat -> Result String Unit
 check-flat-rows table index first = case table of
   PackedTable address strings nodes operands signatures ->
-    check-flat-rows-f (array-length signatures + 1) table index first
+    check-flat-rows-f (array/length signatures + 1) table index first
 
 body-document: Json -> Json
 body-document definitions = JObj "definitions" definitions (JObj "version" (JNum 1) JObjEnd)
@@ -730,13 +731,13 @@ reachable-bodies-f fuel packed pending seen selected =
   if fuel == 0 then Err "packed body closure limit exceeded"
   else case (packed, pending) of
     (PackedTable address strings nodes operands signatures, first : rest) ->
-      (case hash-map-lookup first seen of
+      (case hash-map/lookup first seen of
         Some known -> reachable-bodies-f (fuel - 1) packed rest seen selected
-        None -> (case array-get signatures first of
+        None -> (case array/get signatures first of
           None -> Err "packed body definition outside its section"
           Some (PackedSignature identity parameters result root (Region start length)) ->
             reachable-bodies-f (fuel - 1) packed (reversed-words address start (start + length) rest)
-              (hash-map-insert first 0 seen) (first : selected)))
+              (hash-map/insert first 0 seen) (first : selected)))
     (PackedTable address strings nodes operands signatures, []) -> Ok selected
 
 reachable-bodies: PackedTable -> list/List Nat -> HashMap Nat Nat -> list/List Nat -> Result String (list/List Nat)
@@ -745,7 +746,7 @@ reachable-bodies packed pending seen selected = case packed of
     reachable-bodies-f (sig-step-budget signatures + 4) packed pending seen selected
 
 hash-node-text: I64 -> StringTable -> Array String -> U64 -> Nat -> Result String U64
-hash-node-text address table strings hash id = case array-get strings id of
+hash-node-text address table strings hash id = case array/get strings id of
   None -> Err "packed body text outside package string table"
   Some text -> Ok (digest-string address (Some table) hash id text)
 
@@ -775,7 +776,7 @@ hash-wire-term-f fuel syntax packed table hash id depth =
               (fnv64a-update arguments (syntax.primitiveOperation)) a of
                 Err message -> Err message
                 Ok operation -> Ok (fnv-byte operation 125)))
-          4 -> (case array-get signatures a of
+          4 -> (case array/get signatures a of
             None -> Err "packed body definition outside its section"
             Some (PackedSignature name parameters result root edges) ->
               (case hash-wire-application-f (fuel - 1) syntax packed table hash b c next of
@@ -829,7 +830,7 @@ hash-parameter-list hash parameters = case parameters of
 
 hash-wire-row: WireSyntax -> PackedTable -> StringTable -> Nat -> U64 -> Result String U64
 hash-wire-row syntax packed table id hash = case packed of
-  PackedTable address strings nodes operands signatures -> case array-get signatures id of
+  PackedTable address strings nodes operands signatures -> case array/get signatures id of
     None -> Err "packed body definition outside its section"
     Some (PackedSignature name parameters result root edges) ->
       (case hash-wire-term syntax packed table (fnv64a-update hash (syntax.letBody)) root 256 of
@@ -853,13 +854,13 @@ hash-wire-rows syntax packed table indices hash = case indices of
 range-summary-f: Nat -> HashMap Nat Json -> Nat -> Nat -> Nat -> HashMap Nat HashSummary -> Result String (HashSummary, HashMap Nat HashSummary)
 range-summary-f fuel rows node start size cached =
   if fuel == 0 then Err "range summary depth exceeded"
-  else case hash-map-lookup node cached of
+  else case hash-map/lookup node cached of
     Some summary -> Ok (summary, cached)
     None -> if size == 1 then
-      (case hash-map-lookup start rows of
+      (case hash-map/lookup start rows of
         None -> Err "packed body definition outside its section"
         Some row -> let summary = summarize-row (canonical-bytes row) in
-          Ok (summary, hash-map-insert node summary cached))
+          Ok (summary, hash-map/insert node summary cached))
       else if size == 0 then Err "empty range summary"
       else
         let half = size / 2
@@ -869,7 +870,7 @@ range-summary-f fuel rows node start size cached =
           Ok (before, first) -> (case range-summary-f (fuel - 1) rows (left + 1) (start + half) half first of
             Err message -> Err message
             Ok (after, second) -> let summary = compose-hashes before after in
-              Ok (summary, hash-map-insert node summary second)))
+              Ok (summary, hash-map/insert node summary second)))
 
 range-summary: HashMap Nat Json -> Nat -> Nat -> Nat -> HashMap Nat HashSummary -> Result String (HashSummary, HashMap Nat HashSummary)
 range-summary rows node start size cached = range-summary-f (size + 1) rows node start size cached
@@ -911,7 +912,7 @@ hash-contiguous-rows syntax packed table rows size low high remaining hash cache
     hash-contiguous-rows syntax packed table rows size low (high + 1) rest hash cached
   other ->
     let next = (if high == low + 1 then
-        (case hash-map-lookup (size + low) cached of
+        (case hash-map/lookup (size + low) cached of
           Some summary -> Ok (apply-summary summary hash, cached)
           None -> (case hash-wire-row syntax packed table low (fnv-byte hash 44) of
             Err message -> Err message
@@ -926,9 +927,9 @@ hash-contiguous-rows syntax packed table rows size low high remaining hash cache
 reference-body-rows: CheckedBodyTable -> Array PackedSignature -> list/List Nat -> HashMap Nat Json -> Json -> Result String (Json, HashMap Nat Json)
 reference-body-rows checked signatures indices rows tail = case indices of
   [] -> Ok (body-document tail, rows)
-  first : rest -> (case hash-map-lookup first rows of
+  first : rest -> (case hash-map/lookup first rows of
     Some row -> reference-body-rows checked signatures rest rows (JArr row tail)
-    None -> (case array-get signatures first of
+    None -> (case array/get signatures first of
       None -> Err "packed body definition outside its section"
       Some (PackedSignature name parameters result root edges) ->
           let arguments = parameter-document (reverse parameters) JArrEnd in
@@ -936,7 +937,7 @@ reference-body-rows checked signatures indices rows tail = case indices of
             None -> Err "packed body definition outside its section"
             Some term ->
               let row = JObj "body" (JTerm term) (JObj "identity" (JStr name) (JObj "parameters" arguments (JObj "result" (JStr result) JObjEnd))) in
-              reference-body-rows checked signatures rest (hash-map-insert first row rows) (JArr row tail))))
+              reference-body-rows checked signatures rest (hash-map/insert first row rows) (JArr row tail))))
 
 hash-body-closure: WireSyntax -> PackedTable -> CheckedBodyTable -> PackedClosure -> Option StringTable -> U64 -> HashMap Nat Json -> HashMap Nat PackedClosure -> BodyHashes -> Result String (Json, U64, Definitions)
 hash-body-closure syntax packed checked (PackedClosure count selected document) table hash rows cache hashes = case table of
@@ -944,7 +945,7 @@ hash-body-closure syntax packed checked (PackedClosure count selected document) 
   Some spans -> case (packed, hashes) of
     (PackedTable address strings nodes operands signatures, BodyHashes visits cached) ->
       let prefix = fnv64a-update hash (syntax.definitionsArray) in
-      let total = array-length signatures in
+      let total = array/length signatures in
       -- Small bodies stay on the direct path. A one-off large closure
       -- needn't build a hash tree either, unless this package revisits rows.
       let next = (case selected of
@@ -961,14 +962,14 @@ hash-body-closure syntax packed checked (PackedClosure count selected document) 
           IndexedDefinitions packed checked syntax rows cache (BodyHashes (visits + count) prepared)))
 
 read-body-closure: WireSyntax -> PackedTable -> CheckedBodyTable -> HashMap Nat Json -> HashMap Nat PackedClosure -> BodyHashes -> Nat -> Option StringTable -> U64 -> Result String (Json, U64, Definitions)
-read-body-closure syntax packed checked rows cache hashes root table hash = case hash-map-lookup root cache of
+read-body-closure syntax packed checked rows cache hashes root table hash = case hash-map/lookup root cache of
   Some graph -> hash-body-closure syntax packed checked graph table hash rows cache hashes
   None -> case packed of
     PackedTable address strings nodes operands signatures ->
-      (case array-get signatures root of
+      (case array/get signatures root of
         None -> Err "packed body definition outside its section"
         Some (PackedSignature name parameters result node (Region start length)) ->
-          let closure = (if length == 0 then Ok [root] else reachable-bodies packed [root] hash-map-empty []) in
+          let closure = (if length == 0 then Ok [root] else reachable-bodies packed [root] empty []) in
           (case closure of
             Err message -> Err message
             Ok reachable ->
@@ -977,7 +978,7 @@ read-body-closure syntax packed checked rows cache hashes root table hash = case
                 Err message -> Err message
                 Ok (document, projected) ->
                   let graph = PackedClosure (length-nat selected) selected document in
-                  hash-body-closure syntax packed checked graph table hash projected (hash-map-insert root graph cache) hashes)))
+                  hash-body-closure syntax packed checked graph table hash projected (hash-map/insert root graph cache) hashes)))
 
 read-package-definitions: Bytes -> Array String -> FlatBodies -> [IO] Result String Definitions
 read-package-definitions source strings flat = case flat of
@@ -989,12 +990,12 @@ read-package-definitions source strings flat = case flat of
         let packed = PackedTable address strings nodes operands signatures in
         (case check-flat-rows packed 0 0 of
           Err message -> Err message
-          Ok unit -> Ok (IndexedDefinitions packed (retain-checked-body-table source strings nodes operands signatures) wire-syntax hash-map-empty hash-map-empty (BodyHashes 0 hash-map-empty))))
+          Ok unit -> Ok (IndexedDefinitions packed (retain-checked-body-table source strings nodes operands signatures) wire-syntax empty empty (BodyHashes 0 empty))))
 
 #[decreases(limit - at)]
 read-strings: Bytes -> I64 -> Region -> Nat -> Nat -> list/List String -> Result String (Array String)
 read-strings source address raw at limit items =
-  if at >= limit then Ok (array-from-list (reverse items)) else
+  if at >= limit then Ok (array/from-list (reverse items)) else
     (case text-at source address raw at of
       Err message -> Err message
       Ok value -> read-strings source address raw (at + 8) limit (value : items))
@@ -1018,16 +1019,16 @@ abi-texts: Bytes -> I64 -> StringTable -> Option (Array String) -> Result String
 abi-texts source address (StringTable start count raw) prefix = case prefix of
   None -> read-strings source address raw start (start + count * 8) []
   Some texts ->
-    let used = array-length texts in
+    let used = array/length texts in
     if used == count then Ok texts else
       (case read-strings source address raw (start + used * 8) (start + count * 8) [] of
         Err message -> Err message
-        Ok suffix -> Ok (array-append texts suffix))
+        Ok suffix -> Ok (array/append texts suffix))
 
 retain-body-table: Definitions -> Option PackedBodyTable
 retain-body-table definitions = case definitions of
   IndexedDefinitions packed checked syntax rows cache hashes -> case packed of
-    PackedTable address strings nodes operands signatures | array-length signatures > 0 ->
+    PackedTable address strings nodes operands signatures | array/length signatures > 0 ->
       Some (PackedBodyTable checked rows)
     other -> None
   other -> None
@@ -1036,7 +1037,7 @@ retain-body-table definitions = case definitions of
 -- declaration. Match the complete definition before taking package authority.
 packed-definition-for: PackedBodyTable -> String -> Json -> Option (list/List String, String, PackedTerm, list/List String)
 packed-definition-for (PackedBodyTable table rows) name row = case checked-body-id table name of
-  Some id -> (case hash-map-lookup id rows of
+  Some id -> (case hash-map/lookup id rows of
     Some original | json-eq original row -> (case checked-definition table id of
       Some (identity, parameters, result, term, calls) -> Some (parameters, result, term, calls)
       None -> None)

@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import cinch/ast as ast
 import data/bytes as bytes
 import data/char as char
@@ -6,12 +7,12 @@ import data/string as string
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
 import cinch/ast
 import cinch/report
-import text/lex (span-start, span-end, line, span-col, Token, TVar, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
+import text/lex (span-start, span-end, span-col, Token, TVar, TOp, TInt, TWord, TPunct, TEOF, LToken, lt-span, lt-virtual, lt-token, bytes-slice)
 import text/lex/token (Span)
-import text/parse (ParseError, EFail)
+import text/parse (Error, EFail)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
 import category/foldable (foldr)
-import data/array
+import data/array as array
 import data/bool
 import data/bytes hiding (len)
 import data/char hiding (code, eq)
@@ -19,10 +20,10 @@ import data/list hiding (foldr)
 import data/machine (bit-and-u8, ne-u8, eq-u64, lt-u64, wrapping-add-u64)
 import data/nat hiding (rem)
 import data/option (Option, None, Some)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish)
 import text/show (nat-to-string)
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-size)
+import data/hash-map (HashMap)
 import cinch/parse/boundary (delimiter-depth, tok-flag-open, tok-flag-close)
 import cinch/parse/token-soa (token-flags, TokenTable, scan-fixities-soa)
 import cinch/parse/type (is-punct-t, op-name-of, sp-of)
@@ -267,7 +268,7 @@ data FixWalk = {
 }
 
 fix-walk-fuel: HashMap String Module -> Nat
-fix-walk-fuel modules = (hash-map-size modules + 2) * 4096
+fix-walk-fuel modules = (hash-map/size modules + 2) * 4096
 
 #[decreases(fuel)]
 import-selected-fixes: Nat -> Decl -> HashMap String Module -> List String -> HashMap String (List (String, Fix)) -> FixWalk
@@ -303,15 +304,15 @@ module-fixes: Nat -> String -> HashMap String Module -> List String -> HashMap S
 module-fixes fuel name modules seen cache =
   if fuel == 0 then FixWalk [] cache False
   else if name-seen name seen then FixWalk [] cache True
-  else case hash-map-lookup name cache of
+  else case hash-map/lookup name cache of
     Some fixes -> FixWalk fixes cache False
-    None -> case hash-map-lookup name modules of
+    None -> case hash-map/lookup name modules of
       None -> FixWalk (external-fixes name) cache False
       Some m -> case fix-export-items (module-decls m) of
-        [] -> let fixes = owned-fixes m in FixWalk fixes (hash-map-insert name fixes cache) False
+        [] -> let fixes = owned-fixes m in FixWalk fixes (hash-map/insert name fixes cache) False
         items -> case private-module-fixes (fuel - 1) m modules (name : seen) cache of
           FixWalk visible next cut -> case export-fixes (fuel - 1) items (module-decls m) visible modules (name : seen) next of
-            FixWalk fixes last later -> if cut || later then FixWalk fixes last True else FixWalk fixes (hash-map-insert name fixes last) False
+            FixWalk fixes last later -> if cut || later then FixWalk fixes last True else FixWalk fixes (hash-map/insert name fixes last) False
 
 #[decreases(fuel)]
 private-module-fixes: Nat -> Module -> HashMap String Module -> List String -> HashMap String (List (String, Fix)) -> FixWalk
@@ -327,10 +328,10 @@ private-module-fixes fuel m modules seen cache =
 implicit-fixes: Nat -> HashMap String Module -> List String -> HashMap String (List (String, Fix)) -> FixWalk
 implicit-fixes fuel modules seen cache =
   if fuel == 0 then FixWalk [] cache False
-  else case hash-map-lookup "prelude" modules of
+  else case hash-map/lookup "prelude" modules of
     Some m -> case module-fixes (fuel - 1) "prelude" modules seen cache of
       FixWalk fixes next cut -> FixWalk (("$bootstrap-checked-prelude", Fix "marker" 0) : fixes) next cut
-    None -> case hash-map-lookup "prelude" modules of
+    None -> case hash-map/lookup "prelude" modules of
       None -> FixWalk prelude-fixes cache False
       Some m -> case module-fixes (fuel - 1) "prelude" modules seen cache of
         FixWalk fixes next cut -> FixWalk (("$bootstrap-checked-prelude", Fix "marker" 0) : fixes) next cut
@@ -418,9 +419,9 @@ module-scope-fixes: String -> List Module -> List (String, Fix) -> List (String,
 module-scope-fixes name headers fallback = indexed-module-scope-fixes name (module-name-index headers) fallback
 
 indexed-module-scope-fixes: String -> HashMap String Module -> List (String, Fix) -> List (String, Fix)
-indexed-module-scope-fixes name headers fallback = case hash-map-lookup name headers of
+indexed-module-scope-fixes name headers fallback = case hash-map/lookup name headers of
   None -> fallback
-  Some m -> (private-module-fixes (fix-walk-fuel headers) m headers ([name]) hash-map-empty).fixes
+  Some m -> (private-module-fixes (fix-walk-fuel headers) m headers ([name]) hash-map/empty).fixes
 
 -- Interface output uses the same defining facts as source parsing,
 -- including selected/renamed reexports and prefix-only shadowing.
@@ -430,11 +431,11 @@ exported-fixities name modules names = case exported-operators names of
   [] -> []
   wanted ->
     let idx = module-name-index modules in
-    exported-fixity-facts wanted ((module-fixes (fix-walk-fuel idx) name idx [] hash-map-empty).fixes)
+    exported-fixity-facts wanted ((module-fixes (fix-walk-fuel idx) name idx [] hash-map/empty).fixes)
 indexed-exported-fixities: String -> HashMap String Module -> List String -> List (String, String, Nat)
 indexed-exported-fixities name modules names = case exported-operators names of
   [] -> []
-  wanted -> exported-fixity-facts wanted ((module-fixes (fix-walk-fuel modules) name modules [] hash-map-empty).fixes)
+  wanted -> exported-fixity-facts wanted ((module-fixes (fix-walk-fuel modules) name modules [] hash-map/empty).fixes)
 exported-operators: List String -> List String
 exported-operators = foldr (\name acc -> if is-operator-name name then name : acc else acc) []
 
@@ -446,12 +447,12 @@ exported-fixity-facts names facts = foldr (\name acc -> case lookup name facts o
     else acc
   None -> acc) [] names
 
-duplicate-fixes: Span -> List (String, Fix) -> List (String, Fix) -> List ParseError
+duplicate-fixes: Span -> List (String, Fix) -> List (String, Fix) -> List Error
 duplicate-fixes sp incoming seen = case incoming of
   [] -> []
   (name, fix) : rest -> fix-conflict sp name fix seen <> duplicate-fixes sp rest ((name, fix) : seen)
 
-fix-conflict: Span -> String -> Fix -> List (String, Fix) -> List ParseError
+fix-conflict: Span -> String -> Fix -> List (String, Fix) -> List Error
 fix-conflict sp name current seen = case seen of
   [] -> []
   (old, previous) : rest ->
@@ -462,18 +463,18 @@ fix-conflict sp name current seen = case seen of
             else [EFail sp (string/concat "conflicting fixity declarations for " name)]
     else fix-conflict sp name current rest
 
-module-fix-errors: List Module -> List ParseError
+module-fix-errors: List Module -> List Error
 module-fix-errors = foldr (\m acc ->
   let ds = module-decls m
   in duplicate-fixes (m: Module).span (declared-fixes ds) []
     <> owner-fix-errors ds (operator-declarations ds) <> acc) []
 
-owner-fix-errors: List Decl -> List String -> List ParseError
+owner-fix-errors: List Decl -> List String -> List Error
 owner-fix-errors ds declared = foldr (\d acc -> (case d of
   DFixity s _ _ ops -> owner-op-errors s ops declared
   _ -> []) <> acc) [] ds
 
-owner-op-errors: Span -> List String -> List String -> List ParseError
+owner-op-errors: Span -> List String -> List String -> List Error
 owner-op-errors sp ops declared = foldr (\op acc ->
   if name-seen op declared then acc
   else EFail sp (concat-all ["only the module declaring operator `", op, "` may declare its fixity; an importer must inherit it"]) : acc) [] ops

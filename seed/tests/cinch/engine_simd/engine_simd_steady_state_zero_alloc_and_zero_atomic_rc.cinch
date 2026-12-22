@@ -1,4 +1,5 @@
 
+import engine/simd/crc32c as crc32c
 import data/bool
 import data/bytes
 import data/machine
@@ -7,7 +8,7 @@ import data/wide
 import prim/atomic
 import engine/types
 import engine/simd/scan
-import engine/simd/crc32c
+import engine/simd/crc32c (finish, update-bytes, bytes, update-dma, combine)
 import engine/simd/mask
 
 write-str-loop: Bytes -> I64 -> Nat -> [MVar] Unit
@@ -23,31 +24,31 @@ hot-loop iters b1 b2 dma1 dma2 acc =
   if eq-u32 iters 0 then acc
   else do
     -- 1. Pure U128 classifiers
-    let m1 = simd-mask-eq-byte 0x0D0A0D0A4142434445464748494A4B4C 13
-    let m2 = simd-mask-any-of4 0x0D0A0D0A4142434445464748494A4B4C 13 10 58 32
-    let m3 = simd-mask-http-tchar-invalid 0x3A20746E65746E6F432D797065582D41
-    let m4 = simd-mask-field-value-invalid 0x0D0A6170706C69636174696F6E2F6A73
-    let eq16 = simd-ascii-eq-nocase16 0x436F6E74656E742D547970653A206162 0x636F6E74656E742D747970653A204142
+    let m1 = mask-eq-byte 0x0D0A0D0A4142434445464748494A4B4C 13
+    let m2 = mask-any-of4 0x0D0A0D0A4142434445464748494A4B4C 13 10 58 32
+    let m3 = mask-http-tchar-invalid 0x3A20746E65746E6F432D797065582D41
+    let m4 = mask-field-value-invalid 0x0D0A6170706C69636174696F6E2F6A73
+    let eq16 = ascii-eq-nocase16 0x436F6E74656E742D547970653A206162 0x636F6E74656E742D747970653A204142
     -- 2. DMA scanners (100% #[no-alloc])
     d-byte <- dma-find-byte dma1 0 64 58
     d-crlf <- dma-find-crlf dma1 0 64
-    d-tok  <- dma-scan-http-token dma1 0 64
-    d-fv   <- dma-scan-field-value dma1 14 64
+    d-tok  <- dma-http-token dma1 0 64
+    d-fv   <- dma-field-value dma1 14 64
     d-eq   <- dma-ascii-eq-nocase dma1 0 dma2 0 64
     -- 3. Bytes #[no-alloc] scanners
-    let b-fv   = simd-scan-field-value b1 14 64
-    let b-eq   = simd-ascii-eq-nocase b1 0 b2 0 64
+    let b-fv   = scan-field-value b1 14 64
+    let b-eq   = ascii-eq-nocase b1 0 b2 0 64
     -- 4. CRC32C (Bytes, DMA, GF(2) combine)
-    let c-b    = crc32c-bytes b1
-    let c-u    = crc32c-finish (crc32c-update-bytes crc32c-init b1 0 64)
-    cd-raw <- crc32c-update-dma crc32c-init dma1 64
-    let c-d    = crc32c-finish cd-raw
-    let c-comb = crc32c-combine c-b c-d 64
+    let c-b    = bytes b1
+    let c-u    = finish (update-bytes crc32c/init b1 0 64)
+    cd-raw <- update-dma crc32c/init dma1 64
+    let c-d    = finish cd-raw
+    let c-comb = combine c-b c-d 64
     -- 5. WebSocket Mask (Bytes & DMA double-apply involution so data stays invariant!)
-    let _ = ws-mask-bytes-in-place b1 0 64 0x13579BDF
-    let _ = ws-mask-bytes-in-place b1 0 64 0x13579BDF
-    _ <- ws-mask-dma-in-place dma1 64 0x13579BDF
-    _ <- ws-mask-dma-in-place dma1 64 0x13579BDF
+    let _ = ws-bytes-in-place b1 0 64 0x13579BDF
+    let _ = ws-bytes-in-place b1 0 64 0x13579BDF
+    _ <- ws-dma-in-place dma1 64 0x13579BDF
+    _ <- ws-dma-in-place dma1 64 0x13579BDF
     let step-sum = (wrapping-add-u64 (u32-to-u64 (bit-xor-u32 (bit-xor-u32 m1 m2) (bit-xor-u32 m3 m4)))
         (wrapping-add-u64 (u32-to-u64 (bit-xor-u32 c-b (bit-xor-u32 c-u (bit-xor-u32 c-d c-comb))))
           (wrapping-add-u64 (u32-to-u64 d-tok)

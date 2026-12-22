@@ -1,14 +1,16 @@
 
+import data/hash-map as hash-map
+import text/lex as lex
 import data/list as list
 import cinch/ast as ast
 import data/bool as bool
 import cinch/ast
 import cinch/contracts (declaration-references, param-references, type-references)
 import cinch/source-body-order (source-body-waves)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (filter, filter-map, map)
 import data/machine (eq-u64)
-import text/lex (span-start, span-end, line, span-col)
+import text/lex (span-start, span-end, span-col)
 import text/lex/token (Span)
 import algebra/semigroup
 
@@ -37,7 +39,7 @@ source-plan-groups plan = flatten-waves-rev (plan.waves) []
 source-plan-waves: SourceDeclarationPlan -> list/List (list/List (list/List String))
 source-plan-waves plan = plan.waves
 source-plan-unit: SourceDeclarationPlan -> String -> Option SourceBodyUnit
-source-plan-unit plan name = hash-map-lookup name plan.units
+source-plan-unit plan name = hash-map/lookup name plan.units
 source-unit-name: SourceBodyUnit -> String
 source-unit-name unit = unit.identity
 source-unit-headers: SourceBodyUnit -> list/List Decl
@@ -59,11 +61,11 @@ prepend-wave-rev items acc = case items of
 -- A candidate retains original declarations. References below are scheduling
 -- edges only; neither reachability nor group membership admits a proof.
 source-declaration-plan: list/List Decl -> Result String SourceDeclarationPlan
-source-declaration-plan declarations = case plan-collect declarations hash-map-empty [] hash-map-empty of
+source-declaration-plan declarations = case plan-collect declarations empty [] empty of
   Err message -> Err message
   Ok (candidates, names, owners) ->
-    let deferred = plan-deferred names candidates owners (plan-body-seeds names candidates hash-map-empty)
-        units = plan-select names candidates owners deferred hash-map-empty
+    let deferred = plan-deferred names candidates owners (plan-body-seeds names candidates empty)
+        units = plan-select names candidates owners deferred empty
     in case plan-anonymous-headers declarations owners deferred of
       Err message -> Err message
       Ok ready -> case source-body-waves (plan-rows names units owners) of
@@ -149,7 +151,7 @@ plan-lowered-record sp name params constructor constructor-type metadata = case 
   other -> False
 plan-same-span: Span -> Span -> Bool
 plan-same-span first second = eq-u64 (span-start first) (span-start second) && eq-u64 (span-end first) (span-end second)
-  && eq-u64 (line first) (line second) && eq-u64 (span-col first) (span-col second)
+  && eq-u64 (lex/span-line first) (lex/span-line second) && eq-u64 (span-col first) (span-col second)
 plan-record-params: list/List TypeParam -> list/List TypeParam -> Bool
 plan-record-params actual original = case (actual, original) of
   ([], []) -> True
@@ -237,7 +239,7 @@ plan-add rest name declaration kind units names owners bindings =
   plan-add-headers rest name (if kind == 0 || kind == 4 then [declaration] else []) declaration kind units names owners bindings
 plan-add-headers: list/List Decl -> String -> list/List Decl -> Decl -> Nat -> HashMap String SourceBodyUnit -> list/List String -> HashMap String String -> list/List String -> Result String (HashMap String SourceBodyUnit, list/List String, HashMap String String)
 plan-add-headers rest name headers declaration kind units names owners bindings =
-  let prior = hash-map-lookup name units in
+  let prior = hash-map/lookup name units in
   let unit = case prior of None -> SourceBodyUnit name [] [] []; Some existing -> existing in
   let duplicate = if kind == 0 || kind == 4 then bool/not (list/is-empty unit.headers) else if kind == 1 then False else plan-proof-duplicate kind unit.proofs in
   if duplicate then Err ("duplicate Source declaration unit: " <> name) else
@@ -248,7 +250,7 @@ plan-add-headers rest name headers declaration kind units names owners bindings 
              else SourceBodyUnit name unit.headers unit.runtime (unit.proofs <> [declaration]) in
   case plan-own bindings name owners of
     Err message -> Err message
-    Ok owned -> plan-collect rest (hash-map-insert name next units) (case prior of None -> name : names; Some existing -> names) owned
+    Ok owned -> plan-collect rest (hash-map/insert name next units) (case prior of None -> name : names; Some existing -> names) owned
 
 plan-proof-duplicate: Nat -> list/List Decl -> Bool
 plan-proof-duplicate kind declarations = case declarations of
@@ -261,9 +263,9 @@ plan-proof-duplicate kind declarations = case declarations of
 plan-own: list/List String -> String -> HashMap String String -> Result String (HashMap String String)
 plan-own bindings owner owners = case bindings of
   [] -> Ok owners
-  name : rest -> case hash-map-lookup name owners of
+  name : rest -> case hash-map/lookup name owners of
     Some prior -> if prior == owner then plan-own rest owner owners else Err ("ambiguous Source declaration owner: " <> name)
-    None -> plan-own rest owner (hash-map-insert name owner owners)
+    None -> plan-own rest owner (hash-map/insert name owner owners)
 
 -- Project refinement syntax into the existing collector's parameter/kind
 -- traversal; this projection is never stored, registered, or checked.
@@ -277,16 +279,16 @@ plan-references declarations = case declarations of
 plan-body-seeds: list/List String -> HashMap String SourceBodyUnit -> HashMap String () -> HashMap String ()
 plan-body-seeds names units seeds = case names of
   [] -> seeds
-  name : rest -> case hash-map-lookup name units of
+  name : rest -> case hash-map/lookup name units of
     None -> plan-body-seeds rest units seeds
-    Some unit -> plan-body-seeds rest units (if list/is-empty unit.runtime && list/is-empty unit.proofs then seeds else hash-map-insert name () seeds)
+    Some unit -> plan-body-seeds rest units (if list/is-empty unit.runtime && list/is-empty unit.proofs then seeds else hash-map/insert name () seeds)
 
 plan-depends: list/List String -> HashMap String String -> HashMap String () -> Bool
 plan-depends references owners deferred = case references of
   [] -> False
-  reference : rest -> case hash-map-lookup reference owners of
+  reference : rest -> case hash-map/lookup reference owners of
     None -> plan-depends rest owners deferred
-    Some owner -> case hash-map-lookup owner deferred of
+    Some owner -> case hash-map/lookup owner deferred of
       Some present -> True
       None -> plan-depends rest owners deferred
 
@@ -298,24 +300,24 @@ plan-deferred names units owners deferred = case plan-propagate names units owne
 plan-propagate: list/List String -> HashMap String SourceBodyUnit -> HashMap String String -> HashMap String () -> Bool -> (HashMap String (), Bool)
 plan-propagate names units owners deferred changed = case names of
   [] -> (deferred, changed)
-  name : rest -> case hash-map-lookup name deferred of
+  name : rest -> case hash-map/lookup name deferred of
     Some present -> plan-propagate rest units owners deferred changed
-    None -> case hash-map-lookup name units of
+    None -> case hash-map/lookup name units of
       None -> plan-propagate rest units owners deferred changed
       Some unit -> if plan-depends (plan-header-references unit.headers) owners deferred
-        then plan-propagate rest units owners (hash-map-insert name () deferred) True
+        then plan-propagate rest units owners (hash-map/insert name () deferred) True
         else plan-propagate rest units owners deferred changed
 
 plan-select: list/List String -> HashMap String SourceBodyUnit -> HashMap String String -> HashMap String () -> HashMap String SourceBodyUnit -> HashMap String SourceBodyUnit
 plan-select names candidates owners deferred selected = case names of
   [] -> selected
-  name : rest -> case hash-map-lookup name candidates of
+  name : rest -> case hash-map/lookup name candidates of
     None -> plan-select rest candidates owners deferred selected
-    Some unit -> case hash-map-lookup name deferred of
+    Some unit -> case hash-map/lookup name deferred of
       None -> plan-select rest candidates owners deferred selected
       Some present ->
         let headers = if plan-depends (plan-header-references unit.headers) owners deferred then unit.headers else [] in
-        plan-select rest candidates owners deferred (hash-map-insert name (SourceBodyUnit name headers unit.runtime unit.proofs) selected)
+        plan-select rest candidates owners deferred (hash-map/insert name (SourceBodyUnit name headers unit.runtime unit.proofs) selected)
 
 plan-header-references: list/List Decl -> list/List String
 plan-header-references declarations = case declarations of
@@ -336,15 +338,15 @@ plan-base declarations owners deferred = case declarations of
     DSig sp name ty -> if plan-depends (plan-header-references [declaration]) owners deferred then more else declaration : more
     other -> case plan-header-name declaration of
       None -> declaration : more
-      Some name -> case hash-map-lookup name deferred of None -> declaration : more; Some present -> more
+      Some name -> case hash-map/lookup name deferred of None -> declaration : more; Some present -> more
 
 plan-owned-references: list/List String -> HashMap String String -> list/List String
-plan-owned-references references owners = map (\reference -> case hash-map-lookup reference owners of None -> reference; Some owner -> owner) references
+plan-owned-references references owners = map (\reference -> case hash-map/lookup reference owners of None -> reference; Some owner -> owner) references
 
 plan-rows: list/List String -> HashMap String SourceBodyUnit -> HashMap String String -> list/List (String, list/List String, list/List String)
 plan-rows names units owners = case names of
   [] -> []
-  name : rest -> case hash-map-lookup name units of
+  name : rest -> case hash-map/lookup name units of
     None -> plan-rows rest units owners
     Some unit -> (name, plan-signature-references name (unit.headers <> plan-proof-headers unit.proofs) owners,
       plan-owned-references (plan-references (unit.runtime <> plan-proof-bodies unit.proofs)) owners) : plan-rows rest units owners

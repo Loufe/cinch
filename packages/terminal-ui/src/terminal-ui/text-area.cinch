@@ -3,6 +3,7 @@
 -- (Alt+Left/Right, Ctrl+W), text selection (Shift+Arrows), undo/redo (Ctrl+Z/Y),
 -- line numbers, vertical scrolling, line splitting/joining, and paste support.
 
+import terminal-ui/style as style
 import data/string as string
 import algebra/arithmetic
 import data/bool
@@ -10,26 +11,26 @@ import data/char
 import data/list
 import data/nat
 import data/option hiding (map)
-import data/string hiding (is-empty, from-int, length, from-i64, concat, len)
+import data/string hiding (sb-is-empty, from-int, length, from-i64, concat, sb-len)
 import relation/eq
 import relation/ord
 import text/show
 import terminal-ui/ansi
 import terminal-ui/buffer
-import terminal-ui/color
+import terminal-ui/color (white, ansi256)
 import terminal-ui/event
-import terminal-ui/layout
-import terminal-ui/style
+import terminal-ui/layout (Rect)
+import terminal-ui/style (Style, fg, bg, apply-inline)
 import terminal-ui/width
 
-export TextAreaModel (..), textarea-new, textarea-placeholder, textarea-size
+export Model (..), textarea-new, textarea-placeholder, textarea-size
 export textarea-show-line-numbers, textarea-soft-wrap, textarea-focus, textarea-blur, textarea-focused
 export textarea-value, textarea-set-value, textarea-row, textarea-col, textarea-line-count
 export textarea-cursor-display-col
 export textarea-undo, textarea-redo, textarea-selected-text, textarea-clear-selection
 export textarea-update, textarea-view, textarea-draw
 
-data TextAreaModel = {
+data Model = {
   ta-lines: List String,
   ta-row: Nat,
   ta-col: Nat,
@@ -53,8 +54,8 @@ data TextAreaModel = {
   ta-redo: List (List String, Nat, Nat),
 
 }
-textarea-new: TextAreaModel
-textarea-new = TextAreaModel
+textarea-new: Model
+textarea-new = Model
   { ta-lines = [""]
   , ta-row = 0
   , ta-col = 0
@@ -67,12 +68,12 @@ textarea-new = TextAreaModel
   , ta-soft-wrap = False
   , ta-focused = True
   , ta-prompt = "│ "
-  , ta-line-num-style = style-new |> style-fg (color-ansi256 240)
-  , ta-cursor-line-style = style-new |> style-bg (color-ansi256 235)
-  , ta-cursor-style = style-new |> style-reverse True
-  , ta-selection-style = style-new |> style-bg (color-ansi256 62) |> style-fg color-white
-  , ta-text-style = style-new
-  , ta-placeholder-style = style-new |> style-fg (color-ansi256 240)
+  , ta-line-num-style = style/new |> fg (ansi256 240)
+  , ta-cursor-line-style = style/new |> bg (ansi256 235)
+  , ta-cursor-style = style/new |> style/reverse True
+  , ta-selection-style = style/new |> bg (ansi256 62) |> fg white
+  , ta-text-style = style/new
+  , ta-placeholder-style = style/new |> fg (ansi256 240)
   , ta-sel-anchor = None
   , ta-undo = Nil
   , ta-redo = Nil
@@ -109,7 +110,7 @@ append-strs-ta a b = case a of
   Nil -> b
   Cons x xs -> Cons x (append-strs-ta xs b)
 
-ta-inner-width: TextAreaModel -> Nat
+ta-inner-width: Model -> Nat
 ta-inner-width ta =
   let prompt-w = visible-width ta.ta-prompt in
   let gutter-w = if ta.ta-show-line-nums then string/length (nat-to-string (length-nat ta.ta-lines)) + 1 else 0 in
@@ -123,7 +124,7 @@ clamp-ta-offset pos off span =
   else if pos >= off + vh then (pos + 1) - vh
   else off
 
-with-ta-full: List String -> Nat -> Nat -> Option (Nat, Nat) -> List (List String, Nat, Nat) -> List (List String, Nat, Nat) -> TextAreaModel -> TextAreaModel
+with-ta-full: List String -> Nat -> Nat -> Option (Nat, Nat) -> List (List String, Nat, Nat) -> List (List String, Nat, Nat) -> Model -> Model
 with-ta-full ls raw-row raw-col sel u r ta =
   let safe-ls = case ls of Nil -> [""]; _ -> ls in
   let max-row = saturating-sub (length-nat safe-ls) 1 in
@@ -133,7 +134,7 @@ with-ta-full ls raw-row raw-col sel u r ta =
   let y-off = clamp-ta-offset row ta.ta-y-offset ta.ta-height in
   let iw = ta-inner-width ta in
   let x-off = if ta.ta-soft-wrap then 0 else clamp-ta-offset col ta.ta-x-offset iw in
-  TextAreaModel
+  Model
     { ta-lines = safe-ls, ta-row = row, ta-col = col
     , ta-y-offset = y-off, ta-x-offset = x-off
     , ta-width = ta.ta-width, ta-height = ta.ta-height
@@ -145,19 +146,19 @@ with-ta-full ls raw-row raw-col sel u r ta =
     , ta-sel-anchor = sel, ta-undo = u, ta-redo = r
     }
 
-with-ta: List String -> Nat -> Nat -> TextAreaModel -> TextAreaModel
+with-ta: List String -> Nat -> Nat -> Model -> Model
 with-ta ls raw-row raw-col ta = with-ta-full ls raw-row raw-col None ta.ta-undo ta.ta-redo ta
 
-with-ta-sel: List String -> Nat -> Nat -> Option (Nat, Nat) -> TextAreaModel -> TextAreaModel
+with-ta-sel: List String -> Nat -> Nat -> Option (Nat, Nat) -> Model -> Model
 with-ta-sel ls raw-row raw-col sel ta = with-ta-full ls raw-row raw-col sel ta.ta-undo ta.ta-redo ta
 
-push-ta-undo: TextAreaModel -> TextAreaModel
+push-ta-undo: Model -> Model
 push-ta-undo ta =
   let next-u = take 64 (Cons (ta.ta-lines, ta.ta-row, ta.ta-col) ta.ta-undo) in
   with-ta-full ta.ta-lines ta.ta-row ta.ta-col ta.ta-sel-anchor next-u Nil ta
 
 -- | Undo the last editing operation (`Ctrl+Z`).
-textarea-undo: TextAreaModel -> TextAreaModel
+textarea-undo: Model -> Model
 textarea-undo ta = case ta.ta-undo of
   Nil -> ta
   Cons (prev-ls, pr, pc) rest ->
@@ -165,18 +166,18 @@ textarea-undo ta = case ta.ta-undo of
     with-ta-full prev-ls pr pc None rest next-r ta
 
 -- | Redo the last undone editing operation (`Ctrl+Y`).
-textarea-redo: TextAreaModel -> TextAreaModel
+textarea-redo: Model -> Model
 textarea-redo ta = case ta.ta-redo of
   Nil -> ta
   Cons (next-ls, nr, nc) rest ->
     let next-u = take 64 (Cons (ta.ta-lines, ta.ta-row, ta.ta-col) ta.ta-undo) in
     with-ta-full next-ls nr nc None next-u rest ta
 
-textarea-clear-selection: TextAreaModel -> TextAreaModel
+textarea-clear-selection: Model -> Model
 textarea-clear-selection ta = with-ta-sel ta.ta-lines ta.ta-row ta.ta-col None ta
 
-textarea-placeholder: String -> TextAreaModel -> TextAreaModel
-textarea-placeholder ph ta = TextAreaModel
+textarea-placeholder: String -> Model -> Model
+textarea-placeholder ph ta = Model
   { ta-lines = ta.ta-lines, ta-row = ta.ta-row, ta-col = ta.ta-col
   , ta-y-offset = ta.ta-y-offset, ta-x-offset = ta.ta-x-offset
   , ta-width = ta.ta-width, ta-height = ta.ta-height
@@ -188,9 +189,9 @@ textarea-placeholder ph ta = TextAreaModel
   , ta-sel-anchor = ta.ta-sel-anchor, ta-undo = ta.ta-undo, ta-redo = ta.ta-redo
   }
 
-textarea-size: Nat -> Nat -> TextAreaModel -> TextAreaModel
+textarea-size: Nat -> Nat -> Model -> Model
 textarea-size w h ta =
-  let ta1 = TextAreaModel
+  let ta1 = Model
         { ta-lines = ta.ta-lines, ta-row = ta.ta-row, ta-col = ta.ta-col
         , ta-y-offset = clamp-ta-offset ta.ta-row ta.ta-y-offset h
         , ta-x-offset = ta.ta-x-offset
@@ -204,8 +205,8 @@ textarea-size w h ta =
         }
   in with-ta-sel ta1.ta-lines ta1.ta-row ta1.ta-col ta1.ta-sel-anchor ta1
 
-textarea-show-line-numbers: Bool -> TextAreaModel -> TextAreaModel
-textarea-show-line-numbers v ta = TextAreaModel
+textarea-show-line-numbers: Bool -> Model -> Model
+textarea-show-line-numbers v ta = Model
   { ta-lines = ta.ta-lines, ta-row = ta.ta-row, ta-col = ta.ta-col
   , ta-y-offset = ta.ta-y-offset, ta-x-offset = ta.ta-x-offset
   , ta-width = ta.ta-width, ta-height = ta.ta-height
@@ -218,8 +219,8 @@ textarea-show-line-numbers v ta = TextAreaModel
   }
 
 -- | Enable/disable visual soft line wrapping inside `ta-width`.
-textarea-soft-wrap: Bool -> TextAreaModel -> TextAreaModel
-textarea-soft-wrap v ta = TextAreaModel
+textarea-soft-wrap: Bool -> Model -> Model
+textarea-soft-wrap v ta = Model
   { ta-lines = ta.ta-lines, ta-row = ta.ta-row, ta-col = ta.ta-col
   , ta-y-offset = ta.ta-y-offset, ta-x-offset = if v then 0 else ta.ta-x-offset
   , ta-width = ta.ta-width, ta-height = ta.ta-height
@@ -231,8 +232,8 @@ textarea-soft-wrap v ta = TextAreaModel
   , ta-sel-anchor = ta.ta-sel-anchor, ta-undo = ta.ta-undo, ta-redo = ta.ta-redo
   }
 
-textarea-focus: TextAreaModel -> TextAreaModel
-textarea-focus ta = TextAreaModel
+textarea-focus: Model -> Model
+textarea-focus ta = Model
   { ta-lines = ta.ta-lines, ta-row = ta.ta-row, ta-col = ta.ta-col
   , ta-y-offset = ta.ta-y-offset, ta-x-offset = ta.ta-x-offset
   , ta-width = ta.ta-width, ta-height = ta.ta-height
@@ -244,8 +245,8 @@ textarea-focus ta = TextAreaModel
   , ta-sel-anchor = ta.ta-sel-anchor, ta-undo = ta.ta-undo, ta-redo = ta.ta-redo
   }
 
-textarea-blur: TextAreaModel -> TextAreaModel
-textarea-blur ta = TextAreaModel
+textarea-blur: Model -> Model
+textarea-blur ta = Model
   { ta-lines = ta.ta-lines, ta-row = ta.ta-row, ta-col = ta.ta-col
   , ta-y-offset = ta.ta-y-offset, ta-x-offset = ta.ta-x-offset
   , ta-width = ta.ta-width, ta-height = ta.ta-height
@@ -257,43 +258,43 @@ textarea-blur ta = TextAreaModel
   , ta-sel-anchor = ta.ta-sel-anchor, ta-undo = ta.ta-undo, ta-redo = ta.ta-redo
   }
 
-textarea-focused: TextAreaModel -> Bool
+textarea-focused: Model -> Bool
 textarea-focused ta = ta.ta-focused
 
-textarea-value: TextAreaModel -> String
+textarea-value: Model -> String
 textarea-value ta = join-lines ta.ta-lines
 
-textarea-set-value: String -> TextAreaModel -> TextAreaModel
+textarea-set-value: String -> Model -> Model
 textarea-set-value s ta =
   let ls = split-lines s in
   let last-row = saturating-sub (length-nat ls) 1 in
   let last-col = grapheme-count (line-at last-row ls) in
   with-ta ls last-row last-col ta
 
-textarea-row: TextAreaModel -> Nat
+textarea-row: Model -> Nat
 textarea-row ta = ta.ta-row
 
-textarea-col: TextAreaModel -> Nat
+textarea-col: Model -> Nat
 textarea-col ta = ta.ta-col
 
-textarea-line-count: TextAreaModel -> Nat
+textarea-line-count: Model -> Nat
 textarea-line-count ta = length-nat ta.ta-lines
 
 -- | Display column of the cursor on the active line (including prompt, gutter,
 -- horizontal scroll offset, and CJK/emoji widths), for hardware cursor positioning.
-textarea-cursor-display-col: TextAreaModel -> Nat
+textarea-cursor-display-col: Model -> Nat
 textarea-cursor-display-col ta =
   let prompt-w = visible-width ta.ta-prompt in
   let gutter-w = if ta.ta-show-line-nums then string/length (nat-to-string (length-nat ta.ta-lines)) + 1 else 0 in
   let cur = line-at ta.ta-row ta.ta-lines in
   let before = grapheme-sub ta.ta-x-offset ta.ta-col cur in
-  prompt-w + gutter-w + string-width before
+  prompt-w + gutter-w + string before
 
 -- ------------------------------------------------------------------
 -- Selection & Word-Boundary Helpers
 -- ------------------------------------------------------------------
 
-ta-sel-bounds: TextAreaModel -> Option ((Nat, Nat), (Nat, Nat))
+ta-sel-bounds: Model -> Option ((Nat, Nat), (Nat, Nat))
 ta-sel-bounds ta = case ta.ta-sel-anchor of
   None -> None
   Some (ar, ac) ->
@@ -309,7 +310,7 @@ collect-middle-lines ls r end-r acc =
   else collect-middle-lines ls (r + 1) end-r (Cons (line-at r ls) acc)
 
 -- | Extract the currently selected text (or `""` if no selection is active).
-textarea-selected-text: TextAreaModel -> String
+textarea-selected-text: Model -> String
 textarea-selected-text ta = case ta-sel-bounds ta of
   None -> ""
   Some ((sr, sc), (er, ec)) ->
@@ -321,7 +322,7 @@ textarea-selected-text ta = case ta-sel-bounds ta of
       let last = grapheme-take ec (line-at er ta.ta-lines) in
       join-lines (Cons first (append-strs-ta mid [last]))
 
-ta-delete-selection: TextAreaModel -> TextAreaModel
+ta-delete-selection: Model -> Model
 ta-delete-selection ta = case ta-sel-bounds ta of
   None -> ta
   Some ((sr, sc), (er, ec)) ->
@@ -376,7 +377,7 @@ ta-word-right s pos =
 -- Editing operations
 -- ------------------------------------------------------------------
 
-ta-insert-raw: String -> TextAreaModel -> TextAreaModel
+ta-insert-raw: String -> Model -> Model
 ta-insert-raw txt ta =
   let cur = line-at ta.ta-row ta.ta-lines in
   let left = grapheme-take ta.ta-col cur in
@@ -386,12 +387,12 @@ ta-insert-raw txt ta =
   let next-ls = replace-at ta.ta-row next-line ta.ta-lines in
   with-ta next-ls ta.ta-row next-col ta
 
-ta-insert-str: String -> TextAreaModel -> TextAreaModel
+ta-insert-str: String -> Model -> Model
 ta-insert-str txt ta =
   let ta0 = ta-delete-selection (push-ta-undo ta) in
   ta-insert-raw txt ta0
 
-ta-newline-raw: TextAreaModel -> TextAreaModel
+ta-newline-raw: Model -> Model
 ta-newline-raw ta =
   let cur = line-at ta.ta-row ta.ta-lines in
   let left = grapheme-take ta.ta-col cur in
@@ -400,10 +401,10 @@ ta-newline-raw ta =
   let ls2 = insert-line-after ta.ta-row right ls1 in
   with-ta ls2 (ta.ta-row + 1) 0 ta
 
-ta-newline: TextAreaModel -> TextAreaModel
+ta-newline: Model -> Model
 ta-newline ta = ta-newline-raw (ta-delete-selection (push-ta-undo ta))
 
-ta-backspace: TextAreaModel -> TextAreaModel
+ta-backspace: Model -> Model
 ta-backspace ta = case ta-sel-bounds ta of
   Some _ -> ta-delete-selection (push-ta-undo ta)
   None ->
@@ -426,7 +427,7 @@ ta-backspace ta = case ta-sel-bounds ta of
       with-ta ls2 prev-row join-col ta0
     else ta
 
-ta-delete: TextAreaModel -> TextAreaModel
+ta-delete: Model -> Model
 ta-delete ta = case ta-sel-bounds ta of
   Some _ -> ta-delete-selection (push-ta-undo ta)
   None ->
@@ -446,7 +447,7 @@ ta-delete ta = case ta-sel-bounds ta of
       with-ta ls2 ta0.ta-row ta0.ta-col ta0
     else ta
 
-ta-kill-word-back: TextAreaModel -> TextAreaModel
+ta-kill-word-back: Model -> Model
 ta-kill-word-back ta =
   let cur = line-at ta.ta-row ta.ta-lines in
   let prev-word = ta-word-left cur ta.ta-col in
@@ -457,13 +458,13 @@ ta-kill-word-back ta =
     let right = grapheme-drop ta0.ta-col cur in
     with-ta (replace-at ta0.ta-row (string/concat left right) ta0.ta-lines) ta0.ta-row prev-word ta0
 
-ta-paste-lines-raw: List String -> TextAreaModel -> TextAreaModel
+ta-paste-lines-raw: List String -> Model -> Model
 ta-paste-lines-raw ps ta = case ps of
   Nil -> ta
   Cons l Nil -> ta-insert-raw l ta
   Cons l rest -> ta-paste-lines-raw rest (ta-newline-raw (ta-insert-raw l ta))
 
-ta-move: Bool -> Nat -> Nat -> TextAreaModel -> TextAreaModel
+ta-move: Bool -> Nat -> Nat -> Model -> Model
 ta-move extend-sel nr nc ta =
   let next-sel =
         if extend-sel then
@@ -473,19 +474,19 @@ ta-move extend-sel nr nc ta =
         else None
   in with-ta-sel ta.ta-lines nr nc next-sel ta
 
-textarea-update: Event -> TextAreaModel -> TextAreaModel
+textarea-update: Event -> Model -> Model
 textarea-update ev ta =
   if not ta.ta-focused then ta
   else case ev of
-    EventPaste pasted ->
+    Paste pasted ->
       let ta0 = ta-delete-selection (push-ta-undo ta) in
       ta-paste-lines-raw (split-lines pasted) ta0
-    EventKey ke ->
+    Key ke ->
       if key-is-release ke then ta
       else
-        let m = ke.ke-mods in
-        if m.mod-ctrl then
-          case ke.ke-code of
+        let m = ke.mods in
+        if m.ctrl then
+          case ke.code of
             KeyChar ch ->
               if eq ch 'a' then ta-move False ta.ta-row 0 ta
               else if eq ch 'e' then
@@ -501,42 +502,42 @@ textarea-update ev ta =
               else if eq ch 'y' then textarea-redo ta
               else ta
             _ -> ta
-        else case ke.ke-code of
-          KeyUp -> ta-move m.mod-shift (saturating-sub ta.ta-row 1) ta.ta-col ta
-          KeyDown -> ta-move m.mod-shift (ta.ta-row + 1) ta.ta-col ta
+        else case ke.code of
+          KeyUp -> ta-move m.shift (saturating-sub ta.ta-row 1) ta.ta-col ta
+          KeyDown -> ta-move m.shift (ta.ta-row + 1) ta.ta-col ta
           KeyLeft ->
-            if m.mod-alt then
-              ta-move m.mod-shift ta.ta-row (ta-word-left (line-at ta.ta-row ta.ta-lines) ta.ta-col) ta
+            if m.alt then
+              ta-move m.shift ta.ta-row (ta-word-left (line-at ta.ta-row ta.ta-lines) ta.ta-col) ta
             else if ta.ta-col > 0 then
-              ta-move m.mod-shift ta.ta-row (saturating-sub ta.ta-col 1) ta
+              ta-move m.shift ta.ta-row (saturating-sub ta.ta-col 1) ta
             else if ta.ta-row > 0 then
               let pr = saturating-sub ta.ta-row 1 in
-              ta-move m.mod-shift pr (grapheme-count (line-at pr ta.ta-lines)) ta
+              ta-move m.shift pr (grapheme-count (line-at pr ta.ta-lines)) ta
             else ta
           KeyRight ->
             let cur = line-at ta.ta-row ta.ta-lines in
             let cur-len = grapheme-count cur in
-            if m.mod-alt then
-              ta-move m.mod-shift ta.ta-row (ta-word-right cur ta.ta-col) ta
+            if m.alt then
+              ta-move m.shift ta.ta-row (ta-word-right cur ta.ta-col) ta
             else if ta.ta-col < cur-len then
-              ta-move m.mod-shift ta.ta-row (ta.ta-col + 1) ta
+              ta-move m.shift ta.ta-row (ta.ta-col + 1) ta
             else if ta.ta-row + 1 < length-nat ta.ta-lines then
-              ta-move m.mod-shift (ta.ta-row + 1) 0 ta
+              ta-move m.shift (ta.ta-row + 1) 0 ta
             else ta
-          KeyHome -> ta-move m.mod-shift ta.ta-row 0 ta
+          KeyHome -> ta-move m.shift ta.ta-row 0 ta
           KeyEnd ->
             let cur-len = grapheme-count (line-at ta.ta-row ta.ta-lines) in
-            ta-move m.mod-shift ta.ta-row cur-len ta
+            ta-move m.shift ta.ta-row cur-len ta
           KeyEnter -> ta-newline ta
           KeyBackspace ->
-            if m.mod-alt then ta-kill-word-back ta else ta-backspace ta
+            if m.alt then ta-kill-word-back ta else ta-backspace ta
           KeyDelete -> ta-delete ta
           KeySpace -> ta-insert-str " " ta
           KeyTab -> ta-insert-str "  " ta
           KeyChar ch ->
-            if m.mod-alt then
-              if eq ch 'b' then ta-move m.mod-shift ta.ta-row (ta-word-left (line-at ta.ta-row ta.ta-lines) ta.ta-col) ta
-              else if eq ch 'f' then ta-move m.mod-shift ta.ta-row (ta-word-right (line-at ta.ta-row ta.ta-lines) ta.ta-col) ta
+            if m.alt then
+              if eq ch 'b' then ta-move m.shift ta.ta-row (ta-word-left (line-at ta.ta-row ta.ta-lines) ta.ta-col) ta
+              else if eq ch 'f' then ta-move m.shift ta.ta-row (ta-word-right (line-at ta.ta-row ta.ta-lines) ta.ta-col) ta
               else ta
             else ta-insert-str (char-string ch) ta
           _ -> ta
@@ -546,7 +547,7 @@ textarea-update ev ta =
 -- Rendering (horizontal scroll, soft-wrap, cursor & selection highlight)
 -- ------------------------------------------------------------------
 
-row-sel-range: TextAreaModel -> Nat -> Nat -> Option (Nat, Nat)
+row-sel-range: Model -> Nat -> Nat -> Option (Nat, Nat)
 row-sel-range ta row-idx llen = case ta-sel-bounds ta of
   None -> None
   Some ((sr, sc), (er, ec)) ->
@@ -556,14 +557,14 @@ row-sel-range ta row-idx llen = case ta-sel-bounds ta of
       let e = if row-idx == er then ec else llen in
       if s < e then Some (s, e) else None
 
-render-seg-styled: TextAreaModel -> Style -> Nat -> String -> Option (Nat, Nat) -> String
+render-seg-styled: Model -> Style -> Nat -> String -> Option (Nat, Nat) -> String
 render-seg-styled ta base-st seg-start seg sel-opt =
   let slen = grapheme-count seg in
   case sel-opt of
-    None -> style-apply-inline base-st seg
+    None -> apply-inline base-st seg
     Some (ss, se) ->
       let seg-end = seg-start + slen in
-      if se <= seg-start || ss >= seg-end then style-apply-inline base-st seg
+      if se <= seg-start || ss >= seg-end then apply-inline base-st seg
       else
         let rel-s = saturating-sub ss seg-start in
         let rel-e = let raw-e = saturating-sub se seg-start in if raw-e > slen then slen else raw-e in
@@ -571,18 +572,18 @@ render-seg-styled ta base-st seg-start seg sel-opt =
         let p2 = grapheme-sub rel-s rel-e seg in
         let p3 = grapheme-drop rel-e seg in
         concat-all
-          [ if byte-length p1 > 0 then style-apply-inline base-st p1 else ""
-          , if byte-length p2 > 0 then style-apply-inline ta.ta-selection-style p2 else ""
-          , if byte-length p3 > 0 then style-apply-inline base-st p3 else ""
+          [ if byte-length p1 > 0 then apply-inline base-st p1 else ""
+          , if byte-length p2 > 0 then apply-inline ta.ta-selection-style p2 else ""
+          , if byte-length p3 > 0 then apply-inline base-st p3 else ""
           ]
 
-render-ta-chunk: TextAreaModel -> Nat -> Nat -> Bool -> Nat -> Nat -> String -> Option (Nat, Nat) -> String
+render-ta-chunk: Model -> Nat -> Nat -> Bool -> Nat -> Nat -> String -> Option (Nat, Nat) -> String
 render-ta-chunk ta gutter-w row-idx is-first chunk-start llen chunk sel-opt =
   let gutter =
         if ta.ta-show-line-nums then
           if is-first then
-            let num = ansi-pad-left gutter-w (nat-to-string (row-idx + 1)) in
-            string/concat (style-apply-inline ta.ta-line-num-style num) " "
+            let num = pad-left gutter-w (nat-to-string (row-idx + 1)) in
+            string/concat (apply-inline ta.ta-line-num-style num) " "
           else repeat (gutter-w + 1) " "
         else ""
   in
@@ -598,7 +599,7 @@ render-ta-chunk ta gutter-w row-idx is-first chunk-start llen chunk sel-opt =
           let after = if rel-c + 1 < clen then grapheme-drop (rel-c + 1) chunk else "" in
           concat-all
             [ render-seg-styled ta ta.ta-cursor-line-style chunk-start before sel-opt
-            , style-apply-inline ta.ta-cursor-style at-c
+            , apply-inline ta.ta-cursor-style at-c
             , render-seg-styled ta ta.ta-cursor-line-style (chunk-start + rel-c + 1) after sel-opt
             ]
         else
@@ -607,14 +608,14 @@ render-ta-chunk ta gutter-w row-idx is-first chunk-start llen chunk sel-opt =
   in
   concat-all [ta.ta-prompt, gutter, body]
 
-render-wrapped-chunks: TextAreaModel -> Nat -> Nat -> Nat -> Nat -> Nat -> String -> Option (Nat, Nat) -> List String
+render-wrapped-chunks: Model -> Nat -> Nat -> Nat -> Nat -> Nat -> String -> Option (Nat, Nat) -> List String
 render-wrapped-chunks ta gutter-w row-idx iw off llen line sel-opt =
   let chunk = grapheme-sub off (off + iw) line in
   let row-s = render-ta-chunk ta gutter-w row-idx (off == 0) off llen chunk sel-opt in
   if off + iw >= llen then [row-s]
   else Cons row-s (render-wrapped-chunks ta gutter-w row-idx iw (off + iw) llen line sel-opt)
 
-render-ta-row-lines: TextAreaModel -> Nat -> Nat -> String -> List String
+render-ta-row-lines: Model -> Nat -> Nat -> String -> List String
 render-ta-row-lines ta gutter-w row-idx line =
   let llen = grapheme-count line in
   let iw = ta-inner-width ta in
@@ -626,7 +627,7 @@ render-ta-row-lines ta gutter-w row-idx line =
     let chunk = grapheme-sub x0 (x0 + iw) line in
     [render-ta-chunk ta gutter-w row-idx True x0 llen chunk sel-opt]
 
-render-ta-rows: TextAreaModel -> Nat -> Nat -> Nat -> List String -> List String
+render-ta-rows: Model -> Nat -> Nat -> Nat -> List String -> List String
 render-ta-rows ta gutter-w idx rem-rows ls =
   if rem-rows == 0 then Nil
   else case ls of
@@ -638,21 +639,21 @@ render-ta-rows ta gutter-w idx rem-rows ls =
       let used = length-nat emitted in
       append-strs-ta emitted (render-ta-rows ta gutter-w (idx + 1) (saturating-sub rem-rows used) rest)
 
-textarea-view: TextAreaModel -> String
+textarea-view: Model -> String
 textarea-view ta =
   let is-blank = length-nat ta.ta-lines == 1 && byte-length (line-at 0 ta.ta-lines) == 0 in
   let gutter-w = string/length (nat-to-string (length-nat ta.ta-lines)) in
   if is-blank && byte-length ta.ta-placeholder > 0 then
-    let gutter = if ta.ta-show-line-nums then string/concat (style-apply-inline ta.ta-line-num-style (ansi-pad-left gutter-w "1")) " " else "" in
-    let ph = style-apply-inline ta.ta-placeholder-style ta.ta-placeholder in
-    let first-line = concat-all [ta.ta-prompt, gutter, if ta.ta-focused then style-apply-inline ta.ta-cursor-style " " else "", ph] in
+    let gutter = if ta.ta-show-line-nums then string/concat (apply-inline ta.ta-line-num-style (pad-left gutter-w "1")) " " else "" in
+    let ph = apply-inline ta.ta-placeholder-style ta.ta-placeholder in
+    let first-line = concat-all [ta.ta-prompt, gutter, if ta.ta-focused then apply-inline ta.ta-cursor-style " " else "", ph] in
     let tail-lines = render-ta-rows ta gutter-w 1 (saturating-sub ta.ta-height 1) Nil in
     join-lines (Cons first-line tail-lines)
   else
     let vis = drop ta.ta-y-offset ta.ta-lines in
     join-lines (render-ta-rows ta gutter-w ta.ta-y-offset ta.ta-height vis)
 
-textarea-draw: Rect -> TextAreaModel -> Buffer -> Buffer
+textarea-draw: Rect -> Model -> Buffer -> Buffer
 textarea-draw area ta b =
   let sized = textarea-size area.width area.height ta in
   buf-draw-ansi area (textarea-view sized) b

@@ -12,40 +12,42 @@
 --     `constant-bytes-equal` before `postgres/kernel.step-wire` admits
 --     `EvRecvAuthSaslFinalVerified`.
 
+import data/bytes-builder as bytes-builder
+import crypto/kdf as kdf
 import algebra/bits ((&), (|), (<<), (>>))
 import algebra/semigroup ((<>))
-import crypto/constant-time (constant-bytes-equal, xor-bytes)
-import crypto/kdf (kdf-hmac-sha256, pbkdf2-key)
+import crypto/constant-time (bytes-equal, xor-bytes)
+import crypto/kdf (pbkdf2-key)
 import data/bool
 import data/bytes
-import data/bytes-builder (BytesBuilder, bb-new, bb-push-u8, bb-push-bytes, bb-finish)
-import text/sha256 (sha256-sum)
+import data/bytes-builder (BytesBuilder, push-u8, push-bytes, finish)
+import text/sha256 as sha256
 import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list)
 import data/result (Result, Ok, Err)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import postgres/parser/keywords (decode-b64)
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 import text/digest (hmac-sha256)
 
-export PgChannelBinding, PgCbNone, PgCbClientUnsupported, PgCbRequired
-export ScramSession (..), scram-mechanism, scram-client-begin, scram-client-step, scram-verify-server-final
+export PgChannelBinding, CbNone, CbClientUnsupported, CbRequired
+export Session (..), mechanism, client-begin, client-step, verify-server-final
 export encode-b64
 
 -- | RFC 5802 / RFC 9266 GS2 channel binding configuration for PostgreSQL SCRAM.
 data PgChannelBinding
   -- | Plain TCP (`n,,` -> `SCRAM-SHA-256`).
-  | PgCbNone
+  | CbNone
   -- | TLS active, client elects no channel binding (`y,,` -> `SCRAM-SHA-256`).
-  | PgCbClientUnsupported
+  | CbClientUnsupported
   -- | Mandatory channel binding (`p=<cb_name>,,` + `cb_data` -> `SCRAM-SHA-256-PLUS`).
-  | PgCbRequired String Bytes
+  | CbRequired String Bytes
   deriving (Eq)
 
 -- | Client-side ephemeral SCRAM handshake state between `SASLInitialResponse` and `SASLResponse`.
-data ScramSession = {
+data Session = {
   username: String,
   password: String,
   client-nonce: String,
@@ -55,9 +57,9 @@ data ScramSession = {
 } deriving (Eq)
 
 -- | Select SASL mechanism name (`"SCRAM-SHA-256-PLUS"` vs `"SCRAM-SHA-256"`).
-scram-mechanism: PgChannelBinding -> String
-scram-mechanism cb = case cb of
-  PgCbRequired _ _ -> "SCRAM-SHA-256-PLUS"
+mechanism: PgChannelBinding -> String
+mechanism cb = case cb of
+  CbRequired _ _ -> "SCRAM-SHA-256-PLUS"
   _ -> "SCRAM-SHA-256"
 
 -- | Total byte lookup helper (`0` when out of bounds).
@@ -91,17 +93,17 @@ b64-enc-loop src idx bb =
       c1 = b64-char (((b0 & 3) << 4) | (b1 >> 4))
       c2 = if rem >= 2 then b64-char (((b1 & 15) << 2) | (b2 >> 6)) else 61
       c3 = if rem >= 3 then b64-char (b2 & 63) else 61
-      bb1 = bb-push-u8 bb c0
-      bb2 = bb-push-u8 bb1 c1
-      bb3 = bb-push-u8 bb2 c2
-      bb4 = bb-push-u8 bb3 c3
+      bb1 = push-u8 bb c0
+      bb2 = push-u8 bb1 c1
+      bb3 = push-u8 bb2 c2
+      bb4 = push-u8 bb3 c3
     in b64-enc-loop src (wrapping-add-i64 idx 3) bb4
 
 -- | Encode `Bytes` to a standard RFC 4648 base64 `String`.
 #[diverges]
 encode-b64: Bytes -> String
 encode-b64 b =
-  case from-bytes (bb-finish (b64-enc-loop b 0 (bb-new ()))) of
+  case from-bytes (finish (b64-enc-loop b 0 (bytes-builder/new ()))) of
     Some s -> s
     None -> ""
 
@@ -114,29 +116,29 @@ escape-scram-user-loop src idx bb =
     let
       c = b-get src idx
       bb-next =
-        if c == 61 then bb-push-bytes bb (to-bytes "=3D")
-        else if c == 44 then bb-push-bytes bb (to-bytes "=2C")
-        else bb-push-u8 bb c
+        if c == 61 then push-bytes bb (to-bytes "=3D")
+        else if c == 44 then push-bytes bb (to-bytes "=2C")
+        else push-u8 bb c
     in escape-scram-user-loop src (wrapping-add-i64 idx 1) bb-next
 
 -- | Render RFC 5802 SASL-escaped username.
 escape-scram-user: String -> String
 escape-scram-user u =
-  case from-bytes (bb-finish (escape-scram-user-loop (to-bytes u) 0 (bb-new ()))) of
+  case from-bytes (finish (escape-scram-user-loop (to-bytes u) 0 (bytes-builder/new ()))) of
     Some s -> s
     None -> u
 
 -- | Begin a client SCRAM-SHA-256 / `-PLUS` handshake, returning `(ScramSession, client_first_message_bytes)`.
-scram-client-begin: String -> String -> String -> PgChannelBinding -> (ScramSession, Bytes)
-scram-client-begin username password client-nonce cb =
+client-begin: String -> String -> String -> PgChannelBinding -> (Session, Bytes)
+client-begin username password client-nonce cb =
   let
     (gs2, cb-bytes) = case cb of
-      PgCbNone -> ("n,,", new 0)
-      PgCbClientUnsupported -> ("y,,", new 0)
-      PgCbRequired cb-type cb-raw -> ("p=" <> cb-type <> ",,", cb-raw)
+      CbNone -> ("n,,", new 0)
+      CbClientUnsupported -> ("y,,", new 0)
+      CbRequired cb-type cb-raw -> ("p=" <> cb-type <> ",,", cb-raw)
     bare = "n=" <> escape-scram-user username <> ",r=" <> client-nonce
     full-msg = to-bytes (gs2 <> bare)
-    sess = ScramSession {
+    sess = Session {
       username = username,
       password = password,
       client-nonce = client-nonce,
@@ -173,12 +175,12 @@ scan-to-comma src pos =
 slice-utf8: Bytes -> I64 -> I64 -> Option String
 slice-utf8 src start end =
   if end <= start then Some ""
-  else from-bytes (bb-finish (push-slice-loop src start end (bb-new ())))
+  else from-bytes (finish (push-slice-loop src start end (bytes-builder/new ())))
 
 push-slice-loop: Bytes -> I64 -> I64 -> BytesBuilder -> BytesBuilder
 push-slice-loop src pos end bb =
   if pos >= end then bb
-  else push-slice-loop src (wrapping-add-i64 pos 1) end (bb-push-u8 bb (b-get src pos))
+  else push-slice-loop src (wrapping-add-i64 pos 1) end (push-u8 bb (b-get src pos))
 
 -- | Parse positive integer iteration count from ASCII string.
 parse-iters-loop: Bytes -> I64 -> I64 -> Option I64
@@ -202,8 +204,8 @@ has-strict-prefix-loop full pfx idx =
 
 -- | Process `AuthenticationSASLContinue` (`server-first-bytes`), returning `(client_final_bytes, expected_server_signature)`.
 #[diverges]
-scram-client-step: ScramSession -> Bytes -> Result String (Bytes, Bytes)
-scram-client-step sess server-first-bytes =
+client-step: Session -> Bytes -> Result String (Bytes, Bytes)
+client-step sess server-first-bytes =
   case from-bytes server-first-bytes of
     None -> Err "pg scram: invalid UTF-8 in server-first-message"
     Some server-first-str ->
@@ -220,17 +222,17 @@ scram-client-step sess server-first-bytes =
                 else
                   let
                     salt = decode-b64 salt-b64
-                    cb-input = bb-finish (bb-push-bytes (bb-push-bytes (bb-new ()) (to-bytes sess.gs2-header)) sess.cb-payload)
+                    cb-input = finish (push-bytes (push-bytes (bytes-builder/new ()) (to-bytes sess.gs2-header)) sess.cb-payload)
                     cb-b64 = encode-b64 cb-input
                     client-final-without-proof = "c=" <> cb-b64 <> ",r=" <> combined-nonce
                     auth-msg = to-bytes (sess.client-first-bare <> "," <> server-first-str <> "," <> client-final-without-proof)
                     iters-nat = if 0 <= iters then from-i64 iters else 4096
-                  in case pbkdf2-key kdf-hmac-sha256 (to-bytes sess.password) salt iters-nat 32 of
+                  in case pbkdf2-key kdf/hmac-sha256 (to-bytes sess.password) salt iters-nat 32 of
                     Err _ -> Err "pg scram: PBKDF2-HMAC-SHA-256 key derivation failed"
                     Ok salted-pw ->
                       let
                         client-key = hmac-sha256 salted-pw (to-bytes "Client Key")
-                        stored-key = sha256-sum client-key
+                        stored-key = sha256/sum client-key
                         client-sig = hmac-sha256 stored-key auth-msg
                         client-proof = new 32
                       in case xor-bytes client-proof client-key client-sig of
@@ -245,8 +247,8 @@ scram-client-step sess server-first-bytes =
 
 -- | Verify `AuthenticationSASLFinal` (`v=<ServerSignature>`) in constant time against `expected-server-sig`.
 #[diverges]
-scram-verify-server-final: Bytes -> Bytes -> Result String Unit
-scram-verify-server-final server-final-bytes expected-server-sig =
+verify-server-final: Bytes -> Bytes -> Result String Unit
+verify-server-final server-final-bytes expected-server-sig =
   case find-scram-attr server-final-bytes 101 0 of
     Some srv-err -> Err ("pg scram: server rejected authentication: " <> srv-err)
     None ->
@@ -254,5 +256,5 @@ scram-verify-server-final server-final-bytes expected-server-sig =
         None -> Err "pg scram: missing v= ServerSignature in server-final-message"
         Some v-b64 ->
           let actual-sig = decode-b64 v-b64 in
-          if constant-bytes-equal actual-sig expected-server-sig then Ok ()
+          if bytes-equal actual-sig expected-server-sig then Ok ()
           else Err "pg scram: ServerSignature mismatch (mutual authentication failed)"

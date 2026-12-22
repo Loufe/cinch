@@ -23,8 +23,14 @@
 --       - Per-path 3x anti-amplification enforcement prior to path validation
 --       - Active peer path switch strictly upon matching `PATH_RESPONSE`
 
+import net/quic/pacer as pacer
+import net/quic/ack-map as ack-map
+import net/quic/bbr as bbr
+import net/quic/stream as stream
+import net/quic/types as quic-types
+import net/quic/recovery as recovery
 import data/bytes as bytes
-import crypto/tls
+import crypto/tls (Aes128GcmSha256, hkdf-extract, hkdf-expand-label)
 import data/bool
 import data/bytes hiding (len)
 import data/core
@@ -33,57 +39,69 @@ import data/nat hiding (rem)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
 import engine/types
-import net/tls/fast
+import net/tls/fast (AeadKey, aead-key-destroy)
 import net/tls/quic-bridge
-import net/quic/types
+import net/quic/types (
+  version-v1, pn-space-code-initial, pn-space-code-handshake, pn-space-code-app-data, PacketType,
+  pkt-type-code-initial, pkt-type-code-zero-rtt, pkt-type-code-handshake, pkt-type-code-retry,
+  pkt-type-code-short, pkt-type-code-invalid, packet-type-zero-rtt, packet-type-from-long-bits, ConnId,
+  conn-id-to-bytes, StreamId, TransportError)
 import net/quic/varint
 import net/quic/frame
 import net/quic/packet
-import net/quic/ack-map
-import net/quic/recovery (RecoveryState, AckOutcome, RttEstimator, pkt-status-in-flight, pkt-status-acked, pkt-status-lost, quic-initial-rtt-ns, rtt-estimator-loss-delay-ns, rtt-estimator-pto-base-ns, recovery-new-raw, recovery-destroy-raw, recovery-set-handshake-confirmed-raw, recovery-on-packet-sent-raw, recovery-on-ack-ranges-received-raw, recovery-pto-duration-ns-raw, recovery-loss-time-ns-raw, recovery-next-timeout-ns-raw, recovery-on-loss-timeout-raw, recovery-rtt-raw, recovery-bytes-in-flight-raw, recovery-largest-acked-pn-raw)
-import net/quic/bbr
-import net/quic/pacer
-import net/quic/stream
+import net/quic/ack-map (AckMap, needs-ack, mark-acked, is-duplicate, on-recv, extract-ranges-raw)
+import net/quic/recovery (AckOutcome, RttEstimator, pkt-status-in-flight, pkt-status-acked, pkt-status-lost, initial-rtt-ns, rtt-estimator-loss-delay-ns, rtt-estimator-pto-base-ns, new-raw, destroy-raw, set-handshake-confirmed-raw, on-packet-sent-raw, on-ack-ranges-received-raw, pto-duration-ns-raw, loss-time-ns-raw, next-timeout-ns-raw, on-loss-timeout-raw, rtt-raw, bytes-in-flight-raw, largest-acked-pn-raw)
+import net/quic/bbr (init-at, on-ack-raw, on-persistent-congestion-raw, cwnd-raw, pacing-rate-raw)
+import net/quic/pacer (can-send-now, next-send-time-ns, on-packet-sent)
+import net/quic/stream (
+  rx-buf-full, slot-none, fc-kind-max-data, fc-kind-max-stream-data, fc-kind-reset, Table, TxChunk,
+  stream-tx-chunk-empty, flow-ctrl-none, table-new, table-destroy, table-set-peer-limits,
+  table-on-max-data, table-on-max-stream-data, table-on-max-streams, stream-find-slot,
+  stream-open-local, stream-write-raw, stream-read-raw, stream-on-recv-frame, stream-on-reset-frame,
+  stream-on-stop-sending, stream-poll-tx, stream-copy-send-raw, stream-mark-acked, stream-mark-lost,
+  stream-poll-flow-control, stream-mark-max-data-dirty, stream-mark-stream-fc-dirty,
+  stream-mark-reset-pending, stream-has-pending-tx, stream-requeue-unacked-probe, stream-send-sent-off,
+  stream-recv-fin-reached)
 import prim/atomic
 
 -- Connection state codes
-export conn-state-initial, conn-state-handshake, conn-state-established
-export conn-state-draining, conn-state-closed
+export state-initial, state-handshake, state-established
+export state-draining, state-closed
 
 -- Ingress / timeout return codes
-export quic-rx-ok, quic-rx-dropped, quic-rx-duplicate, quic-rx-proto-err, quic-rx-retry
-export quic-timeout-none, quic-timeout-loss, quic-timeout-pto, quic-timeout-idle, quic-timeout-drained
+export rx-ok, rx-dropped, rx-duplicate, rx-proto-err, rx-retry
+export timeout-none, timeout-loss, timeout-pto, timeout-idle, timeout-drained
 
 -- Core POD handle & TX descriptor
-export QuicConn (..), quic-conn-empty, quic-conn-is-valid
-export QuicTxPacket (..), quic-tx-packet-empty, quic-tx-packet-ok
+export Conn (..), conn-empty, is-valid
+export TxPacket (..), tx-packet-empty, tx-packet-ok
 
 -- Lifecycle & cold-path handshake/key operations
-export quic-conn-new-client, quic-conn-new-server, quic-conn-destroy
-export quic-conn-set-anti-replay, quic-conn-set-zero-rtt-key
-export quic-conn-set-addr-validated, quic-conn-set-retry-token
-export quic-conn-step-crypto, quic-conn-needs-crypto-step
-export quic-conn-key-update-refresh
+export new-client, new-server, destroy
+export set-anti-replay, set-zero-rtt-key
+export set-addr-validated, set-retry-token
+export step-crypto, needs-crypto-step
+export key-update-refresh
 
 -- Hot-path #[no-alloc] datagram I/O, timers, KeyUpdate, streams, DATAGRAM, migration
-export quic-conn-on-datagram, quic-conn-poll-tx, quic-conn-poll-tx-capped, quic-conn-on-timeout
-export quic-conn-next-timeout-ns
-export quic-conn-initiate-key-update
-export quic-conn-close
-export quic-conn-open-stream, quic-conn-stream-find, quic-conn-stream-write, quic-conn-stream-read
-export quic-conn-stream-reset, quic-conn-stream-readable-bytes, quic-conn-stream-fin-reached
-export quic-conn-send-datagram, quic-conn-recv-datagram, quic-conn-datagram-rx-count
+export on-datagram, poll-tx, poll-tx-capped, on-timeout
+export next-timeout-ns
+export initiate-key-update
+export close
+export open-stream, stream-find, stream-write, stream-read
+export stream-reset, stream-readable-bytes, stream-fin-reached
+export send-datagram, recv-datagram, datagram-rx-count
 
 -- Inspection & telemetry (#[no-alloc])
-export quic-conn-state, quic-conn-is-server, quic-conn-is-established, quic-conn-is-closed
-export quic-conn-handshake-confirmed, quic-conn-addr-validated
-export quic-conn-active-peer-addr, quic-conn-migrating-peer-addr, quic-conn-is-path-validating
-export quic-conn-migration-count, quic-conn-local-scid, quic-conn-remote-dcid
-export quic-conn-tx-key-phase, quic-conn-rx-key-phase, quic-conn-key-update-count
-export quic-conn-zero-rtt-accepted, quic-conn-zero-rtt-rejected
-export quic-conn-bytes-recv-unvalidated, quic-conn-bytes-sent-unvalidated, quic-conn-amp-blocks
-export quic-conn-pkts-tx, quic-conn-pkts-rx, quic-conn-retransmits
-export quic-conn-streams, quic-conn-recovery, quic-conn-bbr, quic-conn-mtu
+export state, is-server, is-established, is-closed
+export handshake-confirmed, addr-validated
+export active-peer-addr, migrating-peer-addr, is-path-validating
+export migration-count, local-scid, remote-dcid
+export tx-key-phase, rx-key-phase, key-update-count
+export zero-rtt-accepted, zero-rtt-rejected
+export bytes-recv-unvalidated, bytes-sent-unvalidated, amp-blocks
+export pkts-tx, pkts-rx, retransmits
+export streams, recovery, bbr, mtu
 
 -- =========================================================================
 -- 0. Constants & #[no-alloc] helpers
@@ -110,38 +128,38 @@ min-u64 a b = if lt-u64 a b then a else b
 #[inline(always)] #[no-alloc] min-u32: U32 -> U32 -> U32
 min-u32 a b = if lt-u32 a b then a else b
 
-#[inline(always)] #[no-alloc] conn-state-initial: U8
-conn-state-initial = 0
-#[inline(always)] #[no-alloc] conn-state-handshake: U8
-conn-state-handshake = 1
-#[inline(always)] #[no-alloc] conn-state-established: U8
-conn-state-established = 2
-#[inline(always)] #[no-alloc] conn-state-draining: U8
-conn-state-draining = 3
-#[inline(always)] #[no-alloc] conn-state-closed: U8
-conn-state-closed = 4
+#[inline(always)] #[no-alloc] state-initial: U8
+state-initial = 0
+#[inline(always)] #[no-alloc] state-handshake: U8
+state-handshake = 1
+#[inline(always)] #[no-alloc] state-established: U8
+state-established = 2
+#[inline(always)] #[no-alloc] state-draining: U8
+state-draining = 3
+#[inline(always)] #[no-alloc] state-closed: U8
+state-closed = 4
 
-#[inline(always)] #[no-alloc] quic-rx-ok: U8
-quic-rx-ok = 0
-#[inline(always)] #[no-alloc] quic-rx-dropped: U8
-quic-rx-dropped = 1
-#[inline(always)] #[no-alloc] quic-rx-duplicate: U8
-quic-rx-duplicate = 2
-#[inline(always)] #[no-alloc] quic-rx-proto-err: U8
-quic-rx-proto-err = 3
-#[inline(always)] #[no-alloc] quic-rx-retry: U8
-quic-rx-retry = 4
+#[inline(always)] #[no-alloc] rx-ok: U8
+rx-ok = 0
+#[inline(always)] #[no-alloc] rx-dropped: U8
+rx-dropped = 1
+#[inline(always)] #[no-alloc] rx-duplicate: U8
+rx-duplicate = 2
+#[inline(always)] #[no-alloc] rx-proto-err: U8
+rx-proto-err = 3
+#[inline(always)] #[no-alloc] rx-retry: U8
+rx-retry = 4
 
-#[inline(always)] #[no-alloc] quic-timeout-none: U8
-quic-timeout-none = 0
-#[inline(always)] #[no-alloc] quic-timeout-loss: U8
-quic-timeout-loss = 1
-#[inline(always)] #[no-alloc] quic-timeout-pto: U8
-quic-timeout-pto = 2
-#[inline(always)] #[no-alloc] quic-timeout-idle: U8
-quic-timeout-idle = 3
-#[inline(always)] #[no-alloc] quic-timeout-drained: U8
-quic-timeout-drained = 4
+#[inline(always)] #[no-alloc] timeout-none: U8
+timeout-none = 0
+#[inline(always)] #[no-alloc] timeout-loss: U8
+timeout-loss = 1
+#[inline(always)] #[no-alloc] timeout-pto: U8
+timeout-pto = 2
+#[inline(always)] #[no-alloc] timeout-idle: U8
+timeout-idle = 3
+#[inline(always)] #[no-alloc] timeout-drained: U8
+timeout-drained = 4
 
 #[inline(always)] #[no-alloc] mix64: U64 -> U64
 mix64 x =
@@ -168,18 +186,18 @@ copy-raw dst src rem =
 -- =========================================================================
 
 #[repr(C, value)]
-data QuicConn = {
-  qc-base: U64,
+data Conn = {
+  base: U64,
 
 }
-#[inline(always)] #[no-alloc] quic-conn-empty: Unit -> QuicConn
-quic-conn-empty _ = QuicConn 0
+#[inline(always)] #[no-alloc] conn-empty: Unit -> Conn
+conn-empty _ = Conn 0
 
-#[inline(always)] #[no-alloc] quic-conn-is-valid: QuicConn -> Bool
-quic-conn-is-valid c = ne-u64 c.qc-base 0
+#[inline(always)] #[no-alloc] is-valid: Conn -> Bool
+is-valid c = ne-u64 c.base 0
 
 #[repr(C, value)]
-data QuicTxPacket = {
+data TxPacket = {
   tx-peer-addr: U64,
   tx-release-ns: U64,
   tx-len: U32,
@@ -189,11 +207,11 @@ data QuicTxPacket = {
   tx-ok: U8,
 
 }
-#[inline(always)] #[no-alloc] quic-tx-packet-empty: Unit -> QuicTxPacket
-quic-tx-packet-empty _ = QuicTxPacket 0 0 0 pkt-type-code-invalid 0 0 0
+#[inline(always)] #[no-alloc] tx-packet-empty: Unit -> TxPacket
+tx-packet-empty _ = TxPacket 0 0 0 pkt-type-code-invalid 0 0 0
 
-#[inline(always)] #[no-alloc] quic-tx-packet-ok: QuicTxPacket -> Bool
-quic-tx-packet-ok p = ne-u8 p.tx-ok 0
+#[inline(always)] #[no-alloc] tx-packet-ok: TxPacket -> Bool
+tx-packet-ok p = ne-u8 p.tx-ok 0
 
 #[inline(always)] #[no-alloc] qc-slab-size: U64
 qc-slab-size = 65536
@@ -481,7 +499,7 @@ load-ackmap base sp =
     (raw-load-u8 (addr-at base (wrapping-add-u64 off 52)))
     0 0
 
-#[inline(always)] #[no-alloc] store-pacer: U64 -> PacerState -> [MVar] Unit
+#[inline(always)] #[no-alloc] store-pacer: U64 -> pacer/State -> [MVar] Unit
 store-pacer base p = do
   raw-store-u64 (addr-at base c-off-pacer) p.pacer-next-release
   raw-store-u64 (addr-at base (wrapping-add-u64 c-off-pacer 8)) p.pacer-tokens
@@ -491,9 +509,9 @@ store-pacer base p = do
   raw-store-u32 (addr-at base (wrapping-add-u64 c-off-pacer 40)) p.pacer-mtu-val
   raw-store-u32 (addr-at base (wrapping-add-u64 c-off-pacer 44)) p.pacer-max-burst
 
-#[inline(always)] #[no-alloc] load-pacer: U64 -> [MVar] PacerState
+#[inline(always)] #[no-alloc] load-pacer: U64 -> [MVar] pacer/State
 load-pacer base =
-  PacerState
+  pacer/State
     (raw-load-u64 (addr-at base c-off-pacer))
     (raw-load-u64 (addr-at base (wrapping-add-u64 c-off-pacer 8)))
     (raw-load-u64 (addr-at base (wrapping-add-u64 c-off-pacer 16)))
@@ -505,20 +523,20 @@ load-pacer base =
 #[inline(always)] #[no-alloc] key-slot-off: U32 -> U64
 key-slot-off kslot = wrapping-add-u64 c-off-keys (wrapping-mul-u64 (u32-to-u64 kslot) 24)
 
-#[inline(always)] #[no-alloc] store-qkey: U64 -> U32 -> QuicCryptoKey -> [MVar] Unit
+#[inline(always)] #[no-alloc] store-qkey: U64 -> U32 -> CryptoKey -> [MVar] Unit
 store-qkey base kslot k = do
   let off = key-slot-off kslot
-  raw-store-u64 (addr-at base off) k.qck-aead-base
-  raw-store-u64 (addr-at base (wrapping-add-u64 off 8)) k.qck-hp-base
-  raw-store-u8 (addr-at base (wrapping-add-u64 off 16)) k.qck-suite
-  raw-store-u8 (addr-at base (wrapping-add-u64 off 17)) k.qck-hw-aes
-  raw-store-u8 (addr-at base (wrapping-add-u64 off 18)) k.qck-hw-clmul
-  raw-store-u32 (addr-at base (wrapping-add-u64 off 20)) k.qck-slab-size
+  raw-store-u64 (addr-at base off) k.aead-base
+  raw-store-u64 (addr-at base (wrapping-add-u64 off 8)) k.hp-base
+  raw-store-u8 (addr-at base (wrapping-add-u64 off 16)) k.suite
+  raw-store-u8 (addr-at base (wrapping-add-u64 off 17)) k.hw-aes
+  raw-store-u8 (addr-at base (wrapping-add-u64 off 18)) k.hw-clmul
+  raw-store-u32 (addr-at base (wrapping-add-u64 off 20)) k.slab-size
 
-#[inline(always)] #[no-alloc] load-qkey: U64 -> U32 -> [MVar] QuicCryptoKey
+#[inline(always)] #[no-alloc] load-qkey: U64 -> U32 -> [MVar] CryptoKey
 load-qkey base kslot =
   let off = key-slot-off kslot in
-  QuicCryptoKey
+  CryptoKey
     (raw-load-u64 (addr-at base off))
     (raw-load-u64 (addr-at base (wrapping-add-u64 off 8)))
     (raw-load-u8 (addr-at base (wrapping-add-u64 off 16)))
@@ -537,7 +555,7 @@ set-key-flag base kslot v =
   if lt-u32 kslot 8 then raw-store-u8 (addr-at base (wrapping-add-u64 c-off-key-flags (u32-to-u64 kslot))) v
   else raw-store-u8 (addr-at base c-off-has-zrtt) v
 
-#[inline(always)] #[no-alloc] store-retry-key: U64 -> TlsAeadKey -> [MVar] Unit
+#[inline(always)] #[no-alloc] store-retry-key: U64 -> AeadKey -> [MVar] Unit
 store-retry-key base k = do
   raw-store-u64 (addr-at base c-off-retry-key) k.aead-dma-base
   raw-store-u8 (addr-at base (wrapping-add-u64 c-off-retry-key 8)) k.aead-suite
@@ -545,9 +563,9 @@ store-retry-key base k = do
   raw-store-u8 (addr-at base (wrapping-add-u64 c-off-retry-key 10)) k.aead-hw-clmul
   raw-store-u32 (addr-at base (wrapping-add-u64 c-off-retry-key 12)) k.aead-slab-size
 
-#[inline(always)] #[no-alloc] load-retry-key: U64 -> [MVar] TlsAeadKey
+#[inline(always)] #[no-alloc] load-retry-key: U64 -> [MVar] AeadKey
 load-retry-key base =
-  TlsAeadKey
+  AeadKey
     (raw-load-u64 (addr-at base c-off-retry-key))
     (raw-load-u8 (addr-at base (wrapping-add-u64 c-off-retry-key 8)))
     (raw-load-u8 (addr-at base (wrapping-add-u64 c-off-retry-key 9)))
@@ -618,16 +636,16 @@ destroy-qkey-slot: U64 -> U32 -> [IO, MVar] Unit
 destroy-qkey-slot base kslot =
   if has-key-flag base kslot then do
     k <- load-qkey base kslot
-    quic-crypto-key-destroy k
-    store-qkey base kslot (quic-crypto-key-empty ())
+    crypto-key-destroy k
+    store-qkey base kslot (crypto-key-empty ())
     set-key-flag base kslot 0
   else ()
 
-install-qkey-slot: U64 -> U32 -> QuicCryptoKey -> [IO, MVar] Unit
+install-qkey-slot: U64 -> U32 -> CryptoKey -> [IO, MVar] Unit
 install-qkey-slot base kslot k = do
   destroy-qkey-slot base kslot
   store-qkey base kslot k
-  set-key-flag base kslot (if quic-crypto-key-is-valid k then 1 else 0)
+  set-key-flag base kslot (if crypto-key-is-valid k then 1 else 0)
 
 fill-nonce32: U64 -> U64 -> [MVar] Unit
 fill-nonce32 base off = do
@@ -649,8 +667,8 @@ fill-nonce32 base off = do
 build-client-hello-crypto: U64 -> [MVar] Unit
 build-client-hello-crypto base = do
   let
-    tp = quic-transport-params-default
-    tp-bytes = quic-transport-params-encode tp
+    tp = transport-params-default
+    tp-bytes = transport-params-encode tp
     tp-len = wrapping-i64-to-u32 (to-i64 (bytes/len tp-bytes))
     buf = c-off-cinit-tx-buf
   raw-store-u32 (addr-at base buf) 0x43484c4f
@@ -667,10 +685,10 @@ build-client-hello-crypto base = do
 install-initial-keys: U64 -> U8 -> ConnId -> [IO, MVar] Unit
 install-initial-keys base is-srv dcid =
   let dcid-b = conn-id-to-bytes dcid in
-  case quic-derive-initial-secrets dcid-b of
+  case derive-initial-secrets dcid-b of
     (client-in, server-in) -> do
-      ck <- quic-crypto-key-from-packet-keys TlsAes128GcmSha256 (quic-derive-packet-keys client-in)
-      sk <- quic-crypto-key-from-packet-keys TlsAes128GcmSha256 (quic-derive-packet-keys server-in)
+      ck <- crypto-key-from-packet-keys Aes128GcmSha256 (derive-packet-keys client-in)
+      sk <- crypto-key-from-packet-keys Aes128GcmSha256 (derive-packet-keys server-in)
       if ne-u8 is-srv 0 then do
           install-qkey-slot base kslot-tx-init sk
           install-qkey-slot base kslot-rx-init ck
@@ -679,28 +697,28 @@ install-initial-keys base is-srv dcid =
           install-qkey-slot base kslot-rx-init sk
 
 -- Allocate & initialize a QUIC v1 connection (`is-srv = 0` client, `1` server).
-conn-alloc-init: U8 -> ConnId -> ConnId -> U64 -> U32 -> U64 -> U64 -> [IO, MVar] QuicConn
+conn-alloc-init: U8 -> ConnId -> ConnId -> U64 -> U32 -> U64 -> U64 -> [IO, MVar] Conn
 conn-alloc-init is-srv scid dcid peer-addr req-mtu now-ns seed = do
   let mtu = if lt-u32 req-mtu 1200 then (1200: U32) else req-mtu
   base <- engine-dma-alloc qc-slab-size 4096
-  if eq-u64 base 0 then quic-conn-empty ()
+  if eq-u64 base 0 then conn-empty ()
     else do
-      stbl <- quic-stream-table-new is-srv 16 16384
-      if eq-u64 stbl.qst-base 0 then do
+      stbl <- table-new is-srv 16 16384
+      if eq-u64 stbl.base 0 then do
           engine-dma-free base qc-slab-size
-          quic-conn-empty ()
+          conn-empty ()
         else do
-          rec-base <- recovery-new-raw 256 0
+          rec-base <- new-raw 256 0
           if eq-u64 rec-base 0 then do
-              quic-stream-table-destroy stbl
+              table-destroy stbl
               engine-dma-free base qc-slab-size
-              quic-conn-empty ()
+              conn-empty ()
             else do
-              bbr <- bbr-init-at (addr-at base 49152) mtu now-ns
-              rkey <- quic-retry-key-v1-new
+              bbr <- init-at (addr-at base 49152) mtu now-ns
+              rkey <- retry-key-v1-new
               raw-store-u64 (addr-at base c-off-slab) qc-slab-size
               raw-store-u8 (addr-at base c-off-is-srv) is-srv
-              raw-store-u8 (addr-at base c-off-state) conn-state-initial
+              raw-store-u8 (addr-at base c-off-state) state-initial
               -- Client's peer address is validated by construction; server starts unvalidated!
               raw-store-u8 (addr-at base c-off-addr-val) (if ne-u8 is-srv 0 then 0 else 1)
               raw-store-u64 (addr-at base c-off-peer-addr) peer-addr
@@ -708,16 +726,16 @@ conn-alloc-init is-srv scid dcid peer-addr req-mtu now-ns seed = do
               raw-store-u64 (addr-at base c-off-idle-to) 30000000000
               raw-store-u32 (addr-at base c-off-mtu) mtu
               raw-store-u64 (addr-at base c-off-rng) (if eq-u64 seed 0 then 0x243f6a8885a308d3 else seed)
-              raw-store-u64 (addr-at base c-off-streams) stbl.qst-base
+              raw-store-u64 (addr-at base c-off-streams) stbl.base
               raw-store-u64 (addr-at base c-off-rec) rec-base
               raw-store-u64 (addr-at base c-off-bbr) bbr.bbr-base
-              raw-store-u64 (addr-at base c-off-largest-rx) quic-pn-none
-              raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 8)) quic-pn-none
-              raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 16)) quic-pn-none
-              store-ackmap base pn-space-code-initial (ack-map-empty ())
-              store-ackmap base pn-space-code-handshake (ack-map-empty ())
-              store-ackmap base pn-space-code-app-data (ack-map-empty ())
-              store-pacer base (pacer-init mtu now-ns)
+              raw-store-u64 (addr-at base c-off-largest-rx) pn-none
+              raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 8)) pn-none
+              raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 16)) pn-none
+              store-ackmap base pn-space-code-initial (ack-map/empty ())
+              store-ackmap base pn-space-code-handshake (ack-map/empty ())
+              store-ackmap base pn-space-code-app-data (ack-map/empty ())
+              store-pacer base (pacer/init mtu now-ns)
               store-cid base c-off-scid scid
               store-cid base c-off-dcid dcid
               store-cid base c-off-odcid dcid
@@ -727,26 +745,26 @@ conn-alloc-init is-srv scid dcid peer-addr req-mtu now-ns seed = do
                   fill-nonce32 base c-off-cli-nonce
                   build-client-hello-crypto base
                 else fill-nonce32 base c-off-srv-nonce)
-              QuicConn base
+              Conn base
 
 -- | Create a new client `QuicConn` ready to transmit its Initial flight.
-quic-conn-new-client: ConnId -> ConnId -> U64 -> U32 -> U64 -> U64 -> [IO, MVar] QuicConn
-quic-conn-new-client scid dcid peer-addr mtu now-ns seed =
+new-client: ConnId -> ConnId -> U64 -> U32 -> U64 -> U64 -> [IO, MVar] Conn
+new-client scid dcid peer-addr mtu now-ns seed =
   conn-alloc-init 0 scid dcid peer-addr mtu now-ns seed
 
 -- | Create a new server `QuicConn` for incoming client Initial DCID `odcid`.
-quic-conn-new-server: ConnId -> ConnId -> ConnId -> U64 -> U32 -> U64 -> U64 -> [IO, MVar] QuicConn
-quic-conn-new-server scid client-scid odcid peer-addr mtu now-ns seed = do
+new-server: ConnId -> ConnId -> ConnId -> U64 -> U32 -> U64 -> U64 -> [IO, MVar] Conn
+new-server scid client-scid odcid peer-addr mtu now-ns seed = do
   conn <- conn-alloc-init 1 scid odcid peer-addr mtu now-ns seed
-  if eq-u64 conn.qc-base 0 then conn
+  if eq-u64 conn.base 0 then conn
     else do
-      store-cid conn.qc-base c-off-dcid client-scid
+      store-cid conn.base c-off-dcid client-scid
       conn
 
 -- | Release all DMA slabs and crypto keys owned by `conn`.
-quic-conn-destroy: QuicConn -> [IO, MVar] Unit
-quic-conn-destroy conn =
-  let base = conn.qc-base in
+destroy: Conn -> [IO, MVar] Unit
+destroy conn =
+  let base = conn.base in
   if eq-u64 base 0 then ()
   else do
     destroy-qkey-slot base kslot-tx-init
@@ -758,28 +776,28 @@ quic-conn-destroy conn =
     destroy-qkey-slot base kslot-rx-next
     destroy-qkey-slot base kslot-tx-next
     destroy-qkey-slot base kslot-zero-rtt
-    tls-aead-key-destroy (load-retry-key base)
-    quic-stream-table-destroy (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams)))
-    recovery-destroy-raw (raw-load-u64 (addr-at base c-off-rec))
-    bbr-destroy (BbrState (raw-load-u64 (addr-at base c-off-bbr)))
+    aead-key-destroy (load-retry-key base)
+    table-destroy (Table (raw-load-u64 (addr-at base c-off-streams)))
+    destroy-raw (raw-load-u64 (addr-at base c-off-rec))
+    bbr/destroy (bbr/State (raw-load-u64 (addr-at base c-off-bbr)))
     engine-dma-free base qc-slab-size
     ()
 
 -- | Attach a borrowed `AntiReplayFilter` for 0-RTT early-data protection.
 #[no-alloc]
-quic-conn-set-anti-replay: QuicConn -> AntiReplayFilter -> [MVar] Unit
-quic-conn-set-anti-replay conn ar =
-  if eq-u64 conn.qc-base 0 then ()
-  else store-ar conn.qc-base ar
+set-anti-replay: Conn -> AntiReplayFilter -> [MVar] Unit
+set-anti-replay conn ar =
+  if eq-u64 conn.base 0 then ()
+  else store-ar conn.base ar
 
 -- | Install a pre-shared 0-RTT early-data key (and ticket `nonce` on client).
-quic-conn-set-zero-rtt-key: QuicConn -> Bytes -> U64 -> [IO, MVar] Bool
-quic-conn-set-zero-rtt-key conn secret ticket-nonce =
-  let base = conn.qc-base in
+set-zero-rtt-key: Conn -> Bytes -> U64 -> [IO, MVar] Bool
+set-zero-rtt-key conn secret ticket-nonce =
+  let base = conn.base in
   if eq-u64 base 0 then False
   else do
-    k <- quic-crypto-key-from-secret TlsAes128GcmSha256 secret
-    if not (quic-crypto-key-is-valid k) then False
+    k <- crypto-key-from-secret Aes128GcmSha256 secret
+    if not (crypto-key-is-valid k) then False
       else do
         install-qkey-slot base kslot-zero-rtt k
         raw-store-u64 (addr-at base c-off-zrtt-nonce) ticket-nonce
@@ -789,15 +807,15 @@ quic-conn-set-zero-rtt-key conn secret ticket-nonce =
         True
 
 #[no-alloc]
-quic-conn-set-addr-validated: QuicConn -> U8 -> [MVar] Unit
-quic-conn-set-addr-validated conn val =
-  if eq-u64 conn.qc-base 0 then ()
-  else raw-store-u8 (addr-at conn.qc-base c-off-addr-val) (if ne-u8 val 0 then 1 else 0)
+set-addr-validated: Conn -> U8 -> [MVar] Unit
+set-addr-validated conn val =
+  if eq-u64 conn.base 0 then ()
+  else raw-store-u8 (addr-at conn.base c-off-addr-val) (if ne-u8 val 0 then 1 else 0)
 
 #[no-alloc]
-quic-conn-set-retry-token: QuicConn -> I64 -> U32 -> [MVar] Unit
-quic-conn-set-retry-token conn tok-addr tok-len =
-  let base = conn.qc-base in
+set-retry-token: Conn -> I64 -> U32 -> [MVar] Unit
+set-retry-token conn tok-addr tok-len =
+  let base = conn.base in
   if eq-u64 base 0 then ()
   else do
     let clamped = min-u32 tok-len 128
@@ -812,35 +830,35 @@ derive-hs-and-app-keys base = do
   c-nonce <- read-slab-bytes base c-off-cli-nonce 32
   s-nonce <- read-slab-bytes base c-off-srv-nonce 32
   let
-    hs-master = tls-hkdf-extract TlsAes128GcmSha256 c-nonce s-nonce
+    hs-master = hkdf-extract Aes128GcmSha256 c-nonce s-nonce
     empty = new 0
-    c-hs-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "c hs traffic" empty 32 of Ok b -> b; Err _ -> new 32)
-    s-hs-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "s hs traffic" empty 32 of Ok b -> b; Err _ -> new 32)
-    c-ap-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "c ap traffic" empty 32 of Ok b -> b; Err _ -> new 32)
-    s-ap-sec = (case tls-hkdf-expand-label TlsAes128GcmSha256 hs-master "s ap traffic" empty 32 of Ok b -> b; Err _ -> new 32)
-    c-ap-next = (case quic-update-secret TlsAes128GcmSha256 c-ap-sec of Ok b -> b; Err _ -> c-ap-sec)
-    s-ap-next = (case quic-update-secret TlsAes128GcmSha256 s-ap-sec of Ok b -> b; Err _ -> s-ap-sec)
+    c-hs-sec = (case hkdf-expand-label Aes128GcmSha256 hs-master "c hs traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    s-hs-sec = (case hkdf-expand-label Aes128GcmSha256 hs-master "s hs traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    c-ap-sec = (case hkdf-expand-label Aes128GcmSha256 hs-master "c ap traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    s-ap-sec = (case hkdf-expand-label Aes128GcmSha256 hs-master "s ap traffic" empty 32 of Ok b -> b; Err _ -> new 32)
+    c-ap-next = (case update-secret Aes128GcmSha256 c-ap-sec of Ok b -> b; Err _ -> c-ap-sec)
+    s-ap-next = (case update-secret Aes128GcmSha256 s-ap-sec of Ok b -> b; Err _ -> s-ap-sec)
     tx-hs-s = if ne-u8 is-srv 0 then s-hs-sec else c-hs-sec
     rx-hs-s = if ne-u8 is-srv 0 then c-hs-sec else s-hs-sec
     tx-ap-s = if ne-u8 is-srv 0 then s-ap-sec else c-ap-sec
     rx-ap-s = if ne-u8 is-srv 0 then c-ap-sec else s-ap-sec
     tx-ap-n = if ne-u8 is-srv 0 then s-ap-next else c-ap-next
     rx-ap-n = if ne-u8 is-srv 0 then c-ap-next else s-ap-next
-    tx-pk = quic-derive-packet-keys tx-ap-s
-    rx-pk = quic-derive-packet-keys rx-ap-s
-    tx-npk = quic-derive-packet-keys tx-ap-n
-    rx-npk = quic-derive-packet-keys rx-ap-n
-  install-qkey-slot base kslot-tx-hs (quic-crypto-key-from-secret TlsAes128GcmSha256 tx-hs-s)
-  install-qkey-slot base kslot-rx-hs (quic-crypto-key-from-secret TlsAes128GcmSha256 rx-hs-s)
-  install-qkey-slot base kslot-tx-app (quic-crypto-key-from-packet-keys TlsAes128GcmSha256 tx-pk)
-  install-qkey-slot base kslot-rx-app (quic-crypto-key-from-packet-keys TlsAes128GcmSha256 rx-pk)
+    tx-pk = derive-packet-keys tx-ap-s
+    rx-pk = derive-packet-keys rx-ap-s
+    tx-npk = derive-packet-keys tx-ap-n
+    rx-npk = derive-packet-keys rx-ap-n
+  install-qkey-slot base kslot-tx-hs (crypto-key-from-secret Aes128GcmSha256 tx-hs-s)
+  install-qkey-slot base kslot-rx-hs (crypto-key-from-secret Aes128GcmSha256 rx-hs-s)
+  install-qkey-slot base kslot-tx-app (crypto-key-from-packet-keys Aes128GcmSha256 tx-pk)
+  install-qkey-slot base kslot-rx-app (crypto-key-from-packet-keys Aes128GcmSha256 rx-pk)
   -- RFC 9001 §6.1: Header Protection keys remain unchanged across 1-RTT KeyUpdate!
-  install-qkey-slot base kslot-tx-next (quic-crypto-key-new TlsAes128GcmSha256 tx-npk.qpk-key tx-npk.qpk-iv tx-pk.qpk-hp)
-  install-qkey-slot base kslot-rx-next (quic-crypto-key-new TlsAes128GcmSha256 rx-npk.qpk-key rx-npk.qpk-iv rx-pk.qpk-hp)
+  install-qkey-slot base kslot-tx-next (crypto-key-new Aes128GcmSha256 tx-npk.key tx-npk.iv tx-pk.hp)
+  install-qkey-slot base kslot-rx-next (crypto-key-new Aes128GcmSha256 rx-npk.key rx-npk.iv rx-pk.hp)
   write-slab-bytes base c-off-tx-secret tx-ap-n
   write-slab-bytes base c-off-rx-secret rx-ap-n
-  write-slab-bytes base c-off-tx-hp tx-pk.qpk-hp
-  write-slab-bytes base c-off-rx-hp rx-pk.qpk-hp
+  write-slab-bytes base c-off-tx-hp tx-pk.hp
+  write-slab-bytes base c-off-rx-hp rx-pk.hp
   raw-store-u8 (addr-at base c-off-hs-derived) 1
   raw-store-u8 (addr-at base c-off-app-derived) 1
   ()
@@ -848,11 +866,11 @@ derive-hs-and-app-keys base = do
 -- Apply decoded peer transport parameters into the connection's stream table.
 apply-peer-tp: U64 -> Bytes -> [MVar] Unit
 apply-peer-tp base tp-bytes =
-  case quic-transport-params-decode tp-bytes of
+  case transport-params-decode tp-bytes of
     Err _ -> ()
     Ok tp -> do
-      stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
-      quic-stream-table-set-peer-limits
+      stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
+      table-set-peer-limits
         stbl
         tp.tp-initial-max-data
         tp.tp-initial-max-stream-data-bidi-local
@@ -861,11 +879,11 @@ apply-peer-tp base tp-bytes =
         tp.tp-initial-max-streams-bidi
         tp.tp-initial-max-streams-uni
 
-#[inline(always)] #[no-alloc] quic-conn-needs-crypto-step: QuicConn -> [MVar] Bool
-quic-conn-needs-crypto-step conn =
-  if eq-u64 conn.qc-base 0 then b-false
-  else either (ne-u8 (raw-load-u8 (addr-at conn.qc-base c-off-needs-kstep)) 0)
-    (ne-u8 (raw-load-u8 (addr-at conn.qc-base c-off-ku-need-ref)) 0)
+#[inline(always)] #[no-alloc] needs-crypto-step: Conn -> [MVar] Bool
+needs-crypto-step conn =
+  if eq-u64 conn.base 0 then b-false
+  else either (ne-u8 (raw-load-u8 (addr-at conn.base c-off-needs-kstep)) 0)
+    (ne-u8 (raw-load-u8 (addr-at conn.base c-off-ku-need-ref)) 0)
 
 step-crypto-srv-init: U64 -> U64 -> [IO, MVar] Bool
 step-crypto-srv-init base now-ns = do
@@ -897,7 +915,7 @@ step-crypto-srv-build-flight base = do
   raw-store-u32 (addr-at base (wrapping-add-u64 ibuf 36)) (u8-to-u32 (raw-load-u8 (addr-at base c-off-zrtt-acc)))
   raw-store-u32 (addr-at base c-off-cinit-tx-len) 40
   let
-    tp-b = quic-transport-params-encode quic-transport-params-default
+    tp-b = transport-params-encode transport-params-default
     s-tp-len = wrapping-i64-to-u32 (to-i64 (bytes/len tp-b))
     hbuf = c-off-chs-tx-buf
   raw-store-u32 (addr-at base hbuf) 0x5346494e
@@ -905,8 +923,8 @@ step-crypto-srv-build-flight base = do
   raw-store-u32 (addr-at base (wrapping-add-u64 hbuf 36)) s-tp-len
   copy-bytes-to-slab tp-b 0 (addr-at base (wrapping-add-u64 hbuf 40)) (bytes/len tp-b)
   raw-store-u32 (addr-at base c-off-chs-tx-len) (wrapping-add-u32 40 s-tp-len)
-  (if eq-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-initial then
-      raw-store-u8 (addr-at base c-off-state) conn-state-handshake
+  (if eq-u8 (raw-load-u8 (addr-at base c-off-state)) state-initial then
+      raw-store-u8 (addr-at base c-off-state) state-handshake
     else ())
   True
 
@@ -920,8 +938,8 @@ step-crypto-cli-init base = do
       z-acc <- raw-load-u32 (addr-at base (wrapping-add-u64 c-off-cinit-rx-buf 36))
       if ne-u32 z-acc 0 then raw-store-u8 (addr-at base c-off-zrtt-acc) 1 else ()
       if eq-u8 (raw-load-u8 (addr-at base c-off-hs-derived)) 0 then derive-hs-and-app-keys base else ()
-      (if eq-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-initial then
-          raw-store-u8 (addr-at base c-off-state) conn-state-handshake
+      (if eq-u8 (raw-load-u8 (addr-at base c-off-state)) state-initial then
+          raw-store-u8 (addr-at base c-off-state) state-handshake
         else ())
       True
 
@@ -934,8 +952,8 @@ step-crypto-srv-hs base = do
       raw-store-u8 (addr-at base c-off-addr-val) 1
       raw-store-u8 (addr-at base c-off-hs-conf) 1
       raw-store-u8 (addr-at base c-off-hs-done-pend) 1
-      raw-store-u8 (addr-at base c-off-state) conn-state-established
-      recovery-set-handshake-confirmed-raw (raw-load-u64 (addr-at base c-off-rec)) 1
+      raw-store-u8 (addr-at base c-off-state) state-established
+      set-handshake-confirmed-raw (raw-load-u64 (addr-at base c-off-rec)) 1
       True
 
 step-crypto-cli-hs: U64 -> [MVar] Bool
@@ -952,14 +970,14 @@ step-crypto-cli-hs base = do
       raw-store-u32 (addr-at base hbuf) 0x4346494e
       copy-raw (addr-at base (wrapping-add-u64 hbuf 4)) (addr-at base c-off-cli-nonce) 32
       raw-store-u32 (addr-at base c-off-chs-tx-len) 36
-      raw-store-u8 (addr-at base c-off-state) conn-state-established
+      raw-store-u8 (addr-at base c-off-state) state-established
       True
 
 -- | Cold-path handshake key-schedule driver (runs once per handshake flight or
 -- Retry re-keying; NOT called during steady-state 1-RTT packet processing).
-quic-conn-step-crypto: QuicConn -> U64 -> [IO, MVar] Bool
-quic-conn-step-crypto conn now-ns =
-  let base = conn.qc-base in
+step-crypto: Conn -> U64 -> [IO, MVar] Bool
+step-crypto conn now-ns =
+  let base = conn.base in
   if eq-u64 base 0 then False
   else do
     step <- raw-load-u8 (addr-at base c-off-needs-kstep)
@@ -977,14 +995,14 @@ quic-conn-step-crypto conn now-ns =
         raw-store-u8 (addr-at base c-off-needs-kstep) 0
         if ne-u8 is-srv 0 then step-crypto-srv-hs base else step-crypto-cli-hs base
       else if ne-u8 (raw-load-u8 (addr-at base c-off-ku-need-ref)) 0 then
-        quic-conn-key-update-refresh conn
+        key-update-refresh conn
       else False
 
 -- | Cold-path helper: replenish pre-staged next 1-RTT TX/RX keys via `"quic ku"`
 -- after a zero-allocation `KeyUpdate` toggle so subsequent rotations are ready.
-quic-conn-key-update-refresh: QuicConn -> [IO, MVar] Bool
-quic-conn-key-update-refresh conn =
-  let base = conn.qc-base in
+key-update-refresh: Conn -> [IO, MVar] Bool
+key-update-refresh conn =
+  let base = conn.base in
   if eq-u64 base 0 then False
   else if eq-u8 (raw-load-u8 (addr-at base c-off-ku-need-ref)) 0 then False
   else do
@@ -992,15 +1010,15 @@ quic-conn-key-update-refresh conn =
     tx-s <- read-slab-bytes base c-off-tx-secret 32
     rx-s <- read-slab-bytes base c-off-rx-secret 32
     let
-      tx-n = (case quic-update-secret TlsAes128GcmSha256 tx-s of Ok b -> b; Err _ -> tx-s)
-      rx-n = (case quic-update-secret TlsAes128GcmSha256 rx-s of Ok b -> b; Err _ -> rx-s)
+      tx-n = (case update-secret Aes128GcmSha256 tx-s of Ok b -> b; Err _ -> tx-s)
+      rx-n = (case update-secret Aes128GcmSha256 rx-s of Ok b -> b; Err _ -> rx-s)
     tx-hp <- read-slab-bytes base c-off-tx-hp 16
     rx-hp <- read-slab-bytes base c-off-rx-hp 16
     let
-      tx-npk = quic-derive-packet-keys tx-n
-      rx-npk = quic-derive-packet-keys rx-n
-    install-qkey-slot base kslot-tx-next (quic-crypto-key-new TlsAes128GcmSha256 tx-npk.qpk-key tx-npk.qpk-iv tx-hp)
-    install-qkey-slot base kslot-rx-next (quic-crypto-key-new TlsAes128GcmSha256 rx-npk.qpk-key rx-npk.qpk-iv rx-hp)
+      tx-npk = derive-packet-keys tx-n
+      rx-npk = derive-packet-keys rx-n
+    install-qkey-slot base kslot-tx-next (crypto-key-new Aes128GcmSha256 tx-npk.key tx-npk.iv tx-hp)
+    install-qkey-slot base kslot-rx-next (crypto-key-new Aes128GcmSha256 rx-npk.key rx-npk.iv rx-hp)
     write-slab-bytes base c-off-tx-secret tx-n
     write-slab-bytes base c-off-rx-secret rx-n
     True
@@ -1009,11 +1027,11 @@ quic-conn-key-update-refresh conn =
 -- by promoting the pre-staged next 1-RTT TX key and toggling the key phase bit.
 #[inline(always)]
 #[no-alloc]
-quic-conn-initiate-key-update: QuicConn -> [MVar] Bool
-quic-conn-initiate-key-update conn =
-  let base = conn.qc-base in
+initiate-key-update: Conn -> [MVar] Bool
+initiate-key-update conn =
+  let base = conn.base in
   if eq-u64 base 0 then b-false
-  else if ne-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-established then b-false
+  else if ne-u8 (raw-load-u8 (addr-at base c-off-state)) state-established then b-false
   else if has-key-flag base kslot-tx-next then do
     cur <- load-qkey base kslot-tx-app
     nxt <- load-qkey base kslot-tx-next
@@ -1084,12 +1102,12 @@ on-meta-acked base off = do
   flags <- raw-load-u32 (addr-at base (wrapping-add-u64 off 44))
   sp <- raw-load-u8 (addr-at base (wrapping-add-u64 off 49))
   (if ne-u32 (bit-and-u32 flags mf-stream) 0 then do
-      stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
+      stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
       slot <- raw-load-u32 (addr-at base (wrapping-add-u64 off 24))
       soff <- raw-load-u64 (addr-at base (wrapping-add-u64 off 16))
       slen <- raw-load-u32 (addr-at base (wrapping-add-u64 off 28))
       let fin = if ne-u32 (bit-and-u32 flags mf-stream-fin) 0 then (1: U8) else 0
-      quic-stream-mark-acked stbl slot soff slen fin
+      stream-mark-acked stbl slot soff slen fin
     else ())
   (if ne-u32 (bit-and-u32 flags mf-crypto) 0 then do
       coff <- raw-load-u32 (addr-at base (wrapping-add-u64 off 32))
@@ -1113,13 +1131,13 @@ on-meta-lost: U64 -> U64 -> [MVar] Unit
 on-meta-lost base off = do
   flags <- raw-load-u32 (addr-at base (wrapping-add-u64 off 44))
   sp <- raw-load-u8 (addr-at base (wrapping-add-u64 off 49))
-  stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
+  stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
   (if ne-u32 (bit-and-u32 flags mf-stream) 0 then do
       slot <- raw-load-u32 (addr-at base (wrapping-add-u64 off 24))
       soff <- raw-load-u64 (addr-at base (wrapping-add-u64 off 16))
       slen <- raw-load-u32 (addr-at base (wrapping-add-u64 off 28))
       let fin = if ne-u32 (bit-and-u32 flags mf-stream-fin) 0 then (1: U8) else 0
-      quic-stream-mark-lost stbl slot soff slen fin
+      stream-mark-lost stbl slot soff slen fin
       rt <- raw-load-u64 (addr-at base c-off-retrans)
       raw-store-u64 (addr-at base c-off-retrans) (wrapping-add-u64 rt 1)
     else ())
@@ -1134,13 +1152,13 @@ on-meta-lost base off = do
       raw-store-u8 (addr-at base c-off-hs-done-pend) 1
     else ())
   (if ne-u32 (bit-and-u32 flags mf-max-data) 0 then
-      quic-stream-mark-max-data-dirty stbl
+      stream-mark-max-data-dirty stbl
     else ())
   (if ne-u32 (bit-and-u32 flags mf-max-stream-data) 0 then
-      quic-stream-mark-stream-fc-dirty stbl (raw-load-u32 (addr-at base (wrapping-add-u64 off 40)))
+      stream-mark-stream-fc-dirty stbl (raw-load-u32 (addr-at base (wrapping-add-u64 off 40)))
     else ())
   (if ne-u32 (bit-and-u32 flags mf-reset-stream) 0 then
-      quic-stream-mark-reset-pending stbl (raw-load-u32 (addr-at base (wrapping-add-u64 off 40)))
+      stream-mark-reset-pending stbl (raw-load-u32 (addr-at base (wrapping-add-u64 off 40)))
     else ())
   (if both (ne-u32 (bit-and-u32 flags mf-path-challenge) 0) (ne-u8 (raw-load-u8 (addr-at base c-off-path-val)) 0) then
       raw-store-u8 (addr-at base c-off-pc-pend) 1
@@ -1188,7 +1206,7 @@ scan-meta-loss-timeout-loop base idx tail lost-send-ns =
     (if eq-u8 st pkt-status-in-flight then do
         sp <- raw-load-u8 (addr-at base (wrapping-add-u64 off 49))
         rec <- raw-load-u64 (addr-at base c-off-rec)
-        la <- recovery-largest-acked-pn-raw rec sp
+        la <- largest-acked-pn-raw rec sp
         pn <- raw-load-u64 (addr-at base off)
         sent-ns <- raw-load-u64 (addr-at base (wrapping-add-u64 off 8))
         if both (le-u64 pn la) (le-u64 sent-ns lost-send-ns) then
@@ -1207,7 +1225,7 @@ decode-extra-ack-ranges: I64 -> U32 -> U32 -> U64 -> I64 -> U32 -> [MVar] U32
 decode-extra-ack-ranges buf-addr pos end rem out-addr written =
   if either (eq-u64 rem 0) (ge-u32 written 16) then written
   else do
-    ar <- quic-ack-range-decode-raw buf-addr pos end
+    ar <- ack-range-decode-raw buf-addr pos end
     if eq-u8 ar.ack-ok 0 then written
       else do
         let eoff = wrapping-shl-u64 (u32-to-u64 written) 4
@@ -1231,26 +1249,26 @@ enqueue-rx-datagram base src-addr len = do
       raw-store-u32 (addr-at base c-off-dg-rx-t) (wrapping-add-u32 t 1)
 
 #[no-alloc]
-handle-ack-frame: U64 -> U8 -> I64 -> QuicFrameHeader -> U64 -> [MVar] Unit
+handle-ack-frame: U64 -> U8 -> I64 -> FrameHeader -> U64 -> [MVar] Unit
 handle-ack-frame base sp pay-addr f now-ns = do
   let scratch = addr-at base c-off-ack-scratch
   rcnt <- decode-extra-ack-ranges pay-addr f.qf-data-off (wrapping-add-u32 f.qf-data-off f.qf-data-len) f.qf-f2 scratch 0
   let ack-delay-ns = wrapping-mul-u64 f.qf-f1 8000
   rec <- raw-load-u64 (addr-at base c-off-rec)
   bbr <- raw-load-u64 (addr-at base c-off-bbr)
-  out <- recovery-on-ack-ranges-received-raw rec sp f.qf-f0 f.qf-f3 scratch rcnt ack-delay-ns now-ns
+  out <- on-ack-ranges-received-raw rec sp f.qf-f0 f.qf-f3 scratch rcnt ack-delay-ns now-ns
   (if either (gt-u64 out.ack-out-acked-bytes 0) (gt-u64 out.ack-out-lost-bytes 0) then
-      bbr-on-ack-raw bbr out.ack-out-acked-bytes out.ack-out-lost-bytes (recovery-bytes-in-flight-raw rec) out.ack-out-delivered-bytes out.ack-out-delivered-ns out.ack-out-prior-delivered-bytes out.ack-out-prior-delivered-ns out.ack-out-latest-rtt-ns out.ack-out-is-app-limited now-ns
+      on-ack-raw bbr out.ack-out-acked-bytes out.ack-out-lost-bytes (bytes-in-flight-raw rec) out.ack-out-delivered-bytes out.ack-out-delivered-ns out.ack-out-prior-delivered-bytes out.ack-out-prior-delivered-ns out.ack-out-latest-rtt-ns out.ack-out-is-app-limited now-ns
     else ())
-  if ne-u8 out.ack-out-persistent-congestion 0 then bbr-on-persistent-congestion-raw bbr now-ns else ()
-  lsend <- saturating-sub-u64 now-ns (rtt-estimator-loss-delay-ns (recovery-rtt-raw rec))
+  if ne-u8 out.ack-out-persistent-congestion 0 then on-persistent-congestion-raw bbr now-ns else ()
+  lsend <- saturating-sub-u64 now-ns (rtt-estimator-loss-delay-ns (rtt-raw rec))
   mh <- raw-load-u64 (addr-at base c-off-meta-head)
   mt <- raw-load-u64 (addr-at base c-off-meta-tail)
   scan-meta-ack-loop base mh mt sp f.qf-f0 f.qf-f3 rcnt lsend
   raw-store-u64 (addr-at base c-off-meta-head) (compact-meta-head base mh mt)
 
 #[no-alloc]
-handle-crypto-frame: U64 -> U8 -> I64 -> QuicFrameHeader -> [MVar] Unit
+handle-crypto-frame: U64 -> U8 -> I64 -> FrameHeader -> [MVar] Unit
 handle-crypto-frame base sp pay-addr f =
   let coff = wrapping-u64-to-u32 f.qf-f0 in
   let clen = f.qf-data-len in
@@ -1267,7 +1285,7 @@ handle-crypto-frame base sp pay-addr f =
     copy-raw (addr-at base (wrapping-add-u64 c-off-chs-rx-buf (u32-to-u64 coff))) (wrapping-add-i64 pay-addr (u32-to-i64 f.qf-data-off)) clen
     prev <- raw-load-u32 (addr-at base c-off-chs-rx-len)
     if gt-u32 cend prev then raw-store-u32 (addr-at base c-off-chs-rx-len) cend else ()
-    if lt-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-established then raw-store-u8 (addr-at base c-off-needs-kstep) 2 else ()
+    if lt-u8 (raw-load-u8 (addr-at base c-off-state)) state-established then raw-store-u8 (addr-at base c-off-needs-kstep) 2 else ()
   else ()
 
 #[no-alloc]
@@ -1287,59 +1305,59 @@ handle-path-response base nonce src-addr = do
 
 -- Dispatch one decoded non-PADDING frame. Returns `0` (non-AE), `1` (AE), or `255` (error).
 #[no-alloc]
-handle-single-frame: U64 -> U8 -> U8 -> I64 -> QuicFrameHeader -> U64 -> U64 -> [MVar] U8
+handle-single-frame: U64 -> U8 -> U8 -> I64 -> FrameHeader -> U64 -> U64 -> [MVar] U8
 handle-single-frame base sp pkt-type pay-addr f src-addr now-ns =
   let ft = f.qf-type in
-  if eq-u64 ft frame-type-ping then 1
-  else if either (eq-u64 ft frame-type-ack) (eq-u64 ft frame-type-ack-ecn) then do
+  if eq-u64 ft type-ping then 1
+  else if either (eq-u64 ft type-ack) (eq-u64 ft type-ack-ecn) then do
     handle-ack-frame base sp pay-addr f now-ns
     0
-  else if eq-u64 ft frame-type-crypto then do
+  else if eq-u64 ft type-crypto then do
     handle-crypto-frame base sp pay-addr f
     1
-  else if both (ge-u64 ft frame-type-stream-base) (le-u64 ft frame-type-stream-max) then do
+  else if both (ge-u64 ft type-stream-base) (le-u64 ft type-stream-max) then do
     allow <- if eq-u8 pkt-type pkt-type-code-zero-rtt then ne-u8 (raw-load-u8 (addr-at base c-off-zrtt-acc)) 0 else b-true
     if allow then do
-        stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
+        stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
         let fin = if ne-u8 (bit-and-u8 f.qf-flags stream-flag-fin) 0 then (1: U8) else 0
-        rx-st <- quic-stream-on-recv-frame stbl (StreamId f.qf-f0) f.qf-f1 (wrapping-add-i64 pay-addr (u32-to-i64 f.qf-data-off)) f.qf-data-len fin
-        if either (eq-u8 rx-st stream-rx-ok) (eq-u8 rx-st stream-rx-buf-full) then 1 else 255
+        rx-st <- stream-on-recv-frame stbl (StreamId f.qf-f0) f.qf-f1 (wrapping-add-i64 pay-addr (u32-to-i64 f.qf-data-off)) f.qf-data-len fin
+        if either (eq-u8 rx-st stream/rx-ok) (eq-u8 rx-st rx-buf-full) then 1 else 255
       else 1
-  else if eq-u64 ft frame-type-reset-stream then do
-    quic-stream-on-reset-frame (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))) (StreamId f.qf-f0) f.qf-f1 f.qf-f2
+  else if eq-u64 ft type-reset-stream then do
+    stream-on-reset-frame (Table (raw-load-u64 (addr-at base c-off-streams))) (StreamId f.qf-f0) f.qf-f1 f.qf-f2
     1
-  else if eq-u64 ft frame-type-stop-sending then do
-    quic-stream-on-stop-sending (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))) (StreamId f.qf-f0) f.qf-f1
+  else if eq-u64 ft type-stop-sending then do
+    stream-on-stop-sending (Table (raw-load-u64 (addr-at base c-off-streams))) (StreamId f.qf-f0) f.qf-f1
     1
-  else if eq-u64 ft frame-type-max-data then do
-    quic-stream-table-on-max-data (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))) f.qf-f0
+  else if eq-u64 ft type-max-data then do
+    table-on-max-data (Table (raw-load-u64 (addr-at base c-off-streams))) f.qf-f0
     1
-  else if eq-u64 ft frame-type-max-stream-data then do
-    quic-stream-table-on-max-stream-data (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))) (StreamId f.qf-f0) f.qf-f1
+  else if eq-u64 ft type-max-stream-data then do
+    table-on-max-stream-data (Table (raw-load-u64 (addr-at base c-off-streams))) (StreamId f.qf-f0) f.qf-f1
     1
-  else if either (eq-u64 ft frame-type-max-streams-bidi) (eq-u64 ft frame-type-max-streams-uni) then do
-    quic-stream-table-on-max-streams (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))) f.qf-flags f.qf-f0
+  else if either (eq-u64 ft type-max-streams-bidi) (eq-u64 ft type-max-streams-uni) then do
+    table-on-max-streams (Table (raw-load-u64 (addr-at base c-off-streams))) f.qf-flags f.qf-f0
     1
-  else if eq-u64 ft frame-type-path-challenge then do
+  else if eq-u64 ft type-path-challenge then do
     raw-store-u64 (addr-at base c-off-pr-nonce) f.qf-f0
     raw-store-u64 (addr-at base c-off-pr-addr) src-addr
     raw-store-u8 (addr-at base c-off-pr-pend) 1
     1
-  else if eq-u64 ft frame-type-path-response then do
+  else if eq-u64 ft type-path-response then do
     handle-path-response base f.qf-f0 src-addr
     1
-  else if eq-u64 ft frame-type-handshake-done then do
+  else if eq-u64 ft type-handshake-done then do
     raw-store-u8 (addr-at base c-off-hs-conf) 1
-    recovery-set-handshake-confirmed-raw (raw-load-u64 (addr-at base c-off-rec)) 1
+    set-handshake-confirmed-raw (raw-load-u64 (addr-at base c-off-rec)) 1
     1
-  else if either (eq-u64 ft frame-type-datagram) (eq-u64 ft frame-type-datagram-len) then do
+  else if either (eq-u64 ft type-datagram) (eq-u64 ft type-datagram-len) then do
     allow <- if eq-u8 pkt-type pkt-type-code-zero-rtt then ne-u8 (raw-load-u8 (addr-at base c-off-zrtt-acc)) 0 else b-true
     if allow then enqueue-rx-datagram base (wrapping-add-i64 pay-addr (u32-to-i64 f.qf-data-off)) f.qf-data-len else ()
     1
-  else if either (eq-u64 ft frame-type-connection-close-transport) (eq-u64 ft frame-type-connection-close-app) then do
+  else if either (eq-u64 ft type-connection-close-transport) (eq-u64 ft type-connection-close-app) then do
     raw-store-u64 (addr-at base c-off-close-err) f.qf-f0
-    raw-store-u8 (addr-at base c-off-state) conn-state-draining
-    pto <- recovery-pto-duration-ns-raw (raw-load-u64 (addr-at base c-off-rec))
+    raw-store-u8 (addr-at base c-off-state) state-draining
+    pto <- pto-duration-ns-raw (raw-load-u64 (addr-at base c-off-rec))
     raw-store-u64 (addr-at base c-off-drain-dl) (saturating-add-u64 now-ns (saturating-mul-u64 pto 3))
     0
   else 1
@@ -1351,12 +1369,12 @@ process-frames-loop: U64 -> U8 -> U8 -> I64 -> U32 -> U32 -> U64 -> U64 -> U8 ->
 process-frames-loop base sp pkt-type pay-addr pos pay-len src-addr now-ns ae-acc =
   if ge-u32 pos pay-len then ae-acc
   else do
-    f <- quic-frame-decode-raw pay-addr pos pay-len
+    f <- frame-decode-raw pay-addr pos pay-len
     if eq-u8 f.qf-ok 0 then 255
       else
         let next-pos = wrapping-add-u32 pos f.qf-consumed in
-        if eq-u64 f.qf-type frame-type-padding then do
-          sk <- quic-frame-skip-padding-raw pay-addr next-pos pay-len
+        if eq-u64 f.qf-type type-padding then do
+          sk <- frame-skip-padding-raw pay-addr next-pos pay-len
           process-frames-loop base sp pkt-type pay-addr (wrapping-add-u32 next-pos sk) pay-len src-addr now-ns ae-acc
         else do
           r <- handle-single-frame base sp pkt-type pay-addr f src-addr now-ns
@@ -1367,14 +1385,14 @@ process-frames-loop base sp pkt-type pay-addr pos pay-len src-addr now-ns ae-acc
 
 -- Non-destructively peek 1-RTT short-header key phase bit before unprotecting.
 #[no-alloc]
-peek-short-key-phase: QuicCryptoKey -> I64 -> U32 -> U32 -> [MVar] U8
+peek-short-key-phase: CryptoKey -> I64 -> U32 -> U32 -> [MVar] U8
 peek-short-key-phase key pkt-addr pkt-len dcid-len =
   let pn-off = wrapping-add-u32 1 dcid-len in
   if lt-u32 pkt-len (wrapping-add-u32 pn-off 20) then 255
   else do
     raw-b0 <- raw-load-u8 pkt-addr
     let sample-off = wrapping-add-u32 pn-off 4
-    mask <- quic-hp-mask-raw key (wrapping-add-i64 pkt-addr (u32-to-i64 sample-off))
+    mask <- hp-mask-raw key (wrapping-add-i64 pkt-addr (u32-to-i64 sample-off))
     let b0 = bit-xor-u8 raw-b0 (bit-and-u8 (wrapping-u64-to-u8 mask) 0x1f)
     if ne-u8 (bit-and-u8 b0 0x04) 0 then 1 else 0
 
@@ -1392,30 +1410,30 @@ spr-make n st = SinglePktRes n st 0 0
 #[no-alloc]
 on-retry-packet: U64 -> I64 -> U32 -> [MVar] SinglePktRes
 on-retry-packet base pkt-addr pkt-len =
-  if ne-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0 then spr-make pkt-len quic-rx-dropped
+  if ne-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0 then spr-make pkt-len rx-dropped
   else do
-    rh <- quic-decode-retry-header pkt-addr pkt-len
-    if eq-u8 rh.qph-ok 0 then spr-make pkt-len quic-rx-dropped
+    rh <- decode-retry-header pkt-addr pkt-len
+    if eq-u8 rh.ok 0 then spr-make pkt-len rx-dropped
       else do
         rkey <- load-retry-key base
         odcid <- load-cid base c-off-odcid
-        if quic-retry-tag-verify-raw rkey odcid pkt-addr pkt-len (addr-at base c-off-retry-scratch) then do
-            store-cid base c-off-dcid (quic-header-read-scid pkt-addr rh)
-            let tlen = min-u32 rh.qph-token-len 128
+        if retry-tag-verify-raw rkey odcid pkt-addr pkt-len (addr-at base c-off-retry-scratch) then do
+            store-cid base c-off-dcid (header-read-scid pkt-addr rh)
+            let tlen = min-u32 rh.token-len 128
             raw-store-u32 (addr-at base c-off-rtok-len) tlen
-            copy-raw (addr-at base c-off-rtok-buf) (wrapping-add-i64 pkt-addr (u32-to-i64 rh.qph-token-off)) tlen
+            copy-raw (addr-at base c-off-rtok-buf) (wrapping-add-i64 pkt-addr (u32-to-i64 rh.token-off)) tlen
             raw-store-u8 (addr-at base c-off-needs-kstep) 3
-            spr-make pkt-len quic-rx-retry
-          else spr-make pkt-len quic-rx-dropped
+            spr-make pkt-len rx-retry
+          else spr-make pkt-len rx-dropped
 
 #[no-alloc]
 on-long-packet: U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] SinglePktRes
 on-long-packet base pkt-addr pkt-len src-addr now-ns =
-  if lt-u32 pkt-len 7 then spr-make 0 quic-rx-dropped
+  if lt-u32 pkt-len 7 then spr-make 0 rx-dropped
   else do
     b0 <- raw-load-u8 pkt-addr
     ver-raw <- swap-bytes-u32 (raw-load-u32 (wrapping-add-i64 pkt-addr 1))
-    let pt = packet-type-from-long-bits (QuicVersion ver-raw) (wrapping-shr-u8 (bit-and-u8 b0 0x30) 4)
+    let pt = packet-type-from-long-bits (quic-types/Version ver-raw) (wrapping-shr-u8 (bit-and-u8 b0 0x30) 4)
     if eq-u8 pt.packet-type-raw pkt-type-code-retry then on-retry-packet base pkt-addr pkt-len
       else
         let sp = (if eq-u8 pt.packet-type-raw pkt-type-code-initial then pn-space-code-initial
@@ -1427,31 +1445,31 @@ on-long-packet base pkt-addr pkt-len src-addr now-ns =
         if has-key-flag base kslot then do
           key <- load-qkey base kslot
           lpn <- raw-load-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx (wrapping-shl-u64 (u8-to-u64 sp) 3)))
-          hdr <- quic-packet-unprotect-in-place key pkt-addr pkt-len 0 lpn
-          if eq-u8 hdr.qph-ok 0 then spr-make pkt-len quic-rx-dropped
+          hdr <- packet-unprotect-in-place key pkt-addr pkt-len 0 lpn
+          if eq-u8 hdr.ok 0 then spr-make pkt-len rx-dropped
             else do
               (if both (eq-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0) (eq-u8 pt.packet-type-raw pkt-type-code-initial) then
-                  store-cid base c-off-dcid (quic-header-read-scid pkt-addr hdr)
+                  store-cid base c-off-dcid (header-read-scid pkt-addr hdr)
                 else ())
               (if eq-u8 pt.packet-type-raw pkt-type-code-handshake then
                   raw-store-u8 (addr-at base c-off-addr-val) 1
                 else ())
               am <- load-ackmap base sp
-              if ack-map-is-duplicate am hdr.qph-full-pn then spr-make hdr.qph-packet-len quic-rx-duplicate
+              if is-duplicate am hdr.full-pn then spr-make hdr.packet-len rx-duplicate
                 else do
-                  let pay-addr = wrapping-add-i64 pkt-addr (u32-to-i64 hdr.qph-hdr-len)
-                  ae <- process-frames-loop base sp hdr.qph-type pay-addr 0 hdr.qph-payload-len src-addr now-ns 0
-                  if eq-u8 ae 255 then spr-make hdr.qph-packet-len quic-rx-proto-err
+                  let pay-addr = wrapping-add-i64 pkt-addr (u32-to-i64 hdr.hdr-len)
+                  ae <- process-frames-loop base sp hdr.qph-type pay-addr 0 hdr.payload-len src-addr now-ns 0
+                  if eq-u8 ae 255 then spr-make hdr.packet-len rx-proto-err
                     else do
-                      store-ackmap base sp (ack-map-on-recv am hdr.qph-full-pn now-ns ae)
-                      (if either (eq-u64 lpn quic-pn-none) (gt-u64 hdr.qph-full-pn lpn) then
-                          raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx (wrapping-shl-u64 (u8-to-u64 sp) 3))) hdr.qph-full-pn
+                      store-ackmap base sp (on-recv am hdr.full-pn now-ns ae)
+                      (if either (eq-u64 lpn pn-none) (gt-u64 hdr.full-pn lpn) then
+                          raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx (wrapping-shl-u64 (u8-to-u64 sp) 3))) hdr.full-pn
                         else ())
-                      spr-make hdr.qph-packet-len quic-rx-ok
-        else spr-make pkt-len quic-rx-dropped
+                      spr-make hdr.packet-len rx-ok
+        else spr-make pkt-len rx-dropped
 
 #[no-alloc]
-commit-rx-key-update: U64 -> QuicCryptoKey -> QuicCryptoKey -> U8 -> [MVar] Unit
+commit-rx-key-update: U64 -> CryptoKey -> CryptoKey -> U8 -> [MVar] Unit
 commit-rx-key-update base cur-key use-key pkt-kp = do
   store-qkey base kslot-rx-app use-key
   store-qkey base kslot-rx-next cur-key
@@ -1496,37 +1514,37 @@ on-short-packet base pkt-addr pkt-len src-addr now-ns =
     cur-key <- load-qkey base kslot-rx-app
     cur-kp <- raw-load-u8 (addr-at base c-off-rx-kp)
     pkt-kp <- peek-short-key-phase cur-key pkt-addr pkt-len dlen
-    if eq-u8 pkt-kp 255 then spr-make pkt-len quic-rx-dropped
+    if eq-u8 pkt-kp 255 then spr-make pkt-len rx-dropped
       else do
         let switched = ne-u8 pkt-kp cur-kp
         use-key <- if switched then load-qkey base kslot-rx-next else cur-key
-        if both switched (if has-key-flag base kslot-rx-next then b-false else b-true) then spr-make pkt-len quic-rx-dropped
+        if both switched (if has-key-flag base kslot-rx-next then b-false else b-true) then spr-make pkt-len rx-dropped
           else do
             lpn <- raw-load-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 16))
-            hdr <- quic-packet-unprotect-in-place use-key pkt-addr pkt-len dlen lpn
-            if eq-u8 hdr.qph-ok 0 then spr-make pkt-len quic-rx-dropped
+            hdr <- packet-unprotect-in-place use-key pkt-addr pkt-len dlen lpn
+            if eq-u8 hdr.ok 0 then spr-make pkt-len rx-dropped
               else do
                 if switched then commit-rx-key-update base cur-key use-key pkt-kp else ()
                 am <- load-ackmap base pn-space-code-app-data
-                if ack-map-is-duplicate am hdr.qph-full-pn then spr-make pkt-len quic-rx-duplicate
+                if is-duplicate am hdr.full-pn then spr-make pkt-len rx-duplicate
                   else do
                     detect-migration base src-addr pkt-len
-                    let pay-addr = wrapping-add-i64 pkt-addr (u32-to-i64 hdr.qph-hdr-len)
-                    ae <- process-frames-loop base pn-space-code-app-data pkt-type-code-short pay-addr 0 hdr.qph-payload-len src-addr now-ns 0
-                    if eq-u8 ae 255 then spr-make pkt-len quic-rx-proto-err
+                    let pay-addr = wrapping-add-i64 pkt-addr (u32-to-i64 hdr.hdr-len)
+                    ae <- process-frames-loop base pn-space-code-app-data pkt-type-code-short pay-addr 0 hdr.payload-len src-addr now-ns 0
+                    if eq-u8 ae 255 then spr-make pkt-len rx-proto-err
                       else do
-                        store-ackmap base pn-space-code-app-data (ack-map-on-recv am hdr.qph-full-pn now-ns ae)
-                        (if either (eq-u64 lpn quic-pn-none) (gt-u64 hdr.qph-full-pn lpn) then
-                            raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 16)) hdr.qph-full-pn
+                        store-ackmap base pn-space-code-app-data (on-recv am hdr.full-pn now-ns ae)
+                        (if either (eq-u64 lpn pn-none) (gt-u64 hdr.full-pn lpn) then
+                            raw-store-u64 (addr-at base (wrapping-add-u64 c-off-largest-rx 16)) hdr.full-pn
                           else ())
-                        spr-make pkt-len quic-rx-ok
-  else spr-make pkt-len quic-rx-dropped
+                        spr-make pkt-len rx-ok
+  else spr-make pkt-len rx-dropped
 
 -- Handle one uncoalesced QUIC packet inside a received UDP datagram.
 #[no-alloc]
 on-single-packet: U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] SinglePktRes
 on-single-packet base pkt-addr pkt-len src-addr now-ns =
-  if eq-u32 pkt-len 0 then spr-make 0 quic-rx-dropped
+  if eq-u32 pkt-len 0 then spr-make 0 rx-dropped
   else if ne-u8 (bit-and-u8 (raw-load-u8 pkt-addr) 0x80) 0 then
     on-long-packet base pkt-addr pkt-len src-addr now-ns
   else on-short-packet base pkt-addr pkt-len src-addr now-ns
@@ -1542,10 +1560,10 @@ on-datagram-loop base cur-addr rem src-addr now-ns best-res =
     let
       consumed = r.spr-consumed
       st = r.spr-status
-      next-res = (if eq-u8 st quic-rx-retry then quic-rx-retry
-        else if eq-u8 st quic-rx-proto-err then quic-rx-proto-err
-        else if eq-u8 st quic-rx-ok then quic-rx-ok
-        else if eq-u8 best-res quic-rx-dropped then st
+      next-res = (if eq-u8 st rx-retry then rx-retry
+        else if eq-u8 st rx-proto-err then rx-proto-err
+        else if eq-u8 st rx-ok then rx-ok
+        else if eq-u8 best-res rx-dropped then st
         else best-res)
     if either (eq-u32 consumed 0) (ge-u32 consumed rem) then next-res
       else on-datagram-loop base (wrapping-add-i64 cur-addr (u32-to-i64 consumed)) (wrapping-sub-u32 rem consumed) src-addr now-ns next-res
@@ -1554,11 +1572,11 @@ on-datagram-loop base cur-addr rem src-addr now-ns best-res =
 -- Unprotects header & payload, handles coalesced packets, updates ACK maps,
 -- recovery/BBRv2, streams, datagrams, KeyUpdate, and NAT migration.
 #[no-alloc]
-quic-conn-on-datagram: QuicConn -> I64 -> U32 -> U64 -> U64 -> [MVar] U8
-quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns =
-  let base = conn.qc-base in
-  if either (eq-u64 base 0) (eq-u32 pkt-len 0) then quic-rx-dropped
-  else if eq-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-closed then quic-rx-dropped
+on-datagram: Conn -> I64 -> U32 -> U64 -> U64 -> [MVar] U8
+on-datagram conn pkt-addr pkt-len src-addr now-ns =
+  let base = conn.base in
+  if either (eq-u64 base 0) (eq-u32 pkt-len 0) then rx-dropped
+  else if eq-u8 (raw-load-u8 (addr-at base c-off-state)) state-closed then rx-dropped
   else do
     raw-store-u64 (addr-at base c-off-last-act) now-ns
     raw-store-u64 (addr-at base c-off-pkts-rx) (wrapping-add-u64 (raw-load-u64 (addr-at base c-off-pkts-rx)) 1)
@@ -1567,7 +1585,7 @@ quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns =
         prev <- raw-load-u64 (addr-at base c-off-bytes-rx-unv)
         raw-store-u64 (addr-at base c-off-bytes-rx-unv) (saturating-add-u64 prev (u32-to-u64 pkt-len))
       else ())
-    on-datagram-loop base pkt-addr pkt-len src-addr now-ns quic-rx-dropped
+    on-datagram-loop base pkt-addr pkt-len src-addr now-ns rx-dropped
 
 -- =========================================================================
 -- 6. Egress Paced Packet Builder (`quic-conn-poll-tx`, #[no-alloc])
@@ -1578,11 +1596,11 @@ quic-conn-on-datagram conn pkt-addr pkt-len src-addr now-ns =
 encode-ack-from-map: U64 -> AckMap -> I64 -> U32 -> U32 -> U64 -> [MVar] U32
 encode-ack-from-map base am buf-addr off cap now-ns = do
   let scratch = addr-at base c-off-ack-scratch
-  rcnt <- ack-map-extract-ranges-raw am scratch 8
+  rcnt <- extract-ranges-raw am scratch 8
   let
-    delay-us = wrapping-shr-u64 (div-u64 (ack-map-ack-delay-ns am now-ns) 1000) 3
-    first-r = ack-map-first-range am
-  w0 <- quic-frame-encode-ack-header buf-addr off cap b-false am.ack-largest delay-us (u32-to-u64 rcnt) first-r
+    delay-us = wrapping-shr-u64 (div-u64 (ack-map/ack-delay-ns am now-ns) 1000) 3
+    first-r = ack-map/first-range am
+  w0 <- frame-encode-ack-header buf-addr off cap b-false am.ack-largest delay-us (u32-to-u64 rcnt) first-r
   if eq-u32 w0 0 then 0
     else encode-extra-ack-loop scratch 0 rcnt buf-addr (wrapping-add-u32 off w0) cap off
 
@@ -1594,7 +1612,7 @@ encode-extra-ack-loop scratch i rcnt buf-addr pos cap start-off =
     let eoff = wrapping-shl-u64 (u32-to-u64 i) 4
     gap <- raw-load-u64 (wrapping-add-i64 scratch (wrapping-u64-to-i64 eoff))
     rlen <- raw-load-u64 (wrapping-add-i64 scratch (wrapping-u64-to-i64 (wrapping-add-u64 eoff 8)))
-    w <- quic-ack-range-encode-raw buf-addr pos cap gap rlen
+    w <- ack-range-encode-raw buf-addr pos cap gap rlen
     if eq-u32 w 0 then wrapping-sub-u32 pos start-off
       else encode-extra-ack-loop scratch (wrapping-add-u32 i 1) rcnt buf-addr (wrapping-add-u32 pos w) cap start-off
 
@@ -1629,7 +1647,7 @@ debit-amp-budget base dst-addr sent-bytes = do
 
 -- Seal & record a Long Header packet (`Initial` or `Handshake`).
 #[no-alloc]
-seal-long-packet: U64 -> U8 -> U8 -> U32 -> I64 -> U32 -> U32 -> U32 -> U64 -> U32 -> U32 -> U64 -> [MVar] QuicTxPacket
+seal-long-packet: U64 -> U8 -> U8 -> U32 -> I64 -> U32 -> U32 -> U32 -> U64 -> U32 -> U32 -> U64 -> [MVar] TxPacket
 seal-long-packet base sp pkt-type kslot out-addr max-pkt hdr-len pay-len full-pn csent cr-take now-ns = do
   dst-addr <- raw-load-u64 (addr-at base c-off-peer-addr)
   let
@@ -1637,9 +1655,9 @@ seal-long-packet base sp pkt-type kslot out-addr max-pkt hdr-len pay-len full-pn
     pn-off = wrapping-sub-u32 hdr-len pn-len
     len-off = wrapping-sub-u32 pn-off 2
     wire-len = wrapping-add-u32 (wrapping-add-u32 pn-len pay-len) 16
-  quic-varint-encode2b out-addr len-off max-pkt (u32-to-u64 wire-len)
-  total <- quic-packet-protect-in-place (load-qkey base kslot) out-addr pn-off hdr-len pay-len full-pn
-  if eq-u32 total 0 then quic-tx-packet-empty ()
+  varint-encode2b out-addr len-off max-pkt (u32-to-u64 wire-len)
+  total <- packet-protect-in-place (load-qkey base kslot) out-addr pn-off hdr-len pay-len full-pn
+  if eq-u32 total 0 then tx-packet-empty ()
     else do
       let pn-off-slot = wrapping-add-u64 c-off-next-pn (wrapping-shl-u64 (u8-to-u64 sp) 3)
       raw-store-u64 (addr-at base pn-off-slot) (wrapping-add-u64 full-pn 1)
@@ -1647,33 +1665,33 @@ seal-long-packet base sp pkt-type kslot out-addr max-pkt hdr-len pay-len full-pn
       if gt-u32 cr-take 0 then raw-store-u32 (addr-at base tx-sent-off) (wrapping-add-u32 csent cr-take) else ()
       let ae = if gt-u32 cr-take 0 then (1: U8) else 0
       rec <- raw-load-u64 (addr-at base c-off-rec)
-      recovery-on-packet-sent-raw rec sp full-pn total now-ns ae ae
+      on-packet-sent-raw rec sp full-pn total now-ns ae ae
       let mflags = if gt-u32 cr-take 0 then mf-crypto else 0
-      record-sent-meta base sp full-pn now-ns stream-slot-none 0 0 csent cr-take stream-slot-none mflags
+      record-sent-meta base sp full-pn now-ns slot-none 0 0 csent cr-take slot-none mflags
       debit-amp-budget base dst-addr total
       raw-store-u64 (addr-at base c-off-pkts-tx) (wrapping-add-u64 (raw-load-u64 (addr-at base c-off-pkts-tx)) 1)
-      QuicTxPacket dst-addr now-ns total pkt-type 0 0 1
+      TxPacket dst-addr now-ns total pkt-type 0 0 1
 
 -- Build & protect a Long Header packet (`Initial` or `Handshake`) into `out-addr`.
 #[no-alloc]
-build-long-packet: U64 -> U8 -> U8 -> I64 -> U32 -> U64 -> [MVar] QuicTxPacket
+build-long-packet: U64 -> U8 -> U8 -> I64 -> U32 -> U64 -> [MVar] TxPacket
 build-long-packet base sp pkt-type out-addr max-pkt now-ns =
   let kslot = if eq-u8 sp pn-space-code-initial then kslot-tx-init else kslot-tx-hs in
   if has-key-flag base kslot then do
     am <- load-ackmap base sp
-    let need-ack = ack-map-needs-ack am
+    let need-ack = needs-ack am
     let tx-len-off = if eq-u8 sp pn-space-code-initial then c-off-cinit-tx-len else c-off-chs-tx-len
     let tx-sent-off = if eq-u8 sp pn-space-code-initial then c-off-cinit-tx-sent else c-off-chs-tx-sent
     let tx-buf-off = if eq-u8 sp pn-space-code-initial then c-off-cinit-tx-buf else c-off-chs-tx-buf
     clen-tot <- raw-load-u32 (addr-at base tx-len-off)
     csent <- raw-load-u32 (addr-at base tx-sent-off)
     let has-crypto = gt-u32 clen-tot csent
-    if both (if need-ack then b-false else b-true) (if has-crypto then b-false else b-true) then quic-tx-packet-empty ()
+    if both (if need-ack then b-false else b-true) (if has-crypto then b-false else b-true) then tx-packet-empty ()
       else do
         full-pn <- raw-load-u64 (addr-at base (wrapping-add-u64 c-off-next-pn (wrapping-shl-u64 (u8-to-u64 sp) 3)))
         tok-len <- if eq-u8 sp pn-space-code-initial then raw-load-u32 (addr-at base c-off-rtok-len) else 0
-        hdr-len <- quic-encode-long-header out-addr max-pkt (quic-version-v1 ()) (PacketType pkt-type) (load-cid base c-off-dcid) (load-cid base c-off-scid) (addr-at base c-off-rtok-buf) tok-len 20 2 full-pn 2
-        if either (eq-u32 hdr-len 0) (le-u32 max-pkt (wrapping-add-u32 hdr-len 20)) then quic-tx-packet-empty ()
+        hdr-len <- encode-long-header out-addr max-pkt (version-v1 ()) (PacketType pkt-type) (load-cid base c-off-dcid) (load-cid base c-off-scid) (addr-at base c-off-rtok-buf) tok-len 20 2 full-pn 2
+        if either (eq-u32 hdr-len 0) (le-u32 max-pkt (wrapping-add-u32 hdr-len 20)) then tx-packet-empty ()
           else do
             let
               pay-cap = wrapping-sub-u32 (wrapping-sub-u32 max-pkt hdr-len) 16
@@ -1681,13 +1699,13 @@ build-long-packet base sp pkt-type out-addr max-pkt now-ns =
             p1 <- (if need-ack then do
                 wa <- encode-ack-from-map base am pay-addr 0 pay-cap now-ns
                 if gt-u32 wa 0 then do
-                    store-ackmap base sp (ack-map-mark-acked am)
+                    store-ackmap base sp (mark-acked am)
                     wa
                   else 0
               else 0)
             let cr-take = if has-crypto then min-u32 (saturating-sub-u32 clen-tot csent) (saturating-sub-u32 pay-cap (wrapping-add-u32 p1 8)) else 0
             p2 <- (if gt-u32 cr-take 0 then
-                wrapping-add-u32 p1 (quic-frame-encode-crypto pay-addr p1 pay-cap (u32-to-u64 csent) (addr-at base (wrapping-add-u64 tx-buf-off (u32-to-u64 csent))) cr-take)
+                wrapping-add-u32 p1 (frame-encode-crypto pay-addr p1 pay-cap (u32-to-u64 csent) (addr-at base (wrapping-add-u64 tx-buf-off (u32-to-u64 csent))) cr-take)
               else p1)
             is-cli-init <- both (eq-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0) (eq-u8 sp pn-space-code-initial)
             let
@@ -1695,19 +1713,19 @@ build-long-packet base sp pkt-type out-addr max-pkt now-ns =
               tgt1 = if both is-cli-init (ge-u32 max-pkt 1200) then wrapping-sub-u32 (wrapping-sub-u32 1200 hdr-len) 16 else tgt0
               tgt = if gt-u32 tgt1 tgt0 then tgt1 else tgt0
               pad-need = saturating-sub-u32 tgt p2
-            p3 <- if gt-u32 pad-need 0 then wrapping-add-u32 p2 (quic-frame-encode-padding pay-addr p2 pay-cap pad-need) else p2
+            p3 <- if gt-u32 pad-need 0 then wrapping-add-u32 p2 (frame-encode-padding pay-addr p2 pay-cap pad-need) else p2
             dst-addr <- raw-load-u64 (addr-at base c-off-peer-addr)
             if check-amp-budget base dst-addr (wrapping-add-u32 (wrapping-add-u32 hdr-len p3) 16) then
                 seal-long-packet base sp pkt-type kslot out-addr max-pkt hdr-len p3 full-pn csent cr-take now-ns
               else do
                 if need-ack then store-ackmap base sp am else ()
                 raw-store-u64 (addr-at base c-off-amp-blocks) (wrapping-add-u64 (raw-load-u64 (addr-at base c-off-amp-blocks)) 1)
-                QuicTxPacket dst-addr now-ns 0 pkt-type 1 0 0
-  else quic-tx-packet-empty ()
+                TxPacket dst-addr now-ns 0 pkt-type 1 0 0
+  else tx-packet-empty ()
 
 -- Helper: encode STREAM chunk header + payload bytes from send ring into `pay-addr[pos..pay-cap)`.
 #[no-alloc]
-encode-stream-chunk-raw: QuicStreamTable -> QuicStreamTxChunk -> I64 -> U32 -> U32 -> [MVar] U32
+encode-stream-chunk-raw: Table -> TxChunk -> I64 -> U32 -> U32 -> [MVar] U32
 encode-stream-chunk-raw stbl stx pay-addr pos pay-cap = do
   let
     has-off = gt-u64 stx.stx-offset 0
@@ -1716,13 +1734,13 @@ encode-stream-chunk-raw stbl stx pay-addr pos pay-cap = do
     fb2 = if ne-u8 stx.stx-fin 0 then bit-or-u8 fb1 stream-flag-fin else fb1
   raw-store-u8 (wrapping-add-i64 pay-addr (u32-to-i64 pos)) (bit-or-u8 0x08 fb2)
   let q1 = wrapping-add-u32 pos 1
-  w1 <- quic-varint-encode-raw pay-addr q1 pay-cap stx.stx-stream-id
+  w1 <- varint-encode-raw pay-addr q1 pay-cap stx.stx-stream-id
   let q2 = wrapping-add-u32 q1 w1
-  w2 <- if has-off then quic-varint-encode-raw pay-addr q2 pay-cap stx.stx-offset else 0
+  w2 <- if has-off then varint-encode-raw pay-addr q2 pay-cap stx.stx-offset else 0
   let q3 = wrapping-add-u32 q2 w2
-  w3 <- quic-varint-encode-raw pay-addr q3 pay-cap (u32-to-u64 stx.stx-len)
+  w3 <- varint-encode-raw pay-addr q3 pay-cap (u32-to-u64 stx.stx-len)
   let q4 = wrapping-add-u32 q3 w3
-  quic-stream-copy-send-raw stbl stx.stx-slot stx.stx-offset (wrapping-add-i64 pay-addr (u32-to-i64 q4)) stx.stx-len
+  stream-copy-send-raw stbl stx.stx-slot stx.stx-offset (wrapping-add-i64 pay-addr (u32-to-i64 q4)) stx.stx-len
   wrapping-add-u32 q4 stx.stx-len
 
 #[repr(C, value)]
@@ -1739,47 +1757,47 @@ pack-app-ctrl-frames: U64 -> U8 -> U8 -> U64 -> I64 -> U32 -> U64 -> [MVar] AppC
 pack-app-ctrl-frames base is-onertt is-mig-probe dst-addr pay-addr pay-cap now-ns = do
   let sp = pn-space-code-app-data
   am <- load-ackmap base sp
-  p1 <- (if both (ne-u8 is-onertt 0) (both (eq-u8 is-mig-probe 0) (ack-map-needs-ack am)) then do
+  p1 <- (if both (ne-u8 is-onertt 0) (both (eq-u8 is-mig-probe 0) (needs-ack am)) then do
       wa <- encode-ack-from-map base am pay-addr 0 pay-cap now-ns
       if gt-u32 wa 0 then do
-          store-ackmap base sp (ack-map-mark-acked am)
+          store-ackmap base sp (mark-acked am)
           wa
         else 0
     else 0)
   p2 <- (if both (ne-u8 is-onertt 0) (ne-u8 (raw-load-u8 (addr-at base c-off-close-pend)) 0) then do
-      wc <- quic-frame-encode-connection-close-transport pay-addr p1 pay-cap (QuicTransportError (raw-load-u64 (addr-at base c-off-close-err))) 0 0 0
+      wc <- frame-encode-connection-close-transport pay-addr p1 pay-cap (TransportError (raw-load-u64 (addr-at base c-off-close-err))) 0 0 0
       if gt-u32 wc 0 then raw-store-u8 (addr-at base c-off-close-pend) 0 else ()
       wrapping-add-u32 p1 wc
     else p1)
   p3 <- (if both (ne-u8 is-onertt 0) (both (ne-u8 (raw-load-u8 (addr-at base c-off-pr-pend)) 0) (eq-u64 dst-addr (raw-load-u64 (addr-at base c-off-pr-addr)))) then do
-      wp <- quic-frame-encode-path-response pay-addr p2 pay-cap (raw-load-u64 (addr-at base c-off-pr-nonce))
+      wp <- frame-encode-path-response pay-addr p2 pay-cap (raw-load-u64 (addr-at base c-off-pr-nonce))
       if gt-u32 wp 0 then raw-store-u8 (addr-at base c-off-pr-pend) 0 else ()
       wrapping-add-u32 p2 wp
     else p2)
   pc-ok <- both (ne-u8 is-onertt 0) (both (ne-u8 (raw-load-u8 (addr-at base c-off-pc-pend)) 0) (eq-u64 dst-addr (raw-load-u64 (addr-at base c-off-mig-addr))))
   p4 <- (if pc-ok then do
-      wp <- quic-frame-encode-path-challenge pay-addr p3 pay-cap (raw-load-u64 (addr-at base c-off-pc-nonce))
+      wp <- frame-encode-path-challenge pay-addr p3 pay-cap (raw-load-u64 (addr-at base c-off-pc-nonce))
       if gt-u32 wp 0 then raw-store-u8 (addr-at base c-off-pc-pend) 0 else ()
       wrapping-add-u32 p3 wp
     else p3)
   hsd-ok <- both (ne-u8 is-onertt 0) (both (eq-u8 is-mig-probe 0) (ne-u8 (raw-load-u8 (addr-at base c-off-hs-done-pend)) 0))
   p5 <- (if hsd-ok then do
-      wh <- quic-frame-encode-handshake-done pay-addr p4 pay-cap
+      wh <- frame-encode-handshake-done pay-addr p4 pay-cap
       if gt-u32 wh 0 then raw-store-u8 (addr-at base c-off-hs-done-pend) 0 else ()
       wrapping-add-u32 p4 wh
     else p4)
-  stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
-  fc <- if both (ne-u8 is-onertt 0) (eq-u8 is-mig-probe 0) then quic-stream-poll-flow-control stbl else quic-flow-ctrl-none ()
-  p6 <- (if eq-u8 fc.qfc-kind fc-kind-max-data then wrapping-add-u32 p5 (quic-frame-encode-max-data pay-addr p5 pay-cap fc.qfc-limit)
-    else if eq-u8 fc.qfc-kind fc-kind-max-stream-data then wrapping-add-u32 p5 (quic-frame-encode-max-stream-data pay-addr p5 pay-cap (StreamId fc.qfc-stream-id) fc.qfc-limit)
-    else if eq-u8 fc.qfc-kind fc-kind-reset-stream then wrapping-add-u32 p5 (quic-frame-encode-reset-stream pay-addr p5 pay-cap (StreamId fc.qfc-stream-id) fc.qfc-limit (quic-stream-send-sent-off stbl fc.qfc-slot))
+  stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
+  fc <- if both (ne-u8 is-onertt 0) (eq-u8 is-mig-probe 0) then stream-poll-flow-control stbl else flow-ctrl-none ()
+  p6 <- (if eq-u8 fc.qfc-kind fc-kind-max-data then wrapping-add-u32 p5 (frame-encode-max-data pay-addr p5 pay-cap fc.qfc-limit)
+    else if eq-u8 fc.qfc-kind fc-kind-max-stream-data then wrapping-add-u32 p5 (frame-encode-max-stream-data pay-addr p5 pay-cap (StreamId fc.qfc-stream-id) fc.qfc-limit)
+    else if eq-u8 fc.qfc-kind fc-kind-reset then wrapping-add-u32 p5 (frame-encode-reset-stream pay-addr p5 pay-cap (StreamId fc.qfc-stream-id) fc.qfc-limit (stream-send-sent-off stbl fc.qfc-slot))
     else p5)
   let
     f0 = if pc-ok then mf-path-challenge else (0: U32)
     f1 = if hsd-ok then bit-or-u32 f0 mf-hs-done else f0
     f2 = (if eq-u8 fc.qfc-kind fc-kind-max-data then bit-or-u32 f1 mf-max-data
       else if eq-u8 fc.qfc-kind fc-kind-max-stream-data then bit-or-u32 f1 mf-max-stream-data
-      else if eq-u8 fc.qfc-kind fc-kind-reset-stream then bit-or-u32 f1 mf-reset-stream
+      else if eq-u8 fc.qfc-kind fc-kind-reset then bit-or-u32 f1 mf-reset-stream
       else f1)
   AppCtrlPack p6 p1 f2 fc.qfc-slot
 
@@ -1795,7 +1813,7 @@ pack-app-datagram base pay-addr pos pay-cap = do
         doff = wrapping-add-u64 c-off-dg-tx (wrapping-mul-u64 (u32-to-u64 dslot) dg-slot-stride)
       dlen <- raw-load-u32 (addr-at base doff)
       if le-u32 (wrapping-add-u32 dlen 4) (saturating-sub-u32 pay-cap pos) then do
-          wd <- quic-frame-encode-datagram pay-addr pos pay-cap b-true (addr-at base (wrapping-add-u64 doff 16)) dlen
+          wd <- frame-encode-datagram pay-addr pos pay-cap b-true (addr-at base (wrapping-add-u64 doff 16)) dlen
           if gt-u32 wd 0 then do
               raw-store-u32 (addr-at base c-off-dg-tx-h) (wrapping-add-u32 dg-h 1)
               wrapping-add-u32 pos wd
@@ -1803,36 +1821,36 @@ pack-app-datagram base pay-addr pos pay-cap = do
         else pos
 
 #[no-alloc]
-seal-app-packet: U64 -> U8 -> U64 -> I64 -> U32 -> U32 -> U32 -> U32 -> U64 -> QuicStreamTxChunk -> AppCtrlPack -> U64 -> [MVar] QuicTxPacket
+seal-app-packet: U64 -> U8 -> U64 -> I64 -> U32 -> U32 -> U32 -> U32 -> U64 -> TxChunk -> AppCtrlPack -> U64 -> [MVar] TxPacket
 seal-app-packet base is-zero-rtt dst-addr out-addr max-pkt hdr-len pay-len ack-end full-pn stx ctrl now-ns = do
   let pn-off = wrapping-sub-u32 hdr-len 2
   (if ne-u8 is-zero-rtt 0 then do
-      quic-varint-encode2b out-addr (wrapping-sub-u32 pn-off 2) max-pkt (u32-to-u64 (wrapping-add-u32 (wrapping-add-u32 2 pay-len) 16))
+      varint-encode2b out-addr (wrapping-sub-u32 pn-off 2) max-pkt (u32-to-u64 (wrapping-add-u32 (wrapping-add-u32 2 pay-len) 16))
       ()
     else ())
   key <- load-qkey base (if ne-u8 is-zero-rtt 0 then kslot-zero-rtt else kslot-tx-app)
-  total <- quic-packet-protect-in-place key out-addr pn-off hdr-len pay-len full-pn
-  if eq-u32 total 0 then quic-tx-packet-empty ()
+  total <- packet-protect-in-place key out-addr pn-off hdr-len pay-len full-pn
+  if eq-u32 total 0 then tx-packet-empty ()
     else do
       raw-store-u64 (addr-at base (wrapping-add-u64 c-off-next-pn 16)) (wrapping-add-u64 full-pn 1)
       pto-p <- raw-load-u32 (addr-at base c-off-pto-probes)
       if gt-u32 pto-p 0 then raw-store-u32 (addr-at base c-off-pto-probes) (wrapping-sub-u32 pto-p 1) else ()
       let ae = if gt-u32 pay-len ack-end then (1: U8) else 0
       rec <- raw-load-u64 (addr-at base c-off-rec)
-      recovery-on-packet-sent-raw rec pn-space-code-app-data full-pn total now-ns ae ae
+      on-packet-sent-raw rec pn-space-code-app-data full-pn total now-ns ae ae
       let
         sf0 = if ne-u8 stx.stx-ok 0 then bit-or-u32 ctrl.acp-flags mf-stream else ctrl.acp-flags
         sf1 = if both (ne-u8 stx.stx-ok 0) (ne-u8 stx.stx-fin 0) then bit-or-u32 sf0 mf-stream-fin else sf0
       record-sent-meta base pn-space-code-app-data full-pn now-ns stx.stx-slot stx.stx-offset stx.stx-len 0 0 ctrl.acp-ctrl-slot sf1
       bbr <- raw-load-u64 (addr-at base c-off-bbr)
-      rate <- bbr-pacing-rate-raw bbr
+      rate <- pacing-rate-raw bbr
       pacer <- load-pacer base
-      let rel-ns = pacer-next-send-time-ns pacer now-ns rate
-      store-pacer base (pacer-on-packet-sent pacer now-ns rate total)
+      let rel-ns = next-send-time-ns pacer now-ns rate
+      store-pacer base (on-packet-sent pacer now-ns rate total)
       debit-amp-budget base dst-addr total
       raw-store-u64 (addr-at base c-off-pkts-tx) (wrapping-add-u64 (raw-load-u64 (addr-at base c-off-pkts-tx)) 1)
       let pt-code = if ne-u8 is-zero-rtt 0 then pkt-type-code-zero-rtt else pkt-type-code-short
-      QuicTxPacket dst-addr rel-ns total pt-code 0 0 1
+      TxPacket dst-addr rel-ns total pt-code 0 0 1
 
 #[no-alloc]
 has-app-tx-work: U64 -> U8 -> [MVar] Bool
@@ -1840,9 +1858,9 @@ has-app-tx-work base is-onertt = do
   dg-h <- raw-load-u32 (addr-at base c-off-dg-tx-h)
   dg-t <- raw-load-u32 (addr-at base c-off-dg-tx-t)
   if lt-u32 dg-h dg-t then b-true
-    else if ne-u8 (quic-stream-has-pending-tx (QuicStreamTable (raw-load-u64 (addr-at base c-off-streams)))) 0 then b-true
+    else if ne-u8 (stream-has-pending-tx (Table (raw-load-u64 (addr-at base c-off-streams)))) 0 then b-true
     else if eq-u8 is-onertt 0 then b-false
-    else if ack-map-needs-ack (load-ackmap base pn-space-code-app-data) then b-true
+    else if needs-ack (load-ackmap base pn-space-code-app-data) then b-true
     else if ne-u8 (raw-load-u8 (addr-at base c-off-hs-done-pend)) 0 then b-true
     else if ne-u8 (raw-load-u8 (addr-at base c-off-pr-pend)) 0 then b-true
     else if ne-u8 (raw-load-u8 (addr-at base c-off-pc-pend)) 0 then b-true
@@ -1854,7 +1872,7 @@ has-app-tx-work base is-onertt = do
 app-can-bypass-cc: U64 -> U8 -> [MVar] Bool
 app-can-bypass-cc base is-onertt =
   if eq-u8 is-onertt 0 then b-false
-  else if ack-map-needs-ack (load-ackmap base pn-space-code-app-data) then b-true
+  else if needs-ack (load-ackmap base pn-space-code-app-data) then b-true
   else if ne-u8 (raw-load-u8 (addr-at base c-off-pr-pend)) 0 then b-true
   else if ne-u8 (raw-load-u8 (addr-at base c-off-pc-pend)) 0 then b-true
   else if ne-u8 (raw-load-u8 (addr-at base c-off-close-pend)) 0 then b-true
@@ -1863,12 +1881,12 @@ app-can-bypass-cc base is-onertt =
 
 -- Build & protect a 1-RTT Short Header packet (or 0-RTT early data) into `out-addr`.
 #[no-alloc]
-build-app-packet: U64 -> I64 -> U32 -> U64 -> [MVar] QuicTxPacket
+build-app-packet: U64 -> I64 -> U32 -> U64 -> [MVar] TxPacket
 build-app-packet base out-addr max-pkt now-ns = do
   st <- raw-load-u8 (addr-at base c-off-state)
-  is-zero-rtt <- if both (lt-u8 st conn-state-established) (both (eq-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0) (has-key-flag base kslot-zero-rtt)) then (1: U8) else 0
-  is-onertt <- if both (ge-u8 st conn-state-established) (has-key-flag base kslot-tx-app) then (1: U8) else 0
-  if both (eq-u8 is-onertt 0) (eq-u8 is-zero-rtt 0) then quic-tx-packet-empty ()
+  is-zero-rtt <- if both (lt-u8 st state-established) (both (eq-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0) (has-key-flag base kslot-zero-rtt)) then (1: U8) else 0
+  is-onertt <- if both (ge-u8 st state-established) (has-key-flag base kslot-tx-app) then (1: U8) else 0
+  if both (eq-u8 is-onertt 0) (eq-u8 is-zero-rtt 0) then tx-packet-empty ()
     else if has-app-tx-work base is-onertt then do
       need-pr <- both (ne-u8 is-onertt 0) (ne-u8 (raw-load-u8 (addr-at base c-off-pr-pend)) 0)
       need-pc <- both (ne-u8 is-onertt 0) (ne-u8 (raw-load-u8 (addr-at base c-off-pc-pend)) 0)
@@ -1877,58 +1895,58 @@ build-app-packet base out-addr max-pkt now-ns = do
         else raw-load-u64 (addr-at base c-off-peer-addr))
       rec <- raw-load-u64 (addr-at base c-off-rec)
       bbr <- raw-load-u64 (addr-at base c-off-bbr)
-      rate <- bbr-pacing-rate-raw bbr
+      rate <- pacing-rate-raw bbr
       pacer <- load-pacer base
-      cc-ok <- either (app-can-bypass-cc base is-onertt) (both (lt-u64 (recovery-bytes-in-flight-raw rec) (bbr-cwnd-raw bbr)) (pacer-can-send-now pacer now-ns rate max-pkt))
+      cc-ok <- either (app-can-bypass-cc base is-onertt) (both (lt-u64 (bytes-in-flight-raw rec) (cwnd-raw bbr)) (can-send-now pacer now-ns rate max-pkt))
       if cc-ok then do
           is-mig-probe <- if both need-pc (ne-u64 dst-addr (raw-load-u64 (addr-at base c-off-peer-addr))) then (1: U8) else 0
           let amp-need = if ne-u8 is-mig-probe 0 then (40: U32) else max-pkt
           if check-amp-budget base dst-addr amp-need then do
               full-pn <- raw-load-u64 (addr-at base (wrapping-add-u64 c-off-next-pn 16))
               hdr-len <- (if ne-u8 is-zero-rtt 0 then
-                  quic-encode-long-header out-addr max-pkt (quic-version-v1 ()) (packet-type-zero-rtt ()) (load-cid base c-off-dcid) (load-cid base c-off-scid) 0 0 20 2 full-pn 2
-                else quic-encode-short-header out-addr max-pkt (load-cid base c-off-dcid) 0 (raw-load-u8 (addr-at base c-off-tx-kp)) full-pn 2)
-              if either (eq-u32 hdr-len 0) (le-u32 max-pkt (wrapping-add-u32 hdr-len 20)) then quic-tx-packet-empty ()
+                  encode-long-header out-addr max-pkt (version-v1 ()) (packet-type-zero-rtt ()) (load-cid base c-off-dcid) (load-cid base c-off-scid) 0 0 20 2 full-pn 2
+                else encode-short-header out-addr max-pkt (load-cid base c-off-dcid) 0 (raw-load-u8 (addr-at base c-off-tx-kp)) full-pn 2)
+              if either (eq-u32 hdr-len 0) (le-u32 max-pkt (wrapping-add-u32 hdr-len 20)) then tx-packet-empty ()
                 else do
                   let
                     pay-cap = wrapping-sub-u32 (wrapping-sub-u32 max-pkt hdr-len) 16
                     pay-addr = wrapping-add-i64 out-addr (u32-to-i64 hdr-len)
                   ctrl <- pack-app-ctrl-frames base is-onertt is-mig-probe dst-addr pay-addr pay-cap now-ns
                   p7 <- if eq-u8 is-mig-probe 0 then pack-app-datagram base pay-addr ctrl.acp-pos pay-cap else ctrl.acp-pos
-                  stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
+                  stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
                   let st-budget = saturating-sub-u32 pay-cap (wrapping-add-u32 p7 24)
-                  stx <- if both (eq-u8 is-mig-probe 0) (gt-u32 st-budget 0) then quic-stream-poll-tx stbl st-budget else quic-stream-tx-chunk-empty ()
+                  stx <- if both (eq-u8 is-mig-probe 0) (gt-u32 st-budget 0) then stream-poll-tx stbl st-budget else stream-tx-chunk-empty ()
                   p8 <- if ne-u8 stx.stx-ok 0 then encode-stream-chunk-raw stbl stx pay-addr p7 pay-cap else p7
                   need-ping <- both (ne-u8 is-onertt 0) (either (ne-u8 (raw-load-u8 (addr-at base c-off-ping-pend)) 0) (gt-u32 (raw-load-u32 (addr-at base c-off-pto-probes)) 0))
                   p9 <- (if both (eq-u32 p8 ctrl.acp-ack-end) need-ping then do
                       raw-store-u8 (addr-at base c-off-ping-pend) 0
-                      wrapping-add-u32 p8 (quic-frame-encode-ping pay-addr p8 pay-cap)
+                      wrapping-add-u32 p8 (frame-encode-ping pay-addr p8 pay-cap)
                     else p8)
-                  if eq-u32 p9 0 then quic-tx-packet-empty ()
+                  if eq-u32 p9 0 then tx-packet-empty ()
                     else do
-                      pad-gso <- both (ne-u8 stx.stx-ok 0) (both (eq-u8 stx.stx-fin 0) (ne-u8 (quic-stream-has-pending-tx stbl) 0))
+                      pad-gso <- both (ne-u8 stx.stx-ok 0) (both (eq-u8 stx.stx-fin 0) (ne-u8 (stream-has-pending-tx stbl) 0))
                       let min-pay = if pad-gso then pay-cap else (2: U32)
-                      p10 <- if lt-u32 p9 min-pay then wrapping-add-u32 p9 (quic-frame-encode-padding pay-addr p9 pay-cap (wrapping-sub-u32 min-pay p9)) else p9
+                      p10 <- if lt-u32 p9 min-pay then wrapping-add-u32 p9 (frame-encode-padding pay-addr p9 pay-cap (wrapping-sub-u32 min-pay p9)) else p9
                       if check-amp-budget base dst-addr (wrapping-add-u32 (wrapping-add-u32 hdr-len p10) 16) then
                           seal-app-packet base is-zero-rtt dst-addr out-addr max-pkt hdr-len p10 ctrl.acp-ack-end full-pn stx ctrl now-ns
                         else do
                           raw-store-u64 (addr-at base c-off-amp-blocks) (wrapping-add-u64 (raw-load-u64 (addr-at base c-off-amp-blocks)) 1)
-                          QuicTxPacket dst-addr now-ns 0 pkt-type-code-short 1 0 0
+                          TxPacket dst-addr now-ns 0 pkt-type-code-short 1 0 0
             else do
               raw-store-u64 (addr-at base c-off-amp-blocks) (wrapping-add-u64 (raw-load-u64 (addr-at base c-off-amp-blocks)) 1)
-              QuicTxPacket dst-addr now-ns 0 pkt-type-code-short 1 0 0
+              TxPacket dst-addr now-ns 0 pkt-type-code-short 1 0 0
         else
-          QuicTxPacket dst-addr (pacer-next-send-time-ns pacer now-ns rate) 0 pkt-type-code-short 0 1 0
-    else quic-tx-packet-empty ()
+          TxPacket dst-addr (next-send-time-ns pacer now-ns rate) 0 pkt-type-code-short 0 1 0
+    else tx-packet-empty ()
 
 -- | Build the next outgoing paced QUIC packet capped to `max-pkt-len` bytes
 -- directly into caller DMA buffer `out-addr` (`#[no-alloc]`).
 #[no-alloc]
-quic-conn-poll-tx-capped: QuicConn -> I64 -> U32 -> U32 -> U64 -> [MVar] QuicTxPacket
-quic-conn-poll-tx-capped conn out-addr out-cap max-pkt-len now-ns =
-  let base = conn.qc-base in
-  if eq-u64 base 0 then quic-tx-packet-empty ()
-  else if ge-u8 (raw-load-u8 (addr-at base c-off-state)) conn-state-closed then quic-tx-packet-empty ()
+poll-tx-capped: Conn -> I64 -> U32 -> U32 -> U64 -> [MVar] TxPacket
+poll-tx-capped conn out-addr out-cap max-pkt-len now-ns =
+  let base = conn.base in
+  if eq-u64 base 0 then tx-packet-empty ()
+  else if ge-u8 (raw-load-u8 (addr-at base c-off-state)) state-closed then tx-packet-empty ()
   else do
     mtu <- raw-load-u32 (addr-at base c-off-mtu)
     let
@@ -1949,26 +1967,26 @@ quic-conn-poll-tx-capped conn out-addr out-cap max-pkt-len now-ns =
 -- `out-addr[0..out-cap)` with `SO_TXTIME` release timestamp (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-quic-conn-poll-tx: QuicConn -> I64 -> U32 -> U64 -> [MVar] QuicTxPacket
-quic-conn-poll-tx conn out-addr out-cap now-ns =
-  quic-conn-poll-tx-capped conn out-addr out-cap 0 now-ns
+poll-tx: Conn -> I64 -> U32 -> U64 -> [MVar] TxPacket
+poll-tx conn out-addr out-cap now-ns =
+  poll-tx-capped conn out-addr out-cap 0 now-ns
 
 -- =========================================================================
 -- 7. Timeout Handler (Loss / PTO / Idle / Drain) & Graceful Close (#[no-alloc])
 -- =========================================================================
 
 #[no-alloc]
-quic-conn-next-timeout-ns: QuicConn -> [MVar] U64
-quic-conn-next-timeout-ns conn =
-  let base = conn.qc-base in
+next-timeout-ns: Conn -> [MVar] U64
+next-timeout-ns conn =
+  let base = conn.base in
   if eq-u64 base 0 then 0
   else do
     st <- raw-load-u8 (addr-at base c-off-state)
-    if eq-u8 st conn-state-closed then 0
-      else if eq-u8 st conn-state-draining then raw-load-u64 (addr-at base c-off-drain-dl)
+    if eq-u8 st state-closed then 0
+      else if eq-u8 st state-draining then raw-load-u64 (addr-at base c-off-drain-dl)
       else do
         rec <- raw-load-u64 (addr-at base c-off-rec)
-        rto <- recovery-next-timeout-ns-raw rec
+        rto <- next-timeout-ns-raw rec
         idle <- saturating-add-u64 (raw-load-u64 (addr-at base c-off-last-act)) (raw-load-u64 (addr-at base c-off-idle-to))
         if eq-u64 rto 0 then idle else min-u64 rto idle
 
@@ -1976,33 +1994,33 @@ quic-conn-next-timeout-ns conn =
 -- RFC 9002 time-threshold loss detection, PTO probe generation & tail
 -- retransmission, draining completion, and idle timeout.
 #[no-alloc]
-quic-conn-on-timeout: QuicConn -> U64 -> [MVar] U8
-quic-conn-on-timeout conn now-ns =
-  let base = conn.qc-base in
-  if eq-u64 base 0 then quic-timeout-none
+on-timeout: Conn -> U64 -> [MVar] U8
+on-timeout conn now-ns =
+  let base = conn.base in
+  if eq-u64 base 0 then timeout-none
   else do
     st <- raw-load-u8 (addr-at base c-off-state)
-    if eq-u8 st conn-state-closed then quic-timeout-none
-      else if eq-u8 st conn-state-draining then
+    if eq-u8 st state-closed then timeout-none
+      else if eq-u8 st state-draining then
         if ge-u64 now-ns (raw-load-u64 (addr-at base c-off-drain-dl)) then do
-          raw-store-u8 (addr-at base c-off-state) conn-state-closed
-          quic-timeout-drained
-        else quic-timeout-none
+          raw-store-u8 (addr-at base c-off-state) state-closed
+          timeout-drained
+        else timeout-none
       else do
         idle-dl <- saturating-add-u64 (raw-load-u64 (addr-at base c-off-last-act)) (raw-load-u64 (addr-at base c-off-idle-to))
         if ge-u64 now-ns idle-dl then do
-            raw-store-u8 (addr-at base c-off-state) conn-state-closed
-            quic-timeout-idle
+            raw-store-u8 (addr-at base c-off-state) state-closed
+            timeout-idle
           else do
             rec <- raw-load-u64 (addr-at base c-off-rec)
-            rto <- recovery-next-timeout-ns-raw rec
+            rto <- next-timeout-ns-raw rec
             if both (ne-u64 rto 0) (ge-u64 now-ns rto) then do
-                out <- recovery-on-loss-timeout-raw rec now-ns
+                out <- on-loss-timeout-raw rec now-ns
                 bbr <- raw-load-u64 (addr-at base c-off-bbr)
                 (if gt-u64 out.ack-out-lost-bytes 0 then
-                    bbr-on-ack-raw bbr 0 out.ack-out-lost-bytes (recovery-bytes-in-flight-raw rec) out.ack-out-delivered-bytes out.ack-out-delivered-ns 0 0 0 0 now-ns
+                    on-ack-raw bbr 0 out.ack-out-lost-bytes (bytes-in-flight-raw rec) out.ack-out-delivered-bytes out.ack-out-delivered-ns 0 0 0 0 now-ns
                   else ())
-                if ne-u8 out.ack-out-persistent-congestion 0 then bbr-on-persistent-congestion-raw bbr now-ns else ()
+                if ne-u8 out.ack-out-persistent-congestion 0 then on-persistent-congestion-raw bbr now-ns else ()
                 if ne-u8 out.ack-out-pto-fired 0 then do
                     -- PTO fired: re-arm unacked CRYPTO, HANDSHAKE_DONE, PATH_CHALLENGE, or oldest STREAM chunk!
                     (if lt-u32 (raw-load-u32 (addr-at base c-off-cinit-tx-ack)) (raw-load-u32 (addr-at base c-off-cinit-tx-len)) then
@@ -2011,80 +2029,80 @@ quic-conn-on-timeout conn now-ns =
                     (if lt-u32 (raw-load-u32 (addr-at base c-off-chs-tx-ack)) (raw-load-u32 (addr-at base c-off-chs-tx-len)) then
                         raw-store-u32 (addr-at base c-off-chs-tx-sent) (raw-load-u32 (addr-at base c-off-chs-tx-ack))
                       else ())
-                    (if both (ne-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0) (both (eq-u8 st conn-state-established) (eq-u8 (raw-load-u8 (addr-at base c-off-hs-done-ack)) 0)) then
+                    (if both (ne-u8 (raw-load-u8 (addr-at base c-off-is-srv)) 0) (both (eq-u8 st state-established) (eq-u8 (raw-load-u8 (addr-at base c-off-hs-done-ack)) 0)) then
                         raw-store-u8 (addr-at base c-off-hs-done-pend) 1
                       else ())
                     (if ne-u8 (raw-load-u8 (addr-at base c-off-path-val)) 0 then
                         raw-store-u8 (addr-at base c-off-pc-pend) 1
                       else ())
-                    stbl <- QuicStreamTable (raw-load-u64 (addr-at base c-off-streams))
-                    quic-stream-requeue-unacked-probe stbl
+                    stbl <- Table (raw-load-u64 (addr-at base c-off-streams))
+                    stream-requeue-unacked-probe stbl
                     raw-store-u32 (addr-at base c-off-pto-probes) 2
                     rt <- raw-load-u64 (addr-at base c-off-retrans)
                     raw-store-u64 (addr-at base c-off-retrans) (wrapping-add-u64 rt 1)
-                    quic-timeout-pto
+                    timeout-pto
                   else do
-                    rtt <- recovery-rtt-raw rec
+                    rtt <- rtt-raw rec
                     let lsend = saturating-sub-u64 now-ns (rtt-estimator-loss-delay-ns rtt)
                     mh <- raw-load-u64 (addr-at base c-off-meta-head)
                     mt <- raw-load-u64 (addr-at base c-off-meta-tail)
                     scan-meta-loss-timeout-loop base mh mt lsend
                     raw-store-u64 (addr-at base c-off-meta-head) (compact-meta-head base mh mt)
-                    quic-timeout-loss
-              else quic-timeout-none
+                    timeout-loss
+              else timeout-none
 
 -- | Initiate graceful `CONNECTION_CLOSE` with transport error code `err-code`.
 #[no-alloc]
-quic-conn-close: QuicConn -> U64 -> U64 -> [MVar] Unit
-quic-conn-close conn err-code now-ns =
-  let base = conn.qc-base in
+close: Conn -> U64 -> U64 -> [MVar] Unit
+close conn err-code now-ns =
+  let base = conn.base in
   if eq-u64 base 0 then ()
   else do
     raw-store-u64 (addr-at base c-off-close-err) err-code
     raw-store-u8 (addr-at base c-off-close-pend) 1
-    raw-store-u8 (addr-at base c-off-state) conn-state-draining
-    pto <- recovery-pto-duration-ns-raw (raw-load-u64 (addr-at base c-off-rec))
+    raw-store-u8 (addr-at base c-off-state) state-draining
+    pto <- pto-duration-ns-raw (raw-load-u64 (addr-at base c-off-rec))
     raw-store-u64 (addr-at base c-off-drain-dl) (saturating-add-u64 now-ns (saturating-mul-u64 pto 3))
 
 -- =========================================================================
 -- 8. Stream & RFC 9221 DATAGRAM Wrappers + Telemetry (#[no-alloc])
 -- =========================================================================
 
-#[inline(always)] #[no-alloc] quic-conn-streams: QuicConn -> [MVar] QuicStreamTable
-quic-conn-streams conn = QuicStreamTable (raw-load-u64 (addr-at conn.qc-base c-off-streams))
+#[inline(always)] #[no-alloc] streams: Conn -> [MVar] Table
+streams conn = Table (raw-load-u64 (addr-at conn.base c-off-streams))
 
-#[inline(always)] quic-conn-recovery: QuicConn -> [MVar] RecoveryState
-quic-conn-recovery conn = RecoveryState (raw-load-u64 (addr-at conn.qc-base c-off-rec))
+#[inline(always)] recovery: Conn -> [MVar] recovery/State
+recovery conn = recovery/State (raw-load-u64 (addr-at conn.base c-off-rec))
 
-#[inline(always)] quic-conn-bbr: QuicConn -> [MVar] BbrState
-quic-conn-bbr conn = BbrState (raw-load-u64 (addr-at conn.qc-base c-off-bbr))
+#[inline(always)] bbr: Conn -> [MVar] bbr/State
+bbr conn = bbr/State (raw-load-u64 (addr-at conn.base c-off-bbr))
 
-#[inline(always)] #[no-alloc] quic-conn-open-stream: QuicConn -> U8 -> [MVar] U32
-quic-conn-open-stream conn is-uni = quic-stream-open-local (quic-conn-streams conn) is-uni
+#[inline(always)] #[no-alloc] open-stream: Conn -> U8 -> [MVar] U32
+open-stream conn is-uni = stream-open-local (streams conn) is-uni
 
-#[inline(always)] #[no-alloc] quic-conn-stream-find: QuicConn -> StreamId -> [MVar] U32
-quic-conn-stream-find conn sid = quic-stream-find-slot (quic-conn-streams conn) sid
+#[inline(always)] #[no-alloc] stream-find: Conn -> StreamId -> [MVar] U32
+stream-find conn sid = stream-find-slot (streams conn) sid
 
-#[inline(always)] #[no-alloc] quic-conn-stream-write: QuicConn -> U32 -> I64 -> U32 -> U8 -> [MVar] U32
-quic-conn-stream-write conn slot src len fin = quic-stream-write-raw (quic-conn-streams conn) slot src len fin
+#[inline(always)] #[no-alloc] stream-write: Conn -> U32 -> I64 -> U32 -> U8 -> [MVar] U32
+stream-write conn slot src len fin = stream-write-raw (streams conn) slot src len fin
 
-#[inline(always)] #[no-alloc] quic-conn-stream-read: QuicConn -> U32 -> I64 -> U32 -> [MVar] U32
-quic-conn-stream-read conn slot out cap = quic-stream-read-raw (quic-conn-streams conn) slot out cap
+#[inline(always)] #[no-alloc] stream-read: Conn -> U32 -> I64 -> U32 -> [MVar] U32
+stream-read conn slot out cap = stream-read-raw (streams conn) slot out cap
 
-#[inline(always)] #[no-alloc] quic-conn-stream-reset: QuicConn -> U32 -> U64 -> [MVar] Bool
-quic-conn-stream-reset conn slot err = quic-stream-reset (quic-conn-streams conn) slot err
+#[inline(always)] #[no-alloc] stream-reset: Conn -> U32 -> U64 -> [MVar] Bool
+stream-reset conn slot err = stream/stream-reset (streams conn) slot err
 
-#[inline(always)] #[no-alloc] quic-conn-stream-readable-bytes: QuicConn -> U32 -> [MVar] U64
-quic-conn-stream-readable-bytes conn slot = quic-stream-readable-bytes (quic-conn-streams conn) slot
+#[inline(always)] #[no-alloc] stream-readable-bytes: Conn -> U32 -> [MVar] U64
+stream-readable-bytes conn slot = stream/stream-readable-bytes (streams conn) slot
 
-#[inline(always)] #[no-alloc] quic-conn-stream-fin-reached: QuicConn -> U32 -> [MVar] Bool
-quic-conn-stream-fin-reached conn slot = quic-stream-recv-fin-reached (quic-conn-streams conn) slot
+#[inline(always)] #[no-alloc] stream-fin-reached: Conn -> U32 -> [MVar] Bool
+stream-fin-reached conn slot = stream-recv-fin-reached (streams conn) slot
 
 -- | Enqueue an RFC 9221 unreliable `DATAGRAM` frame for transmission (`#[no-alloc]`).
 #[no-alloc]
-quic-conn-send-datagram: QuicConn -> I64 -> U32 -> [MVar] Bool
-quic-conn-send-datagram conn data-addr len =
-  let base = conn.qc-base in
+send-datagram: Conn -> I64 -> U32 -> [MVar] Bool
+send-datagram conn data-addr len =
+  let base = conn.base in
   if either (eq-u64 base 0) (gt-u32 len dg-max-payload) then b-false
   else do
     h <- raw-load-u32 (addr-at base c-off-dg-tx-h)
@@ -2102,9 +2120,9 @@ quic-conn-send-datagram conn data-addr len =
 -- | Dequeue one received RFC 9221 `DATAGRAM` payload into `out-addr[0..out-cap)` (`#[no-alloc]`).
 -- Returns bytes copied, or `0` if empty.
 #[no-alloc]
-quic-conn-recv-datagram: QuicConn -> I64 -> U32 -> [MVar] U32
-quic-conn-recv-datagram conn out-addr out-cap =
-  let base = conn.qc-base in
+recv-datagram: Conn -> I64 -> U32 -> [MVar] U32
+recv-datagram conn out-addr out-cap =
+  let base = conn.base in
   if eq-u64 base 0 then 0
   else do
     h <- raw-load-u32 (addr-at base c-off-dg-rx-h)
@@ -2120,80 +2138,80 @@ quic-conn-recv-datagram conn out-addr out-cap =
         raw-store-u32 (addr-at base c-off-dg-rx-h) (wrapping-add-u32 h 1)
         take
 
-#[inline(always)] #[no-alloc] quic-conn-datagram-rx-count: QuicConn -> [MVar] U32
-quic-conn-datagram-rx-count conn =
-  let base = conn.qc-base in
+#[inline(always)] #[no-alloc] datagram-rx-count: Conn -> [MVar] U32
+datagram-rx-count conn =
+  let base = conn.base in
   wrapping-sub-u32 (raw-load-u32 (addr-at base c-off-dg-rx-t)) (raw-load-u32 (addr-at base c-off-dg-rx-h))
 
 -- Accessors
-#[inline(always)] #[no-alloc] quic-conn-state: QuicConn -> [MVar] U8
-quic-conn-state c = raw-load-u8 (addr-at c.qc-base c-off-state)
+#[inline(always)] #[no-alloc] state: Conn -> [MVar] U8
+state c = raw-load-u8 (addr-at c.base c-off-state)
 
-#[inline(always)] #[no-alloc] quic-conn-is-server: QuicConn -> [MVar] Bool
-quic-conn-is-server c = ne-u8 (raw-load-u8 (addr-at c.qc-base c-off-is-srv)) 0
+#[inline(always)] #[no-alloc] is-server: Conn -> [MVar] Bool
+is-server c = ne-u8 (raw-load-u8 (addr-at c.base c-off-is-srv)) 0
 
-#[inline(always)] #[no-alloc] quic-conn-is-established: QuicConn -> [MVar] Bool
-quic-conn-is-established c = eq-u8 (raw-load-u8 (addr-at c.qc-base c-off-state)) conn-state-established
+#[inline(always)] #[no-alloc] is-established: Conn -> [MVar] Bool
+is-established c = eq-u8 (raw-load-u8 (addr-at c.base c-off-state)) state-established
 
-#[inline(always)] #[no-alloc] quic-conn-is-closed: QuicConn -> [MVar] Bool
-quic-conn-is-closed c = eq-u8 (raw-load-u8 (addr-at c.qc-base c-off-state)) conn-state-closed
+#[inline(always)] #[no-alloc] is-closed: Conn -> [MVar] Bool
+is-closed c = eq-u8 (raw-load-u8 (addr-at c.base c-off-state)) state-closed
 
-#[inline(always)] #[no-alloc] quic-conn-handshake-confirmed: QuicConn -> [MVar] Bool
-quic-conn-handshake-confirmed c = ne-u8 (raw-load-u8 (addr-at c.qc-base c-off-hs-conf)) 0
+#[inline(always)] #[no-alloc] handshake-confirmed: Conn -> [MVar] Bool
+handshake-confirmed c = ne-u8 (raw-load-u8 (addr-at c.base c-off-hs-conf)) 0
 
-#[inline(always)] #[no-alloc] quic-conn-addr-validated: QuicConn -> [MVar] Bool
-quic-conn-addr-validated c = ne-u8 (raw-load-u8 (addr-at c.qc-base c-off-addr-val)) 0
+#[inline(always)] #[no-alloc] addr-validated: Conn -> [MVar] Bool
+addr-validated c = ne-u8 (raw-load-u8 (addr-at c.base c-off-addr-val)) 0
 
-#[inline(always)] #[no-alloc] quic-conn-active-peer-addr: QuicConn -> [MVar] U64
-quic-conn-active-peer-addr c = raw-load-u64 (addr-at c.qc-base c-off-peer-addr)
+#[inline(always)] #[no-alloc] active-peer-addr: Conn -> [MVar] U64
+active-peer-addr c = raw-load-u64 (addr-at c.base c-off-peer-addr)
 
-#[inline(always)] #[no-alloc] quic-conn-migrating-peer-addr: QuicConn -> [MVar] U64
-quic-conn-migrating-peer-addr c = raw-load-u64 (addr-at c.qc-base c-off-mig-addr)
+#[inline(always)] #[no-alloc] migrating-peer-addr: Conn -> [MVar] U64
+migrating-peer-addr c = raw-load-u64 (addr-at c.base c-off-mig-addr)
 
-#[inline(always)] #[no-alloc] quic-conn-is-path-validating: QuicConn -> [MVar] Bool
-quic-conn-is-path-validating c = ne-u8 (raw-load-u8 (addr-at c.qc-base c-off-path-val)) 0
+#[inline(always)] #[no-alloc] is-path-validating: Conn -> [MVar] Bool
+is-path-validating c = ne-u8 (raw-load-u8 (addr-at c.base c-off-path-val)) 0
 
-#[inline(always)] #[no-alloc] quic-conn-migration-count: QuicConn -> [MVar] U64
-quic-conn-migration-count c = raw-load-u64 (addr-at c.qc-base c-off-mig-cnt)
+#[inline(always)] #[no-alloc] migration-count: Conn -> [MVar] U64
+migration-count c = raw-load-u64 (addr-at c.base c-off-mig-cnt)
 
-#[inline(always)] #[no-alloc] quic-conn-local-scid: QuicConn -> [MVar] ConnId
-quic-conn-local-scid c = load-cid c.qc-base c-off-scid
+#[inline(always)] #[no-alloc] local-scid: Conn -> [MVar] ConnId
+local-scid c = load-cid c.base c-off-scid
 
-#[inline(always)] #[no-alloc] quic-conn-remote-dcid: QuicConn -> [MVar] ConnId
-quic-conn-remote-dcid c = load-cid c.qc-base c-off-dcid
+#[inline(always)] #[no-alloc] remote-dcid: Conn -> [MVar] ConnId
+remote-dcid c = load-cid c.base c-off-dcid
 
-#[inline(always)] #[no-alloc] quic-conn-tx-key-phase: QuicConn -> [MVar] U8
-quic-conn-tx-key-phase c = raw-load-u8 (addr-at c.qc-base c-off-tx-kp)
+#[inline(always)] #[no-alloc] tx-key-phase: Conn -> [MVar] U8
+tx-key-phase c = raw-load-u8 (addr-at c.base c-off-tx-kp)
 
-#[inline(always)] #[no-alloc] quic-conn-rx-key-phase: QuicConn -> [MVar] U8
-quic-conn-rx-key-phase c = raw-load-u8 (addr-at c.qc-base c-off-rx-kp)
+#[inline(always)] #[no-alloc] rx-key-phase: Conn -> [MVar] U8
+rx-key-phase c = raw-load-u8 (addr-at c.base c-off-rx-kp)
 
-#[inline(always)] #[no-alloc] quic-conn-key-update-count: QuicConn -> [MVar] U32
-quic-conn-key-update-count c = raw-load-u32 (addr-at c.qc-base c-off-ku-cnt)
+#[inline(always)] #[no-alloc] key-update-count: Conn -> [MVar] U32
+key-update-count c = raw-load-u32 (addr-at c.base c-off-ku-cnt)
 
-#[inline(always)] #[no-alloc] quic-conn-zero-rtt-accepted: QuicConn -> [MVar] Bool
-quic-conn-zero-rtt-accepted c = ne-u8 (raw-load-u8 (addr-at c.qc-base c-off-zrtt-acc)) 0
+#[inline(always)] #[no-alloc] zero-rtt-accepted: Conn -> [MVar] Bool
+zero-rtt-accepted c = ne-u8 (raw-load-u8 (addr-at c.base c-off-zrtt-acc)) 0
 
-#[inline(always)] #[no-alloc] quic-conn-zero-rtt-rejected: QuicConn -> [MVar] Bool
-quic-conn-zero-rtt-rejected c = ne-u8 (raw-load-u8 (addr-at c.qc-base c-off-zrtt-rej)) 0
+#[inline(always)] #[no-alloc] zero-rtt-rejected: Conn -> [MVar] Bool
+zero-rtt-rejected c = ne-u8 (raw-load-u8 (addr-at c.base c-off-zrtt-rej)) 0
 
-#[inline(always)] #[no-alloc] quic-conn-bytes-recv-unvalidated: QuicConn -> [MVar] U64
-quic-conn-bytes-recv-unvalidated c = raw-load-u64 (addr-at c.qc-base c-off-bytes-rx-unv)
+#[inline(always)] #[no-alloc] bytes-recv-unvalidated: Conn -> [MVar] U64
+bytes-recv-unvalidated c = raw-load-u64 (addr-at c.base c-off-bytes-rx-unv)
 
-#[inline(always)] #[no-alloc] quic-conn-bytes-sent-unvalidated: QuicConn -> [MVar] U64
-quic-conn-bytes-sent-unvalidated c = raw-load-u64 (addr-at c.qc-base c-off-bytes-tx-unv)
+#[inline(always)] #[no-alloc] bytes-sent-unvalidated: Conn -> [MVar] U64
+bytes-sent-unvalidated c = raw-load-u64 (addr-at c.base c-off-bytes-tx-unv)
 
-#[inline(always)] #[no-alloc] quic-conn-amp-blocks: QuicConn -> [MVar] U64
-quic-conn-amp-blocks c = raw-load-u64 (addr-at c.qc-base c-off-amp-blocks)
+#[inline(always)] #[no-alloc] amp-blocks: Conn -> [MVar] U64
+amp-blocks c = raw-load-u64 (addr-at c.base c-off-amp-blocks)
 
-#[inline(always)] #[no-alloc] quic-conn-pkts-tx: QuicConn -> [MVar] U64
-quic-conn-pkts-tx c = raw-load-u64 (addr-at c.qc-base c-off-pkts-tx)
+#[inline(always)] #[no-alloc] pkts-tx: Conn -> [MVar] U64
+pkts-tx c = raw-load-u64 (addr-at c.base c-off-pkts-tx)
 
-#[inline(always)] #[no-alloc] quic-conn-pkts-rx: QuicConn -> [MVar] U64
-quic-conn-pkts-rx c = raw-load-u64 (addr-at c.qc-base c-off-pkts-rx)
+#[inline(always)] #[no-alloc] pkts-rx: Conn -> [MVar] U64
+pkts-rx c = raw-load-u64 (addr-at c.base c-off-pkts-rx)
 
-#[inline(always)] #[no-alloc] quic-conn-retransmits: QuicConn -> [MVar] U64
-quic-conn-retransmits c = raw-load-u64 (addr-at c.qc-base c-off-retrans)
+#[inline(always)] #[no-alloc] retransmits: Conn -> [MVar] U64
+retransmits c = raw-load-u64 (addr-at c.base c-off-retrans)
 
-#[inline(always)] #[no-alloc] quic-conn-mtu: QuicConn -> [MVar] U32
-quic-conn-mtu c = raw-load-u32 (addr-at c.qc-base c-off-mtu)
+#[inline(always)] #[no-alloc] mtu: Conn -> [MVar] U32
+mtu c = raw-load-u32 (addr-at c.base c-off-mtu)

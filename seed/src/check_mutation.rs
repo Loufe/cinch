@@ -641,7 +641,7 @@ impl Checker {
             };
             let plugin = fn_id(&resolved.module, &resolved.name);
             if !self.mutation_plugin_ids.contains(&plugin) { return Err(Error::at(span, format!("`{selector}` is not a declared #[mutator] plugin"))); }
-            let expected_ctx = Ty::Adt("effect/test/mutate.MutateCtx".into(), Vec::new());
+            let expected_ctx = Ty::Adt("effect/test/mutate.Ctx".into(), Vec::new());
             let expected_expr = Ty::Adt("effect/test/mutate.CoreExpr".into(), Vec::new());
             let expected_result = Ty::Adt(crate::known::LIST.into(), vec![Ty::Adt("effect/test/mutate.Mutant".into(), Vec::new())]);
             let expected = Ty::Fun(Box::new(expected_ctx), Mult::Many, EffRow::pure(), Box::new(Ty::Fun(Box::new(expected_expr), Mult::Many, EffRow::pure(), Box::new(expected_result))));

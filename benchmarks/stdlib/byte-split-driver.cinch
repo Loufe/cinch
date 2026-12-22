@@ -1,8 +1,9 @@
 -- | Changed-input public splitting pipelines with complete fragment-boundary observations.
+import data/bytes/view as view
 import data/bytes/split
-import data/bytes/view
+import data/bytes/view (View, Pattern, compile-pattern, byte-pattern-bytes)
 import data/bytes
-import text/sha256 (sha256-sum)
+import text/sha256 as sha256
 import data/bool
 import data/char
 import data/list
@@ -11,10 +12,10 @@ import data/nat
 import data/option hiding (from-list, map)
 import data/producer
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/clock
-import effect/process
-import text/hex
+import effect/process (args)
+import text/hex (encode)
 
 -- | Parse validated decimal sizes outside the measured interval.
 decimal: String -> Nat
@@ -69,33 +70,33 @@ prim hash-part: U64 -> I64 -> U8 -> U8 -> U64
   }
 
 -- | Include every fragment boundary and its endpoint bytes in an observable public checksum.
-part: U64 -> ByteView -> U64
-part total view = let size = byte-view-length view in
-  let first = ((case byte-view-get view 0 of None -> 0; Some value -> value): U8) in
-  let last = ((case byte-view-get view (if gt-u64 size 0 then wrapping-sub-u64 size 1 else 0) of None -> 0; Some value -> value): U8) in
+part: U64 -> View -> U64
+part total view = let size = view/byte-length view in
+  let first = ((case view/get view 0 of None -> 0; Some value -> value): U8) in
+  let last = ((case view/get view (if gt-u64 size 0 then wrapping-sub-u64 size 1 else 0) of None -> 0; Some value -> value): U8) in
   case checked-u64-to-i64 size of Some width -> hash-part total width first last; None -> 0
 
 -- | Consume a complete materialized fragment list before returning from the operation.
-list-fold: List ByteView -> U64 -> U64
+list-fold: List View -> U64 -> U64
 list-fold values total = case values of Nil -> total; Cons value rest -> let next = part total value in list-fold rest next
 
 -- | Consume a complete explicit shared-progress pull cursor.
-cursor-fold: ByteSplitCursor -> U64 -> U64
-cursor-fold cursor total = case byte-split-next cursor of None -> total; Some value -> let next = part total value in cursor-fold cursor next
+cursor-fold: Cursor -> U64 -> U64
+cursor-fold cursor total = case split-next cursor of None -> total; Some value -> let next = part total value in cursor-fold cursor next
 
 -- | Exercise the selected public pipeline, including each per-operation result's normal destruction.
-operation: String -> String -> Bytes -> Bytes -> BytePattern -> U64
-operation kind name raw delimiter pattern = let view = bytes-view raw in
-  if name == "lines" then prod-fold 0 part (bytes-lines raw)
-  else if kind == "list" then list-fold (bytes-split raw delimiter) 0
-  else if kind == "producer" then prod-fold 0 part (bytes-split-seq raw delimiter)
-  else if kind == "cursor" then let factory = bytes-split-factory SplitBefore None raw delimiter in
-    cursor-fold (byte-split-cursor factory) 0
-  else let factory = byte-view-split-pattern-factory SplitBefore None view pattern in
-    prod-fold 0 part (byte-split-producer factory)
+operation: String -> String -> Bytes -> Bytes -> Pattern -> U64
+operation kind name raw delimiter pattern = let view = view/view raw in
+  if name == "lines" then prod-fold 0 part (lines raw)
+  else if kind == "list" then list-fold (split raw delimiter) 0
+  else if kind == "producer" then prod-fold 0 part (split-seq raw delimiter)
+  else if kind == "cursor" then let factory = split-factory Before None raw delimiter in
+    cursor-fold (split-cursor factory) 0
+  else let factory = view-split-pattern-factory Before None view pattern in
+    prod-fold 0 part (split-producer factory)
 
 -- | Mutate checked input before each public operation so repeated traversals cannot be hoisted.
-work: String -> String -> Bytes -> Bytes -> BytePattern -> Nat -> Nat -> U64 -> U64
+work: String -> String -> Bytes -> Bytes -> Pattern -> Nat -> Nat -> U64 -> U64
 work kind name raw delimiter pattern left index total = if left == 0 then total else
   let byte = ((if rem index 2 == 0 then 121 else 122): InRange 0 255 Nat) in
   let changed = if 0 < len raw then set raw 0 byte else () in
@@ -112,16 +113,16 @@ word-nat word = let low = wrapping-u64-to-u32 word in let upper = wrapping-shr-u
 -- | Time changed public pipelines, retaining original input and compiled-pattern hashes outside timing.
 measure: forall r. (io: Io r) => String -> String -> Nat -> Nat -> [IO] Int
 measure kind name size iterations = let raw = new size in let initialized = fill name raw 0 in
-  let delimiter = separator name in let pattern = bytes-compile-pattern delimiter in
-  let original = hex-encode (sha256-sum raw) in let start = clock-monotonic-ns () in
-  let checksum = work kind name raw delimiter pattern iterations 0 0 in let finish = clock-monotonic-ns () in
-  let retained = hex-encode (sha256-sum raw) in let stable = hex-encode (sha256-sum (byte-pattern-bytes pattern)) in
+  let delimiter = separator name in let pattern = compile-pattern delimiter in
+  let original = encode (sha256/sum raw) in let start = monotonic-ns () in
+  let checksum = work kind name raw delimiter pattern iterations 0 0 in let finish = monotonic-ns () in
+  let retained = encode (sha256/sum raw) in let stable = encode (sha256/sum (byte-pattern-bytes pattern)) in
   let elapsed = saturating-sub-u64 finish start in let complete = word-nat checksum in
   let output = concat-all [from-u64 elapsed," ",nat-to-string complete," ",original," ",retained," ",stable,"\n"] in
   let printed = ioWrite (to-bytes output) in 0
 
 -- | Resolve arguments before allocating inputs or reading the runtime clock.
 main: [IO] Int
-main = with (io = newIO ()) in case process-args () of
+main = with (io = newIO ()) in case args () of
   Ok (Cons kind (Cons name (Cons size (Cons iterations Nil)))) -> measure kind name (decimal size) (decimal iterations)
   other -> 2

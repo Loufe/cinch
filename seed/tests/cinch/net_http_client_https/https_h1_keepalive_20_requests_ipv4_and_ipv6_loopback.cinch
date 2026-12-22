@@ -1,30 +1,39 @@
 
+import crypto/tls as tls
+import net/http/client as client
+import data/mutable/var as var
 import data/bytes as bytes
 import data/string as string
-import crypto/tls
-import crypto/x509
+import crypto/tls (
+  load-x509-key-pair, config-with-server-name, config-with-roots, config-with-certificate,
+  config-with-alpn, config-with-now)
+import crypto/x509 (cert-pool-new, cert-pool-append-pem)
 import data/bool
 import data/bytes hiding (len)
 import data/list
 import data/machine
-import data/mutable/var
+import data/mutable/var (Var, read, write)
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import engine/reactor/darwin
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import engine/reactor/darwin (
+  tcp-listen-reuseport, tcp-accept-nonblock, tcp-listen-reuseport-v6, close-fd, recv-dma, send-dma)
 import engine/types
-import net/http/client
+import net/http/client (tls-stats, fetch-url-coop, config-with-ssrf, config-with-alpn-h2, stats)
 import net/http/client/policy
-import net/tls/fast
+import net/tls/fast (
+  record-ok, Conn, fast-conn-destroy, fast-conn-is-valid, fast-conn-seal-in-place,
+  fast-conn-open-in-place, Handshake, fast-server-new, fast-server-feed,
+  fast-server-handshake-complete, fast-server-handoff)
 import prim/atomic
 
 -- Minimal in-process TLS 1.3 + HTTP/1.1 keep-alive server using Net.Tls.Fast!
 -- State: phase (0=idle, 1=handshaking, 2=established), fd, hs, fast, rx-wire-len, rx-plain-len
 data TlsH1SrvConn
   | SrvIdle: TlsH1SrvConn
-  | SrvHs: Fd -> TlsFastHandshake -> TlsH1SrvConn
-  | SrvEst: Fd -> TlsFastConn -> U32 -> U32 -> TlsH1SrvConn
+  | SrvHs: Fd -> Handshake -> TlsH1SrvConn
+  | SrvEst: Fd -> Conn -> U32 -> U32 -> TlsH1SrvConn
 
 make-entropy: U8 -> Bytes
 make-entropy seed =
@@ -96,7 +105,7 @@ send-all-nb: Fd -> I64 -> U32 -> U32 -> [IO, MVar] Unit
 send-all-nb fd addr off len =
   if ge-u32 off len then ()
   else do
-    nw <- darwin-send-dma fd (wrapping-add-i64 addr (u32-to-i64 off)) (wrapping-sub-u32 len off)
+    nw <- send-dma fd (wrapping-add-i64 addr (u32-to-i64 off)) (wrapping-sub-u32 len off)
     if gt-i32 nw 0 then send-all-nb fd addr (wrapping-add-u32 off (wrapping-i32-to-u32 nw)) len
       else ()
 
@@ -106,66 +115,66 @@ send-all-nb fd addr off len =
 --   +20480..+40959 : rx-plain (20480B)
 --   +40960..+61439 : tx-wire (20480B)
 srv-tick: forall r.
-     Fd -> TlsConfig -> I64 -> String
+     Fd -> tls/Config -> I64 -> String
   -> Var r TlsH1SrvConn -> Var r U32 -> Var r U32
   -> [IO, Mut r, MVar] Unit
 srv-tick lfd srv-cfg buf resp-str v-conn v-acc v-reqs =
   let rx-wire = buf in
   let rx-plain = wrapping-add-i64 buf 20480 in
   let tx-wire = wrapping-add-i64 buf 40960 in
-  case var-read v-conn of
+  case read v-conn of
     SrvIdle ->
-      case darwin-tcp-accept-nonblock lfd of
+      case tcp-accept-nonblock lfd of
         Err _ -> ()
         Ok cfd -> do
-          cur-acc <- var-read v-acc
+          cur-acc <- read v-acc
           let nacc = wrapping-add-u32 cur-acc 1
-          _ <- var-write v-acc nacc
-          case tls-fast-server-new srv-cfg (make-entropy (wrapping-add-u8 55 (wrapping-u32-to-u8 nacc))) of
+          _ <- write v-acc nacc
+          case fast-server-new srv-cfg (make-entropy (wrapping-add-u8 55 (wrapping-u32-to-u8 nacc))) of
             Err _ -> do
-              _ <- darwin-close-fd cfd
+              _ <- close-fd cfd
               ()
             Ok hs ->
-              var-write v-conn (SrvHs cfd hs)
+              write v-conn (SrvHs cfd hs)
     SrvHs cfd hs -> do
-      nr <- darwin-recv-dma cfd rx-wire 16384
+      nr <- recv-dma cfd rx-wire 16384
       case gt-i32 nr 0 of
         True -> do
           chunk <- dma-to-bytes rx-wire (wrapping-i32-to-u32 nr)
-          case tls-fast-server-feed hs chunk of
+          case fast-server-feed hs chunk of
             Err _ -> do
-              _ <- darwin-close-fd cfd
-              var-write v-conn SrvIdle
+              _ <- close-fd cfd
+              write v-conn SrvIdle
             Ok (hs2, wire-out, app-out, _) -> do
               let wlen = wrapping-i64-to-u32 (len-i64 wire-out)
               _ <- if gt-u32 wlen 0 then send-all-nb cfd (bytes-data wire-out) 0 wlen else ()
               let _kw = bytes/len wire-out
-              case tls-fast-server-handshake-complete hs2 of
+              case fast-server-handshake-complete hs2 of
                 True -> do
-                  fast <- tls-fast-server-handoff hs2
-                  case tls-fast-conn-is-valid fast of
+                  fast <- fast-server-handoff hs2
+                  case fast-conn-is-valid fast of
                     True -> do
                       let alen = wrapping-i64-to-u32 (len-i64 app-out)
                       _ <- if gt-u32 alen 0 then copy-bytes-to-dma app-out 0 rx-plain (u32-to-nat alen) else ()
-                      var-write v-conn (SrvEst cfd fast 0 alen)
+                      write v-conn (SrvEst cfd fast 0 alen)
                     False -> do
-                      _ <- darwin-close-fd cfd
-                      var-write v-conn SrvIdle
+                      _ <- close-fd cfd
+                      write v-conn SrvIdle
                 False ->
-                  var-write v-conn (SrvHs cfd hs2)
+                  write v-conn (SrvHs cfd hs2)
         False ->
           case eq-i32 nr 0 of
             True -> do
-              _ <- darwin-close-fd cfd
-              var-write v-conn SrvIdle
+              _ <- close-fd cfd
+              write v-conn SrvIdle
             False -> ()
     SrvEst cfd fast wlen0 plen0 -> do
-      nr <- darwin-recv-dma cfd (wrapping-add-i64 rx-wire (u32-to-i64 wlen0)) (saturating-sub-u32 20480 wlen0)
+      nr <- recv-dma cfd (wrapping-add-i64 rx-wire (u32-to-i64 wlen0)) (saturating-sub-u32 20480 wlen0)
       case eq-i32 nr 0 of
         True -> do
-          _ <- tls-fast-conn-destroy fast
-          _ <- darwin-close-fd cfd
-          var-write v-conn SrvIdle
+          _ <- fast-conn-destroy fast
+          _ <- close-fd cfd
+          write v-conn SrvIdle
         False -> do
           let wlen1 = if gt-i32 nr 0 then wrapping-add-u32 wlen0 (wrapping-i32-to-u32 nr) else wlen0
           -- Decrypt complete TLS 1.3 records in place
@@ -174,23 +183,23 @@ srv-tick lfd srv-cfg buf resp-str v-conn v-acc v-reqs =
           let plen2 = dres.sdr-plen
           case dres.sdr-closed of
             True -> do
-              _ <- tls-fast-conn-destroy fast
-              _ <- darwin-close-fd cfd
-              var-write v-conn SrvIdle
+              _ <- fast-conn-destroy fast
+              _ <- close-fd cfd
+              write v-conn SrvIdle
             False -> do
               hend <- find-hdr-end rx-plain 0 plen2
               case gt-u32 hend 0 of
                 True -> do
-                  cur-reqs <- var-read v-reqs
-                  _ <- var-write v-reqs (wrapping-add-u32 cur-reqs 1)
+                  cur-reqs <- read v-reqs
+                  _ <- write v-reqs (wrapping-add-u32 cur-reqs 1)
                   rlen <- copy-str-to-dma resp-str (wrapping-add-i64 tx-wire 5)
-                  tw <- tls-fast-conn-seal-in-place fast tx-wire rlen 23
+                  tw <- fast-conn-seal-in-place fast tx-wire rlen 23
                   _ <- if gt-u32 tw 0 then send-all-nb cfd tx-wire 0 tw else ()
                   let rem = saturating-sub-u32 plen2 hend
                   _ <- if gt-u32 rem 0 then shift-left rx-plain 0 hend rem else ()
-                  var-write v-conn (SrvEst cfd fast wlen2 rem)
+                  write v-conn (SrvEst cfd fast wlen2 rem)
                 False ->
-                  var-write v-conn (SrvEst cfd fast wlen2 plen2)
+                  write v-conn (SrvEst cfd fast wlen2 plen2)
 
 data SrvDecRes = {
   sdr-wlen: U32,
@@ -199,7 +208,7 @@ data SrvDecRes = {
   sdr-pad: U32,
 
 }
-srv-decrypt-loop: TlsFastConn -> I64 -> I64 -> U32 -> U32 -> [MVar] SrvDecRes
+srv-decrypt-loop: Conn -> I64 -> I64 -> U32 -> U32 -> [MVar] SrvDecRes
 srv-decrypt-loop fast rx-wire rx-plain wlen plen =
   if lt-u32 wlen 5 then SrvDecRes wlen plen False 0
   else do
@@ -210,13 +219,13 @@ srv-decrypt-loop fast rx-wire rx-plain wlen plen =
     case lt-u32 wlen tot of
       True -> SrvDecRes wlen plen False 0
       False -> do
-        rec <- tls-fast-conn-open-in-place fast rx-wire tot
+        rec <- fast-conn-open-in-place fast rx-wire tot
         let rem = wrapping-sub-u32 wlen tot
-        if not (tls-fast-record-ok rec) then SrvDecRes 0 plen True 0
-          else if eq-u8 rec.rec-inner-type 21 then SrvDecRes 0 plen True 0
+        if not (record-ok rec) then SrvDecRes 0 plen True 0
+          else if eq-u8 rec.inner-type 21 then SrvDecRes 0 plen True 0
           else do
-            let pay-len = if eq-u8 rec.rec-inner-type 23 then rec.rec-payload-len else 0
-            _ <- copy-dma-raw (wrapping-add-i64 rx-plain (u32-to-i64 plen)) rec.rec-addr pay-len
+            let pay-len = if eq-u8 rec.inner-type 23 then rec.payload-len else 0
+            _ <- copy-dma-raw (wrapping-add-i64 rx-plain (u32-to-i64 plen)) rec.addr pay-len
             _ <- if gt-u32 rem 0 then shift-left rx-wire 0 tot rem else ()
             srv-decrypt-loop fast rx-wire rx-plain rem (wrapping-add-u32 plen pay-len)
 
@@ -229,15 +238,15 @@ copy-dma-raw dst src n =
     copy-dma-raw (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 n 1)
 
 cleanup-srv: forall r. Var r TlsH1SrvConn -> [IO, Mut r, MVar] Unit
-cleanup-srv v = case var-read v of
+cleanup-srv v = case read v of
   SrvIdle -> ()
   SrvHs fd _ -> do
-    _ <- darwin-close-fd fd
-    var-write v SrvIdle
+    _ <- close-fd fd
+    write v SrvIdle
   SrvEst fd fast _ _ -> do
-    _ <- tls-fast-conn-destroy fast
-    _ <- darwin-close-fd fd
-    var-write v SrvIdle
+    _ <- fast-conn-destroy fast
+    _ <- close-fd fd
+    write v SrvIdle
 
 bytes-to-str: Bytes -> String
 bytes-to-str b = case from-bytes b of
@@ -247,12 +256,12 @@ bytes-to-str b = case from-bytes b of
 str-eq: String -> String -> Bool
 str-eq a b = eq-i64 (string/compare a b) 0
 
-run-v4-loop: forall r. HttpClient -> TlsConfig -> String -> ( [IO, Mut r, MVar] Unit) -> U32 -> U32
+run-v4-loop: forall r. client/Client -> tls/Config -> String -> ( [IO, Mut r, MVar] Unit) -> U32 -> U32
   -> [IO r, IO, Mut r, MVar] Bool
 run-v4-loop hc cli-tls url tick i n =
   if ge-u32 i n then True
   else
-    case http-client-fetch-url-coop hc (Some cli-tls) "GET" url Nil None tick True of
+    case fetch-url-coop hc (Some cli-tls) "GET" url Nil None tick True of
       Err _ -> False
       Ok resp ->
         let expect-reused = gt-u32 i 0 in
@@ -261,12 +270,12 @@ run-v4-loop hc cli-tls url tick i n =
         else if not (str-eq (bytes-to-str resp.cresp-body) "https-h1-ok") then False
         else run-v4-loop hc cli-tls url tick (wrapping-add-u32 i 1) n
 
-run-v6-loop: forall r. HttpClient -> TlsConfig -> String -> ( [IO, Mut r, MVar] Unit) -> U32 -> U32
+run-v6-loop: forall r. client/Client -> tls/Config -> String -> ( [IO, Mut r, MVar] Unit) -> U32 -> U32
   -> [IO r, IO, Mut r, MVar] Bool
 run-v6-loop hc cli-tls url tick i n =
   if ge-u32 i n then True
   else
-    case http-client-fetch-url-coop hc (Some cli-tls) "GET" url Nil None tick True of
+    case fetch-url-coop hc (Some cli-tls) "GET" url Nil None tick True of
       Err _ -> False
       Ok resp ->
         let expect-reused = gt-u32 i 0 in
@@ -281,37 +290,37 @@ run-test =
   let chain-pem = to-bytes __ED_CHAIN__ in
   let key-pem = to-bytes __ED_KEY__ in
   case cert-pool-append-pem cert-pool-new root-pem of
-    (roots, _) -> case tls-load-x509-key-pair chain-pem key-pem of
+    (roots, _) -> case load-x509-key-pair chain-pem key-pem of
       Err _ -> 10
       Ok cert ->
-        let srv-cfg = tls-config-with-alpn ["http/1.1"] (tls-config-with-certificate cert tls-config-default) in
-        let cli-tls = tls-config-with-now __VALID_NOW__ (tls-config-with-roots roots tls-config-default) in
-        let cli-tls-v6 = tls-config-with-server-name "localhost" cli-tls in
-        case darwin-tcp-listen-reuseport 0 16 of
+        let srv-cfg = config-with-alpn ["http/1.1"] (config-with-certificate cert tls/config-default) in
+        let cli-tls = config-with-now __VALID_NOW__ (config-with-roots roots tls/config-default) in
+        let cli-tls-v6 = config-with-server-name "localhost" cli-tls in
+        case tcp-listen-reuseport 0 16 of
           Err _ -> 11
           Ok (lfd4, port4) ->
-            case darwin-tcp-listen-reuseport-v6 0 16 of
+            case tcp-listen-reuseport-v6 0 16 of
               Err _ -> do
-                _ <- darwin-close-fd lfd4
+                _ <- close-fd lfd4
                 12
               Ok (lfd6, port6) ->
-                let ccfg = http-client-config-with-alpn-h2 False
-                             (http-client-config-with-ssrf (ssrf-policy-allow-loopback ())
-                               (http-client-config-default ())) in
-                case http-client-new ccfg of
+                let ccfg = config-with-alpn-h2 False
+                             (config-with-ssrf (ssrf-policy-allow-loopback ())
+                               (client/config-default ())) in
+                case client/new ccfg of
                   Err _ -> do
-                    _ <- darwin-close-fd lfd4
-                    _ <- darwin-close-fd lfd6
+                    _ <- close-fd lfd4
+                    _ <- close-fd lfd6
                     13
                   Ok hc -> do
                     sbuf4 <- engine-dma-alloc 65536 4096
                     sbuf6 <- engine-dma-alloc 65536 4096
-                    v-conn4 <- var-new SrvIdle
-                    v-acc4 <- var-new (0: U32)
-                    v-reqs4 <- var-new (0: U32)
-                    v-conn6 <- var-new SrvIdle
-                    v-acc6 <- var-new (0: U32)
-                    v-reqs6 <- var-new (0: U32)
+                    v-conn4 <- var/new SrvIdle
+                    v-acc4 <- var/new (0: U32)
+                    v-reqs4 <- var/new (0: U32)
+                    v-conn6 <- var/new SrvIdle
+                    v-acc6 <- var/new (0: U32)
+                    v-reqs6 <- var/new (0: U32)
                     let resp4 = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhttps-h1-ok"
                     let resp6 = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: keep-alive\r\n\r\nhttps-v6-ok"
                     let tick4 = (\_ -> srv-tick lfd4 srv-cfg (wrapping-u64-to-i64 sbuf4) resp4 v-conn4 v-acc4 v-reqs4)
@@ -321,37 +330,37 @@ run-test =
 
                     -- 1. 20 keep-alive HTTPS requests over IPv4 (`localhost` DNS -> 127.0.0.1)
                     ok20 <- run-v4-loop hc cli-tls url4 tick4 0 20
-                    tst1 <- http-client-tls-stats hc
-                    cst1 <- http-client-stats hc
+                    tst1 <- tls-stats hc
+                    cst1 <- stats hc
                     -- 2. 5 keep-alive HTTPS requests over IPv6 (`https://[::1]:port6/v6`)
                     okv6 <- run-v6-loop hc cli-tls-v6 url6 tick6 0 5
-                    tst2 <- http-client-tls-stats hc
-                    cst2 <- http-client-stats hc
+                    tst2 <- tls-stats hc
+                    cst2 <- stats hc
 
-                    acc4 <- var-read v-acc4
-                    reqs4 <- var-read v-reqs4
-                    acc6 <- var-read v-acc6
-                    reqs6 <- var-read v-reqs6
+                    acc4 <- read v-acc4
+                    reqs4 <- read v-reqs4
+                    acc6 <- read v-acc6
+                    reqs6 <- read v-reqs6
 
-                    _ <- http-client-destroy hc
+                    _ <- client/destroy hc
                     _ <- cleanup-srv v-conn4
                     _ <- cleanup-srv v-conn6
                     _ <- engine-dma-free sbuf4 65536
                     _ <- engine-dma-free sbuf6 65536
-                    _ <- darwin-close-fd lfd4
-                    _ <- darwin-close-fd lfd6
+                    _ <- close-fd lfd4
+                    _ <- close-fd lfd6
 
                     if not ok20 then 20
                       else if ne-u64 tst1.ctls-stat-handshakes 1 then 21
                       else if ne-u64 tst1.ctls-stat-pool-hits 19 then 22
                       else if ne-u64 tst1.ctls-stat-h1-conns 1 then 23
                       else if ne-u64 tst1.ctls-stat-h2-conns 0 then 24
-                      else if ne-u64 cst1.cs-h1-requests 20 then 25
+                      else if ne-u64 cst1.h1-requests 20 then 25
                       else if ne-u32 acc4 1 || ne-u32 reqs4 20 then 26
                       else if not okv6 then 27
                       else if ne-u64 tst2.ctls-stat-handshakes 2 then 28
                       else if ne-u64 tst2.ctls-stat-pool-hits 23 then 29
-                      else if ne-u64 cst2.cs-requests-total 25 then 30
+                      else if ne-u64 cst2.requests-total 25 then 30
                       else if ne-u32 acc6 1 || ne-u32 reqs6 5 then 31
                       else 0
 

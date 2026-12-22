@@ -9,192 +9,195 @@
 -- (e / s) * G + (r / s) * Q matches r. Signatures are 64 (P-256) or 96 (P-384)
 -- fixed-length bytes (r || s) or a DER SEQUENCE of two INTEGERs, parsed strictly.
 
+import crypto/p256 as p256
+import crypto/hmac as hmac
+import crypto/p384 as p384
 import data/bool as bool
 import data/result as result
 import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import crypto/hmac
-import crypto/p256
-import crypto/p384
+import crypto/hmac (Sha256, tag)
+import crypto/p256 (base-mult-for, p256-base-mult, p256-point-mult, p256-point-add)
+import crypto/p384 (base-mult-x-scalar, p384-shamir-mult, point-x-equals-scalar)
 import data/bytes hiding (set)
-import data/bytes/build
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat hiding (add)
 import data/result hiding (map)
-import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
-import text/sha512
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import text/sha512 (sha384-sum)
 
-export EcdsaError, EcdsaInvalidSignature, ecdsa-error-message
-export ecdsa-sign, ecdsa-sign-hedged, ecdsa-verify, ecdsa-sign-der, ecdsa-sign-der-hedged, ecdsa-verify-der, ecdsa-rfc6979-nonce
-export ecdsa-p384-sign, ecdsa-p384-sign-hedged, ecdsa-p384-verify, ecdsa-p384-sign-der, ecdsa-p384-sign-der-hedged, ecdsa-p384-verify-der, ecdsa-p384-rfc6979-nonce
+export Error, InvalidSignature, error-message
+export sign, sign-hedged, verify, sign-der, sign-der-hedged, verify-der, rfc6979-nonce
+export p384-sign, p384-sign-hedged, p384-verify, p384-sign-der, p384-sign-der-hedged, p384-verify-der, p384-rfc6979-nonce
 
 
 -- | A signature that cannot be produced or parsed.
-data EcdsaError
+data Error
   -- | A malformed signature encoding, or a nonce that yielded a zero component.
-  | EcdsaInvalidSignature: EcdsaError
+  | InvalidSignature: Error
 
 -- | Render an error.
-ecdsa-error-message: EcdsaError -> String
-ecdsa-error-message e = case e of EcdsaInvalidSignature -> "ecdsa: invalid signature"
+error-message: Error -> String
+error-message e = case e of InvalidSignature -> "ecdsa: invalid signature"
 
 -- | Sign a digest with a deterministic RFC 6979 nonce: 64 bytes r || s.
-ecdsa-sign: P256PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign key digest = ecdsa-sign-hedged key digest (new 0)
+sign: p256/PrivateKey -> Bytes -> Result Error Bytes
+sign key digest = sign-hedged key digest (new 0)
 
 -- | Sign with the RFC 6979 nonce hedged by extra entropy (section 3.6); empty entropy gives ecdsa-sign.
-ecdsa-sign-hedged: P256PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign-hedged key digest entropy =
+sign-hedged: p256/PrivateKey -> Bytes -> Bytes -> Result Error Bytes
+sign-hedged key digest entropy =
   let
-    k = ecdsa-rfc6979-nonce key digest entropy
-    d = p256-private-scalar key
-    e = p256-scalar-reduce digest
-  in case p256-point-x-scalar (p256-base-mult-for key k) of
-    None -> Err EcdsaInvalidSignature
+    k = rfc6979-nonce key digest entropy
+    d = p256/private-scalar key
+    e = p256/scalar-reduce digest
+  in case p256/point-x-scalar (base-mult-for key k) of
+    None -> Err InvalidSignature
     Some r ->
-      let s = p256-scalar-mul (p256-scalar-inverse k) (p256-scalar-add e (p256-scalar-mul r d)) in
-      if p256-scalar-is-zero r || p256-scalar-is-zero s then Err EcdsaInvalidSignature
-      else Ok (bytes-concat [p256-scalar-bytes r, p256-scalar-bytes s])
+      let s = p256/scalar-mul (p256/scalar-inverse k) (p256/scalar-add e (p256/scalar-mul r d)) in
+      if p256/scalar-is-zero r || p256/scalar-is-zero s then Err InvalidSignature
+      else Ok (build/concat [p256/scalar-bytes r, p256/scalar-bytes s])
 
 -- | Verify a 64-byte r || s signature over a digest.
-ecdsa-verify: P256PublicKey -> Bytes -> Bytes -> Bool
-ecdsa-verify key digest sig =
+verify: p256/PublicKey -> Bytes -> Bytes -> Bool
+verify key digest sig =
   if bool/not (len sig == 64) then False
-  else case (p256-scalar (slice sig 0 32), p256-scalar (slice sig 32 64)) of
+  else case (p256/scalar (slice sig 0 32), p256/scalar (slice sig 32 64)) of
     (Ok r, Ok s) ->
-      if p256-scalar-is-zero r || p256-scalar-is-zero s then False
+      if p256/scalar-is-zero r || p256/scalar-is-zero s then False
       else
         let
-          w = p256-scalar-inverse s
-          u1 = p256-scalar-mul (p256-scalar-reduce digest) w
-          u2 = p256-scalar-mul r w
-          point = p256-point-add (p256-base-mult u1) (p256-point-mult u2 (p256-public-point key))
-        in case p256-point-x-scalar point of Some x -> p256-scalar-bytes x == p256-scalar-bytes r; None -> False
+          w = p256/scalar-inverse s
+          u1 = p256/scalar-mul (p256/scalar-reduce digest) w
+          u2 = p256/scalar-mul r w
+          point = p256-point-add (p256-base-mult u1) (p256-point-mult u2 (p256/public-point key))
+        in case p256/point-x-scalar point of Some x -> p256/scalar-bytes x == p256/scalar-bytes r; None -> False
     other -> False
 
 -- | Sign and DER-encode: SEQUENCE { INTEGER r, INTEGER s }.
-ecdsa-sign-der: P256PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign-der key digest = result/map (to-der-width 32) (ecdsa-sign key digest)
+sign-der: p256/PrivateKey -> Bytes -> Result Error Bytes
+sign-der key digest = result/map (to-der-width 32) (sign key digest)
 
 -- | Hedged signing, DER-encoded.
-ecdsa-sign-der-hedged: P256PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
-ecdsa-sign-der-hedged key digest entropy = result/map (to-der-width 32) (ecdsa-sign-hedged key digest entropy)
+sign-der-hedged: p256/PrivateKey -> Bytes -> Bytes -> Result Error Bytes
+sign-der-hedged key digest entropy = result/map (to-der-width 32) (sign-hedged key digest entropy)
 
 -- | Verify a DER signature; any encoding that is not strict DER fails.
-ecdsa-verify-der: P256PublicKey -> Bytes -> Bytes -> Bool
-ecdsa-verify-der key digest der = case from-der-width 32 der of Some rs -> ecdsa-verify key digest rs; None -> False
+verify-der: p256/PublicKey -> Bytes -> Bytes -> Bool
+verify-der key digest der = case from-der-width 32 der of Some rs -> verify key digest rs; None -> False
 
 -- | The RFC 6979 nonce for a P-256 key and digest with HMAC-SHA-256, with optional extra entropy appended to the seed.
-ecdsa-rfc6979-nonce: P256PrivateKey -> Bytes -> Bytes -> P256Scalar
-ecdsa-rfc6979-nonce key digest entropy =
+rfc6979-nonce: p256/PrivateKey -> Bytes -> Bytes -> p256/Scalar
+rfc6979-nonce key digest entropy =
   let
-    x = p256-private-key-bytes key
-    h = p256-scalar-bytes (p256-scalar-reduce digest)
-    v0 = bytes-repeat 32 (from-u8s [1])
+    x = p256/private-key-bytes key
+    h = p256/scalar-bytes (p256/scalar-reduce digest)
+    v0 = build/repeat 32 (from-u8s [1])
     k0 = new 32
-    k1 = mac k0 (bytes-concat [v0, from-u8s [0], x, h, entropy])
+    k1 = mac k0 (build/concat [v0, from-u8s [0], x, h, entropy])
     v1 = mac k1 v0
-    k2 = mac k1 (bytes-concat [v1, from-u8s [1], x, h, entropy])
+    k2 = mac k1 (build/concat [v1, from-u8s [1], x, h, entropy])
     v2 = mac k2 v1
   in draw-nonce k2 v2
 
 -- | Draw P-256 candidates until one lies in [1, n - 1].
 #[diverges]
-draw-nonce: Bytes -> Bytes -> P256Scalar
+draw-nonce: Bytes -> Bytes -> p256/Scalar
 draw-nonce k v =
   let t = mac k v in
-  case p256-scalar t of
-    Ok s -> if p256-scalar-is-zero s then retry k t else s
+  case p256/scalar t of
+    Ok s -> if p256/scalar-is-zero s then retry k t else s
     Err e -> retry k t
 
 -- | Reseed after a rejected P-256 candidate.
 #[diverges]
-retry: Bytes -> Bytes -> P256Scalar
-retry k v = let k2 = mac k (bytes-concat [v, from-u8s [0]]) in draw-nonce k2 (mac k2 v)
+retry: Bytes -> Bytes -> p256/Scalar
+retry k v = let k2 = mac k (build/concat [v, from-u8s [0]]) in draw-nonce k2 (mac k2 v)
 
 -- | HMAC-SHA-256.
 mac: Bytes -> Bytes -> Bytes
-mac key message = hmac-tag (hmac-key HmacSha256 key) message
+mac key message = tag (hmac/key Sha256 key) message
 
 -- ---------------------------------------------------------------------
 -- P-384 ECDSA with SHA-384 (FIPS 186-5, RFC 6979).
 -- ---------------------------------------------------------------------
 
 -- | Sign a digest with a P-384 key and a deterministic RFC 6979 (HMAC-SHA-384) nonce: 96 bytes r || s.
-ecdsa-p384-sign: P384PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign key digest = ecdsa-p384-sign-hedged key digest (new 0)
+p384-sign: p384/PrivateKey -> Bytes -> Result Error Bytes
+p384-sign key digest = p384-sign-hedged key digest (new 0)
 
 -- | Sign with a P-384 key using the RFC 6979 nonce hedged by extra entropy; empty entropy gives ecdsa-p384-sign.
-ecdsa-p384-sign-hedged: P384PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign-hedged key digest entropy =
+p384-sign-hedged: p384/PrivateKey -> Bytes -> Bytes -> Result Error Bytes
+p384-sign-hedged key digest entropy =
   let
-    k = ecdsa-p384-rfc6979-nonce key digest entropy
-    d = p384-private-scalar key
-    e = p384-scalar-reduce digest
-  in case p384-base-mult-x-scalar k of
-    None -> Err EcdsaInvalidSignature
+    k = p384-rfc6979-nonce key digest entropy
+    d = p384/private-scalar key
+    e = p384/scalar-reduce digest
+  in case base-mult-x-scalar k of
+    None -> Err InvalidSignature
     Some r ->
-      let s = p384-scalar-mul (p384-scalar-inverse k) (p384-scalar-add e (p384-scalar-mul r d)) in
-      if p384-scalar-is-zero r || p384-scalar-is-zero s then Err EcdsaInvalidSignature
-      else Ok (bytes-concat [p384-scalar-bytes r, p384-scalar-bytes s])
+      let s = p384/scalar-mul (p384/scalar-inverse k) (p384/scalar-add e (p384/scalar-mul r d)) in
+      if p384/scalar-is-zero r || p384/scalar-is-zero s then Err InvalidSignature
+      else Ok (build/concat [p384/scalar-bytes r, p384/scalar-bytes s])
 
 -- | Verify a 96-byte r || s P-384 signature over a digest.
-ecdsa-p384-verify: P384PublicKey -> Bytes -> Bytes -> Bool
-ecdsa-p384-verify key digest sig =
+p384-verify: p384/PublicKey -> Bytes -> Bytes -> Bool
+p384-verify key digest sig =
   if bool/not (len sig == 96) then False
-  else case (p384-scalar (slice sig 0 48), p384-scalar (slice sig 48 96)) of
+  else case (p384/scalar (slice sig 0 48), p384/scalar (slice sig 48 96)) of
     (Ok r, Ok s) ->
-      if p384-scalar-is-zero r || p384-scalar-is-zero s then False
+      if p384/scalar-is-zero r || p384/scalar-is-zero s then False
       else
         let
-          w = p384-scalar-inverse s
-          u1 = p384-scalar-mul (p384-scalar-reduce digest) w
-          u2 = p384-scalar-mul r w
-          point = p384-shamir-mult u1 u2 (p384-public-point key)
-        in p384-point-x-equals-scalar point r
+          w = p384/scalar-inverse s
+          u1 = p384/scalar-mul (p384/scalar-reduce digest) w
+          u2 = p384/scalar-mul r w
+          point = p384-shamir-mult u1 u2 (p384/public-point key)
+        in point-x-equals-scalar point r
     other -> False
 
 -- | Sign with a P-384 key and DER-encode: SEQUENCE { INTEGER r, INTEGER s }.
-ecdsa-p384-sign-der: P384PrivateKey -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign-der key digest = result/map (to-der-width 48) (ecdsa-p384-sign key digest)
+p384-sign-der: p384/PrivateKey -> Bytes -> Result Error Bytes
+p384-sign-der key digest = result/map (to-der-width 48) (p384-sign key digest)
 
 -- | Hedged P-384 signing, DER-encoded.
-ecdsa-p384-sign-der-hedged: P384PrivateKey -> Bytes -> Bytes -> Result EcdsaError Bytes
-ecdsa-p384-sign-der-hedged key digest entropy = result/map (to-der-width 48) (ecdsa-p384-sign-hedged key digest entropy)
+p384-sign-der-hedged: p384/PrivateKey -> Bytes -> Bytes -> Result Error Bytes
+p384-sign-der-hedged key digest entropy = result/map (to-der-width 48) (p384-sign-hedged key digest entropy)
 
 -- | Verify a DER-encoded P-384 signature; any encoding that is not strict DER fails.
-ecdsa-p384-verify-der: P384PublicKey -> Bytes -> Bytes -> Bool
-ecdsa-p384-verify-der key digest der = case from-der-width 48 der of Some rs -> ecdsa-p384-verify key digest rs; None -> False
+p384-verify-der: p384/PublicKey -> Bytes -> Bytes -> Bool
+p384-verify-der key digest der = case from-der-width 48 der of Some rs -> p384-verify key digest rs; None -> False
 
 -- | The RFC 6979 nonce for a P-384 key and digest with HMAC-SHA-384, with optional extra entropy appended to the seed.
-ecdsa-p384-rfc6979-nonce: P384PrivateKey -> Bytes -> Bytes -> P384Scalar
-ecdsa-p384-rfc6979-nonce key digest entropy =
+p384-rfc6979-nonce: p384/PrivateKey -> Bytes -> Bytes -> p384/Scalar
+p384-rfc6979-nonce key digest entropy =
   let
-    x = p384-private-key-bytes key
-    h = p384-scalar-bytes (p384-scalar-reduce digest)
-    v0 = bytes-repeat 48 (from-u8s [1])
+    x = p384/private-key-bytes key
+    h = p384/scalar-bytes (p384/scalar-reduce digest)
+    v0 = build/repeat 48 (from-u8s [1])
     k0 = new 48
-    k1 = mac384 k0 (bytes-concat [v0, from-u8s [0], x, h, entropy])
+    k1 = mac384 k0 (build/concat [v0, from-u8s [0], x, h, entropy])
     v1 = mac384 k1 v0
-    k2 = mac384 k1 (bytes-concat [v1, from-u8s [1], x, h, entropy])
+    k2 = mac384 k1 (build/concat [v1, from-u8s [1], x, h, entropy])
     v2 = mac384 k2 v1
   in draw-nonce-p384 k2 v2
 
 -- | Draw P-384 candidates until one lies in [1, n - 1].
 #[diverges]
-draw-nonce-p384: Bytes -> Bytes -> P384Scalar
+draw-nonce-p384: Bytes -> Bytes -> p384/Scalar
 draw-nonce-p384 k v =
   let t = mac384 k v in
-  case p384-scalar t of
-    Ok s -> if p384-scalar-is-zero s then retry-p384 k t else s
+  case p384/scalar t of
+    Ok s -> if p384/scalar-is-zero s then retry-p384 k t else s
     Err e -> retry-p384 k t
 
 -- | Reseed after a rejected P-384 candidate.
 #[diverges]
-retry-p384: Bytes -> Bytes -> P384Scalar
-retry-p384 k v = let k2 = mac384 k (bytes-concat [v, from-u8s [0]]) in draw-nonce-p384 k2 (mac384 k2 v)
+retry-p384: Bytes -> Bytes -> p384/Scalar
+retry-p384 k v = let k2 = mac384 k (build/concat [v, from-u8s [0]]) in draw-nonce-p384 k2 (mac384 k2 v)
 
 -- | HMAC-SHA-384 (128-byte block, 48-byte digest).
 mac384: Bytes -> Bytes -> Bytes
@@ -204,7 +207,7 @@ mac384 key message =
     inner = new 128
     outer = new 128
     ready = fill-hmac384-pads k inner outer 0
-  in sha384-sum (bytes-concat [outer, sha384-sum (bytes-concat [inner, message])])
+  in sha384-sum (build/concat [outer, sha384-sum (build/concat [inner, message])])
 
 -- | Fill 128-byte HMAC-SHA-384 inner (0x36) and outer (0x5c) key pads.
 fill-hmac384-pads: Bytes -> Bytes -> Bytes -> I64 -> Unit
@@ -225,16 +228,16 @@ fill-hmac384-pads k inner outer i =
 -- | Encode r || s of component width w bytes as DER SEQUENCE { INTEGER r, INTEGER s }.
 to-der-width: Nat -> Bytes -> Bytes
 to-der-width w rs =
-  let body = bytes-concat [der-integer (slice rs 0 w), der-integer (slice rs w (2 * w))] in
-  bytes-concat [from-u8s [48], der-length (len body), body]
+  let body = build/concat [der-integer (slice rs 0 w), der-integer (slice rs w (2 * w))] in
+  build/concat [from-u8s [48], der-length (len body), body]
 
 -- | A non-negative big-endian integer as a minimal DER INTEGER.
 der-integer: Bytes -> Bytes
 der-integer value =
   let
     trimmed = trim-zeros value 0
-    content = if len trimmed == 0 then from-u8s [0] else if at trimmed 0 >= 128 then bytes-concat [from-u8s [0], trimmed] else trimmed
-  in bytes-concat [from-u8s [2], der-length (len content), content]
+    content = if len trimmed == 0 then from-u8s [0] else if at trimmed 0 >= 128 then build/concat [from-u8s [0], trimmed] else trimmed
+  in build/concat [from-u8s [2], der-length (len content), content]
 
 -- | Leading zero bytes removed.
 trim-zeros: Bytes -> Nat -> Bytes
@@ -242,7 +245,7 @@ trim-zeros b i = if i < len b && at b i == 0 then trim-zeros b (i + 1) else slic
 
 -- | A DER length (short form below 128, else one length byte, as signatures need).
 der-length: Nat -> Bytes
-der-length n = if n < 128 then one n else bytes-concat [from-u8s [129], one n]
+der-length n = if n < 128 then one n else build/concat [from-u8s [129], one n]
 
 -- | Parse strict DER back to r || s of component width w bytes.
 from-der-width: Nat -> Bytes -> Option Bytes
@@ -256,7 +259,7 @@ from-der-width w der =
         None -> None
         Some (r, next) -> case read-integer w der next of
           None -> None
-          Some (s, done) -> if done == len der then Some (bytes-concat [r, s]) else None
+          Some (s, done) -> if done == len der then Some (build/concat [r, s]) else None
 
 -- | A DER length at an offset (short form, or long form with one minimal byte): the length and the offset after it.
 read-length: Bytes -> Nat -> Option (Nat, Nat)
@@ -305,4 +308,4 @@ slice b x y = do
 
 -- | Left-pad with zeros to n bytes.
 left-pad: Bytes -> Nat -> Bytes
-left-pad b n = if len b >= n then b else bytes-concat [new (n - len b), b]
+left-pad b n = if len b >= n then b else build/concat [new (n - len b), b]

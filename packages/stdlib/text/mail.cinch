@@ -11,201 +11,204 @@
 -- validates UTF-8. Header blocks are read without the stricter field-name rules
 -- of HTTP, and dates accept the obsolete forms of RFC 5322.
 
+import text/time/rfc2822 as rfc2822
 import data/string as string
 import data/bool as bool
 import data/bytes as bytes
 import data/bytes hiding (set)
-import data/bytes/build
+import data/bytes/build as build
 import data/ip-addr
 import data/list
 import data/machine
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
-import data/time/offset
-import data/time/timestamp
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import data/time/offset (Offset)
+import data/time/timestamp (Timestamp)
 import data/wide
-import text/mime
-import text/text-proto
+import text/mime (
+  WordEncoder, b-encoding, q-encoding, word-encode-bytes, word-token, word-token-charset,
+  word-token-content, convert-known-charset)
+import text/text-proto (MimeHeader, mime-header, header-add, header-get, header-keys, canonical-header-key)
 import text/show (nat-to-string)
-import text/time/rfc2822
+import text/time/rfc2822 (timestamp-from-lenient)
 
-export MailError, MailNoAddress, MailExpectedComma, MailExpectedSingleAddress, MailEmptyGroup, MailGroupWithMultipleAddresses
-export MailMissingAtOrAngleAddress, MailNoAngleAddress, MailUnclosedAngleAddress, MailBadComment, MailNoAddrSpec
-export MailEmptyQuotedLocalPart, MailMissingAtInAddrSpec, MailNoDomain, MailInvalidAtom, MailLeadingDot, MailDoubleDot
-export MailTrailingDot, MailInvalidUtf8, MailUnclosedQuotedString, MailBadQuotedCharacter, MailUnclosedDomainLiteral
-export MailBadDomainLiteralCharacter, MailInvalidDomainLiteral, MailMissingWordInPhrase, MailUnknownCharset
-export MailHeaderNotPresent, MailMalformedInitialLine, MailMalformedHeaderLine, MailEmptyMessage, MailBareCarriageReturn
-export MailDateSyntax, mail-error-message
-export MailAddress (..), mail-address, mail-address-name, mail-address-spec, mail-address-to-string
-export mail-parse-address, mail-parse-address-list, mail-parse-address-bytes, mail-parse-address-list-bytes, mail-parse-date
-export MailMessage (..), mail-read-message, mail-message-header, mail-message-body
-export mail-header-get, mail-header-date, mail-header-address-list
+export Error, NoAddress, ExpectedComma, ExpectedSingleAddress, EmptyGroup, GroupWithMultipleAddresses
+export MissingAtOrAngleAddress, NoAngleAddress, UnclosedAngleAddress, BadComment, NoAddrSpec
+export EmptyQuotedLocalPart, MissingAtInAddrSpec, NoDomain, InvalidAtom, LeadingDot, DoubleDot
+export TrailingDot, InvalidUtf8, UnclosedQuotedString, BadQuotedCharacter, UnclosedDomainLiteral
+export BadDomainLiteralCharacter, InvalidDomainLiteral, MissingWordInPhrase, UnknownCharset
+export HeaderNotPresent, MalformedInitialLine, MalformedHeaderLine, EmptyMessage, BareCarriageReturn
+export DateSyntax, error-message
+export Address (..), mail-address, address-name, mail-address-spec, address-to-string
+export parse-address, parse-address-list, parse-address-bytes, parse-address-list-bytes, parse-date
+export Message (..), read-message, message-header, message-body
+export header-get, header-date, header-address-list
 
 -- ---------------------------------------------------------------------
 -- Errors.
 -- ---------------------------------------------------------------------
 
 -- | Why an address, header block or date was rejected.
-data MailError
+data Error
   -- | Nothing but white space where an address was expected.
-  | MailNoAddress: MailError
+  | NoAddress: Error
   -- | An address is followed by something other than a comma.
-  | MailExpectedComma: MailError
+  | ExpectedComma: Error
   -- | A single address was expected but more input follows it.
-  | MailExpectedSingleAddress: MailError
+  | ExpectedSingleAddress: Error
   -- | A single address was expected but the input is an empty group.
-  | MailEmptyGroup: MailError
+  | EmptyGroup: Error
   -- | A single address was expected but the input is a group of several.
-  | MailGroupWithMultipleAddresses: MailError
+  | GroupWithMultipleAddresses: Error
   -- | A dot-atom with neither an @ nor an angle address (perhaps a missing domain).
-  | MailMissingAtOrAngleAddress: MailError
+  | MissingAtOrAngleAddress: Error
   -- | A display name not followed by an angle address.
-  | MailNoAngleAddress: MailError
+  | NoAngleAddress: Error
   -- | An angle address without its closing ">".
-  | MailUnclosedAngleAddress: MailError
+  | UnclosedAngleAddress: Error
   -- | A parenthesized comment is not closed.
-  | MailBadComment: MailError
+  | BadComment: Error
   -- | An addr-spec was expected but the input ended.
-  | MailNoAddrSpec: MailError
+  | NoAddrSpec: Error
   -- | The quoted local part is empty or malformed.
-  | MailEmptyQuotedLocalPart: MailError
+  | EmptyQuotedLocalPart: Error
   -- | The local part is not followed by an @.
-  | MailMissingAtInAddrSpec: MailError
+  | MissingAtInAddrSpec: Error
   -- | The @ is not followed by a domain.
-  | MailNoDomain: MailError
+  | NoDomain: Error
   -- | An atom was expected but none of its characters are present.
-  | MailInvalidAtom: MailError
+  | InvalidAtom: Error
   -- | A dot-atom begins with a dot.
-  | MailLeadingDot: MailError
+  | LeadingDot: Error
   -- | A dot-atom holds two dots in a row.
-  | MailDoubleDot: MailError
+  | DoubleDot: Error
   -- | A dot-atom ends with a dot.
-  | MailTrailingDot: MailError
+  | TrailingDot: Error
   -- | The text is not valid UTF-8 at this byte offset.
-  | MailInvalidUtf8: Nat -> MailError
+  | InvalidUtf8: Nat -> Error
   -- | A quoted string is not closed.
-  | MailUnclosedQuotedString: MailError
+  | UnclosedQuotedString: Error
   -- | A quoted string holds a character it may not, at this byte offset.
-  | MailBadQuotedCharacter: Nat -> MailError
+  | BadQuotedCharacter: Nat -> Error
   -- | A domain literal is not closed.
-  | MailUnclosedDomainLiteral: MailError
+  | UnclosedDomainLiteral: Error
   -- | A domain literal holds a character it may not, at this byte offset.
-  | MailBadDomainLiteralCharacter: Nat -> MailError
+  | BadDomainLiteralCharacter: Nat -> Error
   -- | A domain literal does not hold an IPv4 or IPv6 address.
-  | MailInvalidDomainLiteral: MailError
+  | InvalidDomainLiteral: Error
   -- | A display name was expected; the error that stopped its first word.
-  | MailMissingWordInPhrase: MailError -> MailError
+  | MissingWordInPhrase: Error -> Error
   -- | An encoded word names a charset this module does not convert.
-  | MailUnknownCharset: String -> MailError
+  | UnknownCharset: String -> Error
   -- | The requested header field is absent or empty.
-  | MailHeaderNotPresent: MailError
+  | HeaderNotPresent: Error
   -- | The header block begins with a continuation line.
-  | MailMalformedInitialLine: MailError
+  | MalformedInitialLine: Error
   -- | A header line has no colon; its byte offset.
-  | MailMalformedHeaderLine: Nat -> MailError
+  | MalformedHeaderLine: Nat -> Error
   -- | The input ends before a header field or the blank line that ends the header block.
-  | MailEmptyMessage: MailError
+  | EmptyMessage: Error
   -- | A date holds a carriage return not followed by a line feed.
-  | MailBareCarriageReturn: MailError
+  | BareCarriageReturn: Error
   -- | A date does not parse.
-  | MailDateSyntax: Rfc2822Error -> MailError
+  | DateSyntax: rfc2822/Error -> Error
 
 -- | Render an error.
-mail-error-message: MailError -> String
-mail-error-message error = case error of
-  MailNoAddress -> "mail: no address"
-  MailExpectedComma -> "mail: expected comma"
-  MailExpectedSingleAddress -> "mail: expected a single address"
-  MailEmptyGroup -> "mail: empty group"
-  MailGroupWithMultipleAddresses -> "mail: group with multiple addresses"
-  MailMissingAtOrAngleAddress -> "mail: missing '@' or angle-addr"
-  MailNoAngleAddress -> "mail: no angle-addr"
-  MailUnclosedAngleAddress -> "mail: unclosed angle-addr"
-  MailBadComment -> "mail: misformatted parenthetical comment"
-  MailNoAddrSpec -> "mail: no addr-spec"
-  MailEmptyQuotedLocalPart -> "mail: empty quoted-string in addr-spec"
-  MailMissingAtInAddrSpec -> "mail: missing @ in addr-spec"
-  MailNoDomain -> "mail: no domain in addr-spec"
-  MailInvalidAtom -> "mail: invalid string"
-  MailLeadingDot -> "mail: leading dot in atom"
-  MailDoubleDot -> "mail: double dot in atom"
-  MailTrailingDot -> "mail: trailing dot in atom"
-  MailInvalidUtf8 at -> string/concat "mail: invalid utf-8 at byte " (nat-to-string at)
-  MailUnclosedQuotedString -> "mail: unclosed quoted-string"
-  MailBadQuotedCharacter at -> string/concat "mail: bad character in quoted-string at byte " (nat-to-string at)
-  MailUnclosedDomainLiteral -> "mail: unclosed domain-literal"
-  MailBadDomainLiteralCharacter at -> string/concat "mail: bad character in domain-literal at byte " (nat-to-string at)
-  MailInvalidDomainLiteral -> "mail: invalid IP address in domain-literal"
-  MailMissingWordInPhrase cause -> string/concat "mail: missing word in phrase: " (mail-error-message cause)
-  MailUnknownCharset name -> string/concat "mail: unhandled charset " name
-  MailHeaderNotPresent -> "mail: header not in message"
-  MailMalformedInitialLine -> "mail: malformed initial line"
-  MailMalformedHeaderLine at -> string/concat "mail: malformed header line at byte " (nat-to-string at)
-  MailEmptyMessage -> "mail: empty message"
-  MailBareCarriageReturn -> "mail: header has a CR without LF"
-  MailDateSyntax cause -> "mail: header could not be parsed"
+error-message: Error -> String
+error-message error = case error of
+  NoAddress -> "mail: no address"
+  ExpectedComma -> "mail: expected comma"
+  ExpectedSingleAddress -> "mail: expected a single address"
+  EmptyGroup -> "mail: empty group"
+  GroupWithMultipleAddresses -> "mail: group with multiple addresses"
+  MissingAtOrAngleAddress -> "mail: missing '@' or angle-addr"
+  NoAngleAddress -> "mail: no angle-addr"
+  UnclosedAngleAddress -> "mail: unclosed angle-addr"
+  BadComment -> "mail: misformatted parenthetical comment"
+  NoAddrSpec -> "mail: no addr-spec"
+  EmptyQuotedLocalPart -> "mail: empty quoted-string in addr-spec"
+  MissingAtInAddrSpec -> "mail: missing @ in addr-spec"
+  NoDomain -> "mail: no domain in addr-spec"
+  InvalidAtom -> "mail: invalid string"
+  LeadingDot -> "mail: leading dot in atom"
+  DoubleDot -> "mail: double dot in atom"
+  TrailingDot -> "mail: trailing dot in atom"
+  InvalidUtf8 at -> string/concat "mail: invalid utf-8 at byte " (nat-to-string at)
+  UnclosedQuotedString -> "mail: unclosed quoted-string"
+  BadQuotedCharacter at -> string/concat "mail: bad character in quoted-string at byte " (nat-to-string at)
+  UnclosedDomainLiteral -> "mail: unclosed domain-literal"
+  BadDomainLiteralCharacter at -> string/concat "mail: bad character in domain-literal at byte " (nat-to-string at)
+  InvalidDomainLiteral -> "mail: invalid IP address in domain-literal"
+  MissingWordInPhrase cause -> string/concat "mail: missing word in phrase: " (error-message cause)
+  UnknownCharset name -> string/concat "mail: unhandled charset " name
+  HeaderNotPresent -> "mail: header not in message"
+  MalformedInitialLine -> "mail: malformed initial line"
+  MalformedHeaderLine at -> string/concat "mail: malformed header line at byte " (nat-to-string at)
+  EmptyMessage -> "mail: empty message"
+  BareCarriageReturn -> "mail: header has a CR without LF"
+  DateSyntax cause -> "mail: header could not be parsed"
 
 -- ---------------------------------------------------------------------
 -- Addresses.
 -- ---------------------------------------------------------------------
 
 -- | A mailbox: a display name (possibly empty) and an addr-spec "local@domain".
-data MailAddress
+data Address
   -- | The display name, then the addr-spec.
-  | MailAddress: String -> String -> MailAddress
+  | Address: String -> String -> Address
 
 -- | Make an address from a display name and an addr-spec.
-mail-address: String -> String -> MailAddress
-mail-address name addr = MailAddress name addr
+mail-address: String -> String -> Address
+mail-address name addr = Address name addr
 
 -- | The display name, empty when there is none.
-mail-address-name: MailAddress -> String
-mail-address-name a = case a of MailAddress name addr -> name
+address-name: Address -> String
+address-name a = case a of Address name addr -> name
 
 -- | The addr-spec.
-mail-address-spec: MailAddress -> String
-mail-address-spec a = case a of MailAddress name addr -> addr
+mail-address-spec: Address -> String
+mail-address-spec a = case a of Address name addr -> addr
 
 -- | Parse exactly one address (a group is accepted when it holds exactly one).
-mail-parse-address: String -> Result MailError MailAddress
-mail-parse-address text = mail-parse-address-bytes (to-bytes text)
+parse-address: String -> Result Error Address
+parse-address text = parse-address-bytes (to-bytes text)
 
 -- | Parse exactly one address from raw header bytes, which need not be valid UTF-8 (invalid sequences are errors).
-mail-parse-address-bytes: Bytes -> Result MailError MailAddress
-mail-parse-address-bytes s = case address s 0 True of
+parse-address-bytes: Bytes -> Result Error Address
+parse-address-bytes s = case address s 0 True of
   Err error -> Err error
   Ok (found, next) -> case skip-cfws s next of
-    None -> Err MailBadComment
+    None -> Err BadComment
     Some rest ->
-      if rest < len s then Err MailExpectedSingleAddress
+      if rest < len s then Err ExpectedSingleAddress
       else case found of
-        Nil -> Err MailEmptyGroup
-        Cons one more -> case more of Nil -> Ok one; Cons two others -> Err MailGroupWithMultipleAddresses
+        Nil -> Err EmptyGroup
+        Cons one more -> case more of Nil -> Ok one; Cons two others -> Err GroupWithMultipleAddresses
 
 -- | Parse a comma-separated address list; groups contribute their members.
-mail-parse-address-list: String -> Result MailError (List MailAddress)
-mail-parse-address-list text = mail-parse-address-list-bytes (to-bytes text)
+parse-address-list: String -> Result Error (List Address)
+parse-address-list text = parse-address-list-bytes (to-bytes text)
 
 -- | Parse an address list from raw header bytes, which need not be valid UTF-8 (invalid sequences are errors).
-mail-parse-address-list-bytes: Bytes -> Result MailError (List MailAddress)
-mail-parse-address-list-bytes s = case address-list s 0 Nil of
+parse-address-list-bytes: Bytes -> Result Error (List Address)
+parse-address-list-bytes s = case address-list s 0 Nil of
   Err error -> Err error
   Ok found -> Ok (reverse found)
 
 -- | Addresses until the input ends; the accumulator is in reverse.
 #[diverges]
-address-list: Bytes -> Nat -> List MailAddress -> Result MailError (List MailAddress)
+address-list: Bytes -> Nat -> List Address -> Result Error (List Address)
 address-list s i acc =
   let j = skip-space s i in
   if at s j == 44 && j < len s then address-list s (j + 1) acc
   else case address s j True of
     Err error -> Err error
     Ok (found, next) -> case skip-cfws s next of
-      None -> Err MailBadComment
+      None -> Err BadComment
       Some k ->
         if k >= len s then Ok (prepend found acc)
-        else if bool/not (at s k == 44) then Err MailExpectedComma
+        else if bool/not (at s k == 44) then Err ExpectedComma
         else
           let after = skip-commas s k in
           if after >= len s then Ok (prepend found acc) else address-list s after (prepend found acc)
@@ -216,31 +219,31 @@ skip-commas: Bytes -> Nat -> Nat
 skip-commas s i = if i < len s && at s i == 44 then skip-commas s (skip-space s (i + 1)) else i
 
 -- | Push addresses onto a reversed accumulator.
-prepend: List MailAddress -> List MailAddress -> List MailAddress
+prepend: List Address -> List Address -> List Address
 prepend found acc = case found of Nil -> acc; Cons a rest -> prepend rest (Cons a acc)
 
 -- | One address: a bare addr-spec with an optional comment name, or a phrase followed by a group
 -- (when groups are allowed) or an angle address.
-address: Bytes -> Nat -> Bool -> Result MailError (List MailAddress, Nat)
+address: Bytes -> Nat -> Bool -> Result Error (List Address, Nat)
 address s i groups =
   let j = skip-space s i in
-  if j >= len s then Err MailNoAddress
+  if j >= len s then Err NoAddress
   else case addr-spec s j of
     Ok (addr, next) -> bare-address s addr (skip-space s next)
     Err ignored -> named-address s j groups
 
 -- | A bare addr-spec, named by a following comment when there is one.
-bare-address: Bytes -> Bytes -> Nat -> Result MailError (List MailAddress, Nat)
+bare-address: Bytes -> Bytes -> Nat -> Result Error (List Address, Nat)
 bare-address s addr j =
   if j < len s && at s j == 40 then (case comment s (j + 1) of
-    None -> Err MailBadComment
+    None -> Err BadComment
     Some (text, next) -> case comment-name text of
       Err error -> Err error
-      Ok name -> Ok (Cons (MailAddress (text-of name) (text-of addr)) Nil, next))
-  else Ok (Cons (MailAddress empty (text-of addr)) Nil, j)
+      Ok name -> Ok (Cons (Address (text-of name) (text-of addr)) Nil, next))
+  else Ok (Cons (Address empty (text-of addr)) Nil, j)
 
 -- | A display name, then a group or an angle address.
-named-address: Bytes -> Nat -> Bool -> Result MailError (List MailAddress, Nat)
+named-address: Bytes -> Nat -> Bool -> Result Error (List Address, Nat)
 named-address s j groups =
   if at s j == 60 then angle-address s (new 0) (j + 1)
   else case phrase s j of
@@ -249,93 +252,93 @@ named-address s j groups =
       let k = skip-space s after in
       if groups && k < len s && at s k == 58 then group-list s (k + 1)
       else if k < len s && at s k == 60 then angle-address s name (k + 1)
-      else if all-atext name then Err MailMissingAtOrAngleAddress
-      else Err MailNoAngleAddress
+      else if all-atext name then Err MissingAtOrAngleAddress
+      else Err NoAngleAddress
 
 -- | The addr-spec of an angle address and its closing bracket.
-angle-address: Bytes -> Bytes -> Nat -> Result MailError (List MailAddress, Nat)
+angle-address: Bytes -> Bytes -> Nat -> Result Error (List Address, Nat)
 angle-address s name i = case addr-spec s i of
   Err error -> Err error
   Ok (addr, next) ->
-    if next < len s && at s next == 62 then Ok (Cons (MailAddress (text-of name) (text-of addr)) Nil, next + 1)
-    else Err MailUnclosedAngleAddress
+    if next < len s && at s next == 62 then Ok (Cons (Address (text-of name) (text-of addr)) Nil, next + 1)
+    else Err UnclosedAngleAddress
 
 -- | The members of a group after its colon, through the closing semicolon; groups do not nest.
-group-list: Bytes -> Nat -> Result MailError (List MailAddress, Nat)
+group-list: Bytes -> Nat -> Result Error (List Address, Nat)
 group-list s i =
   let j = skip-space s i in
-  if j < len s && at s j == 59 then (case skip-cfws s (j + 1) of None -> Err MailBadComment; Some k -> Ok (Nil, k))
+  if j < len s && at s j == 59 then (case skip-cfws s (j + 1) of None -> Err BadComment; Some k -> Ok (Nil, k))
   else group-members s j Nil
 
 -- | Members separated by commas; the accumulator is in reverse.
 #[diverges]
-group-members: Bytes -> Nat -> List MailAddress -> Result MailError (List MailAddress, Nat)
+group-members: Bytes -> Nat -> List Address -> Result Error (List Address, Nat)
 group-members s i acc = case address s (skip-space s i) False of
   Err error -> Err error
   Ok (found, next) -> case skip-cfws s next of
-    None -> Err MailBadComment
+    None -> Err BadComment
     Some k ->
       if k < len s && at s k == 59 then (case skip-cfws s (k + 1) of
-        None -> Err MailBadComment
+        None -> Err BadComment
         Some done -> Ok (reverse (prepend found acc), done))
       else if k < len s && at s k == 44 then group-members s (k + 1) (prepend found acc)
-      else Err MailExpectedComma
+      else Err ExpectedComma
 
 -- | An addr-spec: a dot-atom or quoted local part, "@", then a dot-atom or domain literal.
-addr-spec: Bytes -> Nat -> Result MailError (Bytes, Nat)
+addr-spec: Bytes -> Nat -> Result Error (Bytes, Nat)
 addr-spec s i =
   let j = skip-space s i in
-  if j >= len s then Err MailNoAddrSpec
+  if j >= len s then Err NoAddrSpec
   else case local-part s j of
     Err error -> Err error
     Ok (local, next) ->
-      if bool/not (next < len s && at s next == 64) then Err MailMissingAtInAddrSpec
+      if bool/not (next < len s && at s next == 64) then Err MissingAtInAddrSpec
       else
         let k = skip-space s (next + 1) in
-        if k >= len s then Err MailNoDomain
+        if k >= len s then Err NoDomain
         else case domain s k of
           Err error -> Err error
-          Ok (name, after) -> Ok (bytes-concat [local, from-u8s [64], name], after)
+          Ok (name, after) -> Ok (build/concat [local, from-u8s [64], name], after)
 
 -- | A quoted local part (which must be non-empty and well formed) or a strict dot-atom.
-local-part: Bytes -> Nat -> Result MailError (Bytes, Nat)
+local-part: Bytes -> Nat -> Result Error (Bytes, Nat)
 local-part s j =
   if at s j == 34 then (case quoted s (j + 1) Nil of
-    Err error -> Err MailEmptyQuotedLocalPart
-    Ok (text, next) -> if len text == 0 then Err MailEmptyQuotedLocalPart else Ok (text, next))
+    Err error -> Err EmptyQuotedLocalPart
+    Ok (text, next) -> if len text == 0 then Err EmptyQuotedLocalPart else Ok (text, next))
   else atom s j True False
 
 -- | A domain literal or a strict dot-atom.
-domain: Bytes -> Nat -> Result MailError (Bytes, Nat)
+domain: Bytes -> Nat -> Result Error (Bytes, Nat)
 domain s k = if at s k == 91 then domain-literal s (k + 1) (k + 1) else atom s k True False
 
 -- | Domain-literal text through "]", which must spell an IPv4 or IPv6 address.
-domain-literal: Bytes -> Nat -> Nat -> Result MailError (Bytes, Nat)
+domain-literal: Bytes -> Nat -> Nat -> Result Error (Bytes, Nat)
 domain-literal s start i =
-  if i >= len s then Err MailUnclosedDomainLiteral
+  if i >= len s then Err UnclosedDomainLiteral
   else if at s i == 93 then
     (let inner = slice s start i in
     case ip-parse (text-of inner) of
-      Some ip -> Ok (bytes-concat [from-u8s [91], inner, from-u8s [93]], i + 1)
-      None -> Err MailInvalidDomainLiteral)
+      Some ip -> Ok (build/concat [from-u8s [91], inner, from-u8s [93]], i + 1)
+      None -> Err InvalidDomainLiteral)
   else
     let n = rune-size s i in
-    if n == 0 then Err (MailInvalidUtf8 i)
-    else if n == 1 && bool/not (dtext (at s i)) then Err (MailBadDomainLiteralCharacter i)
+    if n == 0 then Err (InvalidUtf8 i)
+    else if n == 1 && bool/not (dtext (at s i)) then Err (BadDomainLiteralCharacter i)
     else domain-literal s start (i + n)
 
 -- | An atom (or dot-atom); strict atoms reject leading, trailing and doubled dots.
-atom: Bytes -> Nat -> Bool -> Bool -> Result MailError (Bytes, Nat)
+atom: Bytes -> Nat -> Bool -> Bool -> Result Error (Bytes, Nat)
 atom s i dot permissive = case atom-end s i dot of
   Err error -> Err error
   Ok end ->
-    if end == i then Err MailInvalidAtom
+    if end == i then Err InvalidAtom
     else
       let text = slice s i end in
       if permissive then Ok (text, end)
-      else if at text 0 == 46 then Err MailLeadingDot
-      else if has-double-dot text 0 then Err MailDoubleDot
-      else if at text (minus (len text) 1) == 46 then Err MailTrailingDot
+      else if at text 0 == 46 then Err LeadingDot
+      else if has-double-dot text 0 then Err DoubleDot
+      else if at text (minus (len text) 1) == 46 then Err TrailingDot
       else Ok (text, end)
 
 -- | Whether two dots are adjacent.
@@ -344,7 +347,7 @@ has-double-dot text i = if i + 1 >= len text then False else if at text i == 46 
 
 -- | The end of an atext run: sixteen ASCII bytes per step, then single bytes, validating any UTF-8 sequence.
 #[diverges]
-atom-end: Bytes -> Nat -> Bool -> Result MailError Nat
+atom-end: Bytes -> Nat -> Bool -> Result Error Nat
 atom-end s i dot =
   if i + 16 <= len s then
     (let extra = if dot then (0: U8) else 46 in
@@ -354,7 +357,7 @@ atom-end s i dot =
 
 -- | One byte (or UTF-8 sequence) of an atext run.
 #[diverges]
-atom-step: Bytes -> Nat -> Bool -> Result MailError Nat
+atom-step: Bytes -> Nat -> Bool -> Result Error Nat
 atom-step s i dot =
   if i >= len s then Ok i
   else
@@ -362,33 +365,33 @@ atom-step s i dot =
     if b < 128 then (if atext b dot then atom-end s (i + 1) dot else Ok i)
     else
       let n = rune-size s i in
-      if n == 0 then Err (MailInvalidUtf8 i) else atom-end s (i + n) dot
+      if n == 0 then Err (InvalidUtf8 i) else atom-end s (i + n) dot
 
 -- | Quoted-string content after the opening quote, unescaped, with the position after the closing quote.
 -- Pieces gather in reverse.
 #[diverges]
-quoted: Bytes -> Nat -> List Bytes -> Result MailError (Bytes, Nat)
+quoted: Bytes -> Nat -> List Bytes -> Result Error (Bytes, Nat)
 quoted s i pieces =
   let j = qtext-end s i in
   let gathered = if j > i then Cons (slice s i j) pieces else pieces in
-  if j >= len s then Err MailUnclosedQuotedString
+  if j >= len s then Err UnclosedQuotedString
   else
     let b = at s j in
-    if b == 34 then Ok (bytes-concat (reverse gathered), j + 1)
+    if b == 34 then Ok (build/concat (reverse gathered), j + 1)
     else if b == 92 then escaped s (j + 1) gathered
     else if b >= 128 then
       (let n = rune-size s j in
-      if n == 0 then Err (MailInvalidUtf8 j) else quoted s (j + n) (Cons (slice s j (j + n)) gathered))
-    else Err (MailBadQuotedCharacter j)
+      if n == 0 then Err (InvalidUtf8 j) else quoted s (j + n) (Cons (slice s j (j + n)) gathered))
+    else Err (BadQuotedCharacter j)
 
 -- | The character after a backslash: any visible character or white space.
-escaped: Bytes -> Nat -> List Bytes -> Result MailError (Bytes, Nat)
+escaped: Bytes -> Nat -> List Bytes -> Result Error (Bytes, Nat)
 escaped s i pieces =
-  if i >= len s then Err MailUnclosedQuotedString
+  if i >= len s then Err UnclosedQuotedString
   else
     let n = rune-size s i in
-    if n == 0 then Err (MailInvalidUtf8 i)
-    else if n == 1 && bool/not (vchar (at s i) || wsp (at s i)) then Err (MailBadQuotedCharacter i)
+    if n == 0 then Err (InvalidUtf8 i)
+    else if n == 1 && bool/not (vchar (at s i) || wsp (at s i)) then Err (BadQuotedCharacter i)
     else quoted s (i + n) (Cons (slice s i (i + n)) pieces)
 
 -- | The end of a run of ASCII qtext and white space: sixteen bytes per step, then single bytes.
@@ -399,14 +402,14 @@ qtext-end s i =
 
 -- | A phrase: words (atoms, quoted strings or encoded words) with comments allowed between them.
 -- Adjacent encoded words join without a space; other words join with one.
-phrase: Bytes -> Nat -> Result MailError (Bytes, Nat)
+phrase: Bytes -> Nat -> Result Error (Bytes, Nat)
 phrase s i = phrase-words s i Nil False
 
 -- | Phrase words so far (reversed) and whether the last one was an encoded word.
 #[diverges]
-phrase-words: Bytes -> Nat -> List Bytes -> Bool -> Result MailError (Bytes, Nat)
+phrase-words: Bytes -> Nat -> List Bytes -> Bool -> Result Error (Bytes, Nat)
 phrase-words s i words encoded = case (if is-nil words then Some i else skip-cfws s i) of
-  None -> Err MailBadComment
+  None -> Err BadComment
   Some at-word ->
     let j = skip-space s at-word in
     if j >= len s then end-phrase words (Ok j) j
@@ -417,21 +420,21 @@ phrase-words s i words encoded = case (if is-nil words then Some i else skip-cfw
         else phrase-words s next (Cons text words) decoded
 
 -- | Finish a phrase at the first word that does not parse; with no words the failure is the result.
-end-phrase: List Bytes -> Result MailError Nat -> Nat -> Result MailError (Bytes, Nat)
+end-phrase: List Bytes -> Result Error Nat -> Nat -> Result Error (Bytes, Nat)
 end-phrase words stop j = case words of
-  Nil -> (case stop of Err error -> Err (MailMissingWordInPhrase error); Ok end -> Err (MailMissingWordInPhrase MailInvalidAtom))
-  Cons last rest -> Ok (bytes-join (reverse words) (from-u8s [32]), j)
+  Nil -> (case stop of Err error -> Err (MissingWordInPhrase error); Ok end -> Err (MissingWordInPhrase InvalidAtom))
+  Cons last rest -> Ok (build/join (reverse words) (from-u8s [32]), j)
 
 -- | Append text to the most recent word.
 join-last: List Bytes -> Bytes -> List Bytes
-join-last words text = case words of Nil -> Cons text Nil; Cons last rest -> Cons (bytes-concat [last, text]) rest
+join-last words text = case words of Nil -> Cons text Nil; Cons last rest -> Cons (build/concat [last, text]) rest
 
 -- | Whether a list is empty.
 is-nil: List Bytes -> Bool
 is-nil xs = case xs of Nil -> True; Cons x rest -> False
 
 -- | One phrase word: its text, whether it was an encoded word, and the position after it.
-word: Bytes -> Nat -> Result MailError (Bytes, Bool, Nat)
+word: Bytes -> Nat -> Result Error (Bytes, Bool, Nat)
 word s j =
   if at s j == 34 then (case quoted s (j + 1) Nil of Err error -> Err error; Ok (text, next) -> Ok (text, False, next))
   else case atom s j True True of
@@ -441,23 +444,23 @@ word s j =
       Ok (decoded, was) -> Ok (decoded, was, next)
 
 -- | Decode an RFC 2047 encoded word. Text that is not one is returned unchanged; an unknown charset is an error.
-encoded-word: Bytes -> Result MailError (Bytes, Bool)
-encoded-word text = case mime-word-token text of
+encoded-word: Bytes -> Result Error (Bytes, Bool)
+encoded-word text = case word-token text of
   Err error -> Ok (text, False)
-  Ok token -> case mime-convert-known-charset (mime-word-token-charset token) (mime-word-token-content token) of
-    None -> Err (MailUnknownCharset (text-of (mime-word-token-charset token)))
+  Ok token -> case convert-known-charset (word-token-charset token) (word-token-content token) of
+    None -> Err (UnknownCharset (text-of (word-token-charset token)))
     Some decoded -> case from-bytes decoded of
       Some valid -> Ok (decoded, True)
       None -> Ok (text, False)
 
 -- | A display name taken from a comment: its blank-separated words, each decoded when encoded, joined by spaces.
-comment-name: Bytes -> Result MailError Bytes
+comment-name: Bytes -> Result Error Bytes
 comment-name text = case decode-fields (fields text 0 0 Nil) Nil of
   Err error -> Err error
-  Ok words -> Ok (bytes-join words (from-u8s [32]))
+  Ok words -> Ok (build/join words (from-u8s [32]))
 
 -- | Decode each field, keeping order.
-decode-fields: List Bytes -> List Bytes -> Result MailError (List Bytes)
+decode-fields: List Bytes -> List Bytes -> Result Error (List Bytes)
 decode-fields words acc = case words of
   Nil -> Ok (reverse acc)
   Cons w rest -> case encoded-word w of
@@ -515,29 +518,29 @@ fill-list out i values = case values of Nil -> (); Cons v rest -> let w = put ou
 -- | Format an address as "<local@domain>" or "name <local@domain>". The local part is quoted unless it is
 -- a valid dot-atom; a printable ASCII name is quoted, and any other name becomes UTF-8 encoded words
 -- (Base64 when the name holds characters an encoded word in a phrase may not, Q encoding otherwise).
-mail-address-to-string: MailAddress -> String
-mail-address-to-string a = case a of
-  MailAddress name addr ->
+address-to-string: Address -> String
+address-to-string a = case a of
+  Address name addr ->
     let s = to-bytes addr in
     let split = last-at s (len s) in
     let local = slice s 0 split in
     let domain = if split < len s then slice s (split + 1) (len s) else new 0 in
     let shown = if needs-quote local 0 then quote local else local in
-    let angle = bytes-concat [from-u8s [60], shown, from-u8s [64], domain, from-u8s [62]] in
+    let angle = build/concat [from-u8s [60], shown, from-u8s [64], domain, from-u8s [62]] in
     let n = to-bytes name in
     if len n == 0 then text-of angle
-    else text-of (bytes-concat [display n, from-u8s [32], angle])
+    else text-of (build/concat [display n, from-u8s [32], angle])
 
 -- | The display-name form of a name.
 display: Bytes -> Bytes
 display n =
   if all-printable n 0 then quote n
-  else if any-of n (to-bytes "\"#$%&'(),.:;<>@[]^`{|}~") 0 then encode mime-b-encoding n
-  else encode mime-q-encoding n
+  else if any-of n (to-bytes "\"#$%&'(),.:;<>@[]^`{|}~") 0 then encode b-encoding n
+  else encode q-encoding n
 
 -- | UTF-8 encoded words for a name.
-encode: MimeWordEncoder -> Bytes -> Bytes
-encode encoder n = mime-word-encode-bytes encoder (to-bytes "utf-8") n
+encode: WordEncoder -> Bytes -> Bytes
+encode encoder n = word-encode-bytes encoder (to-bytes "utf-8") n
 
 -- | The offset of the last "@", or the length when there is none.
 last-at: Bytes -> Nat -> Nat
@@ -555,7 +558,7 @@ needs-quote local i =
 
 -- | A quoted string: qtext and white space as they are, other visible characters escaped, controls dropped.
 quote: Bytes -> Bytes
-quote text = bytes-concat [from-u8s [34], bytes-from-list-nat (quote-bytes text 0 Nil), from-u8s [34]]
+quote text = build/concat [from-u8s [34], bytes-from-list-nat (quote-bytes text 0 Nil), from-u8s [34]]
 
 -- | Quoted bytes in reverse, reversed at the end.
 quote-bytes: Bytes -> Nat -> List Nat -> List Nat
@@ -585,14 +588,14 @@ member set b i = if i >= len set then False else if at set i == b then True else
 
 -- | Parse a header date: line breaks (CR LF) are removed first, a lone CR is rejected, and the date may use
 -- the obsolete forms (comments, two- and three-digit years, North American zone names).
-mail-parse-date: String -> Result MailError (Timestamp, Offset)
-mail-parse-date text =
+parse-date: String -> Result Error (Timestamp, Offset)
+parse-date text =
   let s = to-bytes text in
   let unfolded = bytes-from-list-nat (unfold s 0 Nil) in
-  if member unfolded 13 0 then Err MailBareCarriageReturn
-  else case timestamp-from-rfc2822-lenient (text-of unfolded) of
+  if member unfolded 13 0 then Err BareCarriageReturn
+  else case timestamp-from-lenient (text-of unfolded) of
     Ok found -> Ok found
-    Err error -> Err (MailDateSyntax error)
+    Err error -> Err (DateSyntax error)
 
 -- | The bytes without CR LF pairs, in order.
 unfold: Bytes -> Nat -> List Nat -> List Nat
@@ -606,48 +609,48 @@ unfold s i acc =
 -- ---------------------------------------------------------------------
 
 -- | A message: its header fields and the body bytes after the blank line.
-data MailMessage
+data Message
   -- | The header, then the body.
-  | MailMessage: MimeHeader -> Bytes -> MailMessage
+  | Message: MimeHeader -> Bytes -> Message
 
 -- | The header fields.
-mail-message-header: MailMessage -> MimeHeader
-mail-message-header m = case m of MailMessage header body -> header
+message-header: Message -> MimeHeader
+message-header m = case m of Message header body -> header
 
 -- | The body bytes.
-mail-message-body: MailMessage -> Bytes
-mail-message-body m = case m of MailMessage header body -> body
+message-body: Message -> Bytes
+message-body m = case m of Message header body -> body
 
 -- | Read a message: header lines (folded continuation lines joined by one space) up to a blank line or the
 -- end of the input, then the body. Input that ends before any field or blank line is an empty message. Field names are canonicalized but not otherwise restricted; a field with
 -- an empty name is skipped, and leading blanks are removed from values.
-mail-read-message: Bytes -> Result MailError MailMessage
-mail-read-message input =
-  if len input == 0 then Err MailEmptyMessage
-  else if wsp (at input 0) then Err MailMalformedInitialLine
+read-message: Bytes -> Result Error Message
+read-message input =
+  if len input == 0 then Err EmptyMessage
+  else if wsp (at input 0) then Err MalformedInitialLine
   else header-lines input 0 mime-header
 
 -- | Header-reading state: at the start of a logical line with the fields so far.
-header-lines: Bytes -> Nat -> MimeHeader -> Result MailError MailMessage
+header-lines: Bytes -> Nat -> MimeHeader -> Result Error Message
 header-lines input i fields =
-  if i >= len input then (case header-keys fields of Nil -> Err MailEmptyMessage; Cons key rest -> Ok (MailMessage fields (new 0)))
+  if i >= len input then (case header-keys fields of Nil -> Err EmptyMessage; Cons key rest -> Ok (Message fields (new 0)))
   else
     let end = line-end input i in
     let first = trim (slice input i (content-end input i end)) in
-    if len first == 0 then Ok (MailMessage fields (slice input (next-line input end) (len input)))
+    if len first == 0 then Ok (Message fields (slice input (next-line input end) (len input)))
     else continued input (next-line input end) (Cons first Nil) i fields
 
 -- | Header-reading state: gathering continuation lines (those starting with a blank) of a field begun at start.
 #[diverges]
-continued: Bytes -> Nat -> List Bytes -> Nat -> MimeHeader -> Result MailError MailMessage
+continued: Bytes -> Nat -> List Bytes -> Nat -> MimeHeader -> Result Error Message
 continued input i parts start fields =
   if i < len input && wsp (at input i) then
     (let end = line-end input i in
     continued input (next-line input end) (Cons (trim (slice input i (content-end input i end))) parts) start fields)
   else
-    let line = bytes-join (reverse parts) (from-u8s [32]) in
+    let line = build/join (reverse parts) (from-u8s [32]) in
     let colon = first-colon line 0 in
-    if colon >= len line then Err (MailMalformedHeaderLine start)
+    if colon >= len line then Err (MalformedHeaderLine start)
     else
       let key = canonical-header-key (slice line 0 colon) in
       if len key == 0 then header-lines input i fields
@@ -686,22 +689,22 @@ trim-left: Bytes -> Nat -> Bytes
 trim-left b i = if i < len b && wsp (at b i) then trim-left b (i + 1) else slice b i (len b)
 
 -- | The first value of a header field, empty when absent.
-mail-header-get: MailMessage -> String -> String
-mail-header-get m key = case header-get (mail-message-header m) (to-bytes key) of
+header-get: Message -> String -> String
+header-get m key = case text-proto/header-get (message-header m) (to-bytes key) of
   Some value -> text-of value
   None -> empty
 
 -- | The message's Date field, parsed.
-mail-header-date: MailMessage -> Result MailError (Timestamp, Offset)
-mail-header-date m =
-  let value = mail-header-get m "Date" in
-  if byte-length value == 0 then Err MailHeaderNotPresent else mail-parse-date value
+header-date: Message -> Result Error (Timestamp, Offset)
+header-date m =
+  let value = header-get m "Date" in
+  if byte-length value == 0 then Err HeaderNotPresent else parse-date value
 
 -- | A field's value parsed as an address list.
-mail-header-address-list: MailMessage -> String -> Result MailError (List MailAddress)
-mail-header-address-list m key =
-  let value = mail-header-get m key in
-  if byte-length value == 0 then Err MailHeaderNotPresent else mail-parse-address-list value
+header-address-list: Message -> String -> Result Error (List Address)
+header-address-list m key =
+  let value = header-get m key in
+  if byte-length value == 0 then Err HeaderNotPresent else parse-address-list value
 
 -- ---------------------------------------------------------------------
 -- Characters and bytes.

@@ -1,28 +1,34 @@
 -- | Reference HTML template consumers.
+import text/html-template as html-template
 import data/string as string
 import data/list as list
 import data/bytes as bytes
 import data/bool as bool
-import text/html-template
+import text/html-template (
+  HvTemplate, HvSafeHtml, HvSafeHtmlAttr, HvSafeCss, HvSafeJs, HvSafeJsStr, HvSafeUrl, HvSafeSrcset,
+  HvList, HvListEnd, HvMap, HvMapEnd, from-template, list, is-true, value-from-json, safe-html,
+  safe-html-attr, safe-css, safe-js, safe-js-str, safe-url, safe-srcset, ParseError, EscapeError,
+  ExecError, Function, HtmlTemplate, new, delims, missing-key, parse, execute, execute-named, names,
+  name, html-escape-string, js-escape-string, url-query-escape-string)
 import text/template (
-  TemplateValue, TvNil, TvBool, TvInt, TvFloat, TvString,
+  TvNil, TvBool, TvInt, TvFloat, TvString,
   MissingKey, MissingKeyDefault, MissingKeyZero, MissingKeyError
 )
-import text/hex
-import text/json
+import text/hex (decode)
+import text/json (parse-json)
 import text/parse (Parsed, Failed)
 import data/json
 -- | A string from hex.
 t: String -> String
-t text = case hex-decode text of Ok b -> (case from-bytes b of Some s -> s; None -> "invalid"); Err e -> "invalid"
+t text = case decode text of Ok b -> (case from-bytes b of Some s -> s; None -> "invalid"); Err e -> "invalid"
 -- | Convert parsed JSON to `HtmlValue`, recognizing safe content markers.
-convert-json: Json -> HtmlValue
+convert-json: Json -> html-template/Value
 convert-json j = case j of
-  JNull -> html-from-template TvNil
-  JBool b -> html-from-template (TvBool b)
-  JNum n -> html-from-template (TvInt n)
-  JFloat f -> html-from-template (TvFloat f)
-  JStr s -> html-from-template (TvString s)
+  JNull -> from-template TvNil
+  JBool b -> from-template (TvBool b)
+  JNum n -> from-template (TvInt n)
+  JFloat f -> from-template (TvFloat f)
+  JStr s -> from-template (TvString s)
   JArr item rest -> HvList (convert-json item) (convert-json rest)
   JArrEnd -> HvListEnd
   JObj key val JObjEnd -> case val of
@@ -34,12 +40,12 @@ convert-json j = case j of
       else if key == "$jsStr" then safe-js-str s
       else if key == "$url" then safe-url s
       else if key == "$srcset" then safe-srcset s
-      else html-map [(key, html-from-template (TvString s))]
-    other -> html-map [(key, convert-json val)]
+      else html-template/map [(key, from-template (TvString s))]
+    other -> html-template/map [(key, convert-json val)]
   JObj key val rest -> hmap-put (convert-json rest) key (convert-json val)
   JObjEnd -> HvMapEnd
 -- | Insert a key into a sorted `HtmlValue` map spine.
-hmap-put: HtmlValue -> String -> HtmlValue -> HtmlValue
+hmap-put: html-template/Value -> String -> html-template/Value -> html-template/Value
 hmap-put m k v = case m of
   HvMap key value rest ->
     if eq-i64 (string/compare k key) 0 then HvMap k v rest
@@ -47,10 +53,10 @@ hmap-put m k v = case m of
     else HvMap key value (hmap-put rest k v)
   other -> HvMap k v HvMapEnd
 -- | Data from JSON text.
-json-data: String -> HtmlValue
-json-data text = case parse-json "data" (to-bytes text) of Parsed v errors -> convert-json v; Failed e -> html-from-template TvNil
+json-data: String -> html-template/Value
+json-data text = case parse-json "data" (to-bytes text) of Parsed v errors -> convert-json v; Failed e -> from-template TvNil
 -- | Extract a string argument for custom test functions.
-arg-str: list/List HtmlValue -> Result String String
+arg-str: list/List html-template/Value -> Result String String
 arg-str args = case args of
   list/Cons x list/Nil -> case x of
     HvTemplate (TvString s) -> Ok s
@@ -64,10 +70,10 @@ arg-str args = case args of
     other -> Err "expected string"
   other -> Err "expected one argument"
 -- | ASCII upper case.
-upper-fn: list/List HtmlValue -> Result String HtmlValue
+upper-fn: list/List html-template/Value -> Result String html-template/Value
 upper-fn args = case arg-str args of
   Err e -> Err e
-  Ok s -> Ok (html-from-template (TvString (upper-ascii s)))
+  Ok s -> Ok (from-template (TvString (upper-ascii s)))
 -- | Upper-case ASCII letters.
 upper-ascii: String -> String
 upper-ascii s = case from-bytes (raise-bytes (to-bytes s) 0) of Some r -> r; None -> s
@@ -75,83 +81,83 @@ upper-ascii s = case from-bytes (raise-bytes (to-bytes s) 0) of Some r -> r; Non
 raise-bytes: Bytes -> Nat -> Bytes
 raise-bytes b i = if i >= bytes/len b then b else let c = get b i in let w = (if c >= 97 && c <= 122 then bytes/set b i (c - 32) else ()) in raise-bytes b (i + 1)
 -- | Integer sum of two arguments.
-add-fn: list/List HtmlValue -> Result String HtmlValue
+add-fn: list/List html-template/Value -> Result String html-template/Value
 add-fn args = case args of
-  list/Cons (HvTemplate (TvInt a)) (list/Cons (HvTemplate (TvInt b)) list/Nil) -> Ok (html-from-template (TvInt (a + b)))
+  list/Cons (HvTemplate (TvInt a)) (list/Cons (HvTemplate (TvInt b)) list/Nil) -> Ok (from-template (TvInt (a + b)))
   other -> Err "add wants two integers"
 -- | Wrap string as safe HTML.
-mk-safe-html: list/List HtmlValue -> Result String HtmlValue
+mk-safe-html: list/List html-template/Value -> Result String html-template/Value
 mk-safe-html args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-html s)
 -- | Wrap string as safe HTMLAttr.
-mk-safe-attr: list/List HtmlValue -> Result String HtmlValue
+mk-safe-attr: list/List html-template/Value -> Result String html-template/Value
 mk-safe-attr args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-html-attr s)
 -- | Wrap string as safe CSS.
-mk-safe-css: list/List HtmlValue -> Result String HtmlValue
+mk-safe-css: list/List html-template/Value -> Result String html-template/Value
 mk-safe-css args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-css s)
 -- | Wrap string as safe JS.
-mk-safe-js: list/List HtmlValue -> Result String HtmlValue
+mk-safe-js: list/List html-template/Value -> Result String html-template/Value
 mk-safe-js args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-js s)
 -- | Wrap string as safe JSStr.
-mk-safe-js-str: list/List HtmlValue -> Result String HtmlValue
+mk-safe-js-str: list/List html-template/Value -> Result String html-template/Value
 mk-safe-js-str args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-js-str s)
 -- | Wrap string as safe URL.
-mk-safe-url: list/List HtmlValue -> Result String HtmlValue
+mk-safe-url: list/List html-template/Value -> Result String html-template/Value
 mk-safe-url args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-url s)
 -- | Wrap string as safe Srcset.
-mk-safe-srcset: list/List HtmlValue -> Result String HtmlValue
+mk-safe-srcset: list/List html-template/Value -> Result String html-template/Value
 mk-safe-srcset args = case arg-str args of Err e -> Err e; Ok s -> Ok (safe-srcset s)
 -- | The template set every vector starts from.
 base: String -> String -> String -> HtmlTemplate
 base left right mode =
-  let funcs = html-template-funcs (html-template-new "t") [
-    ("upper", HtmlTemplateFunction upper-fn),
-    ("add", HtmlTemplateFunction add-fn),
-    ("safeHTML", HtmlTemplateFunction mk-safe-html),
-    ("safeHTMLAttr", HtmlTemplateFunction mk-safe-attr),
-    ("safeCSS", HtmlTemplateFunction mk-safe-css),
-    ("safeJS", HtmlTemplateFunction mk-safe-js),
-    ("safeJSStr", HtmlTemplateFunction mk-safe-js-str),
-    ("safeURL", HtmlTemplateFunction mk-safe-url),
-    ("safeSrcset", HtmlTemplateFunction mk-safe-srcset)
+  let funcs = html-template/funcs (new "t") [
+    ("upper", Function upper-fn),
+    ("add", Function add-fn),
+    ("safeHTML", Function mk-safe-html),
+    ("safeHTMLAttr", Function mk-safe-attr),
+    ("safeCSS", Function mk-safe-css),
+    ("safeJS", Function mk-safe-js),
+    ("safeJSStr", Function mk-safe-js-str),
+    ("safeURL", Function mk-safe-url),
+    ("safeSrcset", Function mk-safe-srcset)
   ] in
-  let delimited = if left == "" then funcs else html-template-delims funcs left right in
-  html-template-missing-key delimited (if mode == "error" then MissingKeyError else if mode == "zero" then MissingKeyZero else MissingKeyDefault)
+  let delimited = if left == "" then funcs else delims funcs left right in
+  missing-key delimited (if mode == "error" then MissingKeyError else if mode == "zero" then MissingKeyZero else MissingKeyDefault)
 -- | Verify one reference case: exact output bytes, or exact error stage.
 case-row: String -> String -> String -> String -> String -> String -> String -> Bool
-case-row text data-text left right mode output error = case html-template-parse (base left right mode) text of
-  Err (HtmlTemplateParseError m) -> error == "parse"
+case-row text data-text left right mode output error = case parse (base left right mode) text of
+  Err (ParseError m) -> error == "parse"
   Err other -> False
-  Ok tpl -> case html-template-execute tpl (json-data data-text) of
-    Err (HtmlTemplateEscapeError m) -> error == "escape"
-    Err (HtmlTemplateExecError m) -> error == "exec"
-    Err (HtmlTemplateParseError m) -> False
+  Ok tpl -> case execute tpl (json-data data-text) of
+    Err (EscapeError m) -> error == "escape"
+    Err (ExecError m) -> error == "exec"
+    Err (ParseError m) -> False
     Ok out -> error == "" && (case from-bytes out of Some s -> s == output; None -> False)
 -- | Verify template set operations, JSON bridge, and standalone escapers.
 sets: Unit -> Bool
-sets unit = case html-template-parse (html-template-new "page") "{{define \"row\"}}<li>{{.}}</li>{{end}}<ul>{{range .}}{{template \"row\" .}}{{end}}</ul>" of
+sets unit = case parse (new "page") "{{define \"row\"}}<li>{{.}}</li>{{end}}<ul>{{range .}}{{template \"row\" .}}{{end}}</ul>" of
   Err e -> False
-  Ok page -> case html-template-parse page "{{define \"row\"}}<span>{{.}}</span>{{end}}" of
+  Ok page -> case parse page "{{define \"row\"}}<span>{{.}}</span>{{end}}" of
     Err e -> False
     Ok again ->
-      (case html-template-execute again (html-list [html-from-template (TvString "<a>"), safe-html "<b>ok</b>"]) of
+      (case execute again (list [from-template (TvString "<a>"), safe-html "<b>ok</b>"]) of
         Ok out -> out == to-bytes "<ul><span>&lt;a&gt;</span><span><b>ok</b></span></ul>"
         Err e -> False)
-        && (case html-template-execute-named again "row" (html-from-template (TvString "<x>")) of
+        && (case execute-named again "row" (from-template (TvString "<x>")) of
           Ok out -> out == to-bytes "<span>&lt;x&gt;</span>"
           Err e -> False)
-        && (case html-template-execute-named again "nope" (html-from-template TvNil) of
-          Err (HtmlTemplateExecError m) -> byte-length (html-template-error-message (HtmlTemplateExecError m)) > 0
+        && (case execute-named again "nope" (from-template TvNil) of
+          Err (ExecError m) -> byte-length (html-template/error-message (ExecError m)) > 0
           other -> False)
-        && html-template-name again == "page"
-        && length-nat (html-template-names again) == 2
+        && name again == "page"
+        && length-nat (names again) == 2
         && html-escape-string "a<b>&\"'" == "a&lt;b&gt;&amp;&#34;&#39;"
         && js-escape-string "a\"'<>\\n" == "a\\\"\\'\\u003C\\u003E\\\\n"
         && url-query-escape-string "a b&c" == "a+b%26c"
-        && html-is-true (html-map [("a", html-from-template TvNil)])
-        && bool/not (html-is-true HvListEnd)
+        && is-true (html-template/map [("a", from-template TvNil)])
+        && bool/not (is-true HvListEnd)
         && (case parse-json "j" (to-bytes "{\"x\":\"<hi>\"}") of
-          Parsed v errs -> (case html-template-parse (html-template-new "j") "<p>{{.x}}</p>" of
-            Ok jt -> (case html-template-execute jt (html-value-from-json v) of
+          Parsed v errs -> (case parse (new "j") "<p>{{.x}}</p>" of
+            Ok jt -> (case execute jt (value-from-json v) of
               Ok out -> out == to-bytes "<p>&lt;hi&gt;</p>"
               Err e -> False)
             Err e -> False)

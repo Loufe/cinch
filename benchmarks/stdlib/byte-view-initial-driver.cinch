@@ -1,15 +1,18 @@
 -- | Independent raw-span, substring and ownership observations.
+import data/bytes/view as view
 import data/nat as nat
-import data/bytes/view
+import data/bytes/view (
+  View, Pattern, compile-pattern, byte-pattern-bytes, index-pattern, last-index-pattern,
+  has-prefix-pattern, has-suffix-pattern, count-pattern, cut-last-pattern)
 import data/bytes
-import text/sha256 (sha256-sum)
+import text/sha256 as sha256
 import data/bool
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import data/char
 import effect/clock
-import text/hex
+import text/hex (encode)
 import data/result hiding (map)
-import effect/process
+import effect/process (args)
 import data/list
 import data/machine
 import data/nat hiding (from-int, from-i64)
@@ -86,8 +89,8 @@ bench-needle name = if name == "prefix" then input 4 257
   else if name == "dense" then input 3 17 else if name == "periodic" then input 6 17
   else let raw = new 17 in let written = if 0 < len raw then set raw 0 254 else () in raw
 -- | Represent an absent match with an independent length-plus-one sentinel.
-offset: ByteView -> Option Nat -> Nat
-offset view result = case result of None -> byte-view-length view + 1; Some at -> at
+offset: View -> Option Nat -> Nat
+offset view result = case result of None -> view/byte-length view + 1; Some at -> at
 -- | Mutate one checked input byte before every public query so repeated work cannot be hoisted.
 mutate: String -> Bytes -> Nat -> Unit
 mutate name raw i = let middle = div (len raw) 2 in
@@ -99,35 +102,35 @@ mutate name raw i = let middle = div (len raw) 2 in
     set raw middle byte
   else ()
 -- | Observe complete first, overlapping-last, nonoverlapping-count and retained cut projections.
-operation: String -> ByteView -> BytePattern -> Nat
-operation kind view pattern = if kind == "index" then offset view (byte-view-index-pattern view pattern)
-  else if kind == "last" then offset view (byte-view-last-index-pattern view pattern)
-  else if kind == "count" then byte-view-count-pattern view pattern
-  else let first = offset view (byte-view-index-pattern view pattern) in
-    let last = offset view (byte-view-last-index-pattern view pattern) in
-    let count = byte-view-count-pattern view pattern in
-    let cut = case byte-view-cut-last-pattern view pattern of None -> 0; Some (before, after) -> byte-view-length before * 17 + byte-view-length after * 31 in
+operation: String -> View -> Pattern -> Nat
+operation kind view pattern = if kind == "index" then offset view (index-pattern view pattern)
+  else if kind == "last" then offset view (last-index-pattern view pattern)
+  else if kind == "count" then count-pattern view pattern
+  else let first = offset view (index-pattern view pattern) in
+    let last = offset view (last-index-pattern view pattern) in
+    let count = count-pattern view pattern in
+    let cut = case cut-last-pattern view pattern of None -> 0; Some (before, after) -> view/byte-length before * 17 + view/byte-length after * 31 in
     first + last * 257 + count * 65537 + cut
-      + (if byte-view-has-prefix-pattern view pattern then 1048576 else 0)
-      + (if byte-view-has-suffix-pattern view pattern then 16777216 else 0)
+      + (if has-prefix-pattern view pattern then 1048576 else 0)
+      + (if has-suffix-pattern view pattern then 16777216 else 0)
 -- | Sequence checked mutations and public observations in a tail loop with retained owners.
-work: String -> String -> Bytes -> ByteView -> BytePattern -> Nat -> Nat -> Nat -> Nat
+work: String -> String -> Bytes -> View -> Pattern -> Nat -> Nat -> Nat -> Nat
 work kind name raw view pattern left i total = if left == 0 then total else
   let changed = mutate name raw i in let value = operation kind view pattern in
   let accumulated = rem (total + value) 1000000007 in
   let remaining = left - 1 in let following = i + 1 in work kind name raw view pattern remaining following accumulated
 -- | Measure only changed public queries; all input setup, digests and retained-owner teardown are outside timing.
 measure: forall r. (io: Io r) => String -> String -> Nat -> Nat -> [IO] Int
-measure kind name size iterations = let raw = bench-input name size in let view = bytes-view raw in
-  let needle = bench-needle name in let pattern = bytes-compile-pattern needle in
-  let original = hex-encode (sha256-sum raw) in
-  let start = clock-monotonic-ns () in let checksum = work kind name raw view pattern iterations 0 0 in
-  let end = clock-monotonic-ns () in let retained = hex-encode (sha256-sum raw) in
-  let stable = hex-encode (sha256-sum (byte-pattern-bytes pattern)) in
+measure kind name size iterations = let raw = bench-input name size in let view = view/view raw in
+  let needle = bench-needle name in let pattern = compile-pattern needle in
+  let original = encode (sha256/sum raw) in
+  let start = monotonic-ns () in let checksum = work kind name raw view pattern iterations 0 0 in
+  let end = monotonic-ns () in let retained = encode (sha256/sum raw) in
+  let stable = encode (sha256/sum (byte-pattern-bytes pattern)) in
   let out = concat-all [from-u64 (saturating-sub-u64 end start)," ",nat-to-string checksum," ",original," ",retained," ",stable,"\n"] in
   let printed = ioWrite (to-bytes out) in 0
 -- | Resolve runtime workload arguments before all clock readings.
 main: [IO] Int
-main = with (io = newIO ()) in case process-args () of
+main = with (io = newIO ()) in case args () of
   Ok (Cons kind (Cons name (Cons size (Cons iterations Nil)))) -> measure kind name (decimal size) (decimal iterations)
   other -> 2

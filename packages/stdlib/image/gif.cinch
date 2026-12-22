@@ -11,183 +11,185 @@
 -- The encoder writes GIF89a with a global palette when one is given, reusing
 -- it for frames whose palettes match it apart from the transparent entry.
 
+import text/lzw as lzw
+import image/raster as raster
 import data/string as string
 import data/bool as bool
 import data/nat as nat
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/int
 import data/list hiding (sum)
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/result hiding (map, from)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish, slice)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish, slice)
 import data/wide (simd-u8x16-splat, simd-u8x16-cmplt, simd-u8x16-movemask)
-import image/raster
-import text/lzw
+import image/raster (PixelFormat, Indexed, Raster, raster, format, stride, pixel)
+import text/lzw (Lsb, UnexpectedLzwEnd, compress, LzwOverflow, decompress-bounded)
 import text/show (nat-to-string)
 
-export Gif (..), gif, gif-width, gif-height, gif-frames, gif-loop, gif-background-index, gif-palette
-export GifFrame (..), gif-frame, gif-frame-raster, gif-frame-left, gif-frame-top, gif-frame-delay, gif-frame-disposal
-export GifLoop, GifLoopForever, GifPlayOnce, GifLoopTimes
-export GifDisposal, GifDisposalUnspecified, GifDisposalNone, GifDisposalBackground, GifDisposalPrevious, GifDisposalReserved
-export GifError, GifBadHeader, GifTruncated, GifUnknownBlock, GifUnknownExtension, GifBadGraphicControl, GifFrameOutOfBounds
-export GifNoColorTable, GifBadLiteralWidth, GifNotEnoughData, GifTooMuchData, GifBadPixel, GifBadImageData, GifMissingImage
-export GifNoFrames, GifEmptyPalette, GifPaletteTooLarge, GifNotIndexed, GifTooLarge, GifLoopTooLarge, gif-error-message
-export GifEncodeOptions (..), gif-encode-options, gif-encode-options-with-palette, gif-quantize-raster, gif-encode-raster
-export gif-decode, gif-decode-all, gif-config, gif-encode, gif-encode-all
+export Gif (..), gif, width, height, frames, loop, background-index, palette
+export Frame (..), frame, frame-raster, frame-left, frame-top, frame-delay, frame-disposal
+export Loop, GifLoopForever, GifPlayOnce, GifLoopTimes
+export Disposal, GifDisposalUnspecified, GifDisposalNone, GifDisposalBackground, GifDisposalPrevious, GifDisposalReserved
+export Error, BadHeader, Truncated, UnknownBlock, UnknownExtension, BadGraphicControl, FrameOutOfBounds
+export NoColorTable, BadLiteralWidth, NotEnoughData, TooMuchData, BadPixel, BadImageData, MissingImage
+export NoFrames, EmptyPalette, PaletteTooLarge, NotIndexed, TooLarge, LoopTooLarge, error-message
+export EncodeOptions (..), encode-options, encode-options-with-palette, quantize-raster, encode-raster
+export gif-decode, decode-all, config, encode, encode-all
 
 -- ---------------------------------------------------------------------
 -- Vocabulary.
 -- ---------------------------------------------------------------------
 
 -- | How many times an animation plays.
-data GifLoop
+data Loop
   -- | Repeat forever.
-  | GifLoopForever: GifLoop
+  | GifLoopForever: Loop
   -- | Show the frames once (no looping extension).
-  | GifPlayOnce: GifLoop
+  | GifPlayOnce: Loop
   -- | Restart this many times (1 to 65535) after the first showing.
-  | GifLoopTimes: Nat -> GifLoop
+  | GifLoopTimes: Nat -> Loop
 
 -- | What happens to a frame's area before the next frame is drawn.
-data GifDisposal
+data Disposal
   -- | No disposal specified (0).
-  | GifDisposalUnspecified: GifDisposal
+  | GifDisposalUnspecified: Disposal
   -- | Leave the frame in place (1).
-  | GifDisposalNone: GifDisposal
+  | GifDisposalNone: Disposal
   -- | Restore the area to the background (2).
-  | GifDisposalBackground: GifDisposal
+  | GifDisposalBackground: Disposal
   -- | Restore the area to what was there before (3).
-  | GifDisposalPrevious: GifDisposal
+  | GifDisposalPrevious: Disposal
   -- | A reserved method number (4 to 7).
-  | GifDisposalReserved: Nat -> GifDisposal
+  | GifDisposalReserved: Nat -> Disposal
 
 -- | One frame: an indexed raster, its left and top offsets on the screen, its delay and its disposal.
-data GifFrame
+data Frame
   -- | Fields in the order listed above.
-  | GifFrame: Raster -> Nat -> Nat -> Nat -> GifDisposal -> GifFrame
+  | Frame: Raster -> Nat -> Nat -> Nat -> Disposal -> Frame
 
 -- | A GIF: screen width and height, frames, looping, background index and global palette (RGBA quadruples, possibly empty).
 data Gif
   -- | Fields in the order listed above.
-  | Gif: Nat -> Nat -> List GifFrame -> GifLoop -> Nat -> Bytes -> Gif
+  | Gif: Nat -> Nat -> List Frame -> Loop -> Nat -> Bytes -> Gif
 
 -- | Make a GIF from its parts.
-gif: Nat -> Nat -> List GifFrame -> GifLoop -> Nat -> Bytes -> Gif
+gif: Nat -> Nat -> List Frame -> Loop -> Nat -> Bytes -> Gif
 gif width height frames loop background palette = Gif width height frames loop background palette
 
 -- | Make a frame from an indexed raster, its offsets, delay (hundredths of a second) and disposal.
-gif-frame: Raster -> Nat -> Nat -> Nat -> GifDisposal -> GifFrame
-gif-frame r left top delay disposal = GifFrame r left top delay disposal
+frame: Raster -> Nat -> Nat -> Nat -> Disposal -> Frame
+frame r left top delay disposal = Frame r left top delay disposal
 
 -- | Screen width.
-gif-width: Gif -> Nat
-gif-width g = case g of Gif w h fs l b p -> w
+width: Gif -> Nat
+width g = case g of Gif w h fs l b p -> w
 
 -- | Screen height.
-gif-height: Gif -> Nat
-gif-height g = case g of Gif w h fs l b p -> h
+height: Gif -> Nat
+height g = case g of Gif w h fs l b p -> h
 
 -- | Frames in order.
-gif-frames: Gif -> List GifFrame
-gif-frames g = case g of Gif w h fs l b p -> fs
+frames: Gif -> List Frame
+frames g = case g of Gif w h fs l b p -> fs
 
 -- | Looping.
-gif-loop: Gif -> GifLoop
-gif-loop g = case g of Gif w h fs l b p -> l
+loop: Gif -> Loop
+loop g = case g of Gif w h fs l b p -> l
 
 -- | Background palette index.
-gif-background-index: Gif -> Nat
-gif-background-index g = case g of Gif w h fs l b p -> b
+background-index: Gif -> Nat
+background-index g = case g of Gif w h fs l b p -> b
 
 -- | Global palette as RGBA quadruples, empty when there is none.
-gif-palette: Gif -> Bytes
-gif-palette g = case g of Gif w h fs l b p -> p
+palette: Gif -> Bytes
+palette g = case g of Gif w h fs l b p -> p
 
 -- | A frame's indexed raster (its palette is the frame's effective palette).
-gif-frame-raster: GifFrame -> Raster
-gif-frame-raster f = case f of GifFrame r x y d m -> r
+frame-raster: Frame -> Raster
+frame-raster f = case f of Frame r x y d m -> r
 
 -- | A frame's left offset.
-gif-frame-left: GifFrame -> Nat
-gif-frame-left f = case f of GifFrame r x y d m -> x
+frame-left: Frame -> Nat
+frame-left f = case f of Frame r x y d m -> x
 
 -- | A frame's top offset.
-gif-frame-top: GifFrame -> Nat
-gif-frame-top f = case f of GifFrame r x y d m -> y
+frame-top: Frame -> Nat
+frame-top f = case f of Frame r x y d m -> y
 
 -- | A frame's delay in hundredths of a second.
-gif-frame-delay: GifFrame -> Nat
-gif-frame-delay f = case f of GifFrame r x y d m -> d
+frame-delay: Frame -> Nat
+frame-delay f = case f of Frame r x y d m -> d
 
 -- | A frame's disposal method.
-gif-frame-disposal: GifFrame -> GifDisposal
-gif-frame-disposal f = case f of GifFrame r x y d m -> m
+frame-disposal: Frame -> Disposal
+frame-disposal f = case f of Frame r x y d m -> m
 
 -- | Why decoding or encoding failed.
-data GifError
+data Error
   -- | The signature is neither GIF87a nor GIF89a.
-  | GifBadHeader: GifError
+  | BadHeader: Error
   -- | The input ends inside a structure.
-  | GifTruncated: GifError
+  | Truncated: Error
   -- | A block introducer other than an extension, image or trailer; its byte.
-  | GifUnknownBlock: Nat -> GifError
+  | UnknownBlock: Nat -> Error
   -- | An unknown extension label; its byte.
-  | GifUnknownExtension: Nat -> GifError
+  | UnknownExtension: Nat -> Error
   -- | A graphic control extension with the wrong size or terminator.
-  | GifBadGraphicControl: GifError
+  | BadGraphicControl: Error
   -- | A frame extends beyond the screen.
-  | GifFrameOutOfBounds: GifError
+  | FrameOutOfBounds: Error
   -- | A frame has no local palette and the file no global one.
-  | GifNoColorTable: GifError
+  | NoColorTable: Error
   -- | The LZW minimum code size is outside 2 to 8; its value.
-  | GifBadLiteralWidth: Nat -> GifError
+  | BadLiteralWidth: Nat -> Error
   -- | The pixel data ends before the frame is filled.
-  | GifNotEnoughData: GifError
+  | NotEnoughData: Error
   -- | Pixel data continues past the end of the frame.
-  | GifTooMuchData: GifError
+  | TooMuchData: Error
   -- | A pixel indexes beyond the palette.
-  | GifBadPixel: GifError
+  | BadPixel: Error
   -- | The compressed pixel data is malformed.
-  | GifBadImageData: LzwError -> GifError
+  | BadImageData: lzw/Error -> Error
   -- | The file ends without any frame.
-  | GifMissingImage: GifError
+  | MissingImage: Error
   -- | Encoding needs at least one frame.
-  | GifNoFrames: GifError
+  | NoFrames: Error
   -- | A frame to encode has an empty palette.
-  | GifEmptyPalette: GifError
+  | EmptyPalette: Error
   -- | A palette holds more than 256 entries.
-  | GifPaletteTooLarge: GifError
+  | PaletteTooLarge: Error
   -- | Encoding takes indexed rasters only.
-  | GifNotIndexed: GifError
+  | NotIndexed: Error
   -- | A dimension, offset or delay does not fit in sixteen bits.
-  | GifTooLarge: GifError
+  | TooLarge: Error
   -- | A loop count does not fit in sixteen bits.
-  | GifLoopTooLarge: GifError
+  | LoopTooLarge: Error
 
 -- | Render an error.
-gif-error-message: GifError -> String
-gif-error-message error = case error of
-  GifBadHeader -> "gif: can't recognize format"
-  GifTruncated -> "gif: unexpected end of data"
-  GifUnknownBlock b -> string/concat "gif: unknown block type " (nat-to-string b)
-  GifUnknownExtension b -> string/concat "gif: unknown extension " (nat-to-string b)
-  GifBadGraphicControl -> "gif: invalid graphic control extension"
-  GifFrameOutOfBounds -> "gif: frame bounds larger than image bounds"
-  GifNoColorTable -> "gif: no color table"
-  GifBadLiteralWidth n -> string/concat "gif: pixel size in decode out of range: " (nat-to-string n)
-  GifNotEnoughData -> "gif: not enough image data"
-  GifTooMuchData -> "gif: too much image data"
-  GifBadPixel -> "gif: invalid pixel value"
-  GifBadImageData cause -> string/concat "gif: reading image data: " (lzw-error-message cause)
-  GifMissingImage -> "gif: missing image data"
-  GifNoFrames -> "gif: must provide at least one image"
-  GifEmptyPalette -> "gif: cannot encode image block with empty palette"
-  GifPaletteTooLarge -> "gif: cannot encode color table with more than 256 entries"
-  GifNotIndexed -> "gif: frames must be indexed rasters"
-  GifTooLarge -> "gif: image block is too large to encode"
-  GifLoopTooLarge -> "gif: loop count is too large to encode"
+error-message: Error -> String
+error-message error = case error of
+  BadHeader -> "gif: can't recognize format"
+  Truncated -> "gif: unexpected end of data"
+  UnknownBlock b -> string/concat "gif: unknown block type " (nat-to-string b)
+  UnknownExtension b -> string/concat "gif: unknown extension " (nat-to-string b)
+  BadGraphicControl -> "gif: invalid graphic control extension"
+  FrameOutOfBounds -> "gif: frame bounds larger than image bounds"
+  NoColorTable -> "gif: no color table"
+  BadLiteralWidth n -> string/concat "gif: pixel size in decode out of range: " (nat-to-string n)
+  NotEnoughData -> "gif: not enough image data"
+  TooMuchData -> "gif: too much image data"
+  BadPixel -> "gif: invalid pixel value"
+  BadImageData cause -> string/concat "gif: reading image data: " (lzw/error-message cause)
+  MissingImage -> "gif: missing image data"
+  NoFrames -> "gif: must provide at least one image"
+  EmptyPalette -> "gif: cannot encode image block with empty palette"
+  PaletteTooLarge -> "gif: cannot encode color table with more than 256 entries"
+  NotIndexed -> "gif: frames must be indexed rasters"
+  TooLarge -> "gif: image block is too large to encode"
+  LoopTooLarge -> "gif: loop count is too large to encode"
 
 -- ---------------------------------------------------------------------
 -- Decoding.
@@ -205,31 +207,31 @@ data Screen
   | Screen: Nat -> Nat -> Nat -> Bytes -> Screen
 
 -- | Decode every frame of a file.
-gif-decode-all: Bytes -> Result GifError Gif
-gif-decode-all input = decode input True
+decode-all: Bytes -> Result Error Gif
+decode-all input = decode input True
 
 -- | Decode the first frame's raster, ignoring the rest of the file.
-gif-decode: Bytes -> Result GifError Raster
+gif-decode: Bytes -> Result Error Raster
 gif-decode input = case decode input False of
   Err error -> Err error
-  Ok g -> case gif-frames g of Cons f rest -> Ok (gif-frame-raster f); Nil -> Err GifMissingImage
+  Ok g -> case frames g of Cons f rest -> Ok (frame-raster f); Nil -> Err MissingImage
 
 -- | The screen width, height and global palette, from the header alone.
-gif-config: Bytes -> Result GifError (Nat, Nat, Bytes)
-gif-config input = case screen input of
+config: Bytes -> Result Error (Nat, Nat, Bytes)
+config input = case screen input of
   Err error -> Err error
   Ok (s, next) -> case s of Screen w h b p -> Ok (w, h, p)
 
 -- | Read the header and screen descriptor (and the global palette); the offset after them.
-screen: Bytes -> Result GifError (Screen, Nat)
+screen: Bytes -> Result Error (Screen, Nat)
 screen input =
-  if len input < 13 then Err GifTruncated
-  else if bool/not (has-signature input) then Err GifBadHeader
+  if len input < 13 then Err Truncated
+  else if bool/not (has-signature input) then Err BadHeader
   else
     let fields = at input 10 in
     if fields >= 128 then
       (case color-table input 13 fields of
-        None -> Err GifTruncated
+        None -> Err Truncated
         Some (p, next) -> Ok (Screen (le16 input 6) (le16 input 8) (at input 11) p, next))
     else Ok (Screen (le16 input 6) (le16 input 8) 0 (new 0), 13)
 
@@ -256,16 +258,16 @@ rgba input from out i n =
     rgba input from out (i + 1) n
 
 -- | Decode the header then the block sequence; keep says whether frames after the first are wanted.
-decode: Bytes -> Bool -> Result GifError Gif
+decode: Bytes -> Bool -> Result Error Gif
 decode input keep = case screen input of
   Err error -> Err error
   Ok (s, next) -> blocks input keep s next GifPlayOnce (Control 0 0 None) Nil
 
 -- | Read blocks until the trailer. frames are in reverse.
 #[diverges]
-blocks: Bytes -> Bool -> Screen -> Nat -> GifLoop -> Control -> List GifFrame -> Result GifError Gif
+blocks: Bytes -> Bool -> Screen -> Nat -> Loop -> Control -> List Frame -> Result Error Gif
 blocks input keep s i loop control frames =
-  if i >= len input then Err GifTruncated
+  if i >= len input then Err Truncated
   else
     let c = at input i in
     if c == 33 then (case extension input (i + 1) loop control of
@@ -278,35 +280,35 @@ blocks input keep s i loop control frames =
           let kept = if keep || is-empty frames then Cons f frames else frames in
           if bool/not keep then finish s loop kept
           else blocks input keep s next loop (Control 0 disposal None) kept)
-    else if c == 59 then (if is-empty frames then Err GifMissingImage else finish s loop frames)
-    else Err (GifUnknownBlock c)
+    else if c == 59 then (if is-empty frames then Err MissingImage else finish s loop frames)
+    else Err (UnknownBlock c)
 
 -- | Assemble the decoded GIF.
-finish: Screen -> GifLoop -> List GifFrame -> Result GifError Gif
+finish: Screen -> Loop -> List Frame -> Result Error Gif
 finish s loop frames = case s of Screen w h b p -> Ok (Gif w h (reverse frames) loop b p)
 
 -- | Whether no frames are held.
-is-empty: List GifFrame -> Bool
+is-empty: List Frame -> Bool
 is-empty frames = case frames of Nil -> True; Cons f rest -> False
 
 -- | An extension after its introducer: graphic control, comment, plain text or application (the looping
 -- extension sets the loop count); other labels are errors. Returns the offset after it.
-extension: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
+extension: Bytes -> Nat -> Loop -> Control -> Result Error (Nat, Loop, Control)
 extension input i loop control =
-  if i >= len input then Err GifTruncated
+  if i >= len input then Err Truncated
   else
     let label = at input i in
     if label == 249 then graphic-control input (i + 1) loop control
     else if label == 254 then skip-blocks input (i + 1) loop control
-    else if label == 1 then (if i + 14 > len input then Err GifTruncated else skip-blocks input (i + 14) loop control)
+    else if label == 1 then (if i + 14 > len input then Err Truncated else skip-blocks input (i + 14) loop control)
     else if label == 255 then application input (i + 1) loop control
-    else Err (GifUnknownExtension label)
+    else Err (UnknownExtension label)
 
 -- | The graphic control extension: size 4, flags, delay, transparent index and a zero terminator.
-graphic-control: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
+graphic-control: Bytes -> Nat -> Loop -> Control -> Result Error (Nat, Loop, Control)
 graphic-control input i loop control =
-  if i + 6 > len input then Err GifTruncated
-  else if bool/not (at input i == 4) || bool/not (at input (i + 5) == 0) then Err GifBadGraphicControl
+  if i + 6 > len input then Err Truncated
+  else if bool/not (at input i == 4) || bool/not (at input (i + 5) == 0) then Err BadGraphicControl
   else
     let flags = at input (i + 1) in
     let transparent = if nat/rem flags 2 == 1 then Some (at input (i + 4)) else None in
@@ -314,24 +316,24 @@ graphic-control input i loop control =
 
 -- | An application extension: its identifier block, the looping sub-block when the identifier is NETSCAPE2.0,
 -- then sub-blocks to the terminator.
-application: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
+application: Bytes -> Nat -> Loop -> Control -> Result Error (Nat, Loop, Control)
 application input i loop control =
-  if i >= len input then Err GifTruncated
+  if i >= len input then Err Truncated
   else
     let size = at input i in
-    if i + 1 + size > len input then Err GifTruncated
+    if i + 1 + size > len input then Err Truncated
     else if size == 11 && is-netscape input (i + 1) then
       (let j = i + 12 in
-      if j >= len input then Err GifTruncated
+      if j >= len input then Err Truncated
       else
         let n = at input j in
-        if j + 1 + n > len input then Err GifTruncated
+        if j + 1 + n > len input then Err Truncated
         else if n == 0 then Ok (j + 1, loop, control)
         else skip-blocks input (j + 1 + n) (if n == 3 && at input (j + 1) == 1 then looping (le16 input (j + 2)) else loop) control)
     else skip-blocks input (i + 1 + size) loop control
 
 -- | The loop setting for a looping-extension count.
-looping: Nat -> GifLoop
+looping: Nat -> Loop
 looping n = if n == 0 then GifLoopForever else GifLoopTimes n
 
 -- | Whether the eleven bytes at i spell NETSCAPE2.0.
@@ -343,37 +345,37 @@ same-bytes: Bytes -> Nat -> Bytes -> Nat -> Bool
 same-bytes input i want k = if k >= len want then True else if at input (i + k) == at want k then same-bytes input i want (k + 1) else False
 
 -- | Skip sub-blocks through the zero-length terminator.
-skip-blocks: Bytes -> Nat -> GifLoop -> Control -> Result GifError (Nat, GifLoop, Control)
+skip-blocks: Bytes -> Nat -> Loop -> Control -> Result Error (Nat, Loop, Control)
 skip-blocks input i loop control =
-  if i >= len input then Err GifTruncated
+  if i >= len input then Err Truncated
   else
     let n = at input i in
     if n == 0 then Ok (i + 1, loop, control)
-    else if i + 1 + n > len input then Err GifTruncated
+    else if i + 1 + n > len input then Err Truncated
     else skip-blocks input (i + 1 + n) loop control
 
 -- | An image after its separator: descriptor, palette, transparency, LZW data, index validation and interlace.
-image: Bytes -> Screen -> Nat -> Control -> Result GifError (GifFrame, Nat)
+image: Bytes -> Screen -> Nat -> Control -> Result Error (Frame, Nat)
 image input s i control = case s of
   Screen sw sh bg global ->
-    if i + 9 > len input then Err GifTruncated
+    if i + 9 > len input then Err Truncated
     else
       let left = le16 input i in
       let top = le16 input (i + 2) in
       let w = le16 input (i + 4) in
       let h = le16 input (i + 6) in
       let fields = at input (i + 8) in
-      if left + w > sw || top + h > sh then Err GifFrameOutOfBounds
+      if left + w > sw || top + h > sh then Err FrameOutOfBounds
       else case frame-palette input (i + 9) fields global of
         Err error -> Err error
         Ok (palette, next) -> case control of
           Control delay disposal transparent -> pixels input next w h fields (transparent-palette palette transparent) left top delay disposal
 
 -- | The local palette when the flag is set, else the global one.
-frame-palette: Bytes -> Nat -> Nat -> Bytes -> Result GifError (Bytes, Nat)
+frame-palette: Bytes -> Nat -> Nat -> Bytes -> Result Error (Bytes, Nat)
 frame-palette input i fields global =
-  if fields >= 128 then (case color-table input i fields of None -> Err GifTruncated; Some found -> Ok found)
-  else if len global == 0 then Err GifNoColorTable
+  if fields >= 128 then (case color-table input i fields of None -> Err Truncated; Some found -> Ok found)
+  else if len global == 0 then Err NoColorTable
   else Ok (global, i)
 
 -- | A copy of the palette whose transparent entry (extended when beyond it) is zero in all four channels.
@@ -392,41 +394,41 @@ clear4: Bytes -> Nat -> Unit
 clear4 out o = let a = put out o 0 in let b = put out (o + 1) 0 in let c = put out (o + 2) 0 in put out (o + 3) 0
 
 -- | Read the code size and sub-blocks, decompress exactly w * h indices, validate and de-interlace them.
-pixels: Bytes -> Nat -> Nat -> Nat -> Nat -> Bytes -> Nat -> Nat -> Nat -> Nat -> Result GifError (GifFrame, Nat)
+pixels: Bytes -> Nat -> Nat -> Nat -> Nat -> Bytes -> Nat -> Nat -> Nat -> Nat -> Result Error (Frame, Nat)
 pixels input i w h fields palette left top delay disposal =
-  if i >= len input then Err GifTruncated
+  if i >= len input then Err Truncated
   else
     let width = at input i in
-    if width < 2 || width > 8 then Err (GifBadLiteralWidth width)
+    if width < 2 || width > 8 then Err (BadLiteralWidth width)
     else
       let gathered = sub-blocks input (i + 1) Nil in
       case gathered of
-        (stream, next) -> case lzw-decompress-bounded LzwLsb width stream (w * h) of
-          Err error -> (case error of UnexpectedLzwEnd -> Err GifNotEnoughData; other -> Err (GifBadImageData error))
+        (stream, next) -> case decompress-bounded Lsb width stream (w * h) of
+          Err error -> (case error of UnexpectedLzwEnd -> Err NotEnoughData; other -> Err (BadImageData error))
           Ok (indices, ending) -> case ending of
-            LzwOverflow -> Err GifTooMuchData
+            LzwOverflow -> Err TooMuchData
             other ->
-              if len indices < w * h then Err GifNotEnoughData
-              else if len palette < 1024 && bool/not (indices-below indices (nat/div (len palette) 4)) then Err GifBadPixel
+              if len indices < w * h then Err NotEnoughData
+              else if len palette < 1024 && bool/not (indices-below indices (nat/div (len palette) 4)) then Err BadPixel
               else
                 let ordered = if nat/rem (nat/div fields 64) 2 == 1 then deinterlace indices w h else indices in
                 case raster Indexed w h ordered palette of
-                  None -> Err GifNotEnoughData
-                  Some r -> Ok (GifFrame r left top delay (disposal-of disposal), next)
+                  None -> Err NotEnoughData
+                  Some r -> Ok (Frame r left top delay (disposal-of disposal), next)
 
 -- | Concatenate sub-blocks through the terminator; the offset after it (the input length when it is missing).
 sub-blocks: Bytes -> Nat -> List Bytes -> (Bytes, Nat)
 sub-blocks input i acc =
-  if i >= len input then (bytes-concat (reverse acc), i)
+  if i >= len input then (build/concat (reverse acc), i)
   else
     let n = at input i in
-    if n == 0 then (bytes-concat (reverse acc), i + 1)
+    if n == 0 then (build/concat (reverse acc), i + 1)
     else
       let end = if i + 1 + n <= len input then i + 1 + n else len input in
       sub-blocks input end (Cons (slice input (i + 1) end) acc)
 
 -- | The disposal method for its number.
-disposal-of: Nat -> GifDisposal
+disposal-of: Nat -> Disposal
 disposal-of n = if n == 0 then GifDisposalUnspecified else if n == 1 then GifDisposalNone else if n == 2 then GifDisposalBackground else if n == 3 then GifDisposalPrevious else GifDisposalReserved n
 
 -- | Whether every index is below the palette size: sixteen bytes per step, then single bytes.
@@ -489,41 +491,41 @@ pass indices out w h y step src =
 -- ---------------------------------------------------------------------
 
 -- | Encode one indexed raster as a single-frame GIF whose global palette is the raster's.
-gif-encode: Raster -> Result GifError Bytes
-gif-encode r = gif-encode-all (Gif (raster-width r) (raster-height r) (Cons (GifFrame r 0 0 0 GifDisposalUnspecified) Nil) GifPlayOnce 0 (raster-palette r))
+encode: Raster -> Result Error Bytes
+encode r = encode-all (Gif (raster/width r) (raster/height r) (Cons (Frame r 0 0 0 GifDisposalUnspecified) Nil) GifPlayOnce 0 (raster/palette r))
 
 -- | Encode an animation.
-gif-encode-all: Gif -> Result GifError Bytes
-gif-encode-all g = case g of
+encode-all: Gif -> Result Error Bytes
+encode-all g = case g of
   Gif w h frames loop bg global ->
-    if is-empty frames then Err GifNoFrames
-    else if w >= 65536 || h >= 65536 || bg >= 256 then Err GifTooLarge
-    else if len global > 1024 then Err GifPaletteTooLarge
+    if is-empty frames then Err NoFrames
+    else if w >= 65536 || h >= 65536 || bg >= 256 then Err TooLarge
+    else if len global > 1024 then Err PaletteTooLarge
     else case loop-block frames loop of
       Err error -> Err error
       Ok looped ->
         let table = if len global > 0 then color-table-bytes global else new 0 in
         let flags = if len global > 0 then 128 + padded (entries global) else 0 in
-        let header = bytes-concat [to-bytes "GIF89a", le16-bytes w, le16-bytes h, one flags, one (if len global > 0 then bg else 0), one 0, table, looped] in
+        let header = build/concat [to-bytes "GIF89a", le16-bytes w, le16-bytes h, one flags, one (if len global > 0 then bg else 0), one 0, table, looped] in
         case encode-frames w h table frames Nil of
           Err error -> Err error
-          Ok parts -> Ok (bytes-concat [header, bytes-concat parts, one 59])
+          Ok parts -> Ok (build/concat [header, build/concat parts, one 59])
 
 -- | The looping extension for animations that loop.
-loop-block: List GifFrame -> GifLoop -> Result GifError Bytes
+loop-block: List Frame -> Loop -> Result Error Bytes
 loop-block frames loop =
   if length-nat frames <= 1 then Ok (new 0)
   else case loop of
     GifPlayOnce -> Ok (new 0)
     GifLoopForever -> Ok (netscape 0)
-    GifLoopTimes n -> if n >= 65536 then Err GifLoopTooLarge else Ok (netscape n)
+    GifLoopTimes n -> if n >= 65536 then Err LoopTooLarge else Ok (netscape n)
 
 -- | The NETSCAPE2.0 application extension with a loop count.
 netscape: Nat -> Bytes
-netscape n = bytes-concat [from-u8s [33, 255, 11], to-bytes "NETSCAPE2.0", from-u8s [3, 1], le16-bytes n, one 0]
+netscape n = build/concat [from-u8s [33, 255, 11], to-bytes "NETSCAPE2.0", from-u8s [3, 1], le16-bytes n, one 0]
 
 -- | Encode frames in order; parts are gathered in reverse.
-encode-frames: Nat -> Nat -> Bytes -> List GifFrame -> List Bytes -> Result GifError (List Bytes)
+encode-frames: Nat -> Nat -> Bytes -> List Frame -> List Bytes -> Result Error (List Bytes)
 encode-frames w h table frames acc = case frames of
   Nil -> Ok (reverse acc)
   Cons f rest -> case encode-frame w h table f of
@@ -531,17 +533,17 @@ encode-frames w h table frames acc = case frames of
     Ok part -> encode-frames w h table rest (Cons part acc)
 
 -- | One frame: optional graphic control, descriptor, local table unless the global one matches, code size and data.
-encode-frame: Nat -> Nat -> Bytes -> GifFrame -> Result GifError Bytes
+encode-frame: Nat -> Nat -> Bytes -> Frame -> Result Error Bytes
 encode-frame sw sh global f = case f of
-  GifFrame r left top delay disposal ->
-    let palette = raster-palette r in
-    let fw = raster-width r in
-    let fh = raster-height r in
-    if bool/not (is-indexed (raster-format r)) then Err GifNotIndexed
-    else if len palette == 0 then Err GifEmptyPalette
-    else if len palette > 1024 then Err GifPaletteTooLarge
-    else if left + fw >= 65536 || top + fh >= 65536 || delay >= 65536 then Err GifTooLarge
-    else if left + fw > sw || top + fh > sh then Err GifTooLarge
+  Frame r left top delay disposal ->
+    let palette = raster/palette r in
+    let fw = raster/width r in
+    let fh = raster/height r in
+    if bool/not (is-indexed (format r)) then Err NotIndexed
+    else if len palette == 0 then Err EmptyPalette
+    else if len palette > 1024 then Err PaletteTooLarge
+    else if left + fw >= 65536 || top + fh >= 65536 || delay >= 65536 then Err TooLarge
+    else if left + fw > sw || top + fh > sh then Err TooLarge
     else
       let n = entries palette in
       let transparent = first-transparent palette 0 n in
@@ -549,11 +551,11 @@ encode-frame sw sh global f = case f of
       let control = if delay > 0 || code > 0 || is-some transparent then graphic-control-bytes delay code transparent else new 0 in
       let local = color-table-bytes palette in
       let use-global = len local <= len global && tables-match global local n transparent in
-      let table-part = if use-global then one 0 else bytes-concat [one (128 + padded n), local] in
+      let table-part = if use-global then one 0 else build/concat [one (128 + padded n), local] in
       let literal = if padded n + 1 < 2 then (2: Nat) else padded n + 1 in
-      case lzw-compress LzwLsb literal (tight r) of
-        Err error -> Err GifBadPixel
-        Ok packed -> Ok (bytes-concat [control, one 44, le16-bytes left, le16-bytes top, le16-bytes fw, le16-bytes fh, table-part, one literal, chunks packed 0 Nil])
+      case compress Lsb literal (tight r) of
+        Err error -> Err BadPixel
+        Ok packed -> Ok (build/concat [control, one 44, le16-bytes left, le16-bytes top, le16-bytes fw, le16-bytes fh, table-part, one literal, chunks packed 0 Nil])
 
 -- | Whether a pixel format is indexed.
 is-indexed: PixelFormat -> Bool
@@ -562,22 +564,22 @@ is-indexed f = case f of Indexed -> True; other -> False
 -- | The raster's indices without row padding.
 tight: Raster -> Bytes
 tight r =
-  if raster-stride r == raster-width r then slice (raster-pixels r) 0 (raster-width r * raster-height r)
-  else let out = new (raster-width r * raster-height r) in let copied = tight-rows r out 0 in out
+  if stride r == raster/width r then slice (raster/pixels r) 0 (raster/width r * raster/height r)
+  else let out = new (raster/width r * raster/height r) in let copied = tight-rows r out 0 in out
 
 -- | Copy rows into a tight buffer.
 #[diverges]
 tight-rows: Raster -> Bytes -> Nat -> Unit
 tight-rows r out y =
-  if y >= raster-height r then ()
+  if y >= raster/height r then ()
   else
-    let w = raster-width r in
-    let from = y * raster-stride r in
-    let c = if from + w <= len (raster-pixels r) && y * w + w <= len out then copy-range out (raster-pixels r) (y * w) from w else () in
+    let w = raster/width r in
+    let from = y * stride r in
+    let c = if from + w <= len (raster/pixels r) && y * w + w <= len out then copy-range out (raster/pixels r) (y * w) from w else () in
     tight-rows r out (y + 1)
 
 -- | The disposal method's number.
-disposal-number: GifDisposal -> Nat
+disposal-number: Disposal -> Nat
 disposal-number d = case d of
   GifDisposalUnspecified -> 0
   GifDisposalNone -> 1
@@ -592,8 +594,8 @@ is-some o = case o of Some v -> True; None -> False
 -- | The graphic control extension.
 graphic-control-bytes: Nat -> Nat -> Option Nat -> Bytes
 graphic-control-bytes delay code transparent = case transparent of
-  Some t -> bytes-concat [from-u8s [33, 249, 4], one (1 + 4 * code), le16-bytes delay, one t, one 0]
-  None -> bytes-concat [from-u8s [33, 249, 4], one (4 * code), le16-bytes delay, one 0, one 0]
+  Some t -> build/concat [from-u8s [33, 249, 4], one (1 + 4 * code), le16-bytes delay, one t, one 0]
+  None -> build/concat [from-u8s [33, 249, 4], one (4 * code), le16-bytes delay, one 0, one 0]
 
 -- | The first palette entry with alpha zero.
 first-transparent: Bytes -> Nat -> Nat -> Option Nat
@@ -646,7 +648,7 @@ rgb palette out i n =
 #[diverges]
 chunks: Bytes -> Nat -> List Bytes -> Bytes
 chunks stream i acc =
-  if i >= len stream then bytes-concat (reverse (Cons (one 0) acc))
+  if i >= len stream then build/concat (reverse (Cons (one 0) acc))
   else
     let n = if i + 255 <= len stream then (255: Nat) else len stream - i in
     chunks stream (i + n) (Cons (slice stream i (i + n)) (Cons (one n) acc))
@@ -692,18 +694,18 @@ power2 n = if n == 0 then 1 else 2 * power2 (n - 1)
 
 -- | Options for encoding arbitrary (non-indexed) rasters as GIF: max palette size (2..256),
 -- whether to apply Floyd-Steinberg error-diffusion dithering, and an optional custom RGBA palette.
-data GifEncodeOptions
+data EncodeOptions
   -- | Max colors, dither flag, and optional RGBA palette bytes.
-  | GifEncodeOptions: Nat -> Bool -> Option Bytes -> GifEncodeOptions
+  | EncodeOptions: Nat -> Bool -> Option Bytes -> EncodeOptions
 
 -- | Default GIF encoding options with the requested color count (clamped to 2..256) and dithering flag.
-gif-encode-options: Nat -> Bool -> GifEncodeOptions
-gif-encode-options num-colors dither = GifEncodeOptions num-colors dither None
+encode-options: Nat -> Bool -> EncodeOptions
+encode-options num-colors dither = EncodeOptions num-colors dither None
 
 -- | Supply an explicit RGBA palette (up to 256 entries) to `GifEncodeOptions`.
-gif-encode-options-with-palette: GifEncodeOptions -> Bytes -> GifEncodeOptions
-gif-encode-options-with-palette opts pal = case opts of
-  GifEncodeOptions n d _ -> GifEncodeOptions n d (Some pal)
+encode-options-with-palette: EncodeOptions -> Bytes -> EncodeOptions
+encode-options-with-palette opts pal = case opts of
+  EncodeOptions n d _ -> EncodeOptions n d (Some pal)
 
 -- | Build a uniform RGB palette (6x6x6 web-safe cube plus grayscale ramp, truncated to `limit` entries).
 default-gif-palette: Nat -> Bytes
@@ -816,7 +818,7 @@ quantize-row: Raster -> Bytes -> Nat -> Bool -> Bytes -> Bytes -> Bytes -> Nat -
 quantize-row src pal pal-n dither out cur-err nxt-err x y w =
   if x >= w then ()
   else
-    let px = (case raster-pixel src x y of Some (r16, g16, b16, a16) -> (nat/div r16 256, nat/div g16 256, nat/div b16 256, nat/div a16 256); None -> (0, 0, 0, 255)) in
+    let px = (case pixel src x y of Some (r16, g16, b16, a16) -> (nat/div r16 256, nat/div g16 256, nat/div b16 256, nat/div a16 256); None -> (0, 0, 0, 255)) in
     case px of
       (r0, g0, b0, a0) ->
         let r = if dither then clamp-u8 (add (to-int r0) (err-get cur-err (x * 4))) else r0 in
@@ -854,28 +856,28 @@ quantize-rows src pal pal-n dither out cur-err y w h =
     quantize-rows src pal pal-n dither out nxt-err (y + 1) w h
 
 -- | Quantize any `Raster` to an `Indexed` raster using the given options (already-indexed rasters pass through when no custom palette is forced).
-gif-quantize-raster: GifEncodeOptions -> Raster -> Result GifError Raster
-gif-quantize-raster opts src = case opts of
-  GifEncodeOptions num-colors dither maybe-pal ->
+quantize-raster: EncodeOptions -> Raster -> Result Error Raster
+quantize-raster opts src = case opts of
+  EncodeOptions num-colors dither maybe-pal ->
     let pal = (case maybe-pal of Some p -> p; None -> default-gif-palette num-colors) in
     let n = entries pal in
-    if n == 0 then Err GifEmptyPalette
-    else if n > 256 then Err GifPaletteTooLarge
-    else case (raster-format src, maybe-pal) of
+    if n == 0 then Err EmptyPalette
+    else if n > 256 then Err PaletteTooLarge
+    else case (format src, maybe-pal) of
       (Indexed, None) -> Ok src
       other ->
-        let w = raster-width src in
-        let h = raster-height src in
+        let w = raster/width src in
+        let h = raster/height src in
         let out = new (w * h) in
         let cur-err = if dither then zero-err-buf (w * 4) else new 0 in
         let done = quantize-rows src pal n dither out cur-err 0 w h in
         case raster Indexed w h out pal of
           Some r -> Ok r
-          None -> Err GifNotIndexed
+          None -> Err NotIndexed
 
 -- | Encode any `Raster` (indexed or non-indexed) as a single-frame GIF using `GifEncodeOptions`.
-gif-encode-raster: GifEncodeOptions -> Raster -> Result GifError Bytes
-gif-encode-raster opts src = case gif-quantize-raster opts src of
+encode-raster: EncodeOptions -> Raster -> Result Error Bytes
+encode-raster opts src = case quantize-raster opts src of
   Err e -> Err e
-  Ok indexed -> gif-encode indexed
+  Ok indexed -> encode indexed
 

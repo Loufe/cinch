@@ -1,5 +1,9 @@
 -- | Exact numeric/error/refusal/ownership contracts beyond valid scalar and byte fingerprints.
-import data/bytes/utf8
+import data/bytes/utf8 as utf8
+import data/bytes/utf8 (
+  End, Valid, Invalid, OutOfBounds, scalar-step, end-step, step-char, step-width, step-status,
+  decode-at, last-before, rune-error, valid-rune, rune-length, encode-rune, encode-into, append-rune,
+  repair, repair-each, replace-invalid)
 import data/bytes
 import data/bool
 import data/char
@@ -13,24 +17,24 @@ same first second = eq-i64 (compare first second) 0
 
 -- | Every invalid numeric encoding emits the same three replacement bytes.
 invalid-number: I32 -> Bool
-invalid-number cp = not (utf8-valid-rune cp)
-  && (case utf8-rune-length cp of None -> True; Some n -> False)
-  && same (utf8-encode-rune cp) (from-list [239,191,189])
+invalid-number cp = not (valid-rune cp)
+  && (case rune-length cp of None -> True; Some n -> False)
+  && same (encode-rune cp) (from-list [239,191,189])
 
 -- | Exact-capacity encoding succeeds, while refusal preserves the complete destination.
 capacity: Unit -> Bool
 capacity unit = let short = from-list [17,18,19,20,21] in
-  let refused = utf8-encode-into short 2 128512 in
+  let refused = encode-into short 2 128512 in
   (case refused of None -> True; Some width -> False) && same short (from-list [17,18,19,20,21])
-  && (case utf8-encode-into short 1 128512 of None -> False; Some width -> width == 4)
+  && (case encode-into short 1 128512 of None -> False; Some width -> width == 4)
   && same short (from-list [17,240,159,152,128])
-  && (case utf8-encode-into short 18446744073709551616 65 of None -> True; Some width -> False)
+  && (case encode-into short 18446744073709551616 65 of None -> True; Some width -> False)
   && same short (from-list [17,240,159,152,128])
 
 -- | Alias replacements are read-only and grouped repair differs from per-byte repair.
 aliases: Unit -> Bool
 aliases unit = let source = from-list [255,65,255,255] in
-  let grouped = utf8-repair source source in let each = utf8-repair-each source source in
+  let grouped = repair source source in let each = repair-each source source in
   let a = same grouped (from-list [255,65,255,255,65,255,65,255,255]) in
   let b = same each (from-list [255,65,255,255,65,255,65,255,255,255,65,255,255]) in
   let written = if len source > 0 then set source 0 1 else () in a && b
@@ -40,32 +44,32 @@ aliases unit = let source = from-list [255,65,255,255] in
 -- | Valid inputs and appends still return fresh independently mutable storage.
 fresh: Unit -> Bool
 fresh unit = let source = from-list [65,66] in let replacement = from-list [63] in
-  let fixed = utf8-repair source replacement in let each = utf8-repair-each source replacement in
-  let appended = utf8-append-rune source 128512 in
+  let fixed = repair source replacement in let each = repair-each source replacement in
+  let appended = append-rune source 128512 in
   let a = if len source > 0 then set source 0 67 else () in
   let b = if len replacement > 0 then set replacement 0 64 else () in
   same fixed (from-list [65,66]) && same each (from-list [65,66])
     && same appended (from-list [65,66,240,159,152,128])
-    && len (utf8-repair (new 0) source) == 0
-    && same (utf8-replace-invalid (from-list [255,128])) (from-list [239,191,189,239,191,189])
+    && len (repair (new 0) source) == 0
+    && same (replace-invalid (from-list [255,128])) (from-list [239,191,189,239,191,189])
 
 -- | End, invalid and huge-offset steps retain distinct status and exact consumed widths.
 statuses: Unit -> Bool
 statuses unit = let source = from-list [239,191,189,255] in
-  (case utf8-step-status (utf8-first source) of Utf8Valid -> True; other -> False)
-  && (case utf8-step-status (utf8-last source) of Utf8Invalid -> True; other -> False)
-  && (case utf8-step-status (utf8-decode-at source 4) of Utf8End -> True; other -> False)
-  && (case utf8-step-status (utf8-decode-at source 18446744073709551616) of Utf8OutOfBounds -> True; other -> False)
-  && utf8-step-width (utf8-last-before source 3) == 3
-  && utf8-step-width (utf8-last-before source 2) == 1
-  && utf8-step-width (utf8-decode-at source 4) == 0
-  && utf8-step-width (utf8-decode-at source 5) == 0
+  (case step-status (utf8/first source) of Valid -> True; other -> False)
+  && (case step-status (utf8/last source) of Invalid -> True; other -> False)
+  && (case step-status (decode-at source 4) of End -> True; other -> False)
+  && (case step-status (decode-at source 18446744073709551616) of OutOfBounds -> True; other -> False)
+  && step-width (last-before source 3) == 3
+  && step-width (last-before source 2) == 1
+  && step-width (decode-at source 4) == 0
+  && step-width (decode-at source 5) == 0
 
 -- | Check the scalar step constructor derives consistent metadata.
 factory: Char -> Nat -> Bool
-factory scalar expected = let step = utf8-scalar-step scalar in
-  utf8-step-char step == scalar && utf8-step-width step == expected
-    && (case utf8-step-status step of Utf8Valid -> True; other -> False)
+factory scalar expected = let step = scalar-step scalar in
+  step-char step == scalar && step-width step == expected
+    && (case step-status step of Valid -> True; other -> False)
 
 -- | Cover every UTF-8 scalar-width boundary and the distinct empty observation.
 factories: Unit -> Bool
@@ -73,9 +77,9 @@ factories unit = factory '\u{0}' 1 && factory '\u{7F}' 1 && factory '\u{80}' 2
   && factory '\u{7FF}' 2 && factory '\u{800}' 3 && factory '\u{D7FF}' 3
   && factory '\u{E000}' 3 && factory '\u{FFFF}' 3 && factory '\u{10000}' 4
   && factory '\u{10FFFF}' 4
-  && utf8-step-char (utf8-end-step ()) == utf8-rune-error
-  && utf8-step-width (utf8-end-step ()) == 0
-  && (case utf8-step-status (utf8-end-step ()) of Utf8End -> True; other -> False)
+  && step-char (end-step ()) == rune-error
+  && step-width (end-step ()) == 0
+  && (case step-status (end-step ()) of End -> True; other -> False)
 
 -- | Verify all invalid numeric classes, atomic mutations and independent result ownership.
 main: Int

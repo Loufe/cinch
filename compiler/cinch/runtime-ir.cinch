@@ -1,3 +1,4 @@
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/string as string
@@ -31,16 +32,16 @@ import text/show (nat-to-string)
 import text/scan (string-contains)
 import data/nat (div, rem, checked-to-i64)
 import data/machine (lt-i64, gt-i64, wrapping-i64-to-u64, wrapping-shl-u64, bit-or-u64, max-bound-u64)
-import data/string (to-bytes, from-u64, unpack, new)
+import data/string (to-bytes, from-u64, unpack, sb-new)
 import data/bytes (len, get)
 import text/lex/token (Span)
-import data/array
+import data/array as data-array
 import cinch/parallel (CompileTuning, default-tuning, tuning-lowering-scope)
 import cinch/borrow (any-borrowed)
 import cinch/ownership (program-uses-concurrency)
 import cinch/document
 import cinch/target (TargetProfile, target-ir-header)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap)
 import data/list (any, filter-map, find)
 import data/option as option
 import function/combinators (identity)
@@ -86,8 +87,8 @@ library-or-masks: list/List Bool -> list/List Bool -> list/List Bool
 library-or-masks = or-flag-lists
 library-unit-non-escape: ProgramInfo -> String -> Nat -> Option (list/List Bool)
 library-unit-non-escape info sym arity =
-  let fb = case hash-map-lookup sym (program-frame-borrows info) of Some m -> m; None -> [] in
-  let fc = case hash-map-lookup sym (program-consumed-params info) of Some m -> m; None -> [] in
+  let fb = case hash-map/lookup sym (program-frame-borrows info) of Some m -> m; None -> [] in
+  let fc = case hash-map/lookup sym (program-consumed-params info) of Some m -> m; None -> [] in
   let comb = case (fb, fc) of ([], c) -> c; (b, []) -> b; (b, c) -> library-or-masks b c in
   if length-nat comb == arity && library-any-true comb then Some comb else None
 library-nats: list/List Nat -> Json
@@ -134,7 +135,7 @@ library-lent-mask w name classes params result =
       if bool/not (list-null (definition-value-dependencies w d)) || bool/not (list-null (runtime-givens w d)) || bool/not (list-null (opening-value-types (d.openings))) then None
       else case d.clauses of
         (CoreClause _ pats _) : _ | list-is-singleton (proof-stage-arities pats 0) ->
-          (case hash-map-lookup name (program-borrow-modes (writer-program w)) of
+          (case hash-map/lookup name (program-borrow-modes (writer-program w)) of
             Some mask | length-nat mask == length-nat params && any-borrowed mask -> Some mask
             other -> None)
         other -> None
@@ -205,7 +206,7 @@ library-bridges lss-map definitions roots seen w = case roots of
             let lent-mask = library-lent-mask w name classes params result in
             let lent-bridge = (case lent-mask of Some modes -> Some (name, classes, modes); None -> None) in
             let non-esc = case classes of [] -> library-unit-non-escape (writer-program w) worker (length-nat params); other -> None in
-            let lss-opt = case classes of [] -> hash-map-lookup public lss-map; other -> None in
+            let lss-opt = case classes of [] -> hash-map/lookup public lss-map; other -> None in
             let bridged = library-bridge public worker params result lent-bridge w in
             case library-bridges lss-map definitions rest ((name, classes, public) : seen) bridged of
               (done, units) -> (done, JArr (library-unit public params result lent-mask non-esc lss-opt) units)
@@ -222,9 +223,9 @@ collect-context-export-rows: Json -> HashMap String Nat -> HashMap String Nat
 collect-context-export-rows rows acc = case rows of
   JArr row rest -> case context-field "symbol" row of
     JStr sym ->
-      let acc1 = hash-map-insert sym 1 acc in
+      let acc1 = hash-map/insert sym 1 acc in
       let acc2 = (case export-global sym of
-            Ok pub -> hash-map-insert pub 1 acc1
+            Ok pub -> hash-map/insert pub 1 acc1
             Err _ -> acc1) in
       collect-context-export-rows rest acc2
     other -> collect-context-export-rows rest acc
@@ -237,7 +238,7 @@ contexts-export-filter ctxs restricted exported = case ctxs of
       if mod-name == "" then contexts-export-filter rest restricted exported
       else
         let next-exported = collect-context-export-rows (context-field "exports" ctx) exported in
-        contexts-export-filter rest (hash-map-insert mod-name 1 restricted) next-exported
+        contexts-export-filter rest (hash-map/insert mod-name 1 restricted) next-exported
     other -> contexts-export-filter rest restricted exported
 symbol-module-prefix: String -> String
 symbol-module-prefix sym = dotted-owner "" sym
@@ -257,11 +258,11 @@ library-default-definitions export-filter definitions w = case definitions of
               else
                 let (restricted, exported) = export-filter in
                 let mod-name = symbol-module-prefix public in
-                let allowed = (case hash-map-lookup mod-name restricted of
+                let allowed = (case hash-map/lookup mod-name restricted of
                       None -> True
-                      Some _ -> case hash-map-lookup (d.name) exported of
+                      Some _ -> case hash-map/lookup (d.name) exported of
                         Some _ -> True
-                        None -> case hash-map-lookup public exported of Some _ -> True; None -> False) in
+                        None -> case hash-map/lookup public exported of Some _ -> True; None -> False) in
                 if allowed then Ok ((d.name, [], public) : more) else Ok more)
 -- The exported worker takes ordinary Cinch words. Its body calls the
 -- checked intrinsic or primitive through its own declared machine ABI.
@@ -336,10 +337,10 @@ runtime-library-unit-roots checked demands =
   let typed = checked.elaboration
       base-definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed)
       all-definitions = base-definitions <> instance-definitions (elaboration-instances typed)
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked all-definitions) [] None (Some []) (elaboration-effects typed) hash-map-empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked all-definitions) [] None (Some []) (elaboration-effects typed) hash-map/empty True (target-caps-of-wasm False) (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
       writer = empty-writer info
       instance-roots = library-default-instance-roots writer (elaboration-instances typed)
-      export-filter = contexts-export-filter (typed.contexts) hash-map-empty hash-map-empty
+      export-filter = contexts-export-filter (typed.contexts) hash-map/empty hash-map/empty
   in case (library-default-definitions export-filter base-definitions writer, library-default-constructors (elaboration-data typed) writer) of
     (Ok ordinary, Ok constructors) -> case library-requested-units demands all-definitions (elaboration-data typed) of
       Ok requested -> Ok (ordinary <> instance-roots <> constructors <> requested)
@@ -543,7 +544,7 @@ emit-runtime-library-artifact-for-caps-with-source source-request tuning header 
   let wasm = is-wasm-arch (caps.caps-arch) in
   case library-emission source-request tuning caps inlining checked provider roots of
     (Writer next globals code [] layouts context blk ptrs ibounds, units, info, definitions) ->
-      let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (new ()) [] layouts context blk ptrs ibounds) in
+      let facts = if artifact then JObjEnd else library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds) in
       let has-vp = program-uses-view-proxies definitions in
       let ir = assemble-ir-module (module-ir-header header checked) (declarations-counting-vp-arch (caps.caps-arch) False True True has-vp) (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage wasm "internal ") code "" in
       let emission = case (source-request, globals.source-trace) of
@@ -561,14 +562,14 @@ library-partial-facts: CompileTuning -> TargetProfile -> Bool -> CheckedProgram 
 library-partial-facts tuning profile inlining checked provider roots =
   case library-emission None tuning (target-caps-of-profile profile) inlining checked provider roots of
     (Writer next globals code errors layouts context blk ptrs ibounds, units, info, definitions) ->
-      (units, library-object-facts (Writer next globals (new ()) [] layouts context blk ptrs ibounds))
+      (units, library-object-facts (Writer next globals (sb-new ()) [] layouts context blk ptrs ibounds))
 
 library-emission: Option SourceEmissionRequest -> CompileTuning -> TargetCaps -> Bool -> CheckedProgram -> Option RuntimeObject -> list/List (String, list/List Nat, String) -> (Writer, Json, ProgramInfo, list/List CoreDefinition)
 library-emission source-request tuning caps inlining checked provider roots =
   let typed = checked.elaboration
       definitions = elaboration-core typed <> library-intrinsic-definitions (elaboration-bindings typed) <> instance-definitions (elaboration-instances typed)
       selected = library-selected-roots roots
-      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some []) (elaboration-effects typed) hash-map-empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
+      info = ProgramInfo (index-data (elaboration-data typed)) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked definitions) [] provider (Some []) (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) source-request
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
       lss-map = lss-compute-export-summaries (elaboration-data typed) roots provider definitions
@@ -597,13 +598,13 @@ emit-runtime-program-for-profile profile inlining debug reclaim checked provider
   emit-runtime-program-for-profile-tuned default-tuning profile inlining debug reclaim checked provider
 emit-runtime-program-for-profile-tuned: CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (list/List Diagnostic) String
 emit-runtime-program-for-profile-tuned tuning profile inlining debug reclaim checked provider =
-  case emit-runtime-program-for-caps-cached tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider None hash-map-empty of
+  case emit-runtime-program-for-caps-cached tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider None hash-map/empty of
     Err errors -> Err errors
     Ok (ir, cache, emitted-n, reused-n) -> Ok ir
 
 emit-runtime-program-for-profile-tuned-with-stats: CompileTuning -> TargetProfile -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (list/List Diagnostic) (String, LssStats)
 emit-runtime-program-for-profile-tuned-with-stats tuning profile inlining debug reclaim checked provider =
-  case emit-runtime-program-for-caps-cached-with-stats-and-source None tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider None hash-map-empty of
+  case emit-runtime-program-for-caps-cached-with-stats-and-source None tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider None hash-map/empty of
     Err errors -> Err errors
     Ok (ir, _, _, _, stats, _) -> Ok (ir, stats)
 
@@ -612,7 +613,7 @@ emit-runtime-program-for-profile-cached tuning profile inlining debug reclaim ch
   emit-runtime-program-for-caps-cached tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider (Some cache) dirty-names
 emit-runtime-program-for-target: String -> Bool -> Bool -> Bool -> Bool -> CheckedProgram -> Option RuntimeObject -> Result (list/List Diagnostic) String
 emit-runtime-program-for-target header wasm32 inlining debug reclaim checked provider =
-  case emit-runtime-program-for-caps-cached default-tuning header (target-caps-of-wasm wasm32) inlining debug reclaim checked provider None hash-map-empty of
+  case emit-runtime-program-for-caps-cached default-tuning header (target-caps-of-wasm wasm32) inlining debug reclaim checked provider None hash-map/empty of
     Err errors -> Err errors
     Ok (ir, cache, emitted-n, reused-n) -> Ok ir
 definition-name: CoreDefinition -> String
@@ -655,12 +656,12 @@ emit-runtime-program-for-caps-cached-with-stats-and-source source-request tuning
   let exports = checked-c-exports (elaboration-bindings typed) in
   let opaque-roots = list/map definition-name inst-defs <> list/map (\pair -> case pair of (n, _) -> n) exports in
   let scope = tuning-lowering-scope tuning in
-  let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
+  let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map/empty in
   let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
-  let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps reduction ad-source) in
+  let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction ad-source) in
   let (extra-datas, definitions, lss-stats, final-source) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider ad-source datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
   let all-datas = datas <> extra-datas in
-  let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps reduction final-source in
+  let info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction final-source in
   let roots = foreign-export-roots exports in
   let plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info in
   let concurrent = program-uses-concurrency definitions in
@@ -768,7 +769,7 @@ discover-tests-loop attrs def-map next-idx found errors = case attrs of
     _ : _ -> Err (reverse errors)
   (sp, name, tspec) : rest ->
     if bool/not (test-spec-is-test tspec) then discover-tests-loop rest def-map next-idx found errors
-    else case hash-map-lookup name def-map of
+    else case hash-map/lookup name def-map of
       None -> discover-tests-loop rest def-map next-idx found
         ((Diagnostic "bootstrap.test" sp (cat ["#[test] target `", display-global-name name, "` has no definition"])) : errors)
       Some d -> case test-entry-shape d of
@@ -785,7 +786,7 @@ discover-tests-loop attrs def-map next-idx found errors = case attrs of
 discover-tests: CheckedProgram -> Result (list/List Diagnostic) (list/List DiscoveredTest)
 discover-tests checked =
   let attrs = collect-program-test-attrs checked.surface.modules
-      def-map = index-core-defs (elaboration-core checked.elaboration) hash-map-empty
+      def-map = index-core-defs (elaboration-core checked.elaboration) hash-map/empty
   in discover-tests-loop attrs def-map 0 [] []
 
 test-harness-parse-ir: Bool -> String
@@ -1071,17 +1072,17 @@ emit-runtime-test-harness-for-profile-tuned tuning profile inlining debug reclai
       let ad-definitions = lower-ad-program datas (elaboration-type-families typed) (elaboration-promoted-fns typed) binding-names raw-definitions in
       let opaque-roots = list/map definition-name inst-defs <> list/map (\x -> x.core-name) tests in
       let scope = tuning-lowering-scope tuning in
-      let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
+      let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map/empty in
       let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
-      let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps reduction None) in
+      let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
       let all-datas = datas <> extra-datas
-          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps reduction None
+          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
           roots = test-worker-roots tests
           plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
           concurrent = program-uses-concurrency definitions
           has-vp = program-uses-view-proxies definitions
-      in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map-empty of
+      in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map/empty of
         (settled, _, _, _) ->
           case settled of
             Writer next globals code [] layouts context blk ptrs ibounds ->
@@ -1178,7 +1179,7 @@ discover-benchmarks-loop ctx attrs def-map next-idx found errors = case attrs of
     _ : _ -> Err (reverse errors)
   (sp, name, bspec) : rest ->
     if bool/not (bench-spec-is-bench bspec) then discover-benchmarks-loop ctx rest def-map next-idx found errors
-    else case hash-map-lookup name def-map of
+    else case hash-map/lookup name def-map of
       None -> discover-benchmarks-loop ctx rest def-map next-idx found
         ((Diagnostic "bootstrap.bench" sp (cat ["#[bench] target `", display-global-name name, "` has no definition"])) : errors)
       Some d -> case bench-entry-shape ctx d of
@@ -1198,13 +1199,13 @@ make-discovery-context checked profile =
       raw-definitions = elaboration-core typed <> instance-definitions (elaboration-instances typed)
       datas = elaboration-data typed
       caps = target-caps-of-profile profile
-      info = ProgramInfo (index-data datas) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked raw-definitions) [] None None (elaboration-effects typed) hash-map-empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
+      info = ProgramInfo (index-data datas) (elaboration-classes typed) (elaboration-instances typed) (index-bindings checked raw-definitions) [] None None (elaboration-effects typed) hash-map/empty True caps (prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed)) None
   in RuntimeContext info [] [] empty-queue NoInline
 
 discover-benchmarks: TargetProfile -> CheckedProgram -> Result (list/List Diagnostic) (list/List DiscoveredBench)
 discover-benchmarks profile checked =
   let attrs = collect-program-bench-attrs checked.surface.modules
-      def-map = index-core-defs (elaboration-core checked.elaboration) hash-map-empty
+      def-map = index-core-defs (elaboration-core checked.elaboration) hash-map/empty
       ctx = make-discovery-context checked profile
   in discover-benchmarks-loop ctx attrs def-map 0 [] []
 
@@ -1647,17 +1648,17 @@ emit-runtime-bench-harness-for-profile-tuned tuning profile inlining debug recla
       let ad-definitions = lower-ad-program datas (elaboration-type-families typed) (elaboration-promoted-fns typed) binding-names raw-definitions in
       let opaque-roots = list/map definition-name inst-defs <> list/map (\x -> x.core-name) benches in
       let scope = tuning-lowering-scope tuning in
-      let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map-empty in
+      let spec-depths = collect-specialize-hints (checked.surface.modules) hash-map/empty in
       let reduction = prepare-reduction (elaboration-type-families typed) (elaboration-promoted-fns typed) in
-      let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps reduction None) in
+      let handler-info = \_ -> empty-writer (ProgramInfo (index-data datas) (elaboration-classes typed) spec-instances (index-bindings checked ad-definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None) in
       let (extra-datas, definitions, _, _) = partial-eval-program-with-scope-object-hints-stats-and-source scope spec-depths provider None datas spec-instances opaque-roots (specialize-handlers (lowering-scope-allows-cross-def scope) handler-info (elaboration-effects typed) ad-definitions) in
       let all-datas = datas <> extra-datas
-          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map-empty reclaim caps reduction None
+          info = ProgramInfo (index-data all-datas) (elaboration-classes typed) spec-instances (index-bindings checked definitions) [] provider None (elaboration-effects typed) hash-map/empty reclaim caps reduction None
           roots = bench-worker-roots benches definitions
           plan = inline-plan (inlining && lowering-scope-allows-cross-def scope) definitions info
           concurrent = program-uses-concurrency definitions
           has-vp = program-uses-view-proxies definitions
-      in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map-empty of
+      in case settled-workers-with-plan-cached tuning plan definitions roots info None hash-map/empty of
         (settled, _, _, _) ->
           case settled of
             Writer next globals code [] layouts context blk ptrs ibounds ->
@@ -1672,7 +1673,7 @@ emit-runtime-program-for-profile-tuned-with-source: CompileTuning -> TargetProfi
 emit-runtime-program-for-profile-tuned-with-source tuning profile inlining debug reclaim checked provider =
   case source-emission-request profile (elaboration-method-scope (checked.elaboration)) of
     None -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "source emission requires the actual checked source declarations"]
-    Some request -> case emit-runtime-program-for-caps-cached-with-source (Some request) tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider None hash-map-empty of
+    Some request -> case emit-runtime-program-for-caps-cached-with-source (Some request) tuning (target-ir-header profile) (target-caps-of-profile profile) inlining debug reclaim checked provider None hash-map/empty of
       Err errors -> Err errors
       Ok (ir, cache, emitted, reused, Some emission) -> Ok (ir, emission)
       Ok _ -> Err [Diagnostic "bootstrap.runtime-ir" (Span 0 0 1 1) "actual emitter did not preserve its source event transport"]

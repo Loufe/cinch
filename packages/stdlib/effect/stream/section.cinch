@@ -1,17 +1,18 @@
 -- | Positional byte sources and bounded, independently seekable reader views.
 -- All offsets and sizes are unsigned 64-bit words (`U64`). Short reads return
 -- the available prefix, and a positive read returning empty bytes means EOF.
+import effect/stream as stream
 import data/bytes
 import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import effect/stream
+import effect/stream (ByteReader, StreamError, InvalidCount)
 
 export ByteReaderAt, reader-at, reader-at-bytes, stream-read-at
-export ByteSection, reader-section, section-outer, section-size, section-position
-export SeekOrigin (..), section-seek
-export section-read-at, section-read, section-reader
+export ByteSection, reader-section, outer, size, position
+export SeekOrigin (..), seek
+export read-at, read, reader
 
 -- | A source addressed by absolute offset. Each call is independent of cursor position.
 data ByteReaderAt
@@ -31,7 +32,7 @@ stream-read-at source offset count =
       Err error -> Err error
       Ok bytes ->
         let blen = wrapping-i64-to-u64 (len-i64 bytes) in
-        if le-u64 blen count then Ok bytes else Err (StreamInvalidCount count blen)
+        if le-u64 blen count then Ok bytes else Err (InvalidCount count blen)
 
 -- | Snapshot the caller's bytes. Each successful read returns independently owned bytes.
 reader-at-bytes: Bytes -> ByteReaderAt
@@ -68,22 +69,22 @@ reader-section: ByteReaderAt -> U64 -> U64 -> ByteSection
 reader-section source start size = Section source start size 0
 
 -- | Recover the original source, absolute start and declared size.
-section-outer: ByteSection -> (ByteReaderAt, (U64, U64))
-section-outer section = case section of Section source start size pos -> (source, (start, size))
+outer: ByteSection -> (ByteReaderAt, (U64, U64))
+outer section = case section of Section source start size pos -> (source, (start, size))
 
 -- | The declared number of bytes in the view.
-section-size: ByteSection -> U64
-section-size section = case section of Section source start size pos -> size
+size: ByteSection -> U64
+size section = case section of Section source start size pos -> size
 
 -- | The sequential cursor relative to the beginning of the view.
-section-position: ByteSection -> U64
-section-position section = case section of Section source start size pos -> pos
+position: ByteSection -> U64
+position section = case section of Section source start size pos -> pos
 
 -- | Reference point for a signed seek offset.
 data SeekOrigin
-  | SeekStart: SeekOrigin
-  | SeekCurrent: SeekOrigin
-  | SeekEnd: SeekOrigin
+  | Start: SeekOrigin
+  | Current: SeekOrigin
+  | End: SeekOrigin
 
 -- | Checked addition of a signed 64-bit delta to an unsigned 64-bit position.
 checked-add-u64-i64: U64 -> I64 -> Option U64
@@ -92,38 +93,38 @@ checked-add-u64-i64 pos delta =
   else checked-sub-u64 pos (wrapping-neg-u64 (wrapping-i64-to-u64 delta))
 
 -- | Return a repositioned view, or None on underflow/overflow. Seeking beyond EOF is valid.
-section-seek: ByteSection -> SeekOrigin -> I64 -> Option ByteSection
-section-seek section origin delta = case section of
+seek: ByteSection -> SeekOrigin -> I64 -> Option ByteSection
+seek section origin delta = case section of
   Section source start size pos ->
-    let base = case origin of SeekStart -> (0: U64); SeekEnd -> size; SeekCurrent -> pos in
+    let base = case origin of Start -> (0: U64); End -> size; Current -> pos in
     case checked-add-u64-i64 base delta of
       Some next -> Some (Section source start size next)
       None -> None
 
 -- | Read at a section-relative offset without changing its cursor or crossing its end.
-section-read-at: ByteSection -> U64 -> U64 -> [IO] Result StreamError Bytes
-section-read-at section offset count = case section of
+read-at: ByteSection -> U64 -> U64 -> [IO] Result StreamError Bytes
+read-at section offset count = case section of
   Section source start size pos -> if lt-u64 offset size then
     let remaining = wrapping-sub-u64 size offset in
     let n = if lt-u64 remaining count then remaining else count in
     case checked-add-u64 start offset of
-      None -> Err (StreamInvalidCount start offset)
+      None -> Err (InvalidCount start offset)
       Some abs -> stream-read-at source abs n
     else Ok (new 0)
 
 -- | Advance only by the number of bytes returned. Errors preserve the cursor.
-section-read: ByteSection -> U64 -> [IO] (Result StreamError Bytes, ByteSection)
-section-read section count = case section of
-  Section source start size pos -> case section-read-at section pos count of
+read: ByteSection -> U64 -> [IO] (Result StreamError Bytes, ByteSection)
+read section count = case section of
+  Section source start size pos -> case read-at section pos count of
     Err error -> (Err error, section)
     Ok bytes ->
       let got = wrapping-i64-to-u64 (len-i64 bytes) in
       case checked-add-u64 pos got of
-        None -> (Err (StreamInvalidCount pos got), section)
+        None -> (Err (InvalidCount pos got), section)
         Some next-pos -> (Ok bytes, Section source start size next-pos)
 
 -- | Consume a section through the generic sequential reader protocol.
 #[diverges]
-section-reader: ByteSection -> ByteReader
-section-reader section = stream-reader (\count -> case section-read section count of
-  (result, next) -> (result, section-reader next))
+reader: ByteSection -> ByteReader
+reader section = stream/reader (\count -> case read section count of
+  (result, next) -> (result, reader next))

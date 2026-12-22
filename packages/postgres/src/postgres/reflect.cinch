@@ -47,33 +47,34 @@
 -- `Geometry`; an enum its generated type. Every mapped type has a
 -- `SqlCodec Postgres` instance, so a generated descriptor can decode it.
 
+import postgres/types as types
 import data/reflect as reflect
 import algebra/semigroup ((<>))
 import category/applicative (pure, (<*>))
 import category/functor ((<$>))
-import data/array (array-from-list)
+import data/array as array
 import data/bool
 import data/char (is-ascii-digit, eq)
 import data/int
 import data/list hiding (any)
 import data/option hiding (map, to-list)
-import data/reflect (ModulePath, name)
+import data/reflect (ModulePath, module-path-name)
 import data/sql/dialect (EnumType, Expr, NotNull, Null, Nullity)
-import data/string hiding (is-empty, length, from-i64, concat)
+import data/string hiding (sb-is-empty, length, from-i64, concat)
 import function/combinators (fst, snd)
-import effect/sql/backend (BinaryFormat, SqlCodec, codec-decode, codec-encode, codec-type-ident, codec-wire-format)
+import effect/sql/backend (BinaryFormat, Codec, codec-decode, codec-encode, codec-type-ident, codec-wire-format)
 import meta/compiler (decl, diag, kebab-case, pascal-case)
 import postgres/catalog
 import postgres/ext/pgvector (Vector)
 import postgres/ext/postgis (Geometry)
 import postgres/query (
   Col, ColSpec, DefaultWrite, ExprCtx, GeneratedNeverWrite, NullExprCtx,
-  PgColumnMeta, PgProjection, PgTable, RequiredWrite, ResultCtx,
+  ColumnMeta, Projection, Table, RequiredWrite, ResultCtx,
   col-expr, col-null-expr, proj-col, proj-nullable
 )
 import postgres/types (
-  PgArray, PgDate, PgEnum, PgInet, PgInterval, PgJson, PgJsonb, PgNumeric,
-  PgRange, PgTime, PgTimestamp, PgTimestamptz, Postgres, Uuid,
+  PgArray, Date, Inet, Interval, Jsonb, Numeric,
+  Range, Time, Timestamp, Timestamptz, Postgres, Uuid,
   decode-pg-enum, enum-from-label, enum-name, enum-schema, enum-to-label,
   encode-pg-enum
 )
@@ -81,7 +82,7 @@ import relation/eq ((==), (/=))
 import text/show (show)
 
 export PgRelationFact
-export pg-host-type, type-name, field-name, field-names, enum-ctor-name
+export host-type, type-name, field-name, field-names, enum-ctor-name
 export alias-pure, alias-ap, col-at, null-col-at, project-start, project-first, project-ap
 
 
@@ -206,10 +207,10 @@ filter-out drop-it xs = snd (partition drop-it xs)
 
 -- | The Cinch type of the PostgreSQL type `name` in `schema`, looked up
 -- among `types`, the snapshot's types; `None` when it has none.
-meta pg-host-type: List PgTypeFact -> String -> String -> Option reflect/Expr
-meta pg-host-type types schema name =
+meta host-type: List PgTypeFact -> String -> String -> Option reflect/TypeExpr
+meta host-type types schema name =
   if has-prefix "_" name then
-    case pg-host-type types schema (pack (drop 1 (unpack name))) of
+    case host-type types schema (pack (drop 1 (unpack name))) of
       Some t -> Some (quote-type { PgArray $(t) })
       None -> None
   else if schema == "pg_catalog" then builtin-host-type name
@@ -221,7 +222,7 @@ meta pg-host-type types schema name =
 named: String -> String -> PgTypeFact -> Bool
 named schema name t = t.schema_name == schema && t.type_name == name
 
-meta builtin-host-type: String -> Option reflect/Expr
+meta builtin-host-type: String -> Option reflect/TypeExpr
 meta builtin-host-type name = case name of
   "bool" -> Some (quote-type { Bool })
   "int2" -> Some (quote-type { I16 })
@@ -245,14 +246,14 @@ meta builtin-host-type name = case name of
   "jsonb" -> Some (quote-type { PgJsonb })
   "inet" -> Some (quote-type { PgInet })
   "cidr" -> Some (quote-type { PgInet })
-  "int4range" -> Some (quote-type { PgRange I32 })
-  "int8range" -> Some (quote-type { PgRange I64 })
-  "daterange" -> Some (quote-type { PgRange PgDate })
-  "tstzrange" -> Some (quote-type { PgRange PgTimestamptz })
+  "int4range" -> Some (quote-type { Range I32 })
+  "int8range" -> Some (quote-type { Range I64 })
+  "daterange" -> Some (quote-type { Range Date })
+  "tstzrange" -> Some (quote-type { Range Timestamptz })
   _ -> None
 
 -- | A user or extension type: an enum is the type generated for it.
-meta user-host-type: PgTypeFact -> Option reflect/Expr
+meta user-host-type: PgTypeFact -> Option reflect/TypeExpr
 meta user-host-type t = case (t.type_kind, t.extension_name, t.type_name) of
   ("e", _, _) -> Some (quote-type { $(enum-type-symbol t) })
   (_, "vector", "vector") -> Some (quote-type { Vector })
@@ -262,7 +263,7 @@ meta user-host-type t = case (t.type_kind, t.extension_name, t.type_name) of
 -- | The generated enum type, named in the module that declared the
 -- snapshot.
 enum-type-symbol: PgTypeFact -> Symbol
-enum-type-symbol t = intern (reflect/name t.snapshot_module <> "/" <> type-name t.schema_name t.type_name)
+enum-type-symbol t = intern (reflect/module-path-name t.snapshot_module <> "/" <> type-name t.schema_name t.type_name)
 
 
 -- =========================================================================
@@ -290,7 +291,7 @@ null-col-at column alias = col-null-expr alias column
 
 -- | `pure x` for every expression row `rows` builds: the row builder fixes
 -- which record the fields after it are read from.
-project-start: forall row s a. (String -> row) -> a -> row -> PgProjection s a
+project-start: forall row s a. (String -> row) -> a -> row -> Projection s a
 project-start _ x _ = pure x
 
 -- | `f <$> x row`, for every expression row `rows` builds.
@@ -298,17 +299,17 @@ project-first:
   forall row s a b.
   (String -> row) ->
   (a -> b) ->
-  (row -> PgProjection s a) ->
+  (row -> Projection s a) ->
   row ->
-  PgProjection s b
+  Projection s b
 project-first _ f x row = f <$> x row
 
 project-ap:
   forall row s a b.
-  (row -> PgProjection s (a -> b)) ->
-  (row -> PgProjection s a) ->
+  (row -> Projection s (a -> b)) ->
+  (row -> Projection s a) ->
   row ->
-  PgProjection s b
+  Projection s b
 project-ap f x row = f row <*> x row
 
 
@@ -328,14 +329,14 @@ meta from-label-alt: Symbol -> String -> ExprAst
 meta from-label-alt c label = quote-value { case () of $(quoteString label) -> Some $(sym-to-name c) }
 
 -- | One field of a row record.
-meta row-field: Symbol -> reflect/Expr -> reflect/Expr -> reflect/Expr -> TypeDeclAst
+meta row-field: Symbol -> reflect/TypeExpr -> reflect/TypeExpr -> reflect/TypeExpr -> TypeDeclAst
 meta row-field name nullity policy host = quote-type
   data Row ctx = { $(name): Col ctx (ColSpec $(nullity) $(policy) $(host)) }
 
-meta nullity-type: PgColumnFact -> reflect/Expr
+meta nullity-type: PgColumnFact -> reflect/TypeExpr
 meta nullity-type c = if c.is_nullable then quote-type { Null } else quote-type { NotNull }
 
-meta write-policy-type: PgColumnFact -> reflect/Expr
+meta write-policy-type: PgColumnFact -> reflect/TypeExpr
 meta write-policy-type c =
   if c.is_generated then quote-type { GeneratedNeverWrite }
   else if c.has_default then quote-type { DefaultWrite }
@@ -343,7 +344,7 @@ meta write-policy-type c =
 
 meta column-meta: PgColumnFact -> ExprAst
 meta column-meta c = quote-value {
-  PgColumnMeta {
+  ColumnMeta {
     name = $(quoteString c.column_name),
     sql-type = $(quoteString c.udt_name),
     not-null = $(quoteBool (not c.is_nullable)),
@@ -394,10 +395,10 @@ meta unmapped-column: List PgTypeFact -> List PgColumnFact -> Option PgColumnFac
 meta unmapped-column types cols = find (unmapped types) cols
 
 meta unmapped: List PgTypeFact -> PgColumnFact -> Bool
-meta unmapped types c = is-none (pg-host-type types c.udt_schema c.udt_name)
+meta unmapped types c = is-none (host-type types c.udt_schema c.udt_name)
 
-meta column-host-type: List PgTypeFact -> PgColumnFact -> reflect/Expr
-meta column-host-type types c = case pg-host-type types c.udt_schema c.udt_name of
+meta column-host-type: List PgTypeFact -> PgColumnFact -> reflect/TypeExpr
+meta column-host-type types c = case host-type types c.udt_schema c.udt_name of
   Some t -> t
   None -> quote-type { Unit }
 
@@ -434,7 +435,7 @@ meta rule emit-pg-enums = do
     data $(ty)
       | $(#ctors ctor-decls)))
   insert compiler/InstanceDecl (decl/in t.snapshot_module current-span (quote-instance
-    instance PgEnum $(ty)
+    instance types/Enum $(ty)
       enum-schema _ = $(quoteString t.schema_name)
       enum-name _ = $(quoteString t.type_name)
       enum-to-label v = case v of
@@ -447,7 +448,7 @@ meta rule emit-pg-enums = do
       (==) a b = enum-to-label a == enum-to-label b
       (/=) a b = enum-to-label a /= enum-to-label b))
   insert compiler/InstanceDecl (decl/in t.snapshot_module current-span (quote-instance
-    instance SqlCodec Postgres $(ty)
+    instance Codec Postgres $(ty)
       codec-type-ident _ _ = EnumType $(quoteString t.schema_name) $(quoteString t.type_name)
       codec-wire-format _ _ = BinaryFormat
       codec-encode _ v bb = encode-pg-enum v bb
@@ -478,11 +479,11 @@ meta rule emit-pg-tables = do
       $(#fields fields)
     }))
   insert compiler/ValueDecl (decl/in r.snapshot_module current-span (quote-value
-    $(desc): forall s. PgTable s ($(row) (ExprCtx s)) ($(row) (NullExprCtx s)) ($(row) ResultCtx)
-    $(desc) = PgTable {
+    $(desc): forall s. Table s ($(row) (ExprCtx s)) ($(row) (NullExprCtx s)) ($(row) ResultCtx)
+    $(desc) = Table {
       schema-name = Some $(quoteString r.table_schema),
       table-name = $(quoteString r.table_name),
-      columns = array-from-list $(metas),
+      columns = array/from-list $(metas),
       mk-expr-row = $(expr),
       mk-null-row = $(nulls),
       full-projection = $(project),

@@ -12,6 +12,7 @@
 --   * `compat-client-wire-response-from-dma` materializes `Text.Http.HttpWireResponse`
 --     from the same zero-copy `ResponseView` + DMA RX buffer + body slice.
 
+import effect/http as effect-http
 import data/bytes as bytes
 import data/string as string
 import data/list as list
@@ -22,16 +23,16 @@ import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/http (HttpRequest, MkHttpRequest, http-request-method, http-request-host, http-request-port, http-request-path, http-request-headers, http-request-body, HttpResponse, MkHttpResponse, http-status, http-reason, http-headers, http-body)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/http (MkHttpRequest, request-method, request-host, request-port, request-path, request-headers, request-body, Response, MkHttpResponse)
 import net/http/types (HeaderPair)
-import net/http/v1/conn (h1-req-header-stride, h1-req-header-set, h1-validate-header-name-dma, h1-validate-header-value-dma, h1-serialize-request-dma)
+import net/http/v1/conn (req-header-stride, req-header-set, validate-header-name-dma, validate-header-value-dma, serialize-request-dma)
 import net/http/v1/parser (ResponseView, response-view-header-at)
 import prim/atomic
-import text/http (HttpWireResponse, http-header-from-pairs, http-response-new, resp-with-reason)
+import text/http (WireResponse, header-from-pairs, response-new, resp-with-reason)
 
-export compat-client-serialize-request-dma, compat-client-serialize-request-dma-port
-export compat-client-response-from-dma, compat-client-wire-response-from-dma
+export client-serialize-request-dma, client-serialize-request-dma-port
+export client-response-from-dma, client-wire-response-from-dma
 
 
 -- =========================================================================
@@ -113,8 +114,8 @@ stage-extra-headers hs acc cnt = case hs of
         let
           klen = wrapping-i64-to-u32 (len-i64 kb)
           vlen = wrapping-i64-to-u32 (len-i64 vb)
-        valid <- h1-validate-header-name-dma (bytes-data kb) klen
-                 && h1-validate-header-value-dma (bytes-data vb) vlen
+        valid <- validate-header-name-dma (bytes-data kb) klen
+                 && validate-header-value-dma (bytes-data vb) vlen
         let
           _keep-k = bytes/len kb
           _keep-v = bytes/len vb
@@ -131,7 +132,7 @@ fill-header-descriptors arr-addr idx pairs = case pairs of
       let
         klen = wrapping-i64-to-u32 (len-i64 kb)
         vlen = wrapping-i64-to-u32 (len-i64 vb)
-      h1-req-header-set arr-addr idx (bytes-data kb) klen (bytes-data vb) vlen
+      req-header-set arr-addr idx (bytes-data kb) klen (bytes-data vb) vlen
       fill-header-descriptors arr-addr (wrapping-add-u32 idx 1) rest
 
 -- | Keep staged `(Bytes, Bytes)` pairs live across the DMA serialization call.
@@ -155,8 +156,8 @@ empty-bytes = new 0
 -- with an explicit scheme `default-port` (`80` for HTTP, `443` for HTTPS).
 -- Returns the updated cursor on success, or `cap + 1` on any injection attempt
 -- or buffer overflow.
-compat-client-serialize-request-dma-port: HttpRequest -> U16 -> Bool -> I64 -> U32 -> U32 -> [MVar] U32
-compat-client-serialize-request-dma-port req default-port keep-alive tx-base pos cap =
+client-serialize-request-dma-port: effect-http/Request -> U16 -> Bool -> I64 -> U32 -> U32 -> [MVar] U32
+client-serialize-request-dma-port req default-port keep-alive tx-base pos cap =
   if eq-i64 tx-base 0 || gt-u32 pos cap then wrapping-add-u32 cap 1
   else case req of
     MkHttpRequest method host port-nat path headers body-opt ->
@@ -179,12 +180,12 @@ compat-client-serialize-request-dma-port req default-port keep-alive tx-base pos
             baddr = if eq-u32 blen 0 then 0 else bytes-data bb
             arr-len = (
               if eq-u32 extra-cnt 0 then 0
-              else u32-to-nat (wrapping-mul-u32 extra-cnt h1-req-header-stride))
+              else u32-to-nat (wrapping-mul-u32 extra-cnt req-header-stride))
             arr-bytes = new arr-len
             arr-addr = if eq-u32 extra-cnt 0 then 0 else bytes-data arr-bytes
           if eq-u32 extra-cnt 0 then () else fill-header-descriptors arr-addr 0 staged
           end-pos <- (
-            h1-serialize-request-dma
+            serialize-request-dma
               tx-base pos cap
               (bytes-data mb) mlen
               (bytes-data tb) tlen
@@ -201,9 +202,9 @@ compat-client-serialize-request-dma-port req default-port keep-alive tx-base pos
 -- | Serialize an `Effect.Http.HttpRequest` directly into caller's DMA TX buffer
 -- `[tx-base + pos, tx-base + cap)` using injection-safe `h1-serialize-request-dma`
 -- (HTTP default port `80`). Returns updated cursor, or `cap + 1` on injection/overflow.
-compat-client-serialize-request-dma: HttpRequest -> Bool -> I64 -> U32 -> U32 -> [MVar] U32
-compat-client-serialize-request-dma req keep-alive tx-base pos cap =
-  compat-client-serialize-request-dma-port req 80 keep-alive tx-base pos cap
+client-serialize-request-dma: effect-http/Request -> Bool -> I64 -> U32 -> U32 -> [MVar] U32
+client-serialize-request-dma req keep-alive tx-base pos cap =
+  client-serialize-request-dma-port req 80 keep-alive tx-base pos cap
 
 
 -- =========================================================================
@@ -217,15 +218,15 @@ materialize-resp-headers rv rx-base idx acc =
   if ge-u16 idx rv.respv-header-count then reverse acc
   else do
     hp <- response-view-header-at rv idx
-    name <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.hp-name-off)) hp.hp-name-len
-    val <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.hp-val-off)) hp.hp-val-len
+    name <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.name-off)) hp.name-len
+    val <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.val-off)) hp.val-len
     materialize-resp-headers rv rx-base (wrapping-add-u16 idx 1) (list/Cons (name, val) acc)
 
 -- | Materialize an `Effect.Http.HttpResponse` from a SIMD-parsed `ResponseView`,
 -- its DMA RX buffer base address `rx-base`, and decoded body slice
 -- `[body-addr, body-addr + body-len)`.
-compat-client-response-from-dma: ResponseView -> I64 -> I64 -> U32 -> [MVar] HttpResponse
-compat-client-response-from-dma rv rx-base body-addr body-len = do
+client-response-from-dma: ResponseView -> I64 -> I64 -> U32 -> [MVar] Response
+client-response-from-dma rv rx-base body-addr body-len = do
   let status = u16-to-nat rv.respv-status-code
   reason <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 rv.respv-reason-off)) rv.respv-reason-len
   headers <- materialize-resp-headers rv rx-base 0 list/Nil
@@ -235,10 +236,10 @@ compat-client-response-from-dma rv rx-base body-addr body-len = do
 -- | Materialize a `Text.Http.HttpWireResponse` from a SIMD-parsed `ResponseView`,
 -- its DMA RX buffer base address `rx-base`, and decoded body slice
 -- `[body-addr, body-addr + body-len)`.
-compat-client-wire-response-from-dma: ResponseView -> I64 -> I64 -> U32 -> [MVar] HttpWireResponse
-compat-client-wire-response-from-dma rv rx-base body-addr body-len = do
-  resp <- compat-client-response-from-dma rv rx-base body-addr body-len
+client-wire-response-from-dma: ResponseView -> I64 -> I64 -> U32 -> [MVar] WireResponse
+client-wire-response-from-dma rv rx-base body-addr body-len = do
+  resp <- client-response-from-dma rv rx-base body-addr body-len
   let
-    hd = http-header-from-pairs (http-headers resp)
-    base = http-response-new (http-status resp) hd (http-body resp)
-  resp-with-reason base (http-reason resp)
+    hd = header-from-pairs (effect-http/headers resp)
+    base = response-new (effect-http/status resp) hd (effect-http/body resp)
+  resp-with-reason base (effect-http/reason resp)

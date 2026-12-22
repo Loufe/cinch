@@ -1132,7 +1132,7 @@ impl<'a> Parser<'a> {
             params: Vec::new(), forall_binders: data.params.clone(), ctx: vec![],
             target: Type::App(Box::new(class), Box::new(ty), span),
             methods: vec![Equation {
-                name: Name::new(crate::known::split_identity("effect/throw.attachment").1, span), pats: vec![Pat::Wild(span)], guard: None,
+                name: Name::new(crate::known::split_identity("effect/throw.throwable-attachment").1, span), pats: vec![Pat::Wild(span)], guard: None,
                 body: Term::Con(Self::trace_path("effect/throw.RedactedAttachment", span)),
                 locals: vec![], attrs: vec![], span,
             }],

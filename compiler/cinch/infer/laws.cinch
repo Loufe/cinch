@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/string as string
@@ -39,8 +40,8 @@ import cinch/report (Diagnostic)
 import cinch/document
 import text/lex/token (Span)
 import algebra/semigroup
-import data/array
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-delete, hash-map-is-empty)
+import data/array as array
+import data/hash-map (HashMap)
 import cinch/parallel (CompileTuning, tuning-chunk-size, chunk-list, flatten-lists)
 import cinch/elaboration (CheckedBinding, ConstructorFamilies, checked-role, portable-default-global, source-class-default-symbol)
 import cinch/elaboration (EnvCache, MkBodyBinding)
@@ -271,7 +272,7 @@ check-body-declaration classes kinds families env seen clauses d st = case d of
   DFun s name cs -> if indexed name seen then (seen, None, st)
     else case check-definition classes kinds families env s name (indexed-clauses name clauses) st of
       (definition, ss) -> case definition of
-        None -> (hash-map-insert name 0 seen, None, ss)
+        None -> (hash-map/insert name 0 seen, None, ss)
         Some core -> case resolve-inventory-definition classes (env-inventory env) core ss of
           (resolved, checked) ->
             let completed = default-task-failure-clauses (resolved.clauses) checked
@@ -280,13 +281,13 @@ check-body-declaration classes kinds families env seen clauses d st = case d of
                     let norm-sc = map-scheme-types (normalize completed) (resolved.scheme) in
                     CoreDefinition (resolved.s) (resolved.name) norm-sc (resolved.openings) (resolved.givens) (resolved.private-types) (resolved.clauses)
                   else resolved
-            in (hash-map-insert name 0 seen, Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed final-def), completed)
+            in (hash-map/insert name 0 seen, Some (seal-definition-with-effects (env-body-context env) (env-guarded-bindings env) (kinds.effects) ((env-proof-core-scope env).core-sources) completed final-def), completed)
   DSig s name ty -> (seen, None, if indexed name clauses then st else add-error s (string/concat "missing defining equation for " (diagnostic-member-name name)) st)
   other -> (seen, None, st)
 -- Every equation of each defined name, in declaration order (what
 -- function-clauses collects), indexed once per body pass.
 name-set: list/List String -> HashMap String Nat
-name-set names = case names of [] -> hash-map-empty; name : rest -> hash-map-insert name 0 (name-set rest)
+name-set names = case names of [] -> hash-map/empty; name : rest -> hash-map/insert name 0 (name-set rest)
 -- Task errors left unconstrained by the complete body are existential
 -- monotypes, not caller-selected parameters. Choose Unit only after all
 -- source constraints, numeric defaults and dictionary resolution finish.
@@ -403,21 +404,21 @@ source-group-context kinds scope = case kinds of
 source-body-registration-index: list/List BodyBinding -> HashMap String BodyBinding -> HashMap String BodyBinding
 source-body-registration-index bodies index = case bodies of
   [] -> index
-  body : rest -> source-body-registration-index rest (hash-map-insert (binding-name body) body index)
+  body : rest -> source-body-registration-index rest (hash-map/insert (binding-name body) body index)
 -- The actual successful group supplies these bodies. Consume only its
 -- existing full checked value registrations; another body is not a header.
 source-consume-body-registrations: HashMap String BodyBinding -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 source-consume-body-registrations pending bindings st =
-  let pending1 = hash-map-delete "m.repl$2dprobe.__cinch_repl_probe__" pending in
-  if hash-map-is-empty pending1 then (bindings, st) else case bindings of
+  let pending1 = hash-map/delete "m.repl$2dprobe.__cinch_repl_probe__" pending in
+  if hash-map/is-empty pending1 then (bindings, st) else case bindings of
     [] -> ([], add-error zero "checked Source total has no actual defining registration" st)
-    binding : rest -> case hash-map-lookup (checked-name binding) pending1 of
+    binding : rest -> case hash-map/lookup (checked-name binding) pending1 of
       None -> case source-consume-body-registrations pending1 rest st of
         (remaining, checked) -> (binding : remaining, checked)
       Some body -> case binding of
         MkCheckedBinding name scheme role ->
           if binding-matches name role (map-scheme-types (normalize st) scheme) body then
-            source-consume-body-registrations (hash-map-delete name pending1) rest st
+            source-consume-body-registrations (hash-map/delete name pending1) rest st
           else (bindings, add-error zero "checked Source total disagrees with its actual defining registration" st)
         other -> (bindings, add-error zero "checked Source total cannot replace another actual body or foreign declaration" st)
 source-guarded-argument: Nat -> Nat -> list/List CorePattern -> Option Json
@@ -470,7 +471,7 @@ env-pending-conditionals: list/List CheckedBinding -> HashMap String Bool -> Has
 env-pending-conditionals bindings acc = case bindings of
   [] -> acc
   MkConditionalBinding (SourceMethod _) actual _ _ _ _ _ None : rest ->
-    env-pending-conditionals rest (hash-map-insert actual True acc)
+    env-pending-conditionals rest (hash-map/insert actual True acc)
   first : rest -> env-pending-conditionals rest acc
 source-pending-conditional: String -> list/List CheckedBinding -> Bool
 source-pending-conditional name bindings = case bindings of
@@ -479,7 +480,7 @@ source-pending-conditional name bindings = case bindings of
   first : rest -> source-pending-conditional name rest
 source-group-guarded-bindings-with: HashMap String Bool -> list/List CoreDefinition -> list/List CheckedBinding -> list/List GuardedBinding
 source-group-guarded-bindings-with pending definitions bindings =
-  if hash-map-is-empty pending then [] else case definitions of
+  if hash-map/is-empty pending then [] else case definitions of
     [] -> []
     definition : rest ->
       let more = source-group-guarded-bindings-with pending rest bindings in
@@ -496,7 +497,7 @@ source-group-guarded-bindings-with pending definitions bindings =
         other -> more
 source-group-guarded-bindings: list/List CoreDefinition -> list/List CheckedBinding -> list/List GuardedBinding
 source-group-guarded-bindings definitions bindings =
-  source-group-guarded-bindings-with (env-pending-conditionals bindings hash-map-empty) definitions bindings
+  source-group-guarded-bindings-with (env-pending-conditionals bindings hash-map/empty) definitions bindings
 source-upgrade-guarded-bindings: list/List GuardedBinding -> list/List CheckedBinding -> list/List CheckedBinding
 source-upgrade-guarded-bindings newly bindings = case newly of
   [] -> bindings
@@ -523,7 +524,7 @@ source-publish-group definitions run = case extend-total-core-sources definition
     let has-candidates = has-total-candidates definitions in
     let prior-bodies = if has-candidates then body-bindings-members (env-body-context (run.run-bindings)) else [] in
     let totals = if has-candidates then source-group-total-bindings sources definitions prior-bodies (run.run-data) else [] in
-    let (registered, registration-store) = source-consume-body-registrations (source-body-registration-index totals hash-map-empty) (run.run-bindings) (run.run-store) in
+    let (registered, registration-store) = source-consume-body-registrations (source-body-registration-index totals hash-map/empty) (run.run-bindings) (run.run-store) in
     if store-error-count registration-store /= 0 then source-run-store registration-store run else
     let (kinds, checked) = add-source-bodies totals (source-checked-identities definitions (run.run-kinds)) registration-store in
     if store-error-count checked /= 0 then source-run-store checked run else
@@ -547,7 +548,7 @@ source-contract-names: list/List Decl -> HashMap String Bool -> HashMap String B
 source-contract-names declarations names = case declarations of
   [] -> names
   DExternal _ _ _ _ _ : rest -> source-contract-names rest names
-  declaration : rest -> source-contract-names rest (case decl-name declaration of Some name -> hash-map-insert name True names; None -> names)
+  declaration : rest -> source-contract-names rest (case decl-name declaration of Some name -> hash-map/insert name True names; None -> names)
 source-contract-rows: HashMap String Bool -> list/List Decl -> list/List Decl
 source-contract-rows names declarations = case declarations of
   [] -> []
@@ -559,8 +560,8 @@ index-native-contracts declarations acc = case declarations of
   [] -> acc
   d : rest -> case d of
     DExternal sp name "native-contract" syntax metadata ->
-      let prior = case hash-map-lookup name acc of Some rs -> rs; None -> [] in
-      index-native-contracts rest (hash-map-insert name (prior <> [d]) acc)
+      let prior = case hash-map/lookup name acc of Some rs -> rs; None -> [] in
+      index-native-contracts rest (hash-map/insert name (prior <> [d]) acc)
     other -> index-native-contracts rest acc
 collect-indexed-contracts: HashMap String (list/List Decl) -> HashMap String Bool -> list/List Decl -> list/List Decl -> list/List Decl
 collect-indexed-contracts contracts seen declarations acc = case declarations of
@@ -568,11 +569,11 @@ collect-indexed-contracts contracts seen declarations acc = case declarations of
   DExternal _ _ _ _ _ : rest -> collect-indexed-contracts contracts seen rest acc
   d : rest -> case decl-name d of
     None -> collect-indexed-contracts contracts seen rest acc
-    Some name -> case hash-map-lookup name seen of
+    Some name -> case hash-map/lookup name seen of
       Some _ -> collect-indexed-contracts contracts seen rest acc
       None ->
-        let next-seen = hash-map-insert name True seen in
-        let matches = case hash-map-lookup name contracts of Some rs -> rs; None -> [] in
+        let next-seen = hash-map/insert name True seen in
+        let matches = case hash-map/lookup name contracts of Some rs -> rs; None -> [] in
         collect-indexed-contracts contracts next-seen rest (acc <> matches)
 has-native-source-header: list/List Decl -> Bool
 has-native-source-header declarations = case declarations of
@@ -582,13 +583,13 @@ has-native-source-header declarations = case declarations of
   other : rest -> has-native-source-header rest
 source-header-contracts-indexed: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> HashMap String (list/List Decl) -> list/List Decl -> Store -> Store
 source-header-contracts-indexed classes kinds bindings all contract-index declarations st =
-  let s1 = if hash-map-is-empty contract-index then st
-        else check-native-binding-contracts classes kinds bindings (collect-indexed-contracts contract-index hash-map-empty declarations []) st in
+  let s1 = if hash-map/is-empty contract-index then st
+        else check-native-binding-contracts classes kinds bindings (collect-indexed-contracts contract-index hash-map/empty declarations []) st in
   if has-native-source-header declarations then native-source-headers classes kinds bindings all declarations s1
   else s1
 source-header-contracts: list/List (String, Kind) -> TypeContext -> list/List CheckedBinding -> list/List Decl -> list/List Decl -> Store -> Store
 source-header-contracts classes kinds bindings all declarations st =
-  native-source-headers classes kinds bindings all declarations (check-native-binding-contracts classes kinds bindings (source-contract-rows (source-contract-names declarations hash-map-empty) all) st)
+  native-source-headers classes kinds bindings all declarations (check-native-binding-contracts classes kinds bindings (source-contract-rows (source-contract-names declarations hash-map/empty) all) st)
 source-header-descriptions: list/List Decl -> list/List CoreClass -> list/List CoreClass -> list/List CoreClass
 source-header-descriptions declarations actual prior = case declarations of
   [] -> prior
@@ -790,7 +791,7 @@ proof-clauses name declarations = case declarations of
 proof-signatures: list/List Decl -> HashMap String TypeExpr -> HashMap String TypeExpr
 proof-signatures declarations index = case declarations of
   [] -> index
-  (DProof sp (DSig at name syntax)) : rest -> proof-signatures rest (hash-map-insert name syntax index)
+  (DProof sp (DSig at name syntax)) : rest -> proof-signatures rest (hash-map/insert name syntax index)
   other : rest -> proof-signatures rest index
 #[diverges]
 collect-term-proof-todos: String -> CoreTerm -> list/List (String, Span, UType, String)
@@ -835,7 +836,7 @@ proof-syntaxes-mention-bisim xs = any (\syntax -> proof-syntax-mentions-bisim sy
 scc-has-mixed-corec: TypeContext -> HashMap String (Nat, Bool) -> Nat -> list/List String -> Bool -> Bool -> Bool
 scc-has-mixed-corec kinds graph cid names saw-corec saw-plain = case names of
   [] -> saw-corec && saw-plain
-  n : rest -> case hash-map-lookup n graph of
+  n : rest -> case hash-map/lookup n graph of
     Some (ncid, _) | ncid == cid ->
       if is-corec-proof-name kinds n then scc-has-mixed-corec kinds graph cid rest True saw-plain
       else scc-has-mixed-corec kinds graph cid rest saw-corec True
@@ -880,7 +881,7 @@ walk-bisim-guard-fields: HashMap String Bool -> (String -> Bool) -> Expr -> Opti
 walk-bisim-guard-fields later-obs scc fields = case fields of
   EArgsEnd _ -> None
   ERecordField _ label val rest ->
-    let is-later = case hash-map-lookup label later-obs of Some True -> True; other -> False in
+    let is-later = case hash-map/lookup label later-obs of Some True -> True; other -> False in
     let err1 = if is-later then
           (case bisim-delay-body (strip-obs-lambdas val) of
             Some delayed -> walk-bisim-guard later-obs scc True delayed
@@ -1066,8 +1067,8 @@ check-corec-proof-rules-loop kinds signatures later-obs graph all-names all-proo
           else st in
     check-corec-proof-rules-loop kinds signatures later-obs graph all-names all-proofs rest s1
   (DProof sp (DFun at name clauses)) : rest ->
-    let is-bisim-sig = case hash-map-lookup name signatures of Some sig -> proof-syntax-mentions-bisim sig; None -> False in
-    let s1 = case hash-map-lookup name graph of
+    let is-bisim-sig = case hash-map/lookup name signatures of Some sig -> proof-syntax-mentions-bisim sig; None -> False in
+    let s1 = case hash-map/lookup name graph of
           Some (cid, is-mutual) ->
             if scc-has-mixed-corec kinds graph cid all-names False False then
               add-error at "mutually recursive cycle mixes `corec proof` with ordinary `proof`; all members must be `corec proof`" st
@@ -1179,7 +1180,7 @@ known-bisim-closed-proof: list/List (String, Kind) -> TypeContext -> Constructor
 known-bisim-closed-proof classes kinds families declarations signatures path env name at st = case lookup-binding name env of
   Some (MkCheckedBinding _ sc "closed-proof") -> (Some sc, [], st)
   Some (MkProofDefinition definition) -> (Some (definition.scheme), [], st)
-  other -> case hash-map-lookup name signatures of
+  other -> case hash-map/lookup name signatures of
     Some syntax -> check-bisim-closed-proof classes kinds families declarations signatures path env name at syntax st
     None -> (None, [], add-error at "a closed proof needs kernel refl or a checked proof declaration" st)
 
@@ -1242,7 +1243,7 @@ check-source-proof-definition classes kinds families env name at scheme clauses 
 known-closed-proof: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List Decl -> HashMap String TypeExpr -> list/List String -> list/List CheckedBinding -> String -> Span -> Store -> (Option CoreDefinition, list/List CoreDefinition, Store)
 known-closed-proof classes kinds families declarations signatures path env name at st = case lookup-binding name env of
   Some (MkProofDefinition definition) -> (Some definition, [], st)
-  other -> case hash-map-lookup name signatures of
+  other -> case hash-map/lookup name signatures of
     Some syntax -> check-closed-proof classes kinds families declarations signatures path env name at syntax st
     None -> (None, [], add-error at "a closed proof needs kernel refl or a checked proof declaration" st)
 -- Publish only the actual bodies returned by the successful proof check.
@@ -1271,7 +1272,7 @@ retain-source-proof-context definitions env = case env of
 retain-source-proof-index: list/List CoreDefinition -> TotalCoreSources -> Result String TotalCoreSources
 retain-source-proof-index definitions sources = case definitions of
   [] -> Ok sources
-  definition : rest -> case hash-map-lookup (definition.name) (sources.resolved) of
+  definition : rest -> case hash-map/lookup (definition.name) (sources.resolved) of
     Some (prior, False) -> if core-definition-identical prior definition then retain-source-proof-index rest sources
       else Err ("checked proof conflicts with its retained actual source definition: " <> (definition.name))
     Some other -> Err ("checked proof has an ambiguous retained actual source definition: " <> (definition.name))
@@ -1357,7 +1358,7 @@ check-mutual-proof-scc classes kinds families declarations in-scc env at st =
             Some reason -> (None, add-error at (if reason == "" then "mutually recursive proofs must terminate" else "mutually recursive proofs must terminate: " <> reason) s2)
 
 proof-graph-is-mutual: HashMap String (Nat, Bool) -> String -> Bool
-proof-graph-is-mutual graph name = case hash-map-lookup name graph of
+proof-graph-is-mutual graph name = case hash-map/lookup name graph of
   Some (_, is-mutual) -> is-mutual
   None -> False
 
@@ -1427,7 +1428,7 @@ register-source-proofs all-decls classes kinds families declarations signatures 
                 register-source-proofs all-decls classes kinds families declarations signatures graph rest next-env (todos <> found) checked
           (None, dependencies, checked) -> register-source-proofs all-decls classes kinds families declarations signatures graph rest env todos checked
   (DProof sp (DFun at name clauses)) : rest ->
-    register-source-proofs all-decls classes kinds families declarations signatures graph rest env todos (case hash-map-lookup name signatures of
+    register-source-proofs all-decls classes kinds families declarations signatures graph rest env todos (case hash-map/lookup name signatures of
       Some syntax -> st; None -> add-error sp "proof equation has no proof signature" st)
   (DProof sp other) : rest ->
     register-source-proofs all-decls classes kinds families declarations signatures graph rest env todos (add-error sp "invalid proof declaration" st)
@@ -1462,9 +1463,9 @@ source-native-proof-type-children syntax = case syntax of
   TEvidenceField sp name x -> [x]; TUnpackField sp automatic x -> [x]; TAttrField sp attr x -> [x]
   other -> []
 codata-cycle-member: HashMap String (Nat, Bool) -> String -> (String -> Bool)
-codata-cycle-member graph name = case hash-map-lookup name graph of
+codata-cycle-member graph name = case hash-map/lookup name graph of
   None -> \callee -> False
-  Some (cycle-id, is-mutual) -> \callee -> case hash-map-lookup callee graph of
+  Some (cycle-id, is-mutual) -> \callee -> case hash-map/lookup callee graph of
     Some (candidate, mutual) -> candidate == cycle-id
     None -> False
 first-recursive-reference: (String -> Bool) -> list/List String -> Option String

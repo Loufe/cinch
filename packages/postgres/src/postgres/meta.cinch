@@ -34,23 +34,23 @@ import data/nat
 import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (Nullity, NotNull, Null)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import postgres/ddl (
-  PgDomainSpec, PgEnumSpec, PgSchemaBundle, SchemaDiff,
-  catalog-from-ddl-with, diff-schema-catalogs, emit-cinch-schema-module,
-  pg-type-to-cinch-type, snake-to-kebab, snake-to-pascal
+  DomainSpec, EnumSpec, SchemaBundle, SchemaDiff,
+  catalog-from-with, diff-schema-catalogs, emit-cinch-schema-module,
+  type-to-cinch-type, snake-to-kebab, snake-to-pascal
 )
 import postgres/migrate (
-  LintError, LintSeverity, LintWarning, PgLintFinding,
+  Error, LintSeverity, Warning, LintFinding,
   lint-n-plus-one, lint-schema-drift, lint-unsafe-migration-with,
   migration-checksum-hex
 )
-import postgres/parser/tables (PgParserTables, build-parser-tables)
+import postgres/parser/tables (PgParserTables, build-parser)
 import postgres/sql (
-  AnalyzedColumn, AnalyzedHole, PgSchemaCatalog, RequiredAccess,
+  AnalyzedColumn, AnalyzedHole, SchemaCatalog, RequiredAccess,
   RequiresReadable, RequiresStandby, RequiresWritable,
   RowCardinality, AtMostOne, ExactlyOne, ManyRows, ZeroRows,
-  SqlAnalysis, analyze-sql-island-with
+  Analysis, analyze-island-with
 )
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
@@ -66,7 +66,7 @@ data SynthesizedIslandDecls = {
   row-type-decl: Option String,
   value-sig-decl: String,
   value-body-decl: String,
-  analysis: SqlAnalysis,
+  analysis: Analysis,
 } deriving (Eq)
 
 -- | Deterministic migration file artifact suitable for emission into `compiler/Artifact`.
@@ -90,22 +90,22 @@ wrap-if-compound: String -> String
 wrap-if-compound ty-s =
   if contains-space ty-s then "(" <> ty-s <> ")" else ty-s
 
-analyzed-col-cinch-type: List PgDomainSpec -> List PgEnumSpec -> AnalyzedColumn -> String
+analyzed-col-cinch-type: List DomainSpec -> List EnumSpec -> AnalyzedColumn -> String
 analyzed-col-cinch-type doms enums col =
-  let base = pg-type-to-cinch-type doms enums col.sql-type in
+  let base = type-to-cinch-type doms enums col.sql-type in
   case col.nullity of
     NotNull -> base
     Null -> "Option " <> wrap-if-compound base
 
-analyzed-hole-cinch-type: List PgDomainSpec -> List PgEnumSpec -> AnalyzedHole -> String
+analyzed-hole-cinch-type: List DomainSpec -> List EnumSpec -> AnalyzedHole -> String
 analyzed-hole-cinch-type doms enums hole =
-  let base = pg-type-to-cinch-type doms enums hole.sql-type in
+  let base = type-to-cinch-type doms enums hole.sql-type in
   case hole.nullity of
     NotNull -> base
     Null -> "Option " <> wrap-if-compound base
 
 #[diverges]
-render-row-fields: List PgDomainSpec -> List PgEnumSpec -> List AnalyzedColumn -> String
+render-row-fields: List DomainSpec -> List EnumSpec -> List AnalyzedColumn -> String
 render-row-fields doms enums cols = case cols of
   Nil -> ""
   c : rest ->
@@ -151,7 +151,7 @@ render-multi-col-decoder rec-name cols =
     <> render-applicative-chain 0 cols
 
 #[diverges]
-render-hole-param-types: List PgDomainSpec -> List PgEnumSpec -> Nat -> List AnalyzedHole -> String
+render-hole-param-types: List DomainSpec -> List EnumSpec -> Nat -> List AnalyzedHole -> String
 render-hole-param-types doms enums hole-cnt holes =
   render-hole-types-loop doms enums 0 hole-cnt holes
 
@@ -161,7 +161,7 @@ find-hole-at idx hs = case hs of
   h : rest -> if h.hole-index == idx then Some h else find-hole-at idx rest
 
 #[diverges]
-render-hole-types-loop: List PgDomainSpec -> List PgEnumSpec -> Nat -> Nat -> List AnalyzedHole -> String
+render-hole-types-loop: List DomainSpec -> List EnumSpec -> Nat -> Nat -> List AnalyzedHole -> String
 render-hole-types-loop doms enums cur total holes =
   if cur >= total then ""
   else
@@ -218,9 +218,9 @@ quote-cinch-str s =
 synthesize-sql-island-decls:
   String ->
   Nat ->
-  List PgDomainSpec ->
-  List PgEnumSpec ->
-  SqlAnalysis ->
+  List DomainSpec ->
+  List EnumSpec ->
+  Analysis ->
   SynthesizedIslandDecls
 synthesize-sql-island-decls fn-name hole-count doms enums analysis =
   let
@@ -273,13 +273,13 @@ synthesize-sql-island-decls fn-name hole-count doms enums analysis =
 #[diverges]
 synthesize-sql-island-with:
   PgParserTables ->
-  PgSchemaBundle ->
+  SchemaBundle ->
   String ->
   List String ->
   Result String SynthesizedIslandDecls
 synthesize-sql-island-with tbl bundle fn-name parts =
   let hole-cnt = saturating-sub (length-nat parts) 1 in
-  case analyze-sql-island-with tbl bundle.catalog parts of
+  case analyze-island-with tbl bundle.catalog parts of
     Err e -> Err e
     Ok an -> Ok (synthesize-sql-island-decls fn-name hole-cnt bundle.domains bundle.enums an)
 
@@ -313,11 +313,11 @@ synthesize-migration-artifacts dir-prefix ver-num slug diff =
 #[diverges]
 verify-project-sql-bundle:
   PgParserTables ->
-  PgSchemaCatalog ->
-  PgSchemaCatalog ->
+  SchemaCatalog ->
+  SchemaCatalog ->
   List String ->
   List (String, Bool) ->
-  List PgLintFinding
+  List LintFinding
 verify-project-sql-bundle tbl expected-cat actual-cat migration-scripts call-sites =
   lint-schema-drift expected-cat actual-cat
     <> lint-unsafe-migration-with tbl migration-scripts

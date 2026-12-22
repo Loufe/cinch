@@ -12,14 +12,14 @@ import data/machine
 import data/option
 import data/result hiding (from, map)
 import relation/eq
-import data/time/timestamp
+import data/time/timestamp (Timestamp, epoch, from-unix-seconds-and-nanos, to-unix-seconds)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
 import data/time/time-of-day as T
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
+import data/time/offset (utc, to-seconds)
 import data/time/zone/types
 import data/time/zone/posix
 
@@ -32,59 +32,59 @@ south = "AEST-10AEDT,M10.1.0,M4.1.0/3"
 at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s = case D/date y mo d of
   None -> DT/min-datetime
-  Some day -> case T/time-of-day-checked h mi s 0 of
+  Some day -> case T/checked h mi s 0 of
     None -> DT/min-datetime
     Some t -> DT/datetime day t
 
 -- The rule's offset, daylight flag and abbreviation at a second.
 says: String -> I64 -> I64 -> Bool -> String -> Bool
-says rule t secs dst abbr = case parse-posix-tz rule of
+says rule t secs dst abbr = case parse-tz rule of
   Err _ -> False
   Ok r ->
-    let i = posix-info-at-unix-seconds r t in
-    offset-to-seconds (offset-info-offset i) == secs
+    let i = info-at-unix-seconds r t in
+    to-seconds (offset-info-offset i) == secs
     && offset-info-is-dst i == dst && offset-info-abbreviation i == abbr
 
 off: String -> I64 -> I64
-off rule t = case parse-posix-tz rule of
+off rule t = case parse-tz rule of
   Err _ -> 999999
-  Ok r -> offset-to-seconds (offset-info-offset (posix-info-at-unix-seconds r t))
+  Ok r -> to-seconds (offset-info-offset (info-at-unix-seconds r t))
 
 amb: String -> DateTime -> Ambiguous
-amb rule x = case parse-posix-tz rule of
-  Err _ -> Gap offset-utc offset-utc
-  Ok r -> posix-to-ambiguous r x
+amb rule x = case parse-tz rule of
+  Err _ -> Gap utc utc
+  Ok r -> to-ambiguous r x
 
 one: Ambiguous -> I64 -> Bool
 one a o = case a of
-  Unambiguous x -> offset-to-seconds x == o
+  Unambiguous x -> to-seconds x == o
   Gap _ _ -> False
   Fold _ _ -> False
 
 gap: Ambiguous -> I64 -> I64 -> Bool
 gap a before after = case a of
   Unambiguous _ -> False
-  Gap x y -> offset-to-seconds x == before && offset-to-seconds y == after
+  Gap x y -> to-seconds x == before && to-seconds y == after
   Fold _ _ -> False
 
 fold: Ambiguous -> I64 -> I64 -> Bool
 fold a before after = case a of
   Unambiguous _ -> False
   Gap _ _ -> False
-  Fold x y -> offset-to-seconds x == before && offset-to-seconds y == after
+  Fold x y -> to-seconds x == before && to-seconds y == after
 
 -- Next and previous transition by Unix second (-1 for none).
 next: String -> I64 -> I64
-next rule t = case parse-posix-tz rule of
+next rule t = case parse-tz rule of
   Err _ -> -2
-  Ok r -> case posix-next-transition-unix-seconds r t of
+  Ok r -> case next-transition-unix-seconds r t of
     None -> -1
     Some n -> n
 
 prev: String -> I64 -> I64
-prev rule t = case parse-posix-tz rule of
+prev rule t = case parse-tz rule of
   Err _ -> -2
-  Ok r -> case posix-previous-transition-unix-seconds r t of
+  Ok r -> case previous-transition-unix-seconds r t of
     None -> -1
     Some n -> n
 
@@ -162,24 +162,24 @@ check-south-ambiguity =
     then 0 else 8
 
 ts: I64 -> I64 -> Timestamp
-ts s n = case timestamp-from-unix-seconds-and-nanos s n of
-  None -> timestamp-epoch
+ts s n = case from-unix-seconds-and-nanos s n of
+  None -> epoch
   Some t -> t
 
 opt-secs: Option Timestamp -> I64
 opt-secs o = case o of
   None -> -1
-  Some t -> timestamp-to-unix-seconds t
+  Some t -> to-unix-seconds t
 
 prev-ts: String -> Timestamp -> I64
-prev-ts rule t = case parse-posix-tz rule of
+prev-ts rule t = case parse-tz rule of
   Err _ -> -2
-  Ok r -> opt-secs (posix-previous-transition r t)
+  Ok r -> opt-secs (previous-transition r t)
 
 next-ts: String -> Timestamp -> I64
-next-ts rule t = case parse-posix-tz rule of
+next-ts rule t = case parse-tz rule of
   Err _ -> -2
-  Ok r -> opt-secs (posix-next-transition r t)
+  Ok r -> opt-secs (next-transition r t)
 
 -- 16: next and previous transitions, strict on both sides, across
 -- year boundaries, and absent for a rule without daylight time.
@@ -265,7 +265,7 @@ sweep: PosixRule -> DateTime -> I64 -> I64 -> I64
 sweep r x left acc =
   if left == 0 then acc
   else
-    let a = posix-to-ambiguous r x in
+    let a = to-ambiguous r x in
     let acc2 = if ambiguous-is-gap a then wrapping-add-i64 acc 1000
                else if ambiguous-is-fold a then wrapping-add-i64 acc 1
                else acc in
@@ -274,7 +274,7 @@ sweep r x left acc =
       Some y -> sweep r y (wrapping-sub-i64 left 1) acc2
 
 sweep-year: String -> I64
-sweep-year rule = case parse-posix-tz rule of
+sweep-year rule = case parse-tz rule of
   Err _ -> -2
   Ok r -> sweep r (at 2026 1 1 0 0 0) 17520 0
 

@@ -1,6 +1,7 @@
 -- Scope-checked lexical dictionary evidence. Instance selection is a
 -- separate step: a display instance target is never executable evidence.
 
+import data/hash-map as hash-map
 import data/list as list
 import cinch/core/scheme (scheme-equivalent)
 import cinch/nominal (GlobalSymbol)
@@ -18,7 +19,7 @@ import cinch/type (types-apart)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/export-type (diagnostic-member-name, export-global)
 import cinch/nominal (interface-global, global-data-core-list, global-data-fromlist-fromlist)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/hash (hash)
 import text/lex/token (Span)
 import text/lex (span-start, span-end)
@@ -77,7 +78,7 @@ data InstanceInventory = {
 -- without a nominal root may match any class, so retain the ordered search
 -- for such scopes. Goals with no known owner also need the full inventory.
 empty-inventory: InstanceInventory
-empty-inventory = InstanceInventory [] [] [] (Some hash-map-empty)
+empty-inventory = InstanceInventory [] [] [] (Some empty)
 
 inventory-candidates: InstanceInventory -> list/List (String, Scheme)
 inventory-candidates inventory = inventory.candidates
@@ -94,8 +95,8 @@ add-factory name sc (InstanceInventory factories guarded caps index) =
       Some buckets -> case class-root (scheme-body sc) of
         None -> None
         Some (owner, _) ->
-          let prior = (case hash-map-lookup owner buckets of Some rows -> rows; None -> []) in
-          Some (hash-map-insert owner (factory : prior) buckets)
+          let prior = (case hash-map/lookup owner buckets of Some rows -> rows; None -> []) in
+          Some (hash-map/insert owner (factory : prior) buckets)
   in InstanceInventory (factory : factories) guarded caps next
 
 add-conditional: String -> UType -> InstanceInventory -> InstanceInventory
@@ -262,7 +263,7 @@ compute-scope-key st scope =
   reprs-scope-hash h1 (store-active-reprs st)
 
 empty-dict-table: Store -> list/List CoreGiven -> DictTable
-empty-dict-table st scope = DictTable (compute-scope-key st scope) hash-map-empty hash-map-empty
+empty-dict-table st scope = DictTable (compute-scope-key st scope) empty empty
 
 dict-table-key: DictTable -> U64 -> Nat
 dict-table-key table goal-key =
@@ -323,7 +324,7 @@ resolve-inventory-definition kinds inventory definition st =
 -- stores number their metas independently. Never carry lexical evidence out
 -- of the scope which introduced it.
 module-dict-table: DictTable
-module-dict-table = DictTable 0 hash-map-empty hash-map-empty
+module-dict-table = DictTable 0 empty empty
 
 resolve-tabled-definition: list/List (String, Kind) -> InstanceInventory -> DictTable -> CoreDefinition -> Store -> (CoreDefinition, DictTable, Store)
 resolve-tabled-definition kinds inventory table definition st =
@@ -379,12 +380,12 @@ rebase-evidence st sp ev seen = case ev of
     if eq-u64 (span-start old) (span-start sp) && eq-u64 (span-end old) (span-end sp) then (ev, seen) else
     let (key, ground) = canon-goal-key st ty
         index = u64-to-nat-key key
-    in case hash-map-lookup index seen of
+    in case hash-map/lookup index seen of
       Some cached | same-shape (evidence-type cached) ty -> (cached, seen)
       other -> case rebase-evidence st sp args seen of
         (rebuilt, next) ->
           let value = CEInstance sp ty name actuals rebuilt in
-          (value, hash-map-insert index value next)
+          (value, hash-map/insert index value next)
   CEArgument old arg rest -> case rebase-evidence st sp arg seen of
     (first, next) -> case rebase-evidence st sp rest next of
       (more, final) -> (CEArgument sp first more, final)
@@ -407,7 +408,7 @@ replay-answer st sp ground norm cached = case cached of
     in if not (same-shape (rename request) norm) then None else
        let answer = if ground then template else map-evidence rename template
            trial = if ground then st else unify sp norm (evidence-type answer) st
-       in if not (clean trial) then None else case rebase-evidence trial sp answer hash-map-empty of
+       in if not (clean trial) then None else case rebase-evidence trial sp answer empty of
          (rebuilt, _) -> Some (rebuilt, trial)
 
 -- Candidate order is lexical, nearest first. A failed trial leaves the
@@ -437,11 +438,11 @@ choose-given context allowed table sp wanted candidates st = case candidates of
                 eligible = is-ground || (case (allowed, st.numbers) of
                   ([], []) -> nominal-request norm
                   other -> False)
-                cached = if eligible then hash-map-lookup tkey (table.dt-solved) else None
+                cached = if eligible then hash-map/lookup tkey (table.dt-solved) else None
             in case replay-answer st sp is-ground norm cached of
               Some (answer, trial) -> DictOk answer table trial
               None ->
-                let cached-err = if is-ground then hash-map-lookup tkey (table.dt-failed) else None in
+                let cached-err = if is-ground then hash-map/lookup tkey (table.dt-failed) else None in
                 case cached-err of
                   Some (request, msg) | same-shape request norm -> DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg None
                   other ->
@@ -451,7 +452,7 @@ choose-given context allowed table sp wanted candidates st = case candidates of
                         let portable = is-ground || metas-in (free-metas done (evidence-type ev)) (normalized-free-metas st norm) in
                         if eligible && portable && clean done then
                           let template = if is-ground then ev else map-evidence (normalize done) ev
-                              solved = hash-map-insert tkey (norm, template) (next-table.dt-solved) in
+                              solved = hash-map/insert tkey (norm, template) (next-table.dt-solved) in
                           DictOk ev (DictTable { ..next-table, dt-solved = solved }) done
                         else DictOk ev next-table done
                       DictErr ev next-table done msg cycle-root ->
@@ -460,7 +461,7 @@ choose-given context allowed table sp wanted candidates st = case candidates of
                               None -> None
                             updated = case resolved-root of
                               None | is-ground && msg /= "dictionary instance resolution cycle or search depth exceeded" ->
-                                DictTable { ..next-table, dt-failed = hash-map-insert tkey (norm, msg) (next-table.dt-failed) }
+                                DictTable { ..next-table, dt-failed = hash-map/insert tkey (norm, msg) (next-table.dt-failed) }
                               other -> next-table
                         in DictErr ev updated done msg resolved-root
   candidate : rest -> case find-given (candidate.symbol) allowed of
@@ -1002,7 +1003,7 @@ resolve-requirement-ok context allowed sp req st =
 -- Keep non-constructor heads for the full checker to resolve.
 class-candidates: String -> InstanceInventory -> list/List (String, Scheme)
 class-candidates owner inventory = case inventory.by-class of
-  Some buckets -> case hash-map-lookup owner buckets of
+  Some buckets -> case hash-map/lookup owner buckets of
     Some rows -> rows
     None -> []
   None -> filter-candidates owner (inventory.candidates)
@@ -1240,7 +1241,7 @@ data CoherenceClass
   | CoherenceClass: list/List CoherenceCandidate -> list/List CoherenceCandidate -> HashMap String (list/List CoherenceCandidate) -> CoherenceClass
 
 coherence-bucket: String -> HashMap String (list/List CoherenceCandidate) -> list/List CoherenceCandidate
-coherence-bucket key indexed = case hash-map-lookup key indexed of
+coherence-bucket key indexed = case hash-map/lookup key indexed of
   Some entries -> entries
   None -> []
 
@@ -1280,14 +1281,14 @@ index-coherence-class entry sc group = case group of
     CoherenceCandidate position name first ->
       let all = [prior] in
       let buckets = (case coherence-carrier first of
-        None -> CoherenceClass all all hash-map-empty
-        Some carrier -> CoherenceClass all [] (hash-map-insert carrier all hash-map-empty)) in
+        None -> CoherenceClass all all empty
+        Some carrier -> CoherenceClass all [] (hash-map/insert carrier all empty)) in
       index-coherence-class entry sc buckets
   CoherenceClass all flexible carriers -> case coherence-carrier sc of
     None -> (all, [], CoherenceClass (entry : all) (entry : flexible) carriers)
     Some carrier -> let matches = coherence-bucket carrier carriers in
       (matches, flexible, CoherenceClass (entry : all) flexible
-        (hash-map-insert carrier (entry : matches) carriers))
+        (hash-map/insert carrier (entry : matches) carriers))
 
 -- Walk backwards so a bucket contains only later rows. A duplicate
 -- symbol remains a candidate even across different carrier buckets.
@@ -1297,14 +1298,14 @@ index-coherence-rows reversed position classes symbols indexed = case reversed o
   (name, sc) : rest ->
     let entry = CoherenceCandidate position name sc
         duplicates = coherence-bucket name symbols
-        next-symbols = hash-map-insert name (entry : duplicates) symbols
+        next-symbols = hash-map/insert name (entry : duplicates) symbols
     in case class-root (scheme-body sc) of
       None -> index-coherence-rows rest (position + 1) classes next-symbols ((CoherenceRow name sc [] [] duplicates) : indexed)
-      Some (owner, kind) -> case hash-map-lookup owner classes of
-        None -> index-coherence-rows rest (position + 1) (hash-map-insert owner (SingleClassInstance entry) classes)
+      Some (owner, kind) -> case hash-map/lookup owner classes of
+        None -> index-coherence-rows rest (position + 1) (hash-map/insert owner (SingleClassInstance entry) classes)
           next-symbols ((CoherenceRow name sc [] [] duplicates) : indexed)
         Some prior -> case index-coherence-class entry sc prior of
-          (members, flexible, next) -> index-coherence-rows rest (position + 1) (hash-map-insert owner next classes)
+          (members, flexible, next) -> index-coherence-rows rest (position + 1) (hash-map/insert owner next classes)
             next-symbols ((CoherenceRow name sc members flexible duplicates) : indexed)
 
 report-instance-overlap: String -> String -> Store -> Store
@@ -1362,11 +1363,11 @@ dependencies: Scheme -> list/List String
 dependencies sc = filter-map requirement-owner (scheme-requirements sc)
 
 outgoing: HashMap String (list/List String) -> String -> list/List String
-outgoing graph owner = case hash-map-lookup owner graph of Some names -> names; None -> []
+outgoing graph owner = case hash-map/lookup owner graph of Some names -> names; None -> []
 
 add-dependencies: HashMap String (list/List String) -> (String, Scheme) -> HashMap String (list/List String)
 add-dependencies graph (_, sc) = case (class-root (scheme-body sc), dependencies sc) of
-  (Some (owner, _), first : rest) -> hash-map-insert owner (first : (rest <> outgoing graph owner)) graph
+  (Some (owner, _), first : rest) -> hash-map/insert owner (first : (rest <> outgoing graph owner)) graph
   _ -> graph
 
 -- Each node contributes its outgoing edges to the worklist at most once.
@@ -1382,7 +1383,7 @@ check-strata: list/List (String, Scheme) -> list/List (String, Scheme) -> Store 
 check-strata instances negative st = case negative of
   [] -> st
   _ ->
-    let graph = foldl add-dependencies hash-map-empty instances
+    let graph = foldl add-dependencies empty instances
     in foldl (\checked (_, sc) -> case class-root (scheme-body sc) of
       Some (owner, _) -> if reaches-class graph owner [] (dependencies sc) then
         add-error (Span 0 0 1 1) ("unstratified resolve instance: fallback cycle through " <> owner) checked
@@ -1394,5 +1395,5 @@ check-instance-coherence: list/List (String, Scheme) -> Store -> Store
 check-instance-coherence instances st =
   let regular = filter (\(name, sc) -> not (resolve-name-p name)) instances
       negative = filter (\(name, sc) -> has-fallback name) instances
-      checked = check-coherence-rows (index-coherence-rows regular 0 hash-map-empty hash-map-empty []) st
+      checked = check-coherence-rows (index-coherence-rows regular 0 empty empty []) st
   in check-strata instances negative checked

@@ -1,13 +1,14 @@
 
+import text/lex as lex
 import cinch/ast as ast
 import data/string as string
 import cinch/soa/index (u64-to-nat-clamped)
 import cinch/ast
 import cinch/parse/witness (witness-path, witness-suffix, witness-list, witness-value, witness-throw)
 import cinch/report
-import text/lex (span-start, span-end, line, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag, TPunct, TLArrowOpt, TOpticDot, TEOF, LToken, lt-virtual, lt-token)
+import text/lex (span-start, span-end, span-col, Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TTickName, TTickType, TWord, TPrimFrag, TPunct, TLArrowOpt, TOpticDot, TEOF, LToken, lt-virtual, lt-token)
 import text/lex/token (Span)
-import data/array
+import data/array as array
 import data/bool
 import data/bytes
 import data/char
@@ -15,7 +16,7 @@ import data/list
 import data/machine (eq-u64, gt-u64)
 import data/nat hiding (sub)
 import data/option (Option, None, Some)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/show (nat-to-string, char-string)
 import algebra/semigroup
 import cinch/parse/type (token-budget, is-colon-t, is-proj-dot-t, is-qual-slash-t, PBad, POk, Ps, bytes-to-string, is-punct-t, op-name-of)
@@ -378,7 +379,7 @@ parse-by-step fuel toks src fix =
   else case toks of
     t : rest -> let sp = sp-of t in case lt-token t of
       TWord "rewrite" -> parse-by-rewrite-step (fuel - 1) "rewrite" sp rest src fix
-      TVar name -> case parse-tactic-arg-groups (u64-to-nat-clamped (line sp)) rest [] of
+      TVar name -> case parse-tactic-arg-groups (u64-to-nat-clamped (lex/span-line sp)) rest [] of
         POk groups after ->
           if name == "todo" || name == "fuzz" || name == "bounded" then
             let prefix = if name == "fuzz" then "__fuzz__:" else if name == "bounded" then "__bounded__:" else "" in
@@ -442,7 +443,7 @@ parse-by-step fuel toks src fix =
           else POk (ByMacro name groups sp) after
         PBad -> PBad
       TCon seg -> case parse-tactic-head-path [seg] rest of
-        POk path after-head -> case parse-tactic-arg-groups (u64-to-nat-clamped (line sp)) after-head [] of
+        POk path after-head -> case parse-tactic-arg-groups (u64-to-nat-clamped (lex/span-line sp)) after-head [] of
           POk groups after -> POk (ByMacro path groups sp) after
           PBad -> PBad
         PBad -> PBad
@@ -457,7 +458,7 @@ parse-by-steps fuel in-braces allow-alt layout-col toks src fix acc =
     t : rest | in-braces && is-punct-t (lt-token t) "}" && not (lt-virtual t) ->
       POk (reverse acc) rest
     other ->
-      let step-line = case toks of t : _ -> u64-to-nat-clamped (line (sp-of t)); [] -> 0 in
+      let step-line = case toks of t : _ -> u64-to-nat-clamped (lex/span-line (sp-of t)); [] -> 0 in
       case parse-by-step (fuel - 1) toks src fix of
         PBad -> PBad
         POk step after -> case after of
@@ -467,10 +468,10 @@ parse-by-steps fuel in-braces allow-alt layout-col toks src fix acc =
             let is-brace-close = in-braces && is-punct-t (lt-token sep) "}" && not (lt-virtual sep) in
             let is-brace-nl = in-braces && not is-alt && not is-semi && not is-brace-close
                   && not (case lt-token sep of TEOF -> True; _ -> False)
-                  && u64-to-nat-clamped (line (sp-of sep)) > step-line in
+                  && u64-to-nat-clamped (lex/span-line (sp-of sep)) > step-line in
             let is-layout-next = not in-braces && not is-alt && (case layout-col of
                   Some col -> starts-layout-tactic-tok sep
-                    && u64-to-nat-clamped (line (sp-of sep)) > step-line
+                    && u64-to-nat-clamped (lex/span-line (sp-of sep)) > step-line
                     && u64-to-nat-clamped (span-col (sp-of sep)) == col
                   None -> False) in
             if is-alt then parse-by-steps (fuel - 1) in-braces allow-alt layout-col more src fix ((mark-step-alt step) : acc)
@@ -490,7 +491,7 @@ parse-by-tactic-body fuel by-sp allow-alt toks src fix =
       let in-braces = is-punct-t (lt-token next) "{" && not (lt-virtual next) in
       let body-toks = if in-braces then rest else next : rest in
       let layout-col =
-            if not in-braces && not (lt-virtual next) && gt-u64 (line (sp-of next)) (line by-sp) then
+            if not in-braces && not (lt-virtual next) && gt-u64 (lex/span-line (sp-of next)) (lex/span-line by-sp) then
               Some (u64-to-nat-clamped (span-col (sp-of next)))
             else None in
       case parse-by-steps (fuel - 1) in-braces allow-alt layout-col body-toks src fix [] of
@@ -609,7 +610,7 @@ parse-calc fuel toks src fix =
         let sp = sp-of kw in
         let is-braced = is-punct-t (lt-token next) "{" && not (lt-virtual next) in
         let is-layout = not is-braced && not (lt-virtual next)
-              && gt-u64 (line (sp-of next)) (line sp)
+              && gt-u64 (lex/span-line (sp-of next)) (lex/span-line sp)
               && not (is-punct-t (lt-token next) "}" || (case lt-token next of TEOF -> True; _ -> False)) in
         if is-braced then
           case parse-calc-steps (fuel - 1) sp True None rest src fix None 0 [] of

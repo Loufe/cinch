@@ -12,22 +12,22 @@ import data/option hiding (from-list)
 import data/result hiding (from, map)
 import data/wide
 
-export ByteView, ByteViewError, ByteViewReversedRange, ByteViewPastEnd, ByteViewShortDestination
-export bytes-view, bytes-view-range, byte-view-slice, byte-view-length, byte-view-is-empty
-export byte-view-get, byte-view-set, byte-view-snapshot, byte-view-clone, byte-view-copy-into
-export byte-view-take, byte-view-drop
-export byte-view-utf8-at
-export byte-view-index-byte
-export byte-view-ascii-space-run-end
-export BytePattern, bytes-compile-pattern, byte-pattern-length, byte-pattern-bytes
-export byte-view-index-pattern, byte-view-last-index-pattern, byte-view-contains-pattern
-export byte-view-has-prefix-pattern, byte-view-has-suffix-pattern
-export byte-view-count-pattern, byte-view-equal, byte-view-compare
-export byte-view-index, byte-view-last-index, byte-view-contains, byte-view-count, byte-view-has-prefix, byte-view-has-suffix
-export byte-view-cut, byte-view-cut-last, byte-view-cut-prefix, byte-view-cut-suffix
-export bytes-index, bytes-last-index, bytes-contains, bytes-count, bytes-has-prefix, bytes-has-suffix
-export bytes-cut, bytes-cut-last, bytes-cut-prefix, bytes-cut-suffix
-export byte-view-cut-pattern, byte-view-cut-last-pattern, byte-view-cut-prefix-pattern, byte-view-cut-suffix-pattern
+export View, ViewError, ViewReversedRange, ViewPastEnd, ViewShortDestination
+export view, view-range, slice, byte-length, is-empty
+export get, set, byte-view-snapshot, clone, copy-into
+export take, drop
+export utf8-at
+export index-byte
+export ascii-space-run-end
+export Pattern, compile-pattern, byte-pattern-length, byte-pattern-bytes
+export index-pattern, last-index-pattern, contains-pattern
+export has-prefix-pattern, has-suffix-pattern
+export count-pattern, equal, compare
+export byte-index, byte-last-index, byte-contains, byte-count, byte-has-prefix, byte-has-suffix
+export byte-cut, byte-cut-last, byte-cut-prefix, byte-cut-suffix
+export index, last-index, contains, count, has-prefix, has-suffix
+export cut, cut-last, cut-prefix, cut-suffix
+export cut-pattern, cut-last-pattern, cut-prefix-pattern, cut-suffix-pattern
 
 -- | Allocate a fresh byte buffer for an exact non-negative machine length.
 alloc-bytes-i64: I64 -> Bytes
@@ -52,61 +52,61 @@ copy-slice-i64 dst src di si n =
   else ()
 
 -- | An opaque fixed range retaining the owner buffer and checked half-open endpoints.
-data ByteView
+data View
   -- | Retain the complete fixed owner and an ordered pair of bounded endpoints.
-  | View: Bytes -> I64 -> I64 -> ByteView
+  | View: Bytes -> I64 -> I64 -> View
 
 -- | A refused view range or complete-copy destination; refusals never mutate storage.
-data ByteViewError
+data ViewError
   -- | The requested starting coordinate exceeds the requested ending coordinate.
-  | ByteViewReversedRange: U64 -> U64 -> ByteViewError
+  | ViewReversedRange: U64 -> U64 -> ViewError
   -- | The requested coordinate exceeds the available logical range length.
-  | ByteViewPastEnd: U64 -> U64 -> ByteViewError
+  | ViewPastEnd: U64 -> U64 -> ViewError
   -- | A destination offset, required byte count and available buffer length do not fit.
-  | ByteViewShortDestination: U64 -> U64 -> U64 -> ByteViewError
+  | ViewShortDestination: U64 -> U64 -> U64 -> ViewError
 
 -- | Retain the whole fixed mutable buffer without copying its contents.
-bytes-view: Bytes -> ByteView
-bytes-view raw = View raw 0 (len-i64 raw)
+view: Bytes -> View
+view raw = View raw 0 (len-i64 raw)
 
 -- | Retain an explicitly checked half-open owner range, including empty ranges at the end.
-bytes-view-range: Bytes -> U64 -> U64 -> Result ByteViewError ByteView
-bytes-view-range raw start end =
-  if gt-u64 start end then Err (ByteViewReversedRange start end)
+view-range: Bytes -> U64 -> U64 -> Result ViewError View
+view-range raw start end =
+  if gt-u64 start end then Err (ViewReversedRange start end)
   else
     let len-i = len-i64 raw in
     let len-u = wrapping-i64-to-u64 len-i in
-    if gt-u64 end len-u then Err (ByteViewPastEnd end len-u)
+    if gt-u64 end len-u then Err (ViewPastEnd end len-u)
     else
       let s = wrapping-u64-to-i64 start in
       let e = wrapping-u64-to-i64 end in
       if 0 <= s && s <= e && e <= len-i then Ok (View raw s e)
-      else Err (ByteViewPastEnd end len-u)
+      else Err (ViewPastEnd end len-u)
 
 -- | Count logical bytes in a view without copying or releasing its retained owner.
-byte-view-length: ByteView -> U64
-byte-view-length view = case view of View raw start end -> wrapping-i64-to-u64 (wrapping-sub-i64 end start)
+byte-length: View -> U64
+byte-length view = case view of View raw start end -> wrapping-i64-to-u64 (wrapping-sub-i64 end start)
 
 -- | Test whether a retained range has no logical bytes.
-byte-view-is-empty: ByteView -> Bool
-byte-view-is-empty view = case view of View raw start end -> eq-i64 start end
+is-empty: View -> Bool
+is-empty view = case view of View raw start end -> eq-i64 start end
 
 -- | Retain a checked half-open subrange relative to this view, preserving shared mutations.
-byte-view-slice: ByteView -> U64 -> U64 -> Result ByteViewError ByteView
-byte-view-slice view begin finish = case view of
+slice: View -> U64 -> U64 -> Result ViewError View
+slice view begin finish = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
-    if gt-u64 begin finish then Err (ByteViewReversedRange begin finish)
-    else if gt-u64 finish size then Err (ByteViewPastEnd finish size)
+    if gt-u64 begin finish then Err (ViewReversedRange begin finish)
+    else if gt-u64 finish size then Err (ViewPastEnd finish size)
     else
       let first = wrapping-add-i64 start (wrapping-u64-to-i64 begin) in
       let last = wrapping-add-i64 start (wrapping-u64-to-i64 finish) in
       if 0 <= first && first <= last && last <= end then Ok (View raw first last)
-      else Err (ByteViewPastEnd finish size)
+      else Err (ViewPastEnd finish size)
 
 -- | Read an exact relative byte, or no value when the coordinate is outside the view.
-byte-view-get: ByteView -> U64 -> Option U8
-byte-view-get view at = case view of
+get: View -> U64 -> Option U8
+get view at = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
     if lt-u64 at size then
@@ -116,8 +116,8 @@ byte-view-get view at = case view of
     else None
 
 -- | Write one exact relative byte and report whether it fit; refusal leaves all aliases unchanged.
-byte-view-set: ByteView -> U64 -> U8 -> Bool
-byte-view-set view at value = case view of
+set: View -> U64 -> U8 -> Bool
+set view at value = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
     if lt-u64 at size then
@@ -128,7 +128,7 @@ byte-view-set view at value = case view of
     else False
 
 -- | Copy exactly the logical range into fresh mutable storage without retaining the source owner.
-byte-view-snapshot: ByteView -> Bytes
+byte-view-snapshot: View -> Bytes
 byte-view-snapshot view = case view of
   View raw start end ->
     let size-i = wrapping-sub-i64 end start in
@@ -136,27 +136,27 @@ byte-view-snapshot view = case view of
     let _ = copy-slice-i64 out raw 0 start size-i in out
 
 -- | Clone a view into a new independent whole-buffer view, including empty ranges.
-byte-view-clone: ByteView -> ByteView
-byte-view-clone view = bytes-view (byte-view-snapshot view)
+clone: View -> View
+clone view = data/bytes/view/view (byte-view-snapshot view)
 
 -- | Copy a complete view into a checked destination interval with overlap-safe range copying.
 -- Destination refusal is atomic; the required and available sizes are preserved in the error.
-byte-view-copy-into: Bytes -> U64 -> ByteView -> Result ByteViewError U64
-byte-view-copy-into destination at view = case view of
+copy-into: Bytes -> U64 -> View -> Result ViewError U64
+copy-into destination at view = case view of
   View raw start end ->
     let size-i = wrapping-sub-i64 end start in
     let size = wrapping-i64-to-u64 size-i in
     let dest-len-i = len-i64 destination in
     let dest-len = wrapping-i64-to-u64 dest-len-i in
-    if gt-u64 at dest-len then Err (ByteViewShortDestination at size dest-len)
-    else if gt-u64 size (wrapping-sub-u64 dest-len at) then Err (ByteViewShortDestination at size dest-len)
+    if gt-u64 at dest-len then Err (ViewShortDestination at size dest-len)
+    else if gt-u64 size (wrapping-sub-u64 dest-len at) then Err (ViewShortDestination at size dest-len)
     else
       let _ = copy-slice-i64 destination raw (wrapping-u64-to-i64 at) start size-i in
       Ok size
 
 -- | Retain up to the requested leading bytes, clamping the count to this view's length.
-byte-view-take: U64 -> ByteView -> ByteView
-byte-view-take count view = case view of
+take: U64 -> View -> View
+take count view = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
     if lt-u64 count size then
@@ -166,8 +166,8 @@ byte-view-take count view = case view of
     else view
 
 -- | Drop up to the requested leading bytes, clamping at an empty view of the original end.
-byte-view-drop: U64 -> ByteView -> ByteView
-byte-view-drop count view = case view of
+drop: U64 -> View -> View
+drop count view = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
     let begin = (if lt-u64 count size then wrapping-add-i64 start (wrapping-u64-to-i64 count) else end) in
@@ -177,23 +177,23 @@ byte-view-drop count view = case view of
 -- | Observe one bounded scalar at a relative byte position without copying or exposing backing storage.
 -- The logical end returns Utf8End; positions past it return Utf8OutOfBounds.
 -- Each malformed or view-truncated byte returns U+FFFD with width one and Utf8Invalid.
-byte-view-utf8-at: ByteView -> U64 -> Utf8/Utf8Step
-byte-view-utf8-at view at = case view of
+utf8-at: View -> U64 -> Utf8/Step
+utf8-at view at = case view of
   View raw start end ->
     let nstart = if 0 <= start then from-i64 start else 0 in
     let nend = if 0 <= end then from-i64 end else 0 in
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
     if le-u64 at size then
       case checked-u64-to-i64 at of
-        Some ai -> if 0 <= ai then Utf8/utf8-decode-between raw nstart nend (nstart + from-i64 ai)
-          else Utf8/utf8-decode-between raw nstart nend (nend + 1)
-        None -> Utf8/utf8-decode-between raw nstart nend (nend + 1)
-    else Utf8/utf8-decode-between raw nstart nend (nend + 1)
+        Some ai -> if 0 <= ai then Utf8/decode-between raw nstart nend (nstart + from-i64 ai)
+          else Utf8/decode-between raw nstart nend (nend + 1)
+        None -> Utf8/decode-between raw nstart nend (nend + 1)
+    else Utf8/decode-between raw nstart nend (nend + 1)
 
 -- | A stable private needle snapshot and its complete proper-prefix failure table.
-data BytePattern
+data Pattern
   -- | Own both immutable-by-interface buffers; neither has an outward mutable alias.
-  | Pattern: Bytes -> Bytes -> BytePattern
+  | Pattern: Bytes -> Bytes -> Pattern
 
 -- | Read an already initialized private failure entry through checked word access.
 prefix-entry: Bytes -> I64 -> I64
@@ -248,8 +248,8 @@ prefix-fill needle table at matched =
 
 -- | Compile an independent needle snapshot and a reusable linear-search failure table.
 -- Caller mutation after compilation never changes this pattern or its later search results.
-bytes-compile-pattern: Bytes -> BytePattern
-bytes-compile-pattern input =
+compile-pattern: Bytes -> Pattern
+compile-pattern input =
   let size-i = len-i64 input in
   let needle = alloc-bytes-i64 size-i in
   let _ = copy-slice-i64 needle input 0 0 size-i in
@@ -261,11 +261,11 @@ bytes-compile-pattern input =
   Pattern needle table
 
 -- | Count exact needle bytes without exposing private snapshot storage.
-byte-pattern-length: BytePattern -> U64
+byte-pattern-length: Pattern -> U64
 byte-pattern-length pattern = case pattern of Pattern needle table -> wrapping-i64-to-u64 (len-i64 needle)
 
 -- | Copy the compiled needle into fresh caller-owned storage.
-byte-pattern-bytes: BytePattern -> Bytes
+byte-pattern-bytes: Pattern -> Bytes
 byte-pattern-bytes pattern = case pattern of
   Pattern needle table ->
     let size-i = len-i64 needle in
@@ -629,15 +629,15 @@ relative-match absolute start = if 0 <= start && ge-i64 absolute start then
 
 -- | Find the first exact byte relative to the checked view, or None when it is absent.
 -- Every byte value is compared directly, including malformed UTF-8 bytes; current aliases remain observable.
-byte-view-index-byte: ByteView -> U8 -> Option U64
-byte-view-index-byte view value = case view of
+index-byte: View -> U8 -> Option U64
+index-byte view value = case view of
   View raw start end -> if eq-i64 start end then None else
     let found = index-forward raw start end value in
     relative-match found start
 
 -- | Find the first compiled needle match relative to the view; an empty needle matches zero.
-byte-view-index-pattern: ByteView -> BytePattern -> Option U64
-byte-view-index-pattern view pattern = case view of
+index-pattern: View -> Pattern -> Option U64
+index-pattern view pattern = case view of
   View raw start end -> case pattern of
     Pattern needle table -> let size = len-i64 needle in
       if eq-i64 size 0 then Some 0 else if gt-i64 size (wrapping-sub-i64 end start) then None else
@@ -645,13 +645,13 @@ byte-view-index-pattern view pattern = case view of
         relative-match found start
 
 -- | Find the final compiled match, including overlaps; an empty needle matches the view end.
-byte-view-last-index-pattern: ByteView -> BytePattern -> Option U64
-byte-view-last-index-pattern view pattern = case view of
+last-index-pattern: View -> Pattern -> Option U64
+last-index-pattern view pattern = case view of
   View raw start end -> case pattern of
     Pattern needle table -> let size = len-i64 needle in
       let span = wrapping-sub-i64 end start in
       if eq-i64 size 0 then Some (wrapping-i64-to-u64 span) else if gt-i64 size span then None
-      else if byte-view-has-suffix-pattern view pattern then Some (wrapping-i64-to-u64 (wrapping-sub-i64 span size))
+      else if has-suffix-pattern view pattern then Some (wrapping-i64-to-u64 (wrapping-sub-i64 span size))
       else
         let found = (if eq-i64 size 1 && 0 < len-i64 needle then
           last-byte-range raw start end (get-u8-at needle 0)
@@ -660,12 +660,12 @@ byte-view-last-index-pattern view pattern = case view of
         relative-match found start
 
 -- | Test whether a compiled needle occurs, including the empty needle in an empty view.
-byte-view-contains-pattern: ByteView -> BytePattern -> Bool
-byte-view-contains-pattern view pattern = case byte-view-index-pattern view pattern of None -> False; Some at -> True
+contains-pattern: View -> Pattern -> Bool
+contains-pattern view pattern = case index-pattern view pattern of None -> False; Some at -> True
 
 -- | Test an exact compiled prefix using SIMD block comparisons and checked view lengths.
-byte-view-has-prefix-pattern: ByteView -> BytePattern -> Bool
-byte-view-has-prefix-pattern view pattern = case view of
+has-prefix-pattern: View -> Pattern -> Bool
+has-prefix-pattern view pattern = case view of
   View raw start end -> case pattern of
     Pattern needle table -> let size = len-i64 needle in
       if le-i64 size (wrapping-sub-i64 end start) then
@@ -673,8 +673,8 @@ byte-view-has-prefix-pattern view pattern = case view of
       else False
 
 -- | Test an exact compiled suffix without copying or scanning the unrelated prefix.
-byte-view-has-suffix-pattern: ByteView -> BytePattern -> Bool
-byte-view-has-suffix-pattern view pattern = case view of
+has-suffix-pattern: View -> Pattern -> Bool
+has-suffix-pattern view pattern = case view of
   View raw start end -> case pattern of
     Pattern needle table -> let size = len-i64 needle in
       if le-i64 size (wrapping-sub-i64 end start) then
@@ -683,7 +683,7 @@ byte-view-has-suffix-pattern view pattern = case view of
       else False
 
 -- | Split around an already found bounded match into two owner-retaining mutable aliases.
-cut-at: ByteView -> U64 -> U64 -> Option (ByteView, ByteView)
+cut-at: View -> U64 -> U64 -> Option (View, View)
 cut-at view at width = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
@@ -699,27 +699,27 @@ cut-at view at width = case view of
       None -> None
 
 -- | Cut around the first compiled match; empty needles produce empty-before and the complete view.
-byte-view-cut-pattern: ByteView -> BytePattern -> Option (ByteView, ByteView)
-byte-view-cut-pattern view pattern = case byte-view-index-pattern view pattern of
+cut-pattern: View -> Pattern -> Option (View, View)
+cut-pattern view pattern = case index-pattern view pattern of
   None -> None
   Some at -> cut-at view at (byte-pattern-length pattern)
 
 -- | Cut around the final compiled match, preserving overlapping last-match semantics.
-byte-view-cut-last-pattern: ByteView -> BytePattern -> Option (ByteView, ByteView)
-byte-view-cut-last-pattern view pattern = case byte-view-last-index-pattern view pattern of
+cut-last-pattern: View -> Pattern -> Option (View, View)
+cut-last-pattern view pattern = case last-index-pattern view pattern of
   None -> None
   Some at -> cut-at view at (byte-pattern-length pattern)
 
 -- | Remove an exact compiled prefix as an owner-retaining alias, or report no match.
-byte-view-cut-prefix-pattern: ByteView -> BytePattern -> Option ByteView
-byte-view-cut-prefix-pattern view pattern = if byte-view-has-prefix-pattern view pattern then
-  Some (byte-view-drop (byte-pattern-length pattern) view) else None
+cut-prefix-pattern: View -> Pattern -> Option View
+cut-prefix-pattern view pattern = if has-prefix-pattern view pattern then
+  Some (drop (byte-pattern-length pattern) view) else None
 
 -- | Remove an exact compiled suffix as an owner-retaining alias, or report no match.
-byte-view-cut-suffix-pattern: ByteView -> BytePattern -> Option ByteView
-byte-view-cut-suffix-pattern view pattern = let size = byte-view-length view in let width = byte-pattern-length pattern in
-  if le-u64 width size && byte-view-has-suffix-pattern view pattern then
-    let kept = wrapping-sub-u64 size width in Some (byte-view-take kept view)
+cut-suffix-pattern: View -> Pattern -> Option View
+cut-suffix-pattern view pattern = let size = byte-length view in let width = byte-pattern-length pattern in
+  if le-u64 width size && has-suffix-pattern view pattern then
+    let kept = wrapping-sub-u64 size width in Some (take kept view)
   else None
 
 -- | Count nonoverlapping complete matches with SIMD skipping and wide prefix comparisons.
@@ -756,14 +756,14 @@ search-count bs at end needle table matched count =
 
 -- | Count nonoverlapping compiled matches; an empty pattern counts bounded decoded scalars plus one.
 -- Malformed or view-truncated bytes each make one replacement-scalar step without copying the view.
-byte-view-count-pattern: ByteView -> BytePattern -> U64
-byte-view-count-pattern view pattern = case view of
+count-pattern: View -> Pattern -> U64
+count-pattern view pattern = case view of
   View raw start end -> case pattern of
     Pattern needle table -> let size = len-i64 needle in
       if eq-i64 size 0 then
         let nstart = if 0 <= start then from-i64 start else 0 in
         let nend = if 0 <= end then from-i64 end else 0 in
-        case Utf8/utf8-count-between raw nstart nend of
+        case Utf8/count-between raw nstart nend of
           Some count -> case checked-to-i64 count of
             Some ci -> if 0 <= ci then wrapping-add-u64 (wrapping-i64-to-u64 ci) 1 else 0
             None -> 0
@@ -776,8 +776,8 @@ byte-view-count-pattern view pattern = case view of
         if 0 <= count then wrapping-i64-to-u64 count else 0
 
 -- | Compare two exact view ranges using SIMD blocks and scalar fringes, preserving shared mutations.
-byte-view-equal: ByteView -> ByteView -> Bool
-byte-view-equal a b = case a of
+equal: View -> View -> Bool
+equal a b = case a of
   View left first last -> case b of
     View right begin end -> if eq-i64 (wrapping-sub-i64 last first) (wrapping-sub-i64 end begin) then
       search-equal left first right begin end
@@ -829,8 +829,8 @@ compare-prefix-tail a begin b start at size =
   else size
 
 -- | Compare raw view bytes lexicographically, returning exactly negative one, zero or one.
-byte-view-compare: ByteView -> ByteView -> I64
-byte-view-compare a b = case a of
+compare: View -> View -> I64
+compare a b = case a of
   View left first last -> case b of
     View right begin end ->
       let size-a = wrapping-sub-i64 last first in
@@ -846,32 +846,32 @@ byte-view-compare a b = case a of
       else if lt-i64 size-a size-b then -1 else if gt-i64 size-a size-b then 1 else 0
 
 -- | Find a raw needle relative to a retained view, compiling one stable snapshot for this query.
-byte-view-index: ByteView -> Bytes -> Option U64
-byte-view-index view needle = byte-view-index-pattern view (bytes-compile-pattern needle)
+byte-index: View -> Bytes -> Option U64
+byte-index view needle = index-pattern view (compile-pattern needle)
 
 -- | Find the last raw needle, including overlapping matches and the empty end position.
-byte-view-last-index: ByteView -> Bytes -> Option U64
-byte-view-last-index view needle = byte-view-last-index-pattern view (bytes-compile-pattern needle)
+byte-last-index: View -> Bytes -> Option U64
+byte-last-index view needle = last-index-pattern view (compile-pattern needle)
 
 -- | Test exact raw needle containment without copying the view.
-byte-view-contains: ByteView -> Bytes -> Bool
-byte-view-contains view needle = byte-view-contains-pattern view (bytes-compile-pattern needle)
+byte-contains: View -> Bytes -> Bool
+byte-contains view needle = contains-pattern view (compile-pattern needle)
 
 -- | Count a raw needle with bounded malformed-byte counting for empty patterns.
-byte-view-count: ByteView -> Bytes -> U64
-byte-view-count view needle = byte-view-count-pattern view (bytes-compile-pattern needle)
+byte-count: View -> Bytes -> U64
+byte-count view needle = count-pattern view (compile-pattern needle)
 
 -- | Test an exact raw prefix with SIMD block comparisons and no snapshots or pattern allocation.
-byte-view-has-prefix: ByteView -> Bytes -> Bool
-byte-view-has-prefix view needle = case view of
+byte-has-prefix: View -> Bytes -> Bool
+byte-has-prefix view needle = case view of
   View raw start end -> let size = len-i64 needle in
     if le-i64 size (wrapping-sub-i64 end start) then
       search-equal raw start needle 0 size
     else False
 
 -- | Test an exact raw suffix with no snapshots, pattern allocation or unrelated prefix scan.
-byte-view-has-suffix: ByteView -> Bytes -> Bool
-byte-view-has-suffix view needle = case view of
+byte-has-suffix: View -> Bytes -> Bool
+byte-has-suffix view needle = case view of
   View raw start end -> let size = len-i64 needle in
     if le-i64 size (wrapping-sub-i64 end start) then
       let begin = wrapping-sub-i64 end size in
@@ -879,64 +879,64 @@ byte-view-has-suffix view needle = case view of
     else False
 
 -- | Cut at the first raw match into aliases that retain the complete original owner.
-byte-view-cut: ByteView -> Bytes -> Option (ByteView, ByteView)
-byte-view-cut view needle = byte-view-cut-pattern view (bytes-compile-pattern needle)
+byte-cut: View -> Bytes -> Option (View, View)
+byte-cut view needle = cut-pattern view (compile-pattern needle)
 
 -- | Cut at the final raw match, including overlapping candidates.
-byte-view-cut-last: ByteView -> Bytes -> Option (ByteView, ByteView)
-byte-view-cut-last view needle = byte-view-cut-last-pattern view (bytes-compile-pattern needle)
+byte-cut-last: View -> Bytes -> Option (View, View)
+byte-cut-last view needle = cut-last-pattern view (compile-pattern needle)
 
 -- | Remove a raw prefix as an owner-retaining alias, including an unchanged empty prefix.
-byte-view-cut-prefix: ByteView -> Bytes -> Option ByteView
-byte-view-cut-prefix view needle = if byte-view-has-prefix view needle then
-  Some (byte-view-drop (wrapping-i64-to-u64 (len-i64 needle)) view) else None
+byte-cut-prefix: View -> Bytes -> Option View
+byte-cut-prefix view needle = if byte-has-prefix view needle then
+  Some (drop (wrapping-i64-to-u64 (len-i64 needle)) view) else None
 
 -- | Remove a raw suffix as an owner-retaining alias, including an unchanged empty suffix.
-byte-view-cut-suffix: ByteView -> Bytes -> Option ByteView
-byte-view-cut-suffix view needle = let size = byte-view-length view in let width = wrapping-i64-to-u64 (len-i64 needle) in
-  if le-u64 width size && byte-view-has-suffix view needle then
-    let kept = wrapping-sub-u64 size width in Some (byte-view-take kept view)
+byte-cut-suffix: View -> Bytes -> Option View
+byte-cut-suffix view needle = let size = byte-length view in let width = wrapping-i64-to-u64 (len-i64 needle) in
+  if le-u64 width size && byte-has-suffix view needle then
+    let kept = wrapping-sub-u64 size width in Some (take kept view)
   else None
 
 -- | Find the first raw needle in a complete fixed buffer as an optional byte offset.
-bytes-index: Bytes -> Bytes -> Option U64
-bytes-index input needle = byte-view-index (bytes-view input) needle
+index: Bytes -> Bytes -> Option U64
+index input needle = byte-index (view input) needle
 
 -- | Find the last raw needle in a complete fixed buffer, including overlaps.
-bytes-last-index: Bytes -> Bytes -> Option U64
-bytes-last-index input needle = byte-view-last-index (bytes-view input) needle
+last-index: Bytes -> Bytes -> Option U64
+last-index input needle = byte-last-index (view input) needle
 
 -- | Test raw needle containment in a complete fixed buffer.
-bytes-contains: Bytes -> Bytes -> Bool
-bytes-contains input needle = byte-view-contains (bytes-view input) needle
+contains: Bytes -> Bytes -> Bool
+contains input needle = byte-contains (view input) needle
 
 -- | Count nonoverlapping raw matches, or decoded scalars plus one for an empty needle.
-bytes-count: Bytes -> Bytes -> U64
-bytes-count input needle = byte-view-count (bytes-view input) needle
+count: Bytes -> Bytes -> U64
+count input needle = byte-count (view input) needle
 
 -- | Test whether a complete fixed buffer starts with exact raw bytes.
-bytes-has-prefix: Bytes -> Bytes -> Bool
-bytes-has-prefix input needle = byte-view-has-prefix (bytes-view input) needle
+has-prefix: Bytes -> Bytes -> Bool
+has-prefix input needle = byte-has-prefix (view input) needle
 
 -- | Test whether a complete fixed buffer ends with exact raw bytes.
-bytes-has-suffix: Bytes -> Bytes -> Bool
-bytes-has-suffix input needle = byte-view-has-suffix (bytes-view input) needle
+has-suffix: Bytes -> Bytes -> Bool
+has-suffix input needle = byte-has-suffix (view input) needle
 
 -- | Cut a complete fixed buffer at its first raw match into retained mutable aliases.
-bytes-cut: Bytes -> Bytes -> Option (ByteView, ByteView)
-bytes-cut input needle = byte-view-cut (bytes-view input) needle
+cut: Bytes -> Bytes -> Option (View, View)
+cut input needle = byte-cut (view input) needle
 
 -- | Cut a complete fixed buffer at its final raw match into retained mutable aliases.
-bytes-cut-last: Bytes -> Bytes -> Option (ByteView, ByteView)
-bytes-cut-last input needle = byte-view-cut-last (bytes-view input) needle
+cut-last: Bytes -> Bytes -> Option (View, View)
+cut-last input needle = byte-cut-last (view input) needle
 
 -- | Remove an exact prefix from a complete buffer while retaining its whole owner.
-bytes-cut-prefix: Bytes -> Bytes -> Option ByteView
-bytes-cut-prefix input needle = byte-view-cut-prefix (bytes-view input) needle
+cut-prefix: Bytes -> Bytes -> Option View
+cut-prefix input needle = byte-cut-prefix (view input) needle
 
 -- | Remove an exact suffix from a complete buffer while retaining its whole owner.
-bytes-cut-suffix: Bytes -> Bytes -> Option ByteView
-bytes-cut-suffix input needle = byte-view-cut-suffix (bytes-view input) needle
+cut-suffix: Bytes -> Bytes -> Option View
+cut-suffix input needle = byte-cut-suffix (view input) needle
 
 -- | Produce a 16-bit lane mask marking every lane that is ASCII and matches the requested whitespace class.
 ascii-space-mask: U128 -> Bool -> U32
@@ -992,8 +992,8 @@ ascii-space-blocks bs at end spaces =
 -- True selects exactly TAB through CR and SPACE; False selects other ASCII bytes.
 -- A non-ASCII byte ends either run. End positions are valid; positions past the view return None.
 -- Observes current aliases, retains the whole owner and never reads outside the logical view.
-byte-view-ascii-space-run-end: ByteView -> U64 -> Bool -> Option U64
-byte-view-ascii-space-run-end view position spaces = case view of
+ascii-space-run-end: View -> U64 -> Bool -> Option U64
+ascii-space-run-end view position spaces = case view of
   View raw start end ->
     let size = wrapping-i64-to-u64 (wrapping-sub-i64 end start) in
     if gt-u64 position size then None else

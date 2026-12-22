@@ -9,7 +9,10 @@
 -- return `Err IoUnsupported` cleanly so callers fall back transparently to the
 -- zero-copy userspace `Net.Tls.Fast` record layer.
 
-import crypto/tls
+import crypto/tls (
+  CipherSuite, Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256, EcdheEcdsaWithAes128GcmSha256,
+  EcdheRsaWithAes128GcmSha256, EcdheEcdsaWithAes256GcmSha384, EcdheRsaWithAes256GcmSha384,
+  EcdheEcdsaWithChacha20Poly1305Sha256, EcdheRsaWithChacha20Poly1305Sha256)
 import data/bool
 import data/bytes
 import data/machine
@@ -20,12 +23,12 @@ import engine/types
 import prim/sys/io/linux
 
 -- Linux kTLS ABI constants
-export ktls-sol-tcp, ktls-tcp-ulp
-export ktls-sol-tls, ktls-tls-tx, ktls-tls-rx
-export ktls-tls13-version
-export ktls-cipher-aes-gcm128, ktls-cipher-aes-gcm256, ktls-cipher-chacha20-poly1305
-export ktls-aes-gcm128-info-size, ktls-aes-gcm256-info-size, ktls-chacha20-info-size
-export ktls-supported
+export sol-tcp, tcp-ulp
+export sol-tls, tls-tx, tls-rx
+export tls13-version
+export cipher-aes-gcm128, cipher-aes-gcm256, cipher-chacha20-poly1305
+export aes-gcm128-info-size, aes-gcm256-info-size, chacha20-info-size
+export supported
 
 -- `#[repr(C)]` kernel ABI structs
 export Tls12CryptoInfoAesGcm128 (..)
@@ -33,56 +36,56 @@ export Tls12CryptoInfoAesGcm256 (..)
 export Tls12CryptoInfoChaCha20Poly1305 (..)
 
 -- Pure ABI struct builders / serializers (cross-platform testable)
-export ktls-build-aes128-gcm-info, ktls-pack-aes128-gcm, ktls-pack-aes256-gcm, ktls-pack-chacha20-poly1305
+export build-aes128-gcm-info, pack-aes128-gcm, pack-aes256-gcm, pack-chacha20-poly1305
 
 -- Socket offload entry points (`Err IoUnsupported` on non-Linux)
-export ktls-enable-tx, ktls-enable-rx, ktls-enable-suite-tx, ktls-enable-suite-rx
+export enable-tx, enable-rx, enable-suite-tx, enable-suite-rx
 
 -- =========================================================================
 -- 1. Linux `<linux/tls.h>` ABI constants
 -- =========================================================================
 
-ktls-sol-tcp: I64
-ktls-sol-tcp = 6
+sol-tcp: I64
+sol-tcp = 6
 
-ktls-tcp-ulp: I64
-ktls-tcp-ulp = 31
+tcp-ulp: I64
+tcp-ulp = 31
 
-ktls-sol-tls: I64
-ktls-sol-tls = 282
+sol-tls: I64
+sol-tls = 282
 
-ktls-tls-tx: I64
-ktls-tls-tx = 1
+tls-tx: I64
+tls-tx = 1
 
-ktls-tls-rx: I64
-ktls-tls-rx = 2
+tls-rx: I64
+tls-rx = 2
 
-ktls-tls13-version: U16
-ktls-tls13-version = 0x0304
+tls13-version: U16
+tls13-version = 0x0304
 
-ktls-cipher-aes-gcm128: U16
-ktls-cipher-aes-gcm128 = 51
+cipher-aes-gcm128: U16
+cipher-aes-gcm128 = 51
 
-ktls-cipher-aes-gcm256: U16
-ktls-cipher-aes-gcm256 = 52
+cipher-aes-gcm256: U16
+cipher-aes-gcm256 = 52
 
-ktls-cipher-chacha20-poly1305: U16
-ktls-cipher-chacha20-poly1305 = 54
+cipher-chacha20-poly1305: U16
+cipher-chacha20-poly1305 = 54
 
-ktls-aes-gcm128-info-size: Nat
-ktls-aes-gcm128-info-size = 40
+aes-gcm128-info-size: Nat
+aes-gcm128-info-size = 40
 
-ktls-aes-gcm256-info-size: Nat
-ktls-aes-gcm256-info-size = 56
+aes-gcm256-info-size: Nat
+aes-gcm256-info-size = 56
 
-ktls-chacha20-info-size: Nat
-ktls-chacha20-info-size = 56
+chacha20-info-size: Nat
+chacha20-info-size = 56
 
-ktls-supported: Bool
+supported: Bool
 #[when(target/os == Linux)]
-ktls-supported = True
+supported = True
 #[when(!(target/os == Linux))]
-ktls-supported = False
+supported = False
 
 -- =========================================================================
 -- 2. `#[repr(C)]` Linux kernel ABI layouts
@@ -199,8 +202,8 @@ put-u64-be-at buf off v =
 
 -- | Build a `Tls12CryptoInfoAesGcm128` record from a 16-byte key, 12-byte IV,
 -- and 64-bit record sequence number.
-ktls-build-aes128-gcm-info: Bytes -> Bytes -> U64 -> Result IoError Tls12CryptoInfoAesGcm128
-ktls-build-aes128-gcm-info key iv seq =
+build-aes128-gcm-info: Bytes -> Bytes -> U64 -> Result IoError Tls12CryptoInfoAesGcm128
+build-aes128-gcm-info key iv seq =
   if len key /= 16 || len iv /= 12 then Err IoOther
   else
     let salt = load-le32 iv 0 in
@@ -213,16 +216,16 @@ ktls-build-aes128-gcm-info key iv seq =
     let seq-be = swap-bytes-u64 seq in
     let s0 = wrapping-u64-to-u32 seq-be in
     let s1 = wrapping-u64-to-u32 (wrapping-shr-u64 seq-be 32) in
-    Ok (Tls12CryptoInfoAesGcm128 ktls-tls13-version ktls-cipher-aes-gcm128 iv0 iv1 k0 k1 k2 k3 salt s0 s1)
+    Ok (Tls12CryptoInfoAesGcm128 tls13-version cipher-aes-gcm128 iv0 iv1 k0 k1 k2 k3 salt s0 s1)
 
 -- | Serialize a 40-byte Linux `struct tls12_crypto_info_aes_gcm_128` payload.
-ktls-pack-aes128-gcm: Bytes -> Bytes -> U64 -> Result IoError Bytes
-ktls-pack-aes128-gcm key iv seq =
+pack-aes128-gcm: Bytes -> Bytes -> U64 -> Result IoError Bytes
+pack-aes128-gcm key iv seq =
   if len key /= 16 || len iv /= 12 then Err IoOther
   else
     let buf = new 40 in
-    let _ = put-u16-le buf 0 ktls-tls13-version in
-    let _ = put-u16-le buf 2 ktls-cipher-aes-gcm128 in
+    let _ = put-u16-le buf 0 tls13-version in
+    let _ = put-u16-le buf 2 cipher-aes-gcm128 in
     let _ = copy-range buf iv 4 4 8 in
     let _ = copy-range buf key 12 0 16 in
     let _ = copy-range buf iv 28 0 4 in
@@ -230,13 +233,13 @@ ktls-pack-aes128-gcm key iv seq =
     Ok buf
 
 -- | Serialize a 56-byte Linux `struct tls12_crypto_info_aes_gcm_256` payload.
-ktls-pack-aes256-gcm: Bytes -> Bytes -> U64 -> Result IoError Bytes
-ktls-pack-aes256-gcm key iv seq =
+pack-aes256-gcm: Bytes -> Bytes -> U64 -> Result IoError Bytes
+pack-aes256-gcm key iv seq =
   if len key /= 32 || len iv /= 12 then Err IoOther
   else
     let buf = new 56 in
-    let _ = put-u16-le buf 0 ktls-tls13-version in
-    let _ = put-u16-le buf 2 ktls-cipher-aes-gcm256 in
+    let _ = put-u16-le buf 0 tls13-version in
+    let _ = put-u16-le buf 2 cipher-aes-gcm256 in
     let _ = copy-range buf iv 4 4 8 in
     let _ = copy-range buf key 12 0 32 in
     let _ = copy-range buf iv 44 0 4 in
@@ -244,13 +247,13 @@ ktls-pack-aes256-gcm key iv seq =
     Ok buf
 
 -- | Serialize a 56-byte Linux `struct tls12_crypto_info_chacha20_poly1305` payload.
-ktls-pack-chacha20-poly1305: Bytes -> Bytes -> U64 -> Result IoError Bytes
-ktls-pack-chacha20-poly1305 key iv seq =
+pack-chacha20-poly1305: Bytes -> Bytes -> U64 -> Result IoError Bytes
+pack-chacha20-poly1305 key iv seq =
   if len key /= 32 || len iv /= 12 then Err IoOther
   else
     let buf = new 56 in
-    let _ = put-u16-le buf 0 ktls-tls13-version in
-    let _ = put-u16-le buf 2 ktls-cipher-chacha20-poly1305 in
+    let _ = put-u16-le buf 0 tls13-version in
+    let _ = put-u16-le buf 2 cipher-chacha20-poly1305 in
     let _ = copy-range buf iv 4 0 12 in
     let _ = copy-range buf key 16 0 32 in
     let _ = put-u64-be-at buf 48 seq in
@@ -277,14 +280,14 @@ ktls-apply-setsockopt-raw fd-raw dir-opt payload =
     let
       raw-fd = i32-to-i64 fd-raw
       ulp-name = from-u8s [116, 108, 115, 0]
-    r-ulp <- held ulp-name (setsockopt raw-fd ktls-sol-tcp ktls-tcp-ulp (bytes-data ulp-name) 4)
+    r-ulp <- held ulp-name (setsockopt raw-fd sol-tcp tcp-ulp (bytes-data ulp-name) 4)
     let ulp-errno = errno r-ulp
     -- Ignore EEXIST (17) if TCP_ULP "tls" was already attached for the other direction.
     if is-err r-ulp && ne-i64 ulp-errno 17 then
         ktls-errno-to-io-error r-ulp
       else do
         let plen = len-i64 payload
-        r-tls <- held payload (setsockopt raw-fd ktls-sol-tls dir-opt (bytes-data payload) plen)
+        r-tls <- held payload (setsockopt raw-fd sol-tls dir-opt (bytes-data payload) plen)
         if is-err r-tls then ktls-errno-to-io-error r-tls
           else IoOk
 #[when(!(target/os == Linux))]
@@ -300,47 +303,47 @@ ktls-apply-setsockopt fd-raw dir-opt payload = do
 #[inline(never)]
 ktls-enable-aes128-raw: I32 -> I64 -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
 ktls-enable-aes128-raw fd-raw dir-opt key iv seq =
-  case ktls-pack-aes128-gcm key iv seq of
+  case pack-aes128-gcm key iv seq of
     Err e -> Err e
     Ok payload -> ktls-apply-setsockopt fd-raw dir-opt payload
 
 -- | Enable Linux kTLS TX offload for AES-128-GCM on `fd`.
 -- Returns `Err IoUnsupported` cleanly on Darwin and non-Linux hosts.
-ktls-enable-tx: Fd -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
-ktls-enable-tx fd key iv seq =
-  ktls-enable-aes128-raw (fd-value fd) ktls-tls-tx key iv seq
+enable-tx: Fd -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
+enable-tx fd key iv seq =
+  ktls-enable-aes128-raw (fd-value fd) tls-tx key iv seq
 
 -- | Enable Linux kTLS RX offload for AES-128-GCM on `fd`.
 -- Returns `Err IoUnsupported` cleanly on Darwin and non-Linux hosts.
-ktls-enable-rx: Fd -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
-ktls-enable-rx fd key iv seq =
-  ktls-enable-aes128-raw (fd-value fd) ktls-tls-rx key iv seq
+enable-rx: Fd -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
+enable-rx fd key iv seq =
+  ktls-enable-aes128-raw (fd-value fd) tls-rx key iv seq
 
-ktls-pack-for-suite: TlsCipherSuite -> Bytes -> Bytes -> U64 -> Result IoError Bytes
+ktls-pack-for-suite: CipherSuite -> Bytes -> Bytes -> U64 -> Result IoError Bytes
 ktls-pack-for-suite suite key iv seq = case suite of
-  TlsAes128GcmSha256 -> ktls-pack-aes128-gcm key iv seq
-  TlsAes256GcmSha384 -> ktls-pack-aes256-gcm key iv seq
-  TlsChacha20Poly1305Sha256 -> ktls-pack-chacha20-poly1305 key iv seq
-  TlsEcdheEcdsaWithAes128GcmSha256 -> ktls-pack-aes128-gcm key iv seq
-  TlsEcdheRsaWithAes128GcmSha256 -> ktls-pack-aes128-gcm key iv seq
-  TlsEcdheEcdsaWithAes256GcmSha384 -> ktls-pack-aes256-gcm key iv seq
-  TlsEcdheRsaWithAes256GcmSha384 -> ktls-pack-aes256-gcm key iv seq
-  TlsEcdheEcdsaWithChacha20Poly1305Sha256 -> ktls-pack-chacha20-poly1305 key iv seq
-  TlsEcdheRsaWithChacha20Poly1305Sha256 -> ktls-pack-chacha20-poly1305 key iv seq
+  Aes128GcmSha256 -> pack-aes128-gcm key iv seq
+  Aes256GcmSha384 -> pack-aes256-gcm key iv seq
+  Chacha20Poly1305Sha256 -> pack-chacha20-poly1305 key iv seq
+  EcdheEcdsaWithAes128GcmSha256 -> pack-aes128-gcm key iv seq
+  EcdheRsaWithAes128GcmSha256 -> pack-aes128-gcm key iv seq
+  EcdheEcdsaWithAes256GcmSha384 -> pack-aes256-gcm key iv seq
+  EcdheRsaWithAes256GcmSha384 -> pack-aes256-gcm key iv seq
+  EcdheEcdsaWithChacha20Poly1305Sha256 -> pack-chacha20-poly1305 key iv seq
+  EcdheRsaWithChacha20Poly1305Sha256 -> pack-chacha20-poly1305 key iv seq
 
 #[inline(never)]
-ktls-enable-suite-raw: I32 -> I64 -> TlsCipherSuite -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
+ktls-enable-suite-raw: I32 -> I64 -> CipherSuite -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
 ktls-enable-suite-raw fd-raw dir-opt suite key iv seq =
   case ktls-pack-for-suite suite key iv seq of
     Err e -> Err e
     Ok payload -> ktls-apply-setsockopt fd-raw dir-opt payload
 
 -- | Enable Linux kTLS TX offload for any RFC 8446 TLS 1.3 cipher suite.
-ktls-enable-suite-tx: Fd -> TlsCipherSuite -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
-ktls-enable-suite-tx fd suite key iv seq =
-  ktls-enable-suite-raw (fd-value fd) ktls-tls-tx suite key iv seq
+enable-suite-tx: Fd -> CipherSuite -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
+enable-suite-tx fd suite key iv seq =
+  ktls-enable-suite-raw (fd-value fd) tls-tx suite key iv seq
 
 -- | Enable Linux kTLS RX offload for any RFC 8446 TLS 1.3 cipher suite.
-ktls-enable-suite-rx: Fd -> TlsCipherSuite -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
-ktls-enable-suite-rx fd suite key iv seq =
-  ktls-enable-suite-raw (fd-value fd) ktls-tls-rx suite key iv seq
+enable-suite-rx: Fd -> CipherSuite -> Bytes -> Bytes -> U64 -> [IO] Result IoError Unit
+enable-suite-rx fd suite key iv seq =
+  ktls-enable-suite-raw (fd-value fd) tls-rx suite key iv seq

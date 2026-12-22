@@ -4,9 +4,11 @@ import data/bytes
 import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
-import net/http/types
+import net/http/types (
+  method-code-get, version-code-http2, hdr-content-type, known-header-bit, known-header-hpack-index,
+  known-header-qpack-index, known-header-match-dma, RequestHead, req-has-header, req-flag-keep-alive)
 import net/http/priority
 import prim/atomic
 
@@ -22,8 +24,8 @@ check-parse dma s exp-u exp-i =
   let b = to-bytes s in
   let n = len b in
   let _ = copy-bytes-to-dma b dma 0 in
-  let p = parse-priority-header-dma dma (wrapping-i64-to-u32 (to-i64 n)) in
-  eq-u8 p.prio-urgency exp-u && eq-u8 p.prio-incremental exp-i
+  let p = parse-header-dma dma (wrapping-i64-to-u32 (to-i64 n)) in
+  eq-u8 p.urgency exp-u && eq-u8 p.incremental exp-i
 
 -- 1. RFC 9218 Section 5 / RFC 8941 Structured Fields parser vectors
 test-priority-parser: I64 -> [MVar] Bool
@@ -42,10 +44,10 @@ test-priority-parser dma =
     && check-parse dma "u=1, u=4, i, i=?0" 4 0
     && check-parse dma "u=8, u=99, u=-1, i=1" 3 0
     && check-parse dma "u=2, u=10" 2 0
-    && eq-u8 (parse-priority-header-dma 0 0).prio-urgency 3
+    && eq-u8 (parse-header-dma 0 0).urgency 3
 
 -- 2. Strict urgency ordering 0 < 1 < ... < 7 across all 8 buckets
-enqueue-all-urgencies: PriorityScheduler -> U8 -> [MVar] Bool
+enqueue-all-urgencies: Scheduler -> U8 -> [MVar] Bool
 enqueue-all-urgencies sc u =
   if gt-u8 u 7 then True
   else
@@ -56,7 +58,7 @@ enqueue-all-urgencies sc u =
       enqueue-all-urgencies sc (wrapping-add-u8 u 1)
     else False
 
-drain-urgencies-in-order: PriorityScheduler -> U8 -> [MVar] Bool
+drain-urgencies-in-order: Scheduler -> U8 -> [MVar] Bool
 drain-urgencies-in-order sc u =
   if gt-u8 u 7 then
     eq-u32 (prio-sched-next sc) prio-slot-none
@@ -158,7 +160,7 @@ test-scheduler-semantics =
 --    KnownHeader DMA match + HttpMethod/HttpStatus tables:
 --    MUST record 0 heap allocs & 0 atomic RC ops!
 #[no-alloc]
-hot-loop: PriorityScheduler -> I64 -> I64 -> U32 -> U64 -> [MVar] U64
+hot-loop: Scheduler -> I64 -> I64 -> U32 -> U64 -> [MVar] U64
 hot-loop sc hdr-dma prio-dma rem acc =
   if eq-u32 rem 0 then acc
   else
@@ -167,7 +169,7 @@ hot-loop sc hdr-dma prio-dma rem acc =
     let inc = wrapping-u32-to-u8 (bit-and-u32 (wrapping-shr-u32 rem 3) 1) in
     let prio = stream-priority-make-raw u inc in
     let _ = prio-sched-enqueue sc slot prio in
-    let parsed = parse-priority-header-dma prio-dma 6 in
+    let parsed = parse-header-dma prio-dma 6 in
     let _ = prio-sched-reprioritize sc slot parsed in
     let picked = prio-sched-next sc in
     let _ = prio-sched-remove sc slot in

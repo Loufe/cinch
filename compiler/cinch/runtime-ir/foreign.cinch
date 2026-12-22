@@ -1,3 +1,4 @@
+import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/layout (specialized-niche)
@@ -24,11 +25,11 @@ import cinch/report
 import algebra/semigroup
 import text/show (nat-to-string, int-to-string)
 import text/lex/token (Span)
-import data/array
+import data/array as data-array
 import data/list (any, map, concat-map, foldl, elem, reverse)
 import cinch/ownership (term-uses-id, arm-has-reuse-alloc)
 import cinch/document
-import data/hash-map (HashMap, hash-map-lookup, hash-map-is-empty)
+import data/hash-map (HashMap)
 import cinch/runtime-ir/plan (move-scope-safe, tail-move-call, tail-move-call-args, program-word-bits, CallableBindings, ProgramInfo, RuntimeContext, Writer, arguments, arity, base, call, cat, checked-string-word, class-bindings, constructor, count-boxed-ctor-arms, data-declaration, decision-word-type, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, display-global-name, emit-lines, entry, ev-in-ev-function, exposed-worker, field-owner, fresh, global-parts, head, insn-parts, insn2, insn4, insn5, insn6, is-operation-head, is-value-type, join, line-label, list-non-empty, list-null, named, number, pattern-type, program-has-view-proxies, program-ownership, proof-stage-arities, raw-integer, refuse, row-can-yield, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, strict-value-field, symbol, term-can-yield, term-local-use, term-uses-ev, type-head, value-llvms, wide-type, with-representations, word-class, word-type, worker-definition, writer-program)
 import cinch/runtime-ir/llvm (arm-has-heap-reuse-alloc, external-binding, all-i64-llvms, any-arm-guarded, class-methods-of, class-owner, class-vector, constructor-context, constructor-tag, count-op, data-descriptor, description-escaped, flat-field-ids, handler-largest, handler-local-id, handler-term-id, handler-terms-id, has-strict-values, instance-binding, instance-named, load-word, method-at, method-own-classes, method-reference, pattern-binds, program-callable-bindings, request-data, runtime-source-constant, same-classes, scheme-classes, scoped-callable-arity, scoped-function-alias, shape-description, store-fields, string-bytes, term-is-field-id, typed-words, unsupported, val-code, value-live-in-body, wide-code)
 import cinch/runtime-ir/ownership (apply-word-batch, call-spine, count-line, erased-constructor-call, field-words, inline-body-shape, request-layout, term-fields, term-types, wide-refusal)
@@ -563,9 +564,9 @@ hashmap-mono-target: String -> Nat -> list/List CoreEvidence -> Option String
 hashmap-mono-target name argc evidence =
   let dname = display-global-name name in
   let base-opt =
-        if dname == "data/hash-map.hash-map-lookup" && argc == 2 then Some "i.data$2fhash$2dmap$2ehash$2dmap$2dlookup"
-        else if dname == "data/hash-map.hash-map-insert" && argc == 3 then Some "i.data$2fhash$2dmap$2ehash$2dmap$2dinsert"
-        else if dname == "data/hash-map.hash-map-delete" && argc == 2 then Some "i.data$2fhash$2dmap$2ehash$2dmap$2ddelete"
+        if dname == "data/hash-map.lookup" && argc == 2 then Some "i.data$2fhash$2dmap$2elookup"
+        else if dname == "data/hash-map.insert" && argc == 3 then Some "i.data$2fhash$2dmap$2einsert"
+        else if dname == "data/hash-map.delete" && argc == 2 then Some "i.data$2fhash$2dmap$2edelete"
         else None in
   case base-opt of
     None -> None
@@ -575,7 +576,7 @@ hashmap-mono-target name argc evidence =
 
 imported-native-body: String -> ProgramInfo -> Option TotalFunction
 imported-native-body native info = case program-callable-bindings info of
-  CallableBindings methods externals instances bodies natives -> hash-map-lookup native natives
+  CallableBindings methods externals instances bodies natives -> hash-map/lookup native natives
 runtime-index-locals: list/List (Nat, UType) -> Nat -> list/List Local
 runtime-index-locals values index = case values of [] -> []; (id, ty) : rest -> (Local id ty (cat ["%arg", nat-to-string index])) : (runtime-index-locals rest (index + 1))
 known-self: String -> list/List Local -> Option Local
@@ -928,10 +929,10 @@ find-runtime-value-field wanted fields = case fields of
 
 resolve-runtime-value-path: HashMap String (String, Nat, Nat, list/List ValueField) -> UType -> list/List String -> Nat -> Option (Nat, UType)
 resolve-runtime-value-path vlayouts carrier labels acc =
-  if hash-map-is-empty vlayouts then None else case labels of
+  if hash-map/is-empty vlayouts then None else case labels of
     [] -> None
     label : rest -> case type-head (base carrier) of
-      UCon owner KType -> (case hash-map-lookup owner vlayouts of
+      UCon owner KType -> (case hash-map/lookup owner vlayouts of
         Some (repr, sz, al, vfields) -> (case find-runtime-value-field label vfields of
           Some vf -> let off = acc + vf.vf-offset in
             case rest of
@@ -1221,7 +1222,7 @@ global-tail-call definitions group w term = case head term of
 -- | Admit a source tail edge only when both its evidence and ordinary arguments
 -- saturate the same checked worker. Wide specializations retain their ordinary ABI.
 global-tail-target: list/List CoreDefinition -> Nat -> Writer -> String -> list/List UType -> list/List CoreEvidence -> list/List CoreTerm -> Option (String, list/List Nat, list/List CoreEvidence, list/List CoreTerm)
-global-tail-target definitions group w name actuals evidence args = case hash-map-lookup name ((writer-program w).tail-groups) of
+global-tail-target definitions group w name actuals evidence args = case hash-map/lookup name ((writer-program w).tail-groups) of
   Some (callee, width) -> if callee == group then
     (case worker-definition name w of
       Some d -> if length-nat args == length-nat (definition-parameters d) && length-nat evidence == length-nat (runtime-givens w d) then
@@ -1541,7 +1542,7 @@ tail-finish-ret context w word = case context of
   other -> insn2 w "  ret i64 " word
 
 source-tail-edge: HashMap String Nat -> String -> Nat -> list/List CoreTerm -> list/List String -> list/List String
-source-tail-edge arities name context args next = case hash-map-lookup name arities of
+source-tail-edge arities name context args next = case hash-map/lookup name arities of
   Some arity -> if arity == context + length-nat args && not (exposed-worker name next) then name : next else next
   None -> next
 

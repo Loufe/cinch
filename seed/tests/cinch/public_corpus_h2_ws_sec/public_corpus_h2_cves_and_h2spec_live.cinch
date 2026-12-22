@@ -1,14 +1,16 @@
 
+import net/http/v2/conn as conn
 import data/nat as nat
 import data/bool
 import data/bytes
 import data/int hiding (rem)
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
 import net/http/v2/frame
-import net/http/v2/conn
+import net/http/v2/conn (
+  role-server, goaway, feed-ok, feed-goaway, Conn, valid, destroy, state, set-flood-limits, feed)
 import prim/atomic
 
 foreign import ccall "open" c-open: I64 -> I32 -> [IO] I32
@@ -58,7 +60,7 @@ read-all fd dst pos cap =
 
 -- Feed `n-frames` frames from blob starting at `pos` into `conn`.
 -- Returns `(next-pos, got-goaway-flag, goaway-err)`.
-run-frames: H2Conn -> I64 -> U32 -> U32 -> I64 -> I64 -> Bool -> U32 -> [MVar] (U32, Bool, U32)
+run-frames: Conn -> I64 -> U32 -> U32 -> I64 -> I64 -> Bool -> U32 -> [MVar] (U32, Bool, U32)
 run-frames conn blob pos rem rx tx hit-ga ga-err =
   if eq-u32 rem 0 then (pos, hit-ga, ga-err)
   else do
@@ -69,8 +71,8 @@ run-frames conn blob pos rem rx tx hit-ga ga-err =
       run-frames conn blob next-pos (wrapping-sub-u32 rem 1) rx tx True ga-err
       else do
         _cp <- dma-copy-raw rx (wrapping-add-i64 blob (u32-to-i64 fdata)) flen
-        fr <- h2-conn-feed conn rx 0 flen tx 0 4096
-        if eq-u32 fr.fr-status h2-feed-goaway then
+        fr <- feed conn rx 0 flen tx 0 4096
+        if eq-u32 fr.fr-status feed-goaway then
           run-frames conn blob next-pos (wrapping-sub-u32 rem 1) rx tx True fr.fr-error
           else
             run-frames conn blob next-pos (wrapping-sub-u32 rem 1) rx tx False 0
@@ -85,20 +87,20 @@ run-cases blob pos idx total rx tx =
     exp-err <- read-u32-le blob (wrapping-add-u32 pos 12)
     n-frames <- read-u32-le blob (wrapping-add-u32 pos 16)
     let fpos = wrapping-add-u32 pos 20
-    conn <- h2-conn-new h2-role-server 32
-    if not (h2-conn-valid conn) then 900
+    conn <- conn/new role-server 32
+    if not (valid conn) then 900
       else do
-        _fl <- h2-conn-set-flood-limits conn rst-bud ctrl-bud
+        _fl <- set-flood-limits conn rst-bud ctrl-bud
         pref-ok <- case ne-u32 need-pref 0 of
           True -> do
-            pn <- h2-preface-write-dma rx 0 256
-            fp <- h2-conn-feed conn rx 0 pn tx 0 4096
-            eq-u32 fp.fr-status h2-feed-ok
+            pn <- preface-write-dma rx 0 256
+            fp <- feed conn rx 0 pn tx 0 4096
+            eq-u32 fp.fr-status feed-ok
           False -> True
         (next-pos, hit-ga, got-err) <- run-frames conn blob fpos n-frames rx tx False 0
-        st <- h2-conn-state conn
-        let state-ga = eq-u8 st h2-conn-goaway
-        _d <- h2-conn-destroy conn
+        st <- state conn
+        let state-ga = eq-u8 st goaway
+        _d <- destroy conn
         if not pref-ok then 800
           else if not hit-ga then wrapping-i32-to-int (wrapping-u32-to-i32 (wrapping-add-u32 idx 1))
           else if not state-ga then wrapping-i32-to-int (wrapping-u32-to-i32 (wrapping-add-u32 idx 101))

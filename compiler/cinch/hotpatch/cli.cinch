@@ -7,6 +7,7 @@
 --   watch <file.cinch> --out-dir <dir> [options]
 --   rollback <manifest.hotpatch.json> [--json]
 
+import data/path as path
 import algebra/semigroup ((<>))
 import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes, parse-json)
 import cinch/interface (sha256-hex)
@@ -14,17 +15,17 @@ import cinch/parallel (parse-nat-word)
 import cinch/parse (parse-program-with-index)
 import cinch/watch/engine (WatchDelta, WatchFilter, default-watch-filter, diff-snapshots, snapshot-tree)
 import data/bool (not)
-import data/hash-map (HashMap, hash-map-empty)
+import data/hash-map (HashMap, empty)
 import data/list (List, elem, length-nat, map, reverse)
 import data/machine (le-u64, wrapping-add-u64, wrapping-mul-u64)
 import data/nat (to-int)
 import data/option (Option, None, Some)
-import data/path (path-dirname, path-from-string, path-join, path-stem, path-to-string)
+import data/path (dirname, from-string, stem, to-string)
 import data/string (from-bytes, length, slice, to-bytes)
-import effect/clock (clock-monotonic-ns)
-import effect/env (env-lookup)
-import effect/fs (fs-metadata, fs-read, fs-rename, fs-write)
-import effect/process (command, process-run)
+import effect/clock (monotonic-ns)
+import effect/env as env
+import effect/fs (metadata, read, rename, write)
+import effect/process (command, run)
 import text/parse (Parsed, Failed, render-bundle)
 import text/scan (string-contains, string-drop, join, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (int-to-string, nat-to-string)
@@ -84,7 +85,7 @@ collect-pos valued args acc = case args of
 module-header-name: String -> String -> String
 module-header-name file-path text = case find-mod-line (string-lines text) of
   Some name -> name
-  None -> path-stem (path-from-string file-path)
+  None -> stem (from-string file-path)
 
 find-mod-line: List String -> Option String
 find-mod-line ls = case ls of
@@ -328,11 +329,11 @@ run-inspect: List String -> [IO] Int
 run-inspect args =
   let as-json = has-flag "--json" args
   in case positionals [] args of
-    file : _ -> case fs-read (path-from-string file) of
+    file : _ -> case read (from-string file) of
       Err _ -> do
         _ <- write-str ("cinch hotpatch inspect: cannot read `" <> file <> "`\n")
         1
-      Ok bs -> case (from-bytes bs, parse-program-with-index file bs hash-map-empty) of
+      Ok bs -> case (from-bytes bs, parse-program-with-index file bs empty) of
         (None, _) -> do
           _ <- write-str "cinch hotpatch inspect: invalid UTF-8\n"
           1
@@ -394,7 +395,7 @@ run-verify args =
   let as-json = has-flag "--json" args
   in case positionals [] args of
     old-f : new-f : _ ->
-      case (fs-read (path-from-string old-f), fs-read (path-from-string new-f)) of
+      case (read (from-string old-f), read (from-string new-f)) of
         (Err _, _) -> do
           _ <- write-str ("cinch hotpatch verify: cannot read `" <> old-f <> "`\n")
           1
@@ -444,7 +445,7 @@ run-verify args =
 -- ---------------------------------------------------------------------------
 
 read-previous-doc: String -> [IO] Option Json
-read-previous-doc manifest-path = case fs-read (path-from-string manifest-path) of
+read-previous-doc manifest-path = case read (from-string manifest-path) of
   Err _ -> None
   Ok old-m -> (case parse-json manifest-path old-m of
     Parsed doc [] -> Some doc
@@ -483,11 +484,11 @@ write-bundle-manifest as-json manifest-path tmp-path mod-name bundle-filename di
         Some p -> base-fields <> [("previous", p)]
         None -> base-fields
       manifest-bytes = ordered-json-bytes (jobj-of fields)
-  in case fs-write (path-from-string tmp-path) manifest-bytes of
+  in case write (from-string tmp-path) manifest-bytes of
     Err _ -> do
       _ <- write-str ("cinch hotpatch bundle: cannot write `" <> tmp-path <> "`\n")
       1
-    Ok () -> case fs-rename (path-from-string tmp-path) (path-from-string manifest-path) of
+    Ok () -> case rename (from-string tmp-path) (from-string manifest-path) of
       Err _ -> do
         _ <- write-str ("cinch hotpatch bundle: cannot swap `" <> manifest-path <> "`\n")
         1
@@ -497,20 +498,20 @@ write-bundle-manifest as-json manifest-path tmp-path mod-name bundle-filename di
         0
 
 resolve-clang: [IO] String
-resolve-clang = case env-lookup "CINCH_CLANG" of
+resolve-clang = case env/lookup "CINCH_CLANG" of
   Ok (Some c) | c /= "" -> c
   _ -> "clang"
 
 first-existing-file: List String -> [IO] Option String
 first-existing-file paths = case paths of
   [] -> None
-  p : rest -> case fs-metadata (path-from-string p) of
+  p : rest -> case metadata (from-string p) of
     Ok _ -> Some p
     Err _ -> first-existing-file rest
 
 resolve-runtime-archive: [IO] Option String
 resolve-runtime-archive = do
-  env-rt <- env-lookup "CINCH_RUNTIME_ARCHIVE"
+  env-rt <- env/lookup "CINCH_RUNTIME_ARCHIVE"
   case env-rt of
     Ok (Some p) | p /= "" -> first-existing-file [p]
     _ -> first-existing-file
@@ -520,7 +521,7 @@ resolve-runtime-archive = do
 
 resolve-base-object: [IO] Option String
 resolve-base-object = do
-  env-objs <- env-lookup "CINCH_OBJECTS"
+  env-objs <- env/lookup "CINCH_OBJECTS"
   let cfg-opt = case env-objs of
         Ok (Some p) | p /= "" -> Some p
         _ -> None
@@ -532,7 +533,7 @@ resolve-base-object = do
       ]
   case cfg-path of
     None -> None
-    Some p -> case fs-read (path-from-string p) of
+    Some p -> case read (from-string p) of
       Err _ -> None
       Ok bs -> case parse-json p bs of
         Parsed doc [] -> case json-get "object" doc of
@@ -545,7 +546,7 @@ shared-lib-ext = "dylib"
 
 resolve-link-mode: [IO] Bool
 resolve-link-mode = do
-  uname-res <- process-run (command (path-from-string "uname") ["-s"]) ""
+  uname-res <- run (command (from-string "uname") ["-s"]) ""
   case uname-res of
     Ok (0, out) -> case from-bytes out of
       Some s -> string-contains "Darwin" s
@@ -571,7 +572,7 @@ link-shared-bundle ir-path bundle-path install-name = do
         None -> if is-darwin then inputs1 <> ["-undefined", "dynamic_lookup"] else inputs1
   let sys-libs = if is-darwin then [] else ["-ldl", "-lpthread", "-lm"]
   let args = common <> plat <> inputs2 <> ["-o", bundle-path] <> sys-libs
-  case process-run (command (path-from-string clang) args) "" of
+  case run (command (from-string clang) args) "" of
     Ok (0, _) -> 0
     Ok (_, out) ->
       let detail = case from-bytes out of Some s -> string-strip s; None -> ""
@@ -591,7 +592,7 @@ next-manifest-epoch manifest-path = do
 
 finalize-staged-bundle: Bool -> String -> String -> String -> Nat -> String -> String -> Nat -> Nat -> String -> String -> List ForeignExportEntry -> List UpgradeEntry -> [IO] Int
 finalize-staged-bundle as-json dir mod-name manifest-path epoch stage-path strategy state-repr from-repr migrate-sym rollback-sym exports upgrades =
-  case fs-read (path-from-string stage-path) of
+  case read (from-string stage-path) of
     Err _ -> do
       _ <- write-str ("cinch hotpatch bundle: cannot read staged bundle `" <> stage-path <> "`\n")
       1
@@ -599,8 +600,8 @@ finalize-staged-bundle as-json dir mod-name manifest-path epoch stage-path strat
       let digest = sha256-hex lib-bytes
           short-hash = slice digest 0 12
           bundle-filename = mod-name <> ".v" <> nat-to-string epoch <> "." <> short-hash <> "." <> shared-lib-ext
-          final-path = path-to-string (path-join (path-from-string dir) (path-from-string bundle-filename))
-      in case fs-rename (path-from-string stage-path) (path-from-string final-path) of
+          final-path = to-string (path/join (from-string dir) (from-string bundle-filename))
+      in case rename (from-string stage-path) (from-string final-path) of
         Err _ -> do
           _ <- write-str ("cinch hotpatch bundle: cannot rename `" <> stage-path <> "` -> `" <> final-path <> "`\n")
           1
@@ -618,7 +619,7 @@ run-bundle-with-paths: (String -> String -> [IO] Int) -> Bool -> String -> Strin
 run-bundle-with-paths emit-ir as-json file mod-name dir ir-path manifest-path strategy state-repr from-repr migrate-sym rollback-sym exports upgrades = do
   epoch <- next-manifest-epoch manifest-path
   let stage-name = mod-name <> ".v" <> nat-to-string epoch <> ".staging." <> shared-lib-ext
-  let stage-path = path-to-string (path-join (path-from-string dir) (path-from-string stage-name))
+  let stage-path = to-string (path/join (from-string dir) (from-string stage-name))
   ir-rc <- emit-ir file ir-path
   case ir-rc of
     0 -> link-and-publish-bundle as-json dir mod-name manifest-path epoch ir-path stage-path stage-name strategy state-repr from-repr migrate-sym rollback-sym exports upgrades
@@ -631,14 +632,14 @@ run-bundle-text emit-ir as-json dir strategy state-repr from-repr migrate-sym ro
       mod-name = module-header-name file txt
       eff-state = if state-repr > 0 then state-repr else extract-max-state-repr lines 0
       eff-from = if from-repr > 0 then from-repr else eff-state
-      ir-path = path-to-string (path-join (path-from-string dir) (path-from-string (mod-name <> ".ll")))
-      manifest-path = path-to-string (path-join (path-from-string dir) (path-from-string (mod-name <> ".hotpatch.json")))
+      ir-path = to-string (path/join (from-string dir) (from-string (mod-name <> ".ll")))
+      manifest-path = to-string (path/join (from-string dir) (from-string (mod-name <> ".hotpatch.json")))
       exports = extract-foreign-exports lines []
       upgrades = extract-upgrades lines []
   in run-bundle-with-paths emit-ir as-json file mod-name dir ir-path manifest-path strategy eff-state eff-from migrate-sym rollback-sym exports upgrades
 
 run-bundle-file: (String -> String -> [IO] Int) -> Bool -> String -> String -> Nat -> Nat -> String -> String -> String -> [IO] Int
-run-bundle-file emit-ir as-json dir strategy state-repr from-repr migrate-sym rollback-sym file = case fs-read (path-from-string file) of
+run-bundle-file emit-ir as-json dir strategy state-repr from-repr migrate-sym rollback-sym file = case read (from-string file) of
   Err _ -> do
     _ <- write-str ("cinch hotpatch bundle: cannot read `" <> file <> "`\n")
     1
@@ -676,13 +677,13 @@ run-bundle emit-ir args =
 #[diverges]
 spin-wait: U64 -> [IO] Unit
 spin-wait target-ns = do
-  now <- clock-monotonic-ns
+  now <- monotonic-ns
   if le-u64 target-ns now then () else spin-wait target-ns
 
 #[diverges]
 hotpatch-watch-loop: (String -> String -> [IO] Int) -> Bool -> String -> String -> Nat -> Nat -> String -> String -> String -> String -> Nat -> HashMap String String -> [IO] Int
 hotpatch-watch-loop emit-ir as-json dir strategy state-repr from-repr migrate-sym rollback-sym file root interval-ms prev = do
-  start <- clock-monotonic-ns
+  start <- monotonic-ns
   _ <- spin-wait (wrapping-add-u64 start (wrapping-mul-u64 (nat-to-u64-clamped interval-ms) 1000000))
   curr <- snapshot-tree default-watch-filter root
   let delta = diff-snapshots prev curr
@@ -705,7 +706,7 @@ run-watch emit-ir args =
       valued = ["--out-dir", "--from", "--state-repr", "--from-repr", "--migrate-symbol", "--rollback-symbol", "--strategy", "--opt-level", "--native-object", "--interval-ms"]
   in case (out-dir, positionals valued args) of
     (Some dir, file : _) -> do
-      let root = path-dirname (path-from-string file)
+      let root = dirname (from-string file)
       snap0 <- snapshot-tree default-watch-filter root
       _ <- run-bundle-file emit-ir as-json dir strategy state-repr from-repr migrate-sym rollback-sym file
       hotpatch-watch-loop emit-ir as-json dir strategy state-repr from-repr migrate-sym rollback-sym file root interval-ms snap0
@@ -730,7 +731,7 @@ run-rollback: List String -> [IO] Int
 run-rollback args =
   let as-json = has-flag "--json" args
   in case positionals [] args of
-    manifest-path : _ -> case fs-read (path-from-string manifest-path) of
+    manifest-path : _ -> case read (from-string manifest-path) of
       Err _ -> do
         _ <- write-str ("cinch hotpatch rollback: cannot read `" <> manifest-path <> "`\n")
         1
@@ -750,9 +751,9 @@ run-rollback args =
 write-rollback-manifest: Bool -> String -> Json -> [IO] Int
 write-rollback-manifest as-json manifest-path prev =
   let tmp = manifest-path <> ".tmp" in
-  case fs-write (path-from-string tmp) (ordered-json-bytes prev) of
+  case write (from-string tmp) (ordered-json-bytes prev) of
     Err _ -> 1
-    Ok () -> (case fs-rename (path-from-string tmp) (path-from-string manifest-path) of
+    Ok () -> (case rename (from-string tmp) (from-string manifest-path) of
       Err _ -> 1
       Ok () -> do
         _ <- if as-json then write-str (json-str prev <> "\n")

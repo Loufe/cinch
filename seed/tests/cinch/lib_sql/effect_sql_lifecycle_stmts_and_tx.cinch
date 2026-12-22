@@ -6,10 +6,13 @@ import data/list
 import data/machine
 import data/option hiding (or-else, from-list, map)
 import data/result hiding (from, map)
-import data/sql
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import data/sql (
+  SqlNull, SqlBool, SqlInt, SqlFloat, SqlString, SqlBytes, SqlTimestamp, arg, named, Serializable,
+  tx-options, exec-result, ErrNoRows, ErrTxDone, ErrDriver, scan-i64, scan-f64, scan-bool, scan-string,
+  scan-bytes, scan-timestamp, scan-null-string, scan-string-by-name)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import effect/sql
-import effect/stm
+import effect/stm (STM)
 import relation/eq
 
 -- | Return the 1-based index of the first failing check, or 200 when all pass.
@@ -44,25 +47,25 @@ res-ok-none r = case r of
 
 -- | Check CRUD, named/positional params, all scalar types, NULLs, QueryRow, cursors.
 #[diverges]
-test-crud: forall r. SqlDb -> [IO r, STM] List Bool
+test-crud: forall r. Db -> [IO r, STM] List Bool
 test-crud db =
-  let r-ping = sql-db-ping db in
-  let r-create = sql-db-exec db "CREATE TABLE items (id, active, price, name, note, raw, created)" [] in
+  let r-ping = db-ping db in
+  let r-create = db-exec db "CREATE TABLE items (id, active, price, name, note, raw, created)" [] in
   let blob = from-list [10, 20, 30] in
   let p-widget = div-f64 (i64-to-f64 37) (i64-to-f64 4) in
   let p-gadget = div-f64 (i64-to-f64 39) (i64-to-f64 2) in
   let p-bolt = i64-to-f64 5 in
-  let r-ins1 = (sql-db-exec db "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)"
-    [sql-arg (SqlInt 1), sql-arg (SqlBool True), sql-arg (SqlFloat p-widget), sql-arg (SqlString "widget"),
-     sql-arg SqlNull, sql-arg (SqlBytes blob), sql-arg (SqlTimestamp 1000)]) in
-  let r-ins2 = (sql-db-exec db "INSERT INTO items VALUES (@id, @active, @price, @name, @note, @raw, @ts)"
-    [sql-named "name" (SqlString "gadget"), sql-named "id" (SqlInt 2), sql-named "active" (SqlBool False),
-     sql-named "price" (SqlFloat p-gadget), sql-named "note" (SqlString "sale"), sql-named "raw" SqlNull,
-     sql-named "ts" (SqlTimestamp 2000)]) in
-  let r-ins3 = (sql-db-exec db "INSERT INTO items VALUES ($1, $2, $3, $4, $5, $6, $7)"
-    [sql-arg (SqlInt 3), sql-arg (SqlBool True), sql-arg (SqlFloat p-bolt), sql-arg (SqlString "bolt"),
-     sql-arg SqlNull, sql-arg SqlNull, sql-arg (SqlTimestamp 3000)]) in
-  let check-row1 = (case sql-db-query-row db "SELECT * FROM items WHERE id = ?" [sql-arg (SqlInt 1)] of
+  let r-ins1 = (db-exec db "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)"
+    [arg (SqlInt 1), arg (SqlBool True), arg (SqlFloat p-widget), arg (SqlString "widget"),
+     arg SqlNull, arg (SqlBytes blob), arg (SqlTimestamp 1000)]) in
+  let r-ins2 = (db-exec db "INSERT INTO items VALUES (@id, @active, @price, @name, @note, @raw, @ts)"
+    [named "name" (SqlString "gadget"), named "id" (SqlInt 2), named "active" (SqlBool False),
+     named "price" (SqlFloat p-gadget), named "note" (SqlString "sale"), named "raw" SqlNull,
+     named "ts" (SqlTimestamp 2000)]) in
+  let r-ins3 = (db-exec db "INSERT INTO items VALUES ($1, $2, $3, $4, $5, $6, $7)"
+    [arg (SqlInt 3), arg (SqlBool True), arg (SqlFloat p-bolt), arg (SqlString "bolt"),
+     arg SqlNull, arg SqlNull, arg (SqlTimestamp 3000)]) in
+  let check-row1 = (case db-query-row db "SELECT * FROM items WHERE id = ?" [arg (SqlInt 1)] of
     Err _ -> False
     Ok row ->
       let ok-id = res-ok (scan-i64 row 0) 1 in
@@ -73,74 +76,74 @@ test-crud db =
       let ok-raw = res-ok (scan-bytes row 5) blob in
       let ok-ts = res-ok (scan-timestamp row 6) 1000 in
       ok-id && ok-act && ok-price && ok-name && ok-note && ok-raw && ok-ts) in
-  let check-no-rows = res-err (sql-db-query-row db "SELECT * FROM items WHERE id = ?" [sql-arg (SqlInt 999)]) SqlErrNoRows in
-  let check-cursor = (case sql-db-query db "SELECT name, note FROM items" [] of
+  let check-no-rows = res-err (db-query-row db "SELECT * FROM items WHERE id = ?" [arg (SqlInt 999)]) ErrNoRows in
+  let check-cursor = (case db-query db "SELECT name, note FROM items" [] of
     Err _ -> False
     Ok rows ->
-      let cols = sql-rows-columns rows in
-      let ctypes = sql-rows-column-types rows in
+      let cols = rows-columns rows in
+      let ctypes = rows-column-types rows in
       let ok-meta = length-nat cols == 2 && length-nat ctypes == 2 in
-      case sql-rows-all rows of
+      case rows-all rows of
         Err _ -> False
         Ok all-rows ->
           let ok-cnt = length-nat all-rows == 3 in
           let ok-close2 = res-ok-unit (sql-rows-close rows) in
-          let ok-eof = (case sql-rows-next rows of Ok None -> True; _ -> False) in
+          let ok-eof = (case rows-next rows of Ok None -> True; _ -> False) in
           ok-meta && ok-cnt && ok-close2 && ok-eof) in
-  let r-upd = (sql-db-exec db "UPDATE items SET note = @note WHERE id = @id"
-    [sql-named "note" (SqlString "updated"), sql-named "id" (SqlInt 1)]) in
-  let check-upd = (case sql-db-query-row db "SELECT note FROM items WHERE id = ?" [sql-arg (SqlInt 1)] of
+  let r-upd = (db-exec db "UPDATE items SET note = @note WHERE id = @id"
+    [named "note" (SqlString "updated"), named "id" (SqlInt 1)]) in
+  let check-upd = (case db-query-row db "SELECT note FROM items WHERE id = ?" [arg (SqlInt 1)] of
     Ok row -> res-ok (scan-string row 0) "updated"
     Err _ -> False) in
-  let r-del = sql-db-exec db "DELETE FROM items WHERE id = ?" [sql-arg (SqlInt 3)] in
-  let check-cnt = (case sql-db-query-row db "SELECT COUNT(*) FROM items" [] of
+  let r-del = db-exec db "DELETE FROM items WHERE id = ?" [arg (SqlInt 3)] in
+  let check-cnt = (case db-query-row db "SELECT COUNT(*) FROM items" [] of
     Ok row -> res-ok (scan-i64 row 0) 2
     Err _ -> False) in
   [
     res-ok-unit r-ping,
-    res-ok r-create (sql-exec-result None (Some 0)),
-    res-ok r-ins1 (sql-exec-result (Some 1) (Some 1)),
-    res-ok r-ins2 (sql-exec-result (Some 2) (Some 1)),
-    res-ok r-ins3 (sql-exec-result (Some 3) (Some 1)),
+    res-ok r-create (exec-result None (Some 0)),
+    res-ok r-ins1 (exec-result (Some 1) (Some 1)),
+    res-ok r-ins2 (exec-result (Some 2) (Some 1)),
+    res-ok r-ins3 (exec-result (Some 3) (Some 1)),
     check-row1,
     check-no-rows,
     check-cursor,
-    res-ok r-upd (sql-exec-result None (Some 1)),
+    res-ok r-upd (exec-result None (Some 1)),
     check-upd,
-    res-ok r-del (sql-exec-result None (Some 1)),
+    res-ok r-del (exec-result None (Some 1)),
     check-cnt,
-    stats-in-use (sql-db-stats db) == 0
+    stats-in-use (db-stats db) == 0
   ]
 
 -- | Check pool-level prepared statements (exec, query, query-row, close, use-after-close, invalid prepare).
 #[diverges]
-test-prepared: forall r. SqlDb -> [IO r, STM] List Bool
+test-prepared: forall r. Db -> [IO r, STM] List Bool
 test-prepared db =
-  let bad-prep = (case sql-db-prepare db "BOGUS SYNTAX" of Err (SqlErrDriver _) -> True; _ -> False) in
-  let after-bad = stats-in-use (sql-db-stats db) == 0 in
-  let ok-ins-stmt = (case sql-db-prepare db "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)" of
+  let bad-prep = (case db-prepare db "BOGUS SYNTAX" of Err (ErrDriver _) -> True; _ -> False) in
+  let after-bad = stats-in-use (db-stats db) == 0 in
+  let ok-ins-stmt = (case db-prepare db "INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?)" of
     Err _ -> False
     Ok stmt ->
-      let e1 = sql-stmt-exec stmt [sql-arg (SqlInt 10), sql-arg (SqlBool True), sql-arg (SqlFloat (i64-to-f64 1)), sql-arg (SqlString "p1"), sql-arg SqlNull, sql-arg SqlNull, sql-arg (SqlTimestamp 10)] in
-      let e2 = sql-stmt-exec stmt [sql-arg (SqlInt 11), sql-arg (SqlBool False), sql-arg (SqlFloat (i64-to-f64 2)), sql-arg (SqlString "p2"), sql-arg SqlNull, sql-arg SqlNull, sql-arg (SqlTimestamp 11)] in
+      let e1 = sql-stmt-exec stmt [arg (SqlInt 10), arg (SqlBool True), arg (SqlFloat (i64-to-f64 1)), arg (SqlString "p1"), arg SqlNull, arg SqlNull, arg (SqlTimestamp 10)] in
+      let e2 = sql-stmt-exec stmt [arg (SqlInt 11), arg (SqlBool False), arg (SqlFloat (i64-to-f64 2)), arg (SqlString "p2"), arg SqlNull, arg SqlNull, arg (SqlTimestamp 11)] in
       let c1 = sql-stmt-close stmt in
       let c2 = sql-stmt-close stmt in
-      let after-close = (case sql-stmt-exec stmt [] of Err (SqlErrDriver _) -> True; _ -> False) in
+      let after-close = (case sql-stmt-exec stmt [] of Err (ErrDriver _) -> True; _ -> False) in
       (case (e1, e2) of (Ok _, Ok _) -> True; _ -> False) && res-ok-unit c1 && res-ok-unit c2 && after-close) in
-  let ok-sel-stmt = (case sql-db-prepare db "SELECT name FROM items WHERE id = ?" of
+  let ok-sel-stmt = (case db-prepare db "SELECT name FROM items WHERE id = ?" of
     Err _ -> False
     Ok stmt ->
-      let r1 = sql-stmt-query-row stmt [sql-arg (SqlInt 10)] in
-      let r2 = sql-stmt-query-row stmt [sql-arg (SqlInt 999)] in
-      let q1 = (case sql-stmt-query stmt [sql-arg (SqlInt 11)] of
+      let r1 = stmt-query-row stmt [arg (SqlInt 10)] in
+      let r2 = stmt-query-row stmt [arg (SqlInt 999)] in
+      let q1 = (case sql-stmt-query stmt [arg (SqlInt 11)] of
         Err _ -> False
-        Ok rows -> case sql-rows-all rows of
+        Ok rows -> case rows-all rows of
           Ok (Cons row Nil) -> res-ok (scan-string row 0) "p2"
           _ -> False) in
       let cl = sql-stmt-close stmt in
       let ok1 = (case r1 of Ok row -> res-ok (scan-string row 0) "p1"; Err _ -> False) in
-      ok1 && res-err r2 SqlErrNoRows && q1 && res-ok-unit cl) in
-  let ok-num-input = (case driver-open (sql-memory-driver-new ()) "memory://numinput" of
+      ok1 && res-err r2 ErrNoRows && q1 && res-ok-unit cl) in
+  let ok-num-input = (case driver-open (memory-driver-new ()) "memory://numinput" of
     Err _ -> False
     Ok conn ->
       let n-unk = (case driver-conn-prepare conn "INSERT INTO items" of
@@ -155,65 +158,65 @@ test-prepared db =
         Err _ -> False) in
       let cl = driver-conn-close conn in
       n-unk && n-two && res-ok-unit cl) in
-  [bad-prep, after-bad, ok-ins-stmt, ok-sel-stmt, ok-num-input, stats-in-use (sql-db-stats db) == 0]
+  [bad-prep, after-bad, ok-ins-stmt, ok-sel-stmt, ok-num-input, stats-in-use (db-stats db) == 0]
 
 -- | Check transactions: commit, rollback, double-finish errors, read-only, tx prepared statements.
 #[diverges]
-test-tx: forall r. SqlDb -> [IO r, STM] List Bool
+test-tx: forall r. Db -> [IO r, STM] List Bool
 test-tx db =
-  let r-tbl = sql-db-exec db "CREATE TABLE accounts (id, balance)" [] in
-  let r-seed = sql-db-exec db "INSERT INTO accounts VALUES (?, ?)" [sql-arg (SqlInt 1), sql-arg (SqlInt 100)] in
+  let r-tbl = db-exec db "CREATE TABLE accounts (id, balance)" [] in
+  let r-seed = db-exec db "INSERT INTO accounts VALUES (?, ?)" [arg (SqlInt 1), arg (SqlInt 100)] in
   -- Commit path: sees uncommitted write inside tx, persists after commit, double-finish returns SqlErrTxDone.
-  let ok-commit = (case sql-db-begin db of
+  let ok-commit = (case db-begin db of
     Err _ -> False
     Ok tx ->
-      let in-use-during = stats-in-use (sql-db-stats db) == 1 in
-      let u1 = sql-tx-exec tx "UPDATE accounts SET balance = ? WHERE id = ?" [sql-arg (SqlInt 250), sql-arg (SqlInt 1)] in
-      let seen-in-tx = (case sql-tx-query-row tx "SELECT balance FROM accounts WHERE id = ?" [sql-arg (SqlInt 1)] of
+      let in-use-during = stats-in-use (db-stats db) == 1 in
+      let u1 = tx-exec tx "UPDATE accounts SET balance = ? WHERE id = ?" [arg (SqlInt 250), arg (SqlInt 1)] in
+      let seen-in-tx = (case tx-query-row tx "SELECT balance FROM accounts WHERE id = ?" [arg (SqlInt 1)] of
         Ok row -> res-ok (scan-i64 row 0) 250
         Err _ -> False) in
-      let tx-stmt-ok = (case sql-tx-prepare tx "SELECT balance FROM accounts WHERE id = ?" of
+      let tx-stmt-ok = (case tx-prepare tx "SELECT balance FROM accounts WHERE id = ?" of
         Err _ -> False
         Ok st ->
-          let r = (case sql-stmt-query-row st [sql-arg (SqlInt 1)] of
+          let r = (case stmt-query-row st [arg (SqlInt 1)] of
             Ok row -> res-ok (scan-i64 row 0) 250
             Err _ -> False) in
-          let cm = sql-tx-commit tx in
-          let cm2 = sql-tx-commit tx in
-          let rb2 = sql-tx-rollback tx in
-          let exec-after = sql-tx-exec tx "DELETE FROM accounts" [] in
-          let stmt-after = sql-stmt-query-row st [sql-arg (SqlInt 1)] in
-          r && res-ok-unit cm && res-err cm2 SqlErrTxDone && res-err rb2 SqlErrTxDone && res-err exec-after SqlErrTxDone && res-err stmt-after SqlErrTxDone) in
-      in-use-during && res-ok u1 (sql-exec-result None (Some 1)) && seen-in-tx && tx-stmt-ok) in
-  let persisted = (case sql-db-query-row db "SELECT balance FROM accounts WHERE id = ?" [sql-arg (SqlInt 1)] of
+          let cm = tx-commit tx in
+          let cm2 = tx-commit tx in
+          let rb2 = tx-rollback tx in
+          let exec-after = tx-exec tx "DELETE FROM accounts" [] in
+          let stmt-after = stmt-query-row st [arg (SqlInt 1)] in
+          r && res-ok-unit cm && res-err cm2 ErrTxDone && res-err rb2 ErrTxDone && res-err exec-after ErrTxDone && res-err stmt-after ErrTxDone) in
+      in-use-during && res-ok u1 (exec-result None (Some 1)) && seen-in-tx && tx-stmt-ok) in
+  let persisted = (case db-query-row db "SELECT balance FROM accounts WHERE id = ?" [arg (SqlInt 1)] of
     Ok row -> res-ok (scan-i64 row 0) 250
     Err _ -> False) in
   -- Rollback path: writes discarded, double-rollback returns SqlErrTxDone.
-  let ok-rollback = (case sql-db-begin db of
+  let ok-rollback = (case db-begin db of
     Err _ -> False
     Ok tx ->
-      let u1 = sql-tx-exec tx "UPDATE accounts SET balance = ? WHERE id = ?" [sql-arg (SqlInt 999), sql-arg (SqlInt 1)] in
-      let seen = (case sql-tx-query-row tx "SELECT balance FROM accounts WHERE id = ?" [sql-arg (SqlInt 1)] of
+      let u1 = tx-exec tx "UPDATE accounts SET balance = ? WHERE id = ?" [arg (SqlInt 999), arg (SqlInt 1)] in
+      let seen = (case tx-query-row tx "SELECT balance FROM accounts WHERE id = ?" [arg (SqlInt 1)] of
         Ok row -> res-ok (scan-i64 row 0) 999
         Err _ -> False) in
-      let rb1 = sql-tx-rollback tx in
-      let rb2 = sql-tx-rollback tx in
-      let cm2 = sql-tx-commit tx in
-      (case u1 of Ok _ -> True; Err _ -> False) && seen && res-ok-unit rb1 && res-err rb2 SqlErrTxDone && res-err cm2 SqlErrTxDone) in
-  let unchanged = (case sql-db-query-row db "SELECT balance FROM accounts WHERE id = ?" [sql-arg (SqlInt 1)] of
+      let rb1 = tx-rollback tx in
+      let rb2 = tx-rollback tx in
+      let cm2 = tx-commit tx in
+      (case u1 of Ok _ -> True; Err _ -> False) && seen && res-ok-unit rb1 && res-err rb2 ErrTxDone && res-err cm2 ErrTxDone) in
+  let unchanged = (case db-query-row db "SELECT balance FROM accounts WHERE id = ?" [arg (SqlInt 1)] of
     Ok row -> res-ok (scan-i64 row 0) 250
     Err _ -> False) in
   -- Read-only tx with Serializable isolation: reads work, writes fail cleanly.
-  let ok-ro = (case sql-db-begin-tx db (sql-tx-options IsolationSerializable True) of
+  let ok-ro = (case db-begin-tx db (tx-options Serializable True) of
     Err _ -> False
     Ok tx ->
-      let rd = (case sql-tx-query-row tx "SELECT balance FROM accounts WHERE id = ?" [sql-arg (SqlInt 1)] of
+      let rd = (case tx-query-row tx "SELECT balance FROM accounts WHERE id = ?" [arg (SqlInt 1)] of
         Ok row -> res-ok (scan-i64 row 0) 250
         Err _ -> False) in
-      let wr = (case sql-tx-exec tx "DELETE FROM accounts" [] of
-        Err (SqlErrDriver _) -> True
+      let wr = (case tx-exec tx "DELETE FROM accounts" [] of
+        Err (ErrDriver _) -> True
         _ -> False) in
-      let cm = sql-tx-commit tx in
+      let cm = tx-commit tx in
       rd && wr && res-ok-unit cm) in
   [
     (case (r-tbl, r-seed) of (Ok _, Ok _) -> True; _ -> False),
@@ -222,19 +225,19 @@ test-tx db =
     ok-rollback,
     unchanged,
     ok-ro,
-    stats-in-use (sql-db-stats db) == 0
+    stats-in-use (db-stats db) == 0
   ]
 
 -- | Entry point running all lifecycle checks and closing cleanly.
 #[diverges]
 main: [IO r, STM] Int
 main =
-  let drv = sql-memory-driver-new () in
-  case sql-open drv "memory://lifecycle" of
+  let drv = memory-driver-new () in
+  case open drv "memory://lifecycle" of
     Err _ -> 1
     Ok db ->
       let c1 = test-crud db in
       let c2 = test-prepared db in
       let c3 = test-tx db in
-      let closed = res-ok-unit (sql-db-close db) in
+      let closed = res-ok-unit (db-close db) in
       checks (c1 <> c2 <> c3 <> [closed]) 1

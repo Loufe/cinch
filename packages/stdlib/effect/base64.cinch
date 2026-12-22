@@ -3,50 +3,53 @@
 -- delay failures until preceding complete output is drained. Zero reads do not
 -- advance either source; errors remain sticky. No adapter closes a borrowed sink.
 
-import effect/stream
-import text/base64/encoding
+import effect/stream as stream
+import effect/stream (ByteReader, ByteWriter, StreamError, EncodingError, read, reader-from-bytes, write-all)
+import text/base64/encoding (
+  Encoding, InputError, input-error-offset, input-error-message, Encoder, encoder, encoder-feed,
+  encoder-finish, Decoder, decoder, decoder-feed, decoder-finish, decoder-error)
 import data/bytes
 import data/machine (eq-u64, max-bound-u64, u32-to-nat, wrapping-add-u64, wrapping-i64-to-u64, wrapping-shr-u64, wrapping-u64-to-u32)
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
 
-export Base64Writer, base64-writer, base64-write, base64-finish, base64-writer-sink
-export base64-reader
+export Writer, writer, write, finish, writer-sink
+export reader
 
 -- | Inspectable encoding continuation retaining the advanced underlying sink on failure.
-data Base64Writer
+data Writer
   -- | Private active encoder and sink; the encoder snapshots its short unfinished quantum.
-  | ActiveWriter: Base64Encoder -> ByteWriter -> Base64Writer
+  | ActiveWriter: Encoder -> ByteWriter -> Writer
   -- | Private sticky failure and sink after every accepted encoded output byte.
-  | FailedWriter: StreamError -> ByteWriter -> Base64Writer
+  | FailedWriter: StreamError -> ByteWriter -> Writer
 
 -- | Begin encoding to a sink. Finish before observing the complete encoded output.
-base64-writer: Base64Encoding -> ByteWriter -> Base64Writer
-base64-writer encoding sink = ActiveWriter (base64-encoder encoding) sink
+writer: Encoding -> ByteWriter -> Writer
+writer encoding sink = ActiveWriter (encoder encoding) sink
 
 -- | Observe the advanced sink, including after a failed write.
-base64-writer-sink: Base64Writer -> ByteWriter
-base64-writer-sink writer = case writer of
+writer-sink: Writer -> ByteWriter
+writer-sink writer = case writer of
   ActiveWriter state sink -> sink
   FailedWriter error sink -> sink
 
 -- | Accept complete input, retrying short encoded writes and retaining at most two input bytes.
 -- Failures preserve the advanced sink and never replay its accepted encoded prefix.
-base64-write: Base64Writer -> Bytes -> [IO] (Result StreamError Nat, Base64Writer)
-base64-write writer input = case writer of
+write: Writer -> Bytes -> [IO] (Result StreamError Nat, Writer)
+write writer input = case writer of
   FailedWriter error sink -> (Err error, writer)
-  ActiveWriter state sink -> case base64-encoder-feed state input of
-    (out, next) -> case stream-write-all sink out of
+  ActiveWriter state sink -> case encoder-feed state input of
+    (out, next) -> case write-all sink out of
       (Err error, advanced) -> (Err error, FailedWriter error advanced)
       (Ok count, advanced) -> (Ok (len input), ActiveWriter next advanced)
 
 -- | Emit the final short quantum and return the underlying sink on either outcome.
 -- This does not flush or close the borrowed sink; later unencoded writes remain possible.
-base64-finish: Base64Writer -> [IO] (Result StreamError Unit, ByteWriter)
-base64-finish writer = case writer of
+finish: Writer -> [IO] (Result StreamError Unit, ByteWriter)
+finish writer = case writer of
   FailedWriter error sink -> (Err error, sink)
-  ActiveWriter state sink -> case stream-write-all sink (base64-encoder-finish state) of
+  ActiveWriter state sink -> case write-all sink (encoder-finish state) of
     (Err error, advanced) -> (Err error, advanced)
     (Ok count, advanced) -> (Ok (), advanced)
 
@@ -78,24 +81,24 @@ u64-to-nat-exact w = case checked-u64-to-i64 w of
 -- | Preserve a terminal error without advancing the underlying source on subsequent positive reads.
 #[diverges]
 failed-reader: StreamError -> ByteReader
-failed-reader error = stream-reader (\n -> if eq-u64 n 0 then (Ok (new 0), failed-reader error) else (Err error, failed-reader error))
+failed-reader error = stream/reader (\n -> if eq-u64 n 0 then (Ok (new 0), failed-reader error) else (Err error, failed-reader error))
 
 -- | Convert a precise codec error into the stream protocol's encoding error vocabulary.
-stream-error: Base64InputError -> StreamError
-stream-error error = StreamEncodingError "base64" (nat-to-u64-clamped (base64-input-error-offset error)) (base64-input-error-message error)
+stream-error: InputError -> StreamError
+stream-error error = EncodingError "base64" (nat-to-u64-clamped (input-error-offset error)) (input-error-message error)
 
 -- | Decode bounded source chunks through EOF, preserving complete output before a later failure.
 -- CR/LF are ignored, strictness follows the selected encoding, and zero reads are inert.
-base64-reader: Base64Encoding -> ByteReader -> ByteReader
-base64-reader encoding source = decoding-reader source (base64-decoder encoding) (new 0) 0 None
+reader: Encoding -> ByteReader -> ByteReader
+reader encoding source = decoding-reader source (decoder encoding) (new 0) 0 None
 
 -- | Carry the advanced source, partial quantum, decoded surplus and delayed failure in one handle.
-decoding-reader: ByteReader -> Base64Decoder -> Bytes -> Nat -> Option StreamError -> ByteReader
-decoding-reader source state pending cursor failure = stream-reader (\n -> read-decoded source state pending cursor failure (u64-to-nat-exact n))
+decoding-reader: ByteReader -> Decoder -> Bytes -> Nat -> Option StreamError -> ByteReader
+decoding-reader source state pending cursor failure = stream/reader (\n -> read-decoded source state pending cursor failure (u64-to-nat-exact n))
 
 -- | Drain only the requested prefix, then surface a delayed error or fetch another bounded chunk.
 #[diverges]
-read-decoded: ByteReader -> Base64Decoder -> Bytes -> Nat -> Option StreamError -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
+read-decoded: ByteReader -> Decoder -> Bytes -> Nat -> Option StreamError -> Nat -> [IO] (Result StreamError Bytes, ByteReader)
 read-decoded source state pending cursor failure n =
   if n == 0 then (Ok (new 0), decoding-reader source state pending cursor failure)
   else if cursor < len pending then
@@ -103,13 +106,13 @@ read-decoded source state pending cursor failure n =
     (Ok (part pending cursor take), decoding-reader source state pending (cursor + take) failure)
   else case failure of
     Some error -> (Err error, failed-reader error)
-    None -> case stream-read source 4096 of
+    None -> case read source 4096 of
       (Err error, advanced) -> (Err error, failed-reader error)
       (Ok input, advanced) ->
-        if len input == 0 then case base64-decoder-finish state of
-          (tail, None) -> stream-read (reader-from-bytes tail) (nat-to-u64-clamped n)
+        if len input == 0 then case decoder-finish state of
+          (tail, None) -> read (reader-from-bytes tail) (nat-to-u64-clamped n)
           (tail, Some error) -> read-decoded advanced state tail 0 (Some (stream-error error)) n
-        else case base64-decoder-feed state input of
-          (out, next) -> case base64-decoder-error next of
+        else case decoder-feed state input of
+          (out, next) -> case decoder-error next of
             None -> read-decoded advanced next out 0 None n
             Some error -> read-decoded advanced next out 0 (Some (stream-error error)) n

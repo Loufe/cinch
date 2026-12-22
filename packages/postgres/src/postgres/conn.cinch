@@ -26,13 +26,13 @@
 
 import data/list as list
 import algebra/bits ((|), (<<))
-import data/array (array-from-list)
+import data/array as array
 import algebra/semigroup ((<>))
 import category/applicative ((<*>))
 import category/functor ((<$>))
 import data/bool
 import data/bytes
-import data/bytes-builder (bb-new, bb-finish, format-u64-dec-bytes)
+import data/bytes-builder (finish, format-u64-dec-bytes)
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
@@ -40,82 +40,83 @@ import data/nat
 import data/option hiding (or-else, from-list, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (DoubleQuoteIdent, quote-ident)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/sql/backend (
   WireFormat, BinaryFormat, WireRow, RowDecoder, decode-col, decode-nullable-col,
-  BackendError, NoRows, ProtocolError, CausalToken,
-  SqlCodec, codec-type-ident, codec-wire-format, codec-encode
+  Error, NoRows, ProtocolError, CausalToken,
+  Codec, codec-type-ident, codec-wire-format, codec-encode
 )
-import effect/stm
+import effect/stm (STM, atomically, tvar-write, tvar-new-io, tvar-read-io)
 import postgres/io
-import postgres/kernel
-import postgres/types
+import postgres/kernel as kernel
+import postgres/types (
+  Postgres, Uuid, OidEntry, OidRegistry, empty-oid-registry, oid-introspection-sql, encode-typed-param)
 import postgres/wire
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 import text/show (show)
 
-export pg-v14, pg-v15, pg-v16, pg-v17, pg-v18, pg-v19
-export PgReadWrite, PgReadOnly, PgReplica
+export v14, v15, v16, v17, v18, v19
+export ReadWrite, ReadOnly, Replica
 export PgReadable, pg-readable-tag
-export PgWritable, pg-writable-tag
-export PgStandby, pg-standby-tag
-export PgIsolation, PgReadCommitted, PgRepeatableRead, PgSerializable
-export PgTxConfig (..), default-tx-config, read-only-tx-config, serializable-ro-tx, render-begin-sql
-export PgStmtKey (..), PgPreparedStmt (..)
-export PgParam (..), pg-param, pg-null-param, pg-opt-param
-export PgConn, conn-raw, conn-actual-version, conn-negotiated-minor, conn-oid-registry
+export Writable, pg-writable-tag
+export Standby, pg-standby-tag
+export Isolation, ReadCommitted, RepeatableRead, Serializable
+export TxConfig (..), default-tx-config, read-only-tx-config, serializable-ro-tx, render-begin-sql
+export StmtKey (..), PreparedStmt (..)
+export Param (..), param, null-param, opt-param
+export Conn, raw, actual-version, negotiated-minor, oid-registry
 export connect-pg-rw, connect-pg-ro, connect-pg-replica, connect-pg-any-rw
-export require-pg-version, widen-pg-version, as-readonly-conn
+export require-pg-version, widen-pg-version, as-readonly
 export close-pg, refresh-oid-registry, alloc-stmt-name
-export conn-query-prepared, conn-exec-prepared
-export conn-query, conn-query-opt, conn-query-one
-export conn-query-versioned, conn-query-opt-versioned, conn-query-one-versioned
-export conn-exec, conn-simple-exec, conn-exec-versioned
-export conn-copy-in, conn-copy-out
-export conn-listen, conn-notify, conn-drain-notifications
-export conn-uuidv7, conn-current-wal-lsn, conn-last-replay-lsn, conn-wait-for-lsn, conn-repack
+export query-prepared, exec-prepared
+export query, query-opt, query-one
+export query-versioned, query-opt-versioned, query-one-versioned
+export exec, simple-exec, exec-versioned
+export copy-in, copy-out
+export listen, notify, drain-notifications
+export uuidv7, current-wal-lsn, last-replay-lsn, wait-for-lsn, repack
 
 -- | PostgreSQL 14 `server_version_num` floor (`140000`).
-pg-v14: { v: Nat | v == 140000 }
-pg-v14 = 140000
+v14: { v: Nat | v == 140000 }
+v14 = 140000
 
 -- | PostgreSQL 15 `server_version_num` floor (`150000`: `MERGE`, `NULLS NOT DISTINCT`).
-pg-v15: { v: Nat | v == 150000 }
-pg-v15 = 150000
+v15: { v: Nat | v == 150000 }
+v15 = 150000
 
 -- | PostgreSQL 16 `server_version_num` floor (`160000`: SQL/JSON constructors `JSON_OBJECT`, `JSON_ARRAY`).
-pg-v16: { v: Nat | v == 160000 }
-pg-v16 = 160000
+v16: { v: Nat | v == 160000 }
+v16 = 160000
 
 -- | PostgreSQL 17 `server_version_num` floor (`170000`: `JSON_TABLE`, `MERGE ... RETURNING`).
-pg-v17: { v: Nat | v == 170000 }
-pg-v17 = 170000
+v17: { v: Nat | v == 170000 }
+v17 = 170000
 
 -- | PostgreSQL 18 `server_version_num` floor (`180000`: `RETURNING WITH (OLD AS ..., NEW AS ...)`,
 -- `VIRTUAL` generated columns, `WITHOUT OVERLAPS` temporal keys, `uuidv7()`, Wire v3.2).
-pg-v18: { v: Nat | v == 180000 }
-pg-v18 = 180000
+v18: { v: Nat | v == 180000 }
+v18 = 180000
 
 -- | PostgreSQL 19 `server_version_num` floor (`190000`: `WAIT FOR LSN`, `REPACK`,
 -- `IGNORE NULLS` / `RESPECT NULLS` windowing, `CHECK (...) NOT ENFORCED`).
-pg-v19: { v: Nat | v == 190000 }
-pg-v19 = 190000
+v19: { v: Nat | v == 190000 }
+v19 = 190000
 
 -- | Access-mode marker: primary read-write database connection.
-data PgReadWrite
+data ReadWrite
   -- | Witness for `PgReadWrite`.
-  | PgReadWrite
+  | ReadWrite
 
 -- | Access-mode marker: read-only session or read-only transaction handle.
-data PgReadOnly
+data ReadOnly
   -- | Witness for `PgReadOnly`.
-  | PgReadOnly
+  | ReadOnly
 
 -- | Access-mode marker: hot-standby streaming replica connection (`in_hot_standby = on`).
-data PgReplica
+data Replica
   -- | Witness for `PgReplica`.
-  | PgReplica
+  | Replica
 
 -- | Capability witness that `access` permits non-mutating reads (`SELECT`, `VALUES`, `COPY TO STDOUT`).
 signature PgReadable access
@@ -123,163 +124,163 @@ signature PgReadable access
   pg-readable-tag: access -> Bool
 
 -- | Primary read-write connections are readable.
-instance PgReadable PgReadWrite
+instance PgReadable ReadWrite
   pg-readable-tag _ = True
 
 -- | Read-only connections are readable.
-instance PgReadable PgReadOnly
+instance PgReadable ReadOnly
   pg-readable-tag _ = True
 
 -- | Streaming replica connections are readable.
-instance PgReadable PgReplica
+instance PgReadable Replica
   pg-readable-tag _ = True
 
 -- | Capability witness that `access` permits mutations, DDL, `COPY FROM STDIN`, `NOTIFY`, and primary WAL queries.
 -- Deliberately uninhabited for `PgReadOnly` and `PgReplica`!
-signature PgWritable access
+signature Writable access
   -- | Write capability witness.
   pg-writable-tag: access -> Bool
 
 -- | Only `PgReadWrite` implements `PgWritable`.
-instance PgWritable PgReadWrite
+instance Writable ReadWrite
   pg-writable-tag _ = True
 
 -- | Capability witness for hot-standby streaming replica operations (`pg_last_wal_replay_lsn()`, standby `WAIT FOR LSN`).
-signature PgStandby access
+signature Standby access
   -- | Standby replica capability witness.
   pg-standby-tag: access -> Bool
 
 -- | `PgReplica` implements `PgStandby`.
-instance PgStandby PgReplica
+instance Standby Replica
   pg-standby-tag _ = True
 
 -- | PostgreSQL transaction isolation level.
-data PgIsolation
+data Isolation
   -- | `ISOLATION LEVEL READ COMMITTED`.
-  | PgReadCommitted
+  | ReadCommitted
   -- | `ISOLATION LEVEL REPEATABLE READ`.
-  | PgRepeatableRead
+  | RepeatableRead
   -- | `ISOLATION LEVEL SERIALIZABLE`.
-  | PgSerializable
+  | Serializable
   deriving (Eq)
 
 -- | Transaction configuration passed to `BEGIN`.
-data PgTxConfig = {
-  isolation: PgIsolation,
+data TxConfig = {
+  isolation: Isolation,
   read-only: Bool,
   deferrable: Bool,
 } deriving (Eq)
 
 -- | Default read-write `READ COMMITTED` transaction options.
-default-tx-config: PgTxConfig
-default-tx-config = PgTxConfig {
-  isolation = PgReadCommitted,
+default-tx-config: TxConfig
+default-tx-config = TxConfig {
+  isolation = ReadCommitted,
   read-only = False,
   deferrable = False,
 }
 
 -- | Read-only `REPEATABLE READ` transaction options (safe for consistent multi-query snapshots on primaries and replicas).
-read-only-tx-config: PgTxConfig
-read-only-tx-config = PgTxConfig {
-  isolation = PgRepeatableRead,
+read-only-tx-config: TxConfig
+read-only-tx-config = TxConfig {
+  isolation = RepeatableRead,
   read-only = True,
   deferrable = False,
 }
 
 -- | `SERIALIZABLE READ ONLY DEFERRABLE` transaction options (zero SSI serialization aborts in PostgreSQL!).
-serializable-ro-tx: PgTxConfig
-serializable-ro-tx = PgTxConfig {
-  isolation = PgSerializable,
+serializable-ro-tx: TxConfig
+serializable-ro-tx = TxConfig {
+  isolation = Serializable,
   read-only = True,
   deferrable = True,
 }
 
 -- | Render `PgTxConfig` to its exact PostgreSQL `BEGIN ...` statement.
-render-begin-sql: PgTxConfig -> String
+render-begin-sql: TxConfig -> String
 render-begin-sql cfg =
   let
     iso = case cfg.isolation of
-      PgReadCommitted -> "ISOLATION LEVEL READ COMMITTED"
-      PgRepeatableRead -> "ISOLATION LEVEL REPEATABLE READ"
-      PgSerializable -> "ISOLATION LEVEL SERIALIZABLE"
+      ReadCommitted -> "ISOLATION LEVEL READ COMMITTED"
+      RepeatableRead -> "ISOLATION LEVEL REPEATABLE READ"
+      Serializable -> "ISOLATION LEVEL SERIALIZABLE"
     rw = if cfg.read-only then " READ ONLY" else " READ WRITE"
     def = if cfg.deferrable then " DEFERRABLE" else ""
   in "BEGIN " <> iso <> rw <> def
 
 -- | Prepared-statement LRU cache key `(sql, param_oids)`.
-data PgStmtKey = {
+data StmtKey = {
   sql: String,
   param-oids: Array U32,
 } deriving (Eq)
 
 -- | Server-side named prepared statement handle stored in a pooled slot's `StmtCache`.
-data PgPreparedStmt = {
+data PreparedStmt = {
   wire-name: String,
   sql: String,
   param-oids: Array U32,
 } deriving (Eq)
 
 -- | Encoded outbound PostgreSQL query parameter pairing resolved `OID`, `WireFormat`, and `Option Bytes`.
-data PgParam = {
+data Param = {
   oid: U32,
   format: WireFormat,
   payload: Option Bytes,
 }
 
 -- | Encode a non-null Cinch value `v` into a binary `PgParam` using `reg` to resolve extension/domain/user OIDs.
-pg-param: forall a. SqlCodec Postgres a => OidRegistry -> a -> PgParam
-pg-param reg v =
+param: forall a. Codec Postgres a => OidRegistry -> a -> Param
+param reg v =
   let (oid, (fmt, pay)) = encode-typed-param reg v (Some v) in
-  PgParam { oid = oid, format = fmt, payload = pay }
+  Param { oid = oid, format = fmt, payload = pay }
 
 -- | Encode a typed SQL `NULL` `PgParam` carrying the resolved OID of `witness`.
-pg-null-param: forall a. SqlCodec Postgres a => OidRegistry -> a -> PgParam
-pg-null-param reg witness =
+null-param: forall a. Codec Postgres a => OidRegistry -> a -> Param
+null-param reg witness =
   let (oid, (fmt, _)) = encode-typed-param reg witness None in
-  PgParam { oid = oid, format = fmt, payload = None }
+  Param { oid = oid, format = fmt, payload = None }
 
 -- | Encode an `Option a` value (`Some v` -> binary payload, `None` -> typed `NULL`) using `witness` for OID lookup.
-pg-opt-param: forall a. SqlCodec Postgres a => OidRegistry -> a -> Option a -> PgParam
-pg-opt-param reg witness opt-v =
+opt-param: forall a. Codec Postgres a => OidRegistry -> a -> Option a -> Param
+opt-param reg witness opt-v =
   let (oid, (fmt, pay)) = encode-typed-param reg witness opt-v in
-  PgParam { oid = oid, format = fmt, payload = pay }
+  Param { oid = oid, format = fmt, payload = pay }
 
 -- | Split `List PgParam` into `(List U32, List (WireFormat, Option Bytes))`.
-unzip-pg-params: list/List PgParam -> (list/List U32, list/List (WireFormat, Option Bytes))
+unzip-pg-params: list/List Param -> (list/List U32, list/List (WireFormat, Option Bytes))
 unzip-pg-params ps =
-  ((\p -> (p: PgParam).oid) <$> ps, (\p -> ((p: PgParam).format, (p: PgParam).payload)) <$> ps)
+  ((\p -> (p: Param).oid) <$> ps, (\p -> ((p: Param).format, (p: Param).payload)) <$> ps)
 
 -- | Dependently-versioned (`ver: Nat`) and access-typed (`access`) PostgreSQL connection handle!
 -- The constructor carries an erased dependent proof `(ver <= actual)` discharged at handshake
 -- via `decide (min-ver <= actual)`, so zero runtime proof overhead is incurred!
-data PgConn (r: Region) (ver: Nat) access
+data Conn (r: Region) (ver: Nat) access
   -- | Internal GADT constructor sealing `(actual: Nat)` and erased proof `(ver <= actual)`.
   | MkPgConn:
       forall (r: Region) (ver: Nat) access.
-      PgRawConn r ->
+      RawConn r ->
       (actual: Nat) ->
       (ver <= actual) ->
       TVar OidRegistry ->
       TVar U64 ->
-      PgConn r ver access
+      Conn r ver access
 
 -- | Access underlying `PgRawConn r` (package-internal protocol transport).
-conn-raw: forall (r: Region) (ver: Nat) access. PgConn r ver access -> PgRawConn r
-conn-raw c = case c of
+raw: forall (r: Region) (ver: Nat) access. Conn r ver access -> RawConn r
+raw c = case c of
   MkPgConn raw actual _ _ _ -> raw
 
 -- | Return the connected server's actual `server_version_num` (`>= ver` by dependent invariant!).
-conn-actual-version: forall (r: Region) (ver: Nat) access. PgConn r ver access -> Nat
-conn-actual-version c = case c of
+actual-version: forall (r: Region) (ver: Nat) access. Conn r ver access -> Nat
+actual-version c = case c of
   MkPgConn _ actual _ _ _ -> actual
 
 
 -- | Return the negotiated PostgreSQL wire protocol minor version (`0` for Wire v3.0 on PG <= 17, `2` for Wire v3.2 on PG >= 18).
-conn-negotiated-minor: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [STM] I32
-conn-negotiated-minor c = raw-negotiated-minor (conn-raw c)
+negotiated-minor: forall (r: Region) (ver: Nat) access. Conn r ver access -> [STM] I32
+negotiated-minor c = raw-negotiated-minor (raw c)
 -- | Read the connection's current `OidRegistry` snapshot.
-conn-oid-registry: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [STM] OidRegistry
-conn-oid-registry c = case c of
+oid-registry: forall (r: Region) (ver: Nat) access. Conn r ver access -> [STM] OidRegistry
+oid-registry c = case c of
   MkPgConn _ actual _ reg-tv _ -> tvar-read-io reg-tv
 
 -- | Seal a `PgRawConn r` at minimum version `min-ver`, verifying `min-ver <= actual` via `decide`!
@@ -287,8 +288,8 @@ conn-oid-registry c = case c of
 seal-conn-at-version:
   forall (r: Region) access.
   (min-ver: Nat) ->
-  PgRawConn r ->
-  [IO, STM] Result (BackendError PgServerError) (PgConn r min-ver access)
+  RawConn r ->
+  [IO, STM] Result (Error ServerError) (Conn r min-ver access)
 seal-conn-at-version min-ver raw = do
   reported <- raw-server-version-num raw
   -- If a deterministic mock stream omitted ParameterStatus "server_version", report `min-ver` only when `reported == 0` on MemoryEndpoint;
@@ -318,9 +319,9 @@ seal-conn-at-version min-ver raw = do
 connect-pg-rw:
   forall (r: Region).
   (min-ver: Nat) ->
-  PgConnectConfig r ->
-  Option (PgByteStream r) ->
-  [IO, STM] Result (BackendError PgServerError) (PgConn r min-ver PgReadWrite, PgCancelToken)
+  ConnectConfig r ->
+  Option (ByteStream r) ->
+  [IO, STM] Result (Error ServerError) (Conn r min-ver ReadWrite, CancelToken)
 connect-pg-rw min-ver cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
@@ -341,9 +342,9 @@ connect-pg-rw min-ver cfg custom-stream =
 connect-pg-ro:
   forall (r: Region).
   (min-ver: Nat) ->
-  PgConnectConfig r ->
-  Option (PgByteStream r) ->
-  [IO, STM] Result (BackendError PgServerError) (PgConn r min-ver PgReadOnly, PgCancelToken)
+  ConnectConfig r ->
+  Option (ByteStream r) ->
+  [IO, STM] Result (Error ServerError) (Conn r min-ver ReadOnly, CancelToken)
 connect-pg-ro min-ver cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
@@ -363,9 +364,9 @@ connect-pg-ro min-ver cfg custom-stream =
 connect-pg-replica:
   forall (r: Region).
   (min-ver: Nat) ->
-  PgConnectConfig r ->
-  Option (PgByteStream r) ->
-  [IO, STM] Result (BackendError PgServerError) (PgConn r min-ver PgReplica, PgCancelToken)
+  ConnectConfig r ->
+  Option (ByteStream r) ->
+  [IO, STM] Result (Error ServerError) (Conn r min-ver Replica, CancelToken)
 connect-pg-replica min-ver cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
@@ -382,9 +383,9 @@ connect-pg-replica min-ver cfg custom-stream =
 #[diverges]
 connect-pg-any-rw:
   forall (r: Region).
-  PgConnectConfig r ->
-  Option (PgByteStream r) ->
-  [IO, STM] Result (BackendError PgServerError) (Sigma (ver: Nat). (PgConn r ver PgReadWrite, PgCancelToken))
+  ConnectConfig r ->
+  Option (ByteStream r) ->
+  [IO, STM] Result (Error ServerError) (Sigma (ver: Nat). (Conn r ver ReadWrite, CancelToken))
 connect-pg-any-rw cfg custom-stream =
   case connect-pg-raw cfg custom-stream of
     Err e -> Err e
@@ -410,8 +411,8 @@ connect-pg-any-rw cfg custom-stream =
 require-pg-version:
   forall (r: Region) (cur_v: Nat) access.
   (req-ver: Nat) ->
-  PgConn r cur_v access ->
-  Option (PgConn r req-ver access)
+  Conn r cur_v access ->
+  Option (Conn r req-ver access)
 require-pg-version req-ver conn = case conn of
   MkPgConn raw actual _ reg-tv seq-tv ->
     case decide (req-ver <= actual) of
@@ -423,25 +424,25 @@ widen-pg-version:
   forall (r: Region) (hi: Nat) access.
   (lo <= hi) =>
   (lo: Nat) ->
-  PgConn r hi access ->
-  Option (PgConn r lo access)
+  Conn r hi access ->
+  Option (Conn r lo access)
 widen-pg-version lo conn = require-pg-version lo conn
 
 -- | Zero-cost capability downgrade viewing any `PgReadable` connection (`PgReadWrite` or `PgReplica`)
 -- as a strictly read-only `PgConn r ver PgReadOnly` so callees cannot mutate through it!
-as-readonly-conn:
+as-readonly:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
-  PgConn r ver PgReadOnly
-as-readonly-conn conn = case conn of
+  Conn r ver access ->
+  Conn r ver ReadOnly
+as-readonly conn = case conn of
   MkPgConn raw actual ver-proof reg-tv seq-tv ->
     MkPgConn raw actual ver-proof reg-tv seq-tv
 
 -- | Gracefully close `conn`.
 #[diverges]
-close-pg: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [IO, STM] Result (BackendError PgServerError) Unit
-close-pg conn = raw-close-conn (conn-raw conn)
+close-pg: forall (r: Region) (ver: Nat) access. Conn r ver access -> [IO, STM] Result (Error ServerError) Unit
+close-pg conn = raw-close-conn (raw conn)
 
 -- | Construct an `OidEntry` from decoded `oid-introspection-sql` columns.
 mk-oid-entry: I32 -> I32 -> I32 -> String -> String -> Option String -> OidEntry
@@ -470,19 +471,19 @@ oid-entry-decoder =
 refresh-oid-registry:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
-  [IO, STM] Result (BackendError PgServerError) OidRegistry
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) OidRegistry
 refresh-oid-registry conn = case conn of
   MkPgConn raw actual _ reg-tv _ ->
     case raw-extended-query Postgres raw "" oid-introspection-sql True list/Nil list/Nil oid-entry-decoder of
       Err e -> Err e
       Ok (entries, _) -> do
-        let reg = OidRegistry { entries = array-from-list entries }
+        let reg = OidRegistry { entries = array/from-list entries }
         _ <- atomically (tvar-write reg-tv reg)
         Ok reg
 
 -- | Allocate a unique connection-local server prepared statement name (`"cinch_s_1"`, `"cinch_s_2"`, ...).
-alloc-stmt-name: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [STM] String
+alloc-stmt-name: forall (r: Region) (ver: Nat) access. Conn r ver access -> [STM] String
 alloc-stmt-name conn = case conn of
   MkPgConn _ actual _ _ seq-tv -> do
     seq <- tvar-read-io seq-tv
@@ -492,77 +493,77 @@ alloc-stmt-name conn = case conn of
 
 -- | Execute a read-only named or unnamed Extended Query (`PgReadable access =>`).
 #[diverges]
-conn-query-prepared:
+query-prepared:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
   String ->
   Bool ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) (list/List a)
-conn-query-prepared conn stmt-name sql needs-parse params decoder =
+  [IO, STM] Result (Error ServerError) (list/List a)
+query-prepared conn stmt-name sql needs-parse params decoder =
   let (oids, wire-ps) = unzip-pg-params params in
   (\(rows, _) -> rows)
-    <$> raw-extended-query Postgres (conn-raw conn) stmt-name sql needs-parse oids wire-ps decoder
+    <$> raw-extended-query Postgres (raw conn) stmt-name sql needs-parse oids wire-ps decoder
 
 -- | Execute a mutating named or unnamed Extended Query (`PgWritable access =>` - statically rejects `PgReadOnly` and `PgReplica`!).
 #[diverges]
-conn-exec-prepared:
+exec-prepared:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
-  PgConn r ver access ->
+  Writable access =>
+  Conn r ver access ->
   String ->
   String ->
   Bool ->
-  list/List PgParam ->
-  [IO, STM] Result (BackendError PgServerError) PgExecMeta
-conn-exec-prepared conn stmt-name sql needs-parse params =
+  list/List Param ->
+  [IO, STM] Result (Error ServerError) ExecMeta
+exec-prepared conn stmt-name sql needs-parse params =
   let (oids, wire-ps) = unzip-pg-params params in
-  raw-extended-exec Postgres (conn-raw conn) stmt-name sql needs-parse oids wire-ps
+  raw-extended-exec Postgres (raw conn) stmt-name sql needs-parse oids wire-ps
 
 -- | Execute a read-only parameterized binary Extended Query returning `List a` (`PgReadable access =>`).
 #[diverges]
-conn-query:
+query:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) (list/List a)
-conn-query conn sql params decoder =
-  conn-query-prepared conn "" sql True params decoder
+  [IO, STM] Result (Error ServerError) (list/List a)
+query conn sql params decoder =
+  query-prepared conn "" sql True params decoder
 
 -- | Execute a read-only parameterized binary Extended Query returning `Option a` (`ZeroOrOne`).
 #[diverges]
-conn-query-opt:
+query-opt:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) (Option a)
-conn-query-opt conn sql params decoder =
-  case conn-query conn sql params decoder of
+  [IO, STM] Result (Error ServerError) (Option a)
+query-opt conn sql params decoder =
+  case query conn sql params decoder of
     Err e -> Err e
     Ok list/Nil -> Ok None
     Ok (list/Cons first _) -> Ok (Some first)
 
 -- | Execute a read-only parameterized binary Extended Query returning `a` (`ExactlyOne`).
 #[diverges]
-conn-query-one:
+query-one:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) a
-conn-query-one conn sql params decoder =
-  case conn-query conn sql params decoder of
+  [IO, STM] Result (Error ServerError) a
+query-one conn sql params decoder =
+  case query conn sql params decoder of
     Err e -> Err e
     Ok list/Nil -> Err NoRows
     Ok (list/Cons first _) -> Ok first
@@ -570,147 +571,147 @@ conn-query-one conn sql params decoder =
 -- | Version-gated read query (`(req-ver <= ver) =>`) invoked by `sql!{ ... }` and `PgSelect` when a query uses
 -- version-specific SQL features (e.g. `JSON_TABLE` >= 170000 or `IGNORE NULLS` >= 190000)!
 #[diverges]
-conn-query-versioned:
+query-versioned:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
   (req-ver <= ver) =>
   (req-ver: Nat) ->
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) (list/List a)
-conn-query-versioned _ conn sql params decoder =
-  conn-query conn sql params decoder
+  [IO, STM] Result (Error ServerError) (list/List a)
+query-versioned _ conn sql params decoder =
+  query conn sql params decoder
 
 -- | Version-gated `ZeroOrOne` read query (`(req-ver <= ver) =>`).
 #[diverges]
-conn-query-opt-versioned:
+query-opt-versioned:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
   (req-ver <= ver) =>
   (req-ver: Nat) ->
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) (Option a)
-conn-query-opt-versioned _ conn sql params decoder =
-  conn-query-opt conn sql params decoder
+  [IO, STM] Result (Error ServerError) (Option a)
+query-opt-versioned _ conn sql params decoder =
+  query-opt conn sql params decoder
 
 -- | Version-gated `ExactlyOne` read query (`(req-ver <= ver) =>`).
 #[diverges]
-conn-query-one-versioned:
+query-one-versioned:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
   (req-ver <= ver) =>
   (req-ver: Nat) ->
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
+  list/List Param ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) a
-conn-query-one-versioned _ conn sql params decoder =
-  conn-query-one conn sql params decoder
+  [IO, STM] Result (Error ServerError) a
+query-one-versioned _ conn sql params decoder =
+  query-one conn sql params decoder
 
 -- | Execute a mutating `INSERT` / `UPDATE` / `DELETE` / DDL statement (`PgWritable access =>` - rejected on `PgReadOnly` and `PgReplica`!).
 #[diverges]
-conn-exec:
+exec:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
-  PgConn r ver access ->
+  Writable access =>
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
-  [IO, STM] Result (BackendError PgServerError) PgExecMeta
-conn-exec conn sql params =
-  conn-exec-prepared conn "" sql True params
+  list/List Param ->
+  [IO, STM] Result (Error ServerError) ExecMeta
+exec conn sql params =
+  exec-prepared conn "" sql True params
 
 
 -- | Execute a mutating or multi-statement Simple Query (`'Q'`, e.g. `BEGIN`, `COMMIT`, multi-statement DDL) on a `PgWritable` connection.
 #[diverges]
-conn-simple-exec:
+simple-exec:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
-  PgConn r ver access ->
+  Writable access =>
+  Conn r ver access ->
   String ->
-  [IO, STM] Result (BackendError PgServerError) PgExecMeta
-conn-simple-exec conn sql =
-  raw-simple-exec (conn-raw conn) sql
+  [IO, STM] Result (Error ServerError) ExecMeta
+simple-exec conn sql =
+  raw-simple-exec (raw conn) sql
 -- | Version-gated mutating statement (`PgWritable access =>`, `(req-ver <= ver) =>`) for `MERGE` (>= 150000),
 -- `RETURNING WITH (OLD AS ..., NEW AS ...)` (>= 180000), `WITHOUT OVERLAPS` (>= 180000), etc.!
 #[diverges]
-conn-exec-versioned:
+exec-versioned:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
+  Writable access =>
   (req-ver <= ver) =>
   (req-ver: Nat) ->
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgParam ->
-  [IO, STM] Result (BackendError PgServerError) PgExecMeta
-conn-exec-versioned _ conn sql params =
-  conn-exec conn sql params
+  list/List Param ->
+  [IO, STM] Result (Error ServerError) ExecMeta
+exec-versioned _ conn sql params =
+  exec conn sql params
 
 -- | Stream rows into PostgreSQL via binary `COPY <table> FROM STDIN (FORMAT binary)` (`PgWritable access =>`!).
 #[diverges]
-conn-copy-in:
+copy-in:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
-  PgConn r ver access ->
+  Writable access =>
+  Conn r ver access ->
   String ->
   list/List (list/List (Option Bytes)) ->
-  [IO, STM] Result (BackendError PgServerError) PgExecMeta
-conn-copy-in conn copy-sql rows = raw-copy-in-binary (conn-raw conn) copy-sql rows
+  [IO, STM] Result (Error ServerError) ExecMeta
+copy-in conn copy-sql rows = raw-copy-in-binary (raw conn) copy-sql rows
 
 -- | Stream rows out of PostgreSQL via binary `COPY <table_or_query> TO STDOUT (FORMAT binary)` (`PgReadable access =>`).
 #[diverges]
-conn-copy-out:
+copy-out:
   forall a (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  list/List PgFieldDesc ->
+  list/List FieldDesc ->
   RowDecoder Postgres a ->
-  [IO, STM] Result (BackendError PgServerError) (list/List a)
-conn-copy-out conn copy-sql fields decoder =
-  raw-copy-out-binary Postgres (conn-raw conn) copy-sql fields decoder
+  [IO, STM] Result (Error ServerError) (list/List a)
+copy-out conn copy-sql fields decoder =
+  raw-copy-out-binary Postgres (raw conn) copy-sql fields decoder
 
 -- | Subscribe `conn` to `LISTEN <channel>` (`PgReadable access =>`; `LISTEN` works on primaries; `postgres/kernel` tracks `dirty-listen`).
 #[diverges]
-conn-listen:
+listen:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgConn r ver access ->
+  Conn r ver access ->
   String ->
-  [IO, STM] Result (BackendError PgServerError) Unit
-conn-listen conn channel = raw-listen (conn-raw conn) channel
+  [IO, STM] Result (Error ServerError) Unit
+listen conn channel = raw-listen (raw conn) channel
 
 -- | Publish `(channel, payload)` via `pg_notify($1, $2)` (`PgWritable access =>` - PostgreSQL forbids `NOTIFY` on hot-standby replicas!).
 #[diverges]
-conn-notify:
+notify:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
-  PgConn r ver access ->
+  Writable access =>
+  Conn r ver access ->
   String ->
   String ->
-  [IO, STM] Result (BackendError PgServerError) Unit
-conn-notify conn channel payload = raw-notify (conn-raw conn) channel payload
+  [IO, STM] Result (Error ServerError) Unit
+notify conn channel payload = raw-notify (raw conn) channel payload
 
 -- | Atomically drain buffered asynchronous `PgNotification` events on `conn`.
-conn-drain-notifications: forall (r: Region) (ver: Nat) access. PgConn r ver access -> [STM] list/List PgNotification
-conn-drain-notifications conn = raw-drain-notifications (conn-raw conn)
+drain-notifications: forall (r: Region) (ver: Nat) access. Conn r ver access -> [STM] list/List Notification
+drain-notifications conn = raw-drain-notifications (raw conn)
 
 -- | Generate a time-ordered RFC 9562 UUIDv7 on the server via PostgreSQL 18+ built-in `uuidv7()`!
 -- Statically requires `(180000 <= ver)` (compile-time error on PostgreSQL <= 17!).
 #[diverges]
-conn-uuidv7:
+uuidv7:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
   (180000 <= ver) =>
-  PgConn r ver access ->
-  [IO, STM] Result (BackendError PgServerError) Uuid
-conn-uuidv7 conn =
-  conn-query-one conn "SELECT uuidv7()" list/Nil (decode-col 0)
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) Uuid
+uuidv7 conn =
+  query-one conn "SELECT uuidv7()" list/Nil (decode-col 0)
 
 -- | Capture the primary's current write WAL position via `pg_current_wal_lsn()::text`!
 -- Statically requires `PgWritable access` because PostgreSQL rejects `pg_current_wal_lsn()` during recovery on replicas!
@@ -741,52 +742,52 @@ mk-pg-causal-token s =
   in CausalToken { lsn = (hi << 32) | lo, gtid = s }
 
 #[diverges]
-conn-current-wal-lsn:
+current-wal-lsn:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgWritable access =>
-  PgConn r ver access ->
-  [IO, STM] Result (BackendError PgServerError) (CausalToken Postgres)
-conn-current-wal-lsn conn =
+  Writable access =>
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) (CausalToken Postgres)
+current-wal-lsn conn =
   mk-pg-causal-token
-    <$> conn-query-one conn "SELECT pg_current_wal_lsn()::text" list/Nil (decode-col 0)
+    <$> query-one conn "SELECT pg_current_wal_lsn()::text" list/Nil (decode-col 0)
 
 -- | Query a hot-standby replica's last replayed WAL position via `pg_last_wal_replay_lsn()::text` (`PgStandby access =>`)!
 #[diverges]
-conn-last-replay-lsn:
+last-replay-lsn:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
-  PgStandby access =>
-  PgConn r ver access ->
-  [IO, STM] Result (BackendError PgServerError) (Option (CausalToken Postgres))
-conn-last-replay-lsn conn =
+  Standby access =>
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) (Option (CausalToken Postgres))
+last-replay-lsn conn =
   (\opt -> mk-pg-causal-token <$> opt)
-    <$> conn-query-one conn "SELECT pg_last_wal_replay_lsn()::text" list/Nil (decode-nullable-col 0)
+    <$> query-one conn "SELECT pg_last_wal_replay_lsn()::text" list/Nil (decode-nullable-col 0)
 
 -- | Execute PostgreSQL 19 `WAIT FOR LSN '<lsn>'` causal read-your-writes barrier!
 -- Statically requires `(190000 <= ver)` (compile-time error on PostgreSQL <= 18!).
 #[diverges]
-conn-wait-for-lsn:
+wait-for-lsn:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
   (190000 <= ver) =>
-  PgConn r ver access ->
+  Conn r ver access ->
   CausalToken Postgres ->
-  [IO, STM] Result (BackendError PgServerError) Unit
-conn-wait-for-lsn conn tok =
-  (\_ -> ()) <$> raw-simple-exec (conn-raw conn) ("WAIT FOR LSN '" <> tok.gtid <> "'")
+  [IO, STM] Result (Error ServerError) Unit
+wait-for-lsn conn tok =
+  (\_ -> ()) <$> raw-simple-exec (raw conn) ("WAIT FOR LSN '" <> tok.gtid <> "'")
 -- | Execute PostgreSQL 19 `REPACK [<table> [USING INDEX <idx>]]` online table compaction!
 -- Statically requires BOTH `PgWritable access` (forbids replicas/read-only) AND `(190000 <= ver)` (compile-time error on PostgreSQL <= 18!).
 #[diverges]
-conn-repack:
+repack:
   forall (r: Region) (ver: Nat) access.
-  PgWritable access =>
+  Writable access =>
   (190000 <= ver) =>
-  PgConn r ver access ->
+  Conn r ver access ->
   Option String ->
   Option String ->
-  [IO, STM] Result (BackendError PgServerError) PgExecMeta
-conn-repack conn table-opt index-opt =
+  [IO, STM] Result (Error ServerError) ExecMeta
+repack conn table-opt index-opt =
   let
     sql = case (table-opt, index-opt) of
       (Some tbl, Some idx) ->
@@ -794,4 +795,4 @@ conn-repack conn table-opt index-opt =
       (Some tbl, None) ->
         "REPACK " <> quote-ident DoubleQuoteIdent tbl
       _ -> "REPACK"
-  in raw-simple-exec (conn-raw conn) sql
+  in raw-simple-exec (raw conn) sql

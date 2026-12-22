@@ -60,6 +60,7 @@
 --   matter for interpreting a POSIX TZ string without rules against
 --   another file, which nothing here does.
 
+import data/time/zone as zone
 import data/bytes as bytes
 import data/bool as bool
 import algebra/arithmetic
@@ -69,36 +70,36 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 import relation/eq
 import relation/ord
-import data/time/offset
-import data/time/zone
-import data/time/zone/posix
+import data/time/offset (from-seconds)
+import data/time/zone hiding (utc, UnsortedTransitions, TypeIndexOutOfRange, name, offset-at, info-at, to-ambiguous, next-transition, previous-transition, info-at-unix-seconds, next-transition-unix-seconds, previous-transition-unix-seconds)
+import data/time/zone/posix hiding (BadOffset, offset-at, info-at, to-ambiguous, next-transition, previous-transition, info-at-unix-seconds, next-transition-unix-seconds, previous-transition-unix-seconds)
 
-export TzifError, TzifTruncated, TzifBadMagic, TzifUnsupportedVersion
-export TzifNoLocalTimeTypes, TzifTypeIndexOutOfRange
-export TzifUnsortedTransitions, TzifBadOffset, TzifBadDstFlag
-export TzifAbbreviationOutOfRange, TzifBadAbbreviation
-export TzifLeapSeconds, TzifMalformedFooter, TzifBadFooter
-export parse-tzif
+export Error, Truncated, BadMagic, UnsupportedVersion
+export NoLocalTimeTypes, TypeIndexOutOfRange
+export UnsortedTransitions, BadOffset, BadDstFlag
+export AbbreviationOutOfRange, BadAbbreviation
+export LeapSeconds, MalformedFooter, BadFooter
+export parse
 
 
 -- Why bytes are not a usable TZif file (the header's list).
-data TzifError
-  | TzifTruncated: TzifError
-  | TzifBadMagic: TzifError
-  | TzifUnsupportedVersion: TzifError
-  | TzifNoLocalTimeTypes: TzifError
-  | TzifTypeIndexOutOfRange: TzifError
-  | TzifUnsortedTransitions: TzifError
-  | TzifBadOffset: TzifError
-  | TzifBadDstFlag: TzifError
-  | TzifAbbreviationOutOfRange: TzifError
-  | TzifBadAbbreviation: TzifError
-  | TzifLeapSeconds: TzifError
-  | TzifMalformedFooter: TzifError
-  | TzifBadFooter: PosixTzError -> TzifError
+data Error
+  | Truncated: Error
+  | BadMagic: Error
+  | UnsupportedVersion: Error
+  | NoLocalTimeTypes: Error
+  | TypeIndexOutOfRange: Error
+  | UnsortedTransitions: Error
+  | BadOffset: Error
+  | BadDstFlag: Error
+  | AbbreviationOutOfRange: Error
+  | BadAbbreviation: Error
+  | LeapSeconds: Error
+  | MalformedFooter: Error
+  | BadFooter: TzError -> Error
 
 -- -----------------------------------------------------------------
 -- Bounds-checked readers. Positions are machine words; a file
@@ -219,50 +220,50 @@ collect-indices b base i acc =
   else collect-indices b base (wrapping-sub-i64 i 1) (Cons (byte b (wrapping-add-i64 base i)) acc)
 
 -- Local time type `k`: offset, daylight flag, abbreviation.
-read-type: Bytes -> I64 -> I64 -> I64 -> I64 -> Result TzifError OffsetInfo
+read-type: Bytes -> I64 -> I64 -> I64 -> I64 -> Result Error OffsetInfo
 read-type b types-at chars-at chars k =
   let p = wrapping-add-i64 types-at (wrapping-mul-i64 k 6) in
   let flag = byte b (wrapping-add-i64 p 4) in
   let at = byte b (wrapping-add-i64 p 5) in
-  case offset-from-seconds (be-i32 b p) of
-    None -> Err TzifBadOffset
+  case from-seconds (be-i32 b p) of
+    None -> Err BadOffset
     Some o ->
-      if gt-i64 flag 1 then Err TzifBadDstFlag
-      else if ge-i64 at chars then Err TzifAbbreviationOutOfRange
+      if gt-i64 flag 1 then Err BadDstFlag
+      else if ge-i64 at chars then Err AbbreviationOutOfRange
       else
         let start = wrapping-add-i64 chars-at at in
         let stop = find-byte b 0 start (wrapping-add-i64 chars-at chars) in
-        if lt-i64 stop 0 then Err TzifAbbreviationOutOfRange
+        if lt-i64 stop 0 then Err AbbreviationOutOfRange
         else case slice-bytes b start stop of
-          None -> Err TzifAbbreviationOutOfRange
+          None -> Err AbbreviationOutOfRange
           Some raw -> case from-bytes raw of
-            None -> Err TzifBadAbbreviation
+            None -> Err BadAbbreviation
             Some abbr -> Ok (offset-info o (eq-i64 flag 1) abbr)
 
 -- Types `k` down to 0, consed onto `acc`.
 #[diverges]
-collect-types: Bytes -> I64 -> I64 -> I64 -> I64 -> List OffsetInfo -> Result TzifError (List OffsetInfo)
+collect-types: Bytes -> I64 -> I64 -> I64 -> I64 -> List OffsetInfo -> Result Error (List OffsetInfo)
 collect-types b types-at chars-at chars k acc =
   if lt-i64 k 0 then Ok acc
   else case read-type b types-at chars-at chars k of
     Err e -> Err e
     Ok info -> collect-types b types-at chars-at chars (wrapping-sub-i64 k 1) (Cons info acc)
 
-table-error: ZoneTableError -> TzifError
+table-error: TableError -> Error
 table-error e = case e of
-  ZoneNoTypes -> TzifNoLocalTimeTypes
+  NoTypes -> NoLocalTimeTypes
   -- Unreachable: both lists are built from the same count.
-  ZoneLengthMismatch -> TzifTruncated
-  ZoneUnsortedTransitions -> TzifUnsortedTransitions
-  ZoneTypeIndexOutOfRange -> TzifTypeIndexOutOfRange
+  LengthMismatch -> Truncated
+  zone/UnsortedTransitions -> UnsortedTransitions
+  zone/TypeIndexOutOfRange -> TypeIndexOutOfRange
 
 -- The zone of the data block at `base` (whose extent the caller has
 -- checked), with `width`-byte instants and the given tail rule.
-read-block: String -> Bytes -> I64 -> I64 -> Header -> Option PosixRule -> Result TzifError TimeZone
+read-block: String -> Bytes -> I64 -> I64 -> Header -> Option PosixRule -> Result Error Zone
 read-block name b base width h tail = case h of
   MkHeader _ _ leap time types chars ->
-    if gt-i64 leap 0 then Err TzifLeapSeconds
-    else if eq-i64 types 0 then Err TzifNoLocalTimeTypes
+    if gt-i64 leap 0 then Err LeapSeconds
+    else if eq-i64 types 0 then Err NoLocalTimeTypes
     else
       let idx-at = wrapping-add-i64 base (wrapping-mul-i64 time width) in
       let types-at = wrapping-add-i64 idx-at time in
@@ -272,7 +273,7 @@ read-block name b base width h tail = case h of
         Ok infos ->
           let instants = collect-instants b base width (wrapping-sub-i64 time 1) Nil in
           let indices = collect-indices b idx-at (wrapping-sub-i64 time 1) Nil in
-          case zone-from-table name instants indices infos tail of
+          case from-table name instants indices infos tail of
             Err e -> Err (table-error e)
             Ok z -> Ok z
 
@@ -282,20 +283,20 @@ read-block name b base width h tail = case h of
 
 -- The footer at `f`: newline, TZ string, newline. An empty string
 -- means no rule.
-read-footer: Bytes -> I64 -> Result TzifError (Option PosixRule)
+read-footer: Bytes -> I64 -> Result Error (Option PosixRule)
 read-footer b f =
   let len = length-of b in
-  if ge-i64 f len then Err TzifTruncated
-  else if ne-i64 (byte b f) 10 then Err TzifMalformedFooter
+  if ge-i64 f len then Err Truncated
+  else if ne-i64 (byte b f) 10 then Err MalformedFooter
   else
     let start = wrapping-add-i64 f 1 in
     let stop = find-byte b 10 start len in
-    if lt-i64 stop 0 then Err TzifTruncated
+    if lt-i64 stop 0 then Err Truncated
     else if eq-i64 stop start then Ok None
     else case slice-bytes b start stop of
-      None -> Err TzifTruncated
-      Some raw -> case parse-posix-tz-bytes raw of
-        Err e -> Err (TzifBadFooter e)
+      None -> Err Truncated
+      Some raw -> case parse-tz-bytes raw of
+        Err e -> Err (BadFooter e)
         Ok r -> Ok (Some r)
 
 -- -----------------------------------------------------------------
@@ -303,34 +304,34 @@ read-footer b f =
 -- -----------------------------------------------------------------
 
 -- Version 2 and later: skip the first block, read the second.
-read-second: String -> Bytes -> I64 -> Result TzifError TimeZone
+read-second: String -> Bytes -> I64 -> Result Error Zone
 read-second name b p2 =
   let len = length-of b in
-  if lt-i64 len (wrapping-add-i64 p2 44) then Err TzifTruncated
-  else if bool/not (has-magic b p2) then Err TzifBadMagic
+  if lt-i64 len (wrapping-add-i64 p2 44) then Err Truncated
+  else if bool/not (has-magic b p2) then Err BadMagic
   else
     let h = read-header b p2 in
     let base = wrapping-add-i64 p2 44 in
     let footer-at = wrapping-add-i64 base (block-size h 8) in
-    if lt-i64 len footer-at then Err TzifTruncated
+    if lt-i64 len footer-at then Err Truncated
     else case read-footer b footer-at of
       Err e -> Err e
       Ok tail -> read-block name b base 8 h tail
 
 -- A `TimeZone` named `name` from the bytes of a TZif file (the
 -- header's format and refusals).
-parse-tzif: String -> Bytes -> Result TzifError TimeZone
-parse-tzif name b =
+parse: String -> Bytes -> Result Error Zone
+parse name b =
   let len = length-of b in
-  if lt-i64 len 4 then Err TzifTruncated
-  else if bool/not (has-magic b 0) then Err TzifBadMagic
-  else if lt-i64 len 44 then Err TzifTruncated
+  if lt-i64 len 4 then Err Truncated
+  else if bool/not (has-magic b 0) then Err BadMagic
+  else if lt-i64 len 44 then Err Truncated
   else
     let version = byte b 4 in
     let h = read-header b 0 in
     if eq-i64 version 0 then
-      (if lt-i64 len (wrapping-add-i64 44 (block-size h 4)) then Err TzifTruncated
+      (if lt-i64 len (wrapping-add-i64 44 (block-size h 4)) then Err Truncated
        else read-block name b 44 4 h None)
     else if ge-i64 version 50 && le-i64 version 52 then
       read-second name b (wrapping-add-i64 44 (block-size h 4))
-    else Err TzifUnsupportedVersion
+    else Err UnsupportedVersion

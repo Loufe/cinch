@@ -15,12 +15,12 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 
-export path-clean, path-base, path-dir, path-ext, path-is-absolute, path-join, path-split
-export PathPatternError, InvalidPathPattern, path-pattern-error-message
-export PathPattern, path-pattern, path-pattern-match, path-match
+export clean, base, dir, ext, is-absolute, join, split
+export PatternError, InvalidPathPattern, pattern-error-message
+export Pattern, pattern, pattern-match, match
 
 -- | Length of a Bytes buffer as U64.
 bytes-len-u64: Bytes -> U64
@@ -269,12 +269,12 @@ after-last-slash input end =
     None -> 0
 
 -- | Whether a path starts with /; no normalization or filesystem lookup is performed.
-path-is-absolute: String -> Bool
-path-is-absolute path = case char-at path 0 of Some char -> eq-u32 (to-u32 char) 47; None -> False
+is-absolute: String -> Bool
+is-absolute path = case char-at path 0 of Some char -> eq-u32 (to-u32 char) 47; None -> False
 
 -- | Return the final nonempty component, / for slash-only paths, and . for empty input.
-path-base: String -> String
-path-base path =
+base: String -> String
+base path =
   let
     input = to-bytes path
     n = bytes-len-u64 input
@@ -283,14 +283,14 @@ path-base path =
   else text-interval input (after-last-slash input end) end
 
 -- | Split immediately after the final slash, preserving repeated and trailing separators.
-path-split: String -> (String, String)
-path-split path =
+split: String -> (String, String)
+split path =
   let input = to-bytes path in let n = bytes-len-u64 input in
   let at = after-last-slash input n in (text-interval input 0 at, text-interval input at n)
 
 -- | Return the cleaned directory portion, using . when no directory is present.
-path-dir: String -> String
-path-dir path =
+dir: String -> String
+dir path =
   let input = to-bytes path in clean-bytes (interval input 0 (after-last-slash input (bytes-len-u64 input)))
 
 -- | Find the final dot in the last component, stopping at a slash.
@@ -303,13 +303,13 @@ extension-start input end =
 
 -- | Return the final dot and following bytes of the last component, or empty text.
 -- Leading dots count as extensions; a path ending in / has no extension.
-path-ext: String -> String
-path-ext path = let input = to-bytes path in let n = bytes-len-u64 input in text-interval input (extension-start input n) n
+ext: String -> String
+ext path = let input = to-bytes path in let n = bytes-len-u64 input in text-interval input (extension-start input n) n
 
 -- | Lexically collapse separators and dot components; an empty result becomes .
 -- Rooted parent components stop at /; leading relative parent components are retained.
-path-clean: String -> String
-path-clean path = clean-bytes (to-bytes path)
+clean: String -> String
+clean path = clean-bytes (to-bytes path)
 
 -- | Clean an owned input byte buffer into one private output stack of at most its length.
 clean-bytes: Bytes -> String
@@ -396,20 +396,20 @@ join-into elements out at seen = case elements of
 
 -- | Join nonempty path elements with / and clean the result; all-empty input returns empty text.
 -- Later absolute-looking elements do not discard preceding elements.
-path-join: List String -> String
-path-join elements =
+join: List String -> String
+join elements =
   let n = join-size elements 0 False in
   if eq-u64 n 0 then empty else
     let out = alloc-bytes-u64 n in let copied = join-into elements out 0 False in clean-bytes out
 
 -- | A shell pattern contains an incomplete escape or malformed Unicode range class.
-data PathPatternError
+data PatternError
   -- | The complete pattern cannot be interpreted by the shell-pattern grammar.
-  | InvalidPathPattern: PathPatternError
+  | InvalidPathPattern: PatternError
 
 -- | Render the stable malformed-pattern diagnostic.
-path-pattern-error-message: PathPatternError -> String
-path-pattern-error-message error = "syntax error in pattern"
+pattern-error-message: PatternError -> String
+pattern-error-message error = "syntax error in pattern"
 
 -- | One private compiled matching term; literal byte runs preserve exact UTF-8 wire values.
 data PathTerm
@@ -423,9 +423,9 @@ data PathTerm
   | GlobClass: Bool -> List (U32, U32) -> PathTerm
 
 -- | An immutable, fully checked shell pattern reusable across independent path names.
-data PathPattern
+data Pattern
   -- | Private complete list of compiled terms and owned literal buffers.
-  | CompiledPattern: List PathTerm -> PathPattern
+  | CompiledPattern: List PathTerm -> Pattern
 
 -- | Find the next metacharacter with a machine-counter SIMD loop.
 literal-end: Bytes -> U64 -> U64
@@ -436,12 +436,12 @@ literal-end pattern at =
     None -> wrapping-i64-to-u64 len
 
 -- | Parse a complete pattern, rejecting malformed suffixes even when an earlier term cannot match.
-path-pattern: String -> Result PathPatternError PathPattern
-path-pattern pattern = parse-pattern (to-bytes pattern) 0 Nil
+pattern: String -> Result PatternError Pattern
+pattern pattern = parse-pattern (to-bytes pattern) 0 Nil
 
 -- | Build matching terms without exposing mutable pattern or lookup storage.
 #[diverges]
-parse-pattern: Bytes -> U64 -> List PathTerm -> Result PathPatternError PathPattern
+parse-pattern: Bytes -> U64 -> List PathTerm -> Result PatternError Pattern
 parse-pattern pattern at reversed =
   let plen = bytes-len-u64 pattern in
   if lt-u64 at plen then
@@ -467,7 +467,7 @@ width-to-u64: Nat -> U64
 width-to-u64 w = if w <= 4 then wrapping-i64-to-u64 (to-i64 w) else 1
 
 -- | Parse one optionally escaped class scalar, requiring a following range delimiter.
-class-scalar: Bytes -> U64 -> Result PathPatternError (U32, U64)
+class-scalar: Bytes -> U64 -> Result PatternError (U32, U64)
 class-scalar pattern at =
   let plen = bytes-len-u64 pattern in
   if lt-u64 at plen then
@@ -490,7 +490,7 @@ non-empty-ranges xs = case xs of
 
 -- | Parse a nonempty range union through its closing bracket; descending ranges remain empty ranges.
 #[diverges]
-parse-class: Bytes -> U64 -> List (U32, U32) -> Result PathPatternError (U64, List (U32, U32))
+parse-class: Bytes -> U64 -> List (U32, U32) -> Result PatternError (U64, List (U32, U32))
 parse-class pattern at reversed =
   let plen = bytes-len-u64 pattern in
   if lt-u64 at plen then
@@ -620,11 +620,11 @@ match-terms terms name at = case drop-stars terms False of
 
 -- | Match a reusable checked pattern against an entire path name.
 -- Pattern state and path text remain immutable across repeated calls.
-path-pattern-match: PathPattern -> String -> Bool
-path-pattern-match pattern name = case pattern of CompiledPattern terms -> match-terms terms (to-bytes name) 0
+pattern-match: Pattern -> String -> Bool
+pattern-match pattern name = case pattern of CompiledPattern terms -> match-terms terms (to-bytes name) 0
 
 -- | Check and match a shell pattern against the entire UTF-8 path name.
-path-match: String -> String -> Result PathPatternError Bool
-path-match pattern name = case path-pattern pattern of
+match: String -> String -> Result PatternError Bool
+match pattern name = case text/path/pattern pattern of
   Err error -> Err error
-  Ok compiled -> Ok (path-pattern-match compiled name)
+  Ok compiled -> Ok (pattern-match compiled name)

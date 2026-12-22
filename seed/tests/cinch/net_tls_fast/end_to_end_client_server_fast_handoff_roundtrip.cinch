@@ -1,15 +1,21 @@
 
-import crypto/tls
-import crypto/x509
+import net/tls/fast as fast
+import crypto/tls (
+  load-x509-key-pair, config-default, config-with-server-name, config-with-roots,
+  config-with-certificate, config-with-now)
+import crypto/x509 (cert-pool-new, cert-pool-append-pem)
 import data/bool
 import data/bytes
 import data/list
 import data/machine
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import engine/types
-import net/tls/fast
+import net/tls/fast (
+  record-ok, record-addr, fast-conn-destroy, fast-conn-is-valid, fast-conn-seal-in-place,
+  fast-conn-open-in-place, fast-server-new, fast-server-feed, fast-server-handshake-complete,
+  fast-server-handoff, client-handoff)
 import prim/atomic
 
 make-entropy: U8 -> Bytes
@@ -32,27 +38,27 @@ main =
   let chain-pem = to-bytes {{_n_ed_chain}} in
   let key-pem = to-bytes {{_n_ed_key}} in
   case cert-pool-append-pem cert-pool-new root-pem of
-    (roots, _) -> case tls-load-x509-key-pair chain-pem key-pem of
+    (roots, _) -> case load-x509-key-pair chain-pem key-pem of
       Err _ -> 2
       Ok cert ->
-        let cli-cfg = (tls-config-with-now {{_n_valid_now}} (tls-config-with-roots roots (tls-config-with-server-name "ed25519.test" tls-config-default))) in
-        let srv-cfg = tls-config-with-certificate cert tls-config-default in
-        case tls-fast-client-start cli-cfg (make-entropy 11) of
+        let cli-cfg = (config-with-now {{_n_valid_now}} (config-with-roots roots (config-with-server-name "ed25519.test" config-default))) in
+        let srv-cfg = config-with-certificate cert config-default in
+        case fast/client-start cli-cfg (make-entropy 11) of
           Err _ -> 3
-          Ok (cli0, ch-wire) -> case tls-fast-server-new srv-cfg (make-entropy 77) of
+          Ok (cli0, ch-wire) -> case fast-server-new srv-cfg (make-entropy 77) of
             Err _ -> 4
-            Ok srv0 -> case tls-fast-server-feed srv0 ch-wire of
+            Ok srv0 -> case fast-server-feed srv0 ch-wire of
               Err _ -> 5
-              Ok (srv1, sh-flight, _, _) -> case tls-fast-client-feed cli0 sh-flight of
+              Ok (srv1, sh-flight, _, _) -> case fast/client-feed cli0 sh-flight of
                 Err _ -> 6
-                Ok (cli1, cf-flight, _, _) -> case tls-fast-server-feed srv1 cf-flight of
+                Ok (cli1, cf-flight, _, _) -> case fast-server-feed srv1 cf-flight of
                   Err _ -> 7
                   Ok (srv2, _, _, _) ->
-                    if not (tls-fast-client-handshake-complete cli1) || not (tls-fast-server-handshake-complete srv2) then 8
+                    if not (fast/client-handshake-complete cli1) || not (fast-server-handshake-complete srv2) then 8
                     else do
-                      fcli <- tls-fast-client-handoff cli1
-                      fsrv <- tls-fast-server-handoff srv2
-                      case not (tls-fast-conn-is-valid fcli) || not (tls-fast-conn-is-valid fsrv) of
+                      fcli <- client-handoff cli1
+                      fsrv <- fast-server-handoff srv2
+                      case not (fast-conn-is-valid fcli) || not (fast-conn-is-valid fsrv) of
                         True -> 9
                         False -> do
                           dma <- engine-dma-alloc 4096 4096
@@ -62,17 +68,17 @@ main =
                               let rec = wrapping-u64-to-i64 dma
                               -- Client -> Server zero-copy in-place encrypted record
                               _ <- raw-store-u64 (wrapping-add-i64 rec 5) 0x0102030405060708
-                              w1 <- tls-fast-conn-seal-in-place fcli rec 8 23
-                              r1 <- tls-fast-conn-open-in-place fsrv rec w1
-                              v1 <- raw-load-u64 (tls-fast-record-addr r1)
+                              w1 <- fast-conn-seal-in-place fcli rec 8 23
+                              r1 <- fast-conn-open-in-place fsrv rec w1
+                              v1 <- raw-load-u64 (record-addr r1)
                               -- Server -> Client zero-copy in-place encrypted record
                               _ <- raw-store-u64 (wrapping-add-i64 rec 5) 0x8877665544332211
-                              w2 <- tls-fast-conn-seal-in-place fsrv rec 8 23
-                              r2 <- tls-fast-conn-open-in-place fcli rec w2
-                              v2 <- raw-load-u64 (tls-fast-record-addr r2)
-                              _ <- tls-fast-conn-destroy fcli
-                              _ <- tls-fast-conn-destroy fsrv
+                              w2 <- fast-conn-seal-in-place fsrv rec 8 23
+                              r2 <- fast-conn-open-in-place fcli rec w2
+                              v2 <- raw-load-u64 (record-addr r2)
+                              _ <- fast-conn-destroy fcli
+                              _ <- fast-conn-destroy fsrv
                               _ <- engine-dma-free dma 4096
-                              if ne-u32 w1 30 || not (tls-fast-record-ok r1) || ne-u64 v1 0x0102030405060708 then 11
-                                else if ne-u32 w2 30 || not (tls-fast-record-ok r2) || ne-u64 v2 0x8877665544332211 then 12
+                              if ne-u32 w1 30 || not (record-ok r1) || ne-u64 v1 0x0102030405060708 then 11
+                                else if ne-u32 w2 30 || not (record-ok r2) || ne-u64 v2 0x8877665544332211 then 12
                                 else 0

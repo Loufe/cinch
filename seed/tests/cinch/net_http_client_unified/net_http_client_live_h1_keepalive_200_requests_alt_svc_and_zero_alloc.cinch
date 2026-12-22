@@ -1,4 +1,8 @@
 
+import net/http/router as router
+import net/http/server as server
+import net/http/client as client
+import net/http/proxy/pool as pool
 import data/bytes as bytes
 import data/bool
 import data/bytes hiding (len)
@@ -7,16 +11,19 @@ import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
-import engine/reactor/darwin
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/reactor/darwin (ipv4-loopback, clock-monotonic-ns)
 import engine/types
-import net/http/client
+import net/http/client (
+  err-ok, config-with-ssrf, config-with-alt-svc-h3, Client, pool, origin-find-or-register,
+  pool-acquire, pool-attach-fd, alt-svc-lookup, h1-prepare-request-dma, h1-process-response-dma,
+  h1-finish-slot-dma, h1-exchange-dma-coop)
 import net/http/client/policy
-import net/http/proxy/pool
-import net/http/router
-import net/http/server
-import net/http/types
-import net/http/v1/conn
+import net/http/proxy/pool (release-idle)
+import net/http/router (route-method-get, Frozen, builder-new, freeze)
+import net/http/server (config-with-alt-svc, Server, bind-inline-route, bind-param-route, worker-tick)
+import net/http/types as http-types
+import net/http/v1/conn as conn
 import prim/atomic
 
 copy-str-dma: String -> I64 -> [MVar] U32
@@ -49,42 +56,42 @@ dma-eq-bytes addr b i n =
     else dma-eq-bytes addr b (i + 1) n
   else False
 
-build-router: [IO, MVar] Result String RouterFrozen
+build-router: [IO, MVar] Result String Frozen
 build-router =
-  let b0 = router-builder-new () in
-  case router-add b0 route-method-get "/plaintext" 1 of
+  let b0 = builder-new () in
+  case router/add b0 route-method-get "/plaintext" 1 of
     Err e -> Err e
-    Ok b1 -> case router-add b1 route-method-get "/json" 2 of
+    Ok b1 -> case router/add b1 route-method-get "/json" 2 of
       Err e -> Err e
-      Ok b2 -> case router-add b2 route-method-get "/users/:id" 3 of
+      Ok b2 -> case router/add b2 route-method-get "/users/:id" 3 of
         Err e -> Err e
-        Ok b3 -> router-freeze b3
+        Ok b3 -> freeze b3
 
-run-keepalive-loop: HttpClient -> HttpServer -> U16
+run-keepalive-loop: Client -> Server -> U16
   -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> I64
   -> U32 -> U32 -> [IO, MVar] Bool
 run-keepalive-loop hc srv port m-buf m-len p1-buf p1-len p2-buf p2-len p3-buf p3-len h-buf h-len body-out i n =
   if ge-u32 i n then True
   else
-    let tick-fn = (\_ -> let _ = http-server-worker-tick srv 0 0 in ()) in
+    let tick-fn = (\_ -> let _ = worker-tick srv 0 0 in ()) in
     let rem3 = rem-u32 i 3 in
     let (tbuf, tlen, want) = (
       if eq-u32 rem3 0 then (p1-buf, p1-len, "Hello, World!")
       else if eq-u32 rem3 1 then (p2-buf, p2-len, "{\"ok\":true}")
       else (p3-buf, p3-len, "user:42")) in
-    let res = http-client-h1-exchange-dma-coop hc ipv4-loopback port 0
+    let res = h1-exchange-dma-coop hc ipv4-loopback port 0
                 m-buf m-len tbuf tlen h-buf h-len 0 0 0 0 body-out 4096 tick-fn True in
     let expect-reused = if eq-u32 i 0 then (0: U8) else 1 in
-    if ne-u8 res.chr-err client-err-ok then False
-    else if ne-u16 res.chr-status 200 then False
-    else if ne-u8 res.chr-reused expect-reused then False
-    else if ne-u8 res.chr-kept-alive 1 then False
-    else if not (dma-eq-str body-out res.chr-body-len want) then False
+    if ne-u8 res.err err-ok then False
+    else if ne-u16 res.status 200 then False
+    else if ne-u8 res.reused expect-reused then False
+    else if ne-u8 res.kept-alive 1 then False
+    else if not (dma-eq-str body-out res.body-len want) then False
     else run-keepalive-loop hc srv port m-buf m-len p1-buf p1-len p2-buf p2-len p3-buf p3-len h-buf h-len body-out (wrapping-add-u32 i 1) n
 
 -- Pure #[no-alloc] steady-state hot loop verifying 0 allocs and 0 atomic RC across 2,000 cycles!
 #[no-alloc]
-steady-state-loop: HttpClient -> U16 -> U32
+steady-state-loop: Client -> U16 -> U32
   -> I64 -> U32 -> I64 -> U32 -> I64 -> U32
   -> I64 -> U32 -> I64
   -> U32 -> U32 -> U64 -> [MVar] U64
@@ -93,11 +100,11 @@ steady-state-loop hc bid port-u32 m-buf m-len p-buf p-len h-buf h-len rx-buf rx-
   else
     let port = wrapping-u32-to-u16 port-u32 in
     let now-ns = wrapping-add-u64 1000000000 (u32-to-u64 i) in
-    let acq = http-client-pool-acquire hc bid now-ns in
-    let hl = http-client-h1-prepare-request-dma hc ipv4-loopback port 0 m-buf m-len p-buf p-len h-buf h-len 0 0 0 0 in
-    let pr = http-client-h1-process-response-dma hc ipv4-loopback port now-ns rx-buf rx-len body-out 1024 in
-    let _kept = http-client-h1-finish-slot-dma hc bid acq.par-slot pr.chr-err pr.chr-status 500 now-ns in
-    let step = wrapping-add-u64 (u32-to-u64 hl) (u32-to-u64 pr.chr-body-len) in
+    let acq = pool-acquire hc bid now-ns in
+    let hl = h1-prepare-request-dma hc ipv4-loopback port 0 m-buf m-len p-buf p-len h-buf h-len 0 0 0 0 in
+    let pr = h1-process-response-dma hc ipv4-loopback port now-ns rx-buf rx-len body-out 1024 in
+    let _kept = h1-finish-slot-dma hc bid acq.slot pr.err pr.status 500 now-ns in
+    let step = wrapping-add-u64 (u32-to-u64 hl) (u32-to-u64 pr.body-len) in
     steady-state-loop hc bid port-u32 m-buf m-len p-buf p-len h-buf h-len rx-buf rx-len body-out (wrapping-add-u32 i 1) n (wrapping-add-u64 acc step)
 
 main: [IO, MVar] Int
@@ -105,23 +112,23 @@ main =
   case build-router () of
     Err _ -> 10
     Ok router ->
-      let scfg = http-server-config-with-alt-svc 1 86400 (http-server-config-default ()) in
-      case http-server-new scfg router of
+      let scfg = config-with-alt-svc 1 86400 (server/config-default ()) in
+      case server/new scfg router of
         Err _ ->
-          let _fr = router-destroy router in
+          let _fr = router/destroy router in
           11
         Ok srv ->
-          let _r1 = http-server-bind-inline-route srv 1 200 "text/plain" "Hello, World!" in
-          let _r2 = http-server-bind-inline-route srv 2 200 "application/json" "{\"ok\":true}" in
-          let _r3 = http-server-bind-param-route srv 3 200 "text/plain" "user:" "" in
-          let port = http-server-port srv in
-          let ccfg = http-client-config-with-alt-svc-h3 True
-                       (http-client-config-with-ssrf (ssrf-policy-allow-loopback ())
-                         (http-client-config-default ())) in
-          case http-client-new ccfg of
+          let _r1 = bind-inline-route srv 1 200 "text/plain" "Hello, World!" in
+          let _r2 = bind-inline-route srv 2 200 "application/json" "{\"ok\":true}" in
+          let _r3 = bind-param-route srv 3 200 "text/plain" "user:" "" in
+          let port = server/port srv in
+          let ccfg = config-with-alt-svc-h3 True
+                       (config-with-ssrf (ssrf-policy-allow-loopback ())
+                         (client/config-default ())) in
+          case client/new ccfg of
             Err _ ->
-              let _fs = http-server-destroy srv in
-              let _fr = router-destroy router in
+              let _fs = server/destroy srv in
+              let _fr = router/destroy router in
               12
             Ok hc ->
               let slab = engine-dma-alloc 16384 4096 in
@@ -138,46 +145,46 @@ main =
               let h-len = copy-str-dma "localhost" h-buf in
               let body-out = wrapping-add-i64 base 1024 in
               let ok200 = run-keepalive-loop hc srv port m-buf m-len p1-buf p1-len p2-buf p2-len p3-buf p3-len h-buf h-len body-out 0 200 in
-              let st = http-client-stats hc in
-              let now-ns = darwin-clock-monotonic-ns () in
-              let alt = http-client-alt-svc-lookup hc ipv4-loopback port now-ns in
-              let srv-st = http-server-stats srv in
+              let st = client/stats hc in
+              let now-ns = clock-monotonic-ns () in
+              let alt = alt-svc-lookup hc ipv4-loopback port now-ns in
+              let srv-st = server/stats srv in
 
               -- Now run 2,000 steady-state #[no-alloc] cycles on a fresh client to assert 0 allocs & 0 atomic RC!
               let rx-sample = wrapping-add-i64 base 8192 in
               let rx-slen = copy-str-dma "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\nAlt-Svc: h3=\":8443\"; ma=3600\r\n\r\nHello, World!" rx-sample in
               let (ss-allocs, ss-atomics, ss-sum) = (
-                case http-client-new ccfg of
+                case client/new ccfg of
                   Err _ -> (999, 999, 0)
                   Ok hc2 ->
-                    let bid2 = http-client-origin-find-or-register hc2 ipv4-loopback 8443 0 client-proto-h1 in
+                    let bid2 = origin-find-or-register hc2 ipv4-loopback 8443 0 client/proto-h1 in
                     -- Seed 1 idle slot (with invalid fd -1 so teardown never touches OS fds)
-                    let a0 = http-client-pool-acquire hc2 bid2 1000 in
-                    let _att = http-client-pool-attach-fd hc2 bid2 a0.par-slot (fd-invalid ()) pool-proto-h1 in
-                    let _rl = pool-release-idle (http-client-pool hc2) bid2 a0.par-slot 1000 in
+                    let a0 = pool-acquire hc2 bid2 1000 in
+                    let _att = pool-attach-fd hc2 bid2 a0.slot (fd-invalid ()) pool/proto-h1 in
+                    let _rl = release-idle (pool hc2) bid2 a0.slot 1000 in
                     let _rst = engine-thread-counters-reset () in
                     let tot = steady-state-loop hc2 bid2 8443 m-buf m-len p1-buf p1-len h-buf h-len rx-sample rx-slen body-out 0 2000 0 in
                     let al = engine-thread-alloc-count () in
                     let ar = engine-thread-atomic-rc-count () in
-                    let _fh2 = http-client-destroy hc2 in
+                    let _fh2 = client/destroy hc2 in
                     (al, ar, tot)) in
 
               let _fsb = engine-dma-free slab 16384 in
-              let _fhc = http-client-destroy hc in
-              let _fsrv = http-server-destroy srv in
-              let _frot = router-destroy router in
+              let _fhc = client/destroy hc in
+              let _fsrv = server/destroy srv in
+              let _frot = router/destroy router in
 
               if not ok200 then 20
-              else if ne-u64 st.cs-requests-total 200 then 21
-              else if ne-u64 st.cs-responses-ok 200 then 22
-              else if ne-u64 st.cs-h1-requests 200 then 23
-              else if ne-u64 st.cs-pool-hits 199 then 24
-              else if ne-u64 st.cs-pool-misses 1 then 25
+              else if ne-u64 st.requests-total 200 then 21
+              else if ne-u64 st.responses-ok 200 then 22
+              else if ne-u64 st.h1-requests 200 then 23
+              else if ne-u64 st.pool-hits 199 then 24
+              else if ne-u64 st.pool-misses 1 then 25
               else if ne-u64 srv-st.stats-tcp-accepted 1 then 26
               else if ne-u64 srv-st.stats-h1-requests 200 then 27
-              else if eq-u8 alt.ase-found 0 then 28
-              else if ne-u16 alt.ase-h3-port port then 29
-              else if eq-u64 st.cs-alt-svc-upgrades 0 then 30
+              else if eq-u8 alt.found 0 then 28
+              else if ne-u16 alt.h3-port port then 29
+              else if eq-u64 st.alt-svc-upgrades 0 then 30
               else if ne-u64 ss-allocs 0 then 31
               else if ne-u64 ss-atomics 0 then 32
               else if eq-u64 ss-sum 0 then 33

@@ -6,7 +6,7 @@ import data/bool
 import data/int
 import data/list
 import data/option hiding (map)
-import data/string hiding (is-empty, length, from-i64, concat)
+import data/string hiding (sb-is-empty, length, from-i64, concat)
 import effect/test/property (MutateValue, perturb)
 
 export CoreSymbol, symbol-equal
@@ -14,10 +14,10 @@ export CoreType, CTBool, CTNominal, CTFunction, CTTuple, CTVariable, CTOpaque, c
 export CoreExpr, CLocal, CGlobal, CInt, CBool, CCall, CIf, COpaque, core-type, core-value
 export LawId, commutative-law, semigroup-assoc-law, idempotent-law, law-equal
 export VerifiedLaw, verified-law-id, verified-law-carrier, verified-law-operator
-export MutateCtx, ctx-module, ctx-laws, ctx-has-law, ctx-comparison-alternative
+export Ctx, ctx-module, ctx-laws, ctx-has-law, ctx-comparison-alternative
 export Mutant, MkMutant, mutant, mutant-label, mutant-expr
 export default-mutators, swap-non-comm, rebracket-non-assoc, duplicate-non-idempotent
-export flip-comparison, flip-boolean-branch, mutate-values
+export flip-comparison, flip-boolean-branch, values
 
 -- Constructors of identities and evidence are private. Their payload is the
 -- defining identity supplied by elaboration, never a caller's source spelling.
@@ -103,12 +103,12 @@ verified-law-carrier evidence = case evidence of MkVerifiedLaw _ ty _ -> ty
 verified-law-operator: VerifiedLaw -> CoreSymbol
 verified-law-operator evidence = case evidence of MkVerifiedLaw _ _ op -> op
 
-data MutateCtx
-  | MkMutateCtx: CoreSymbol -> List VerifiedLaw -> List (CoreSymbol, CoreSymbol) -> MutateCtx
+data Ctx
+  | MkMutateCtx: CoreSymbol -> List VerifiedLaw -> List (CoreSymbol, CoreSymbol) -> Ctx
 
-ctx-module: MutateCtx -> CoreSymbol
+ctx-module: Ctx -> CoreSymbol
 ctx-module ctx = case ctx of MkMutateCtx home _ _ -> home
-ctx-laws: MutateCtx -> List VerifiedLaw
+ctx-laws: Ctx -> List VerifiedLaw
 ctx-laws ctx = case ctx of MkMutateCtx _ laws _ -> laws
 
 matching-law: LawId -> CoreType -> CoreSymbol -> List VerifiedLaw -> Bool
@@ -118,7 +118,7 @@ matching-law wanted carrier operator evidence = case evidence of
     (law-equal law-id wanted && core-type-equal ty carrier && symbol-equal op operator)
     || matching-law wanted carrier operator rest
 
-ctx-has-law: MutateCtx -> LawId -> CoreExpr -> Bool
+ctx-has-law: Ctx -> LawId -> CoreExpr -> Bool
 ctx-has-law ctx law-id expression = case expression of
   CCall ty (CGlobal _ operator) [a, b] ->
     core-type-equal ty (core-type a) && core-type-equal ty (core-type b)
@@ -132,7 +132,7 @@ find-alternative operator choices = case choices of
     if symbol-equal operator old then Some replacement
     else find-alternative operator rest
 
-ctx-comparison-alternative: MutateCtx -> CoreSymbol -> Option CoreSymbol
+ctx-comparison-alternative: Ctx -> CoreSymbol -> Option CoreSymbol
 ctx-comparison-alternative ctx operator = case ctx of
   MkMutateCtx _ _ choices -> find-alternative operator choices
 
@@ -146,8 +146,8 @@ mutant-expr: Mutant -> CoreExpr
 mutant-expr candidate = case candidate of MkMutant _ expression -> expression
 
 -- | The same domain perturbations drive code mutation and property shrinking.
-mutate-values: forall a. (ma: MutateValue a) => (CoreExpr -> Option a) -> (a -> CoreExpr) -> MutateCtx -> CoreExpr -> List Mutant
-mutate-values decode encode _ expression = case decode expression of
+values: forall a. (ma: MutateValue a) => (CoreExpr -> Option a) -> (a -> CoreExpr) -> Ctx -> CoreExpr -> List Mutant
+values decode encode _ expression = case decode expression of
   None -> []
   Some value -> value-mutants encode (perturb value)
 value-mutants: forall a. (a -> CoreExpr) -> List a -> List Mutant
@@ -163,7 +163,7 @@ repeatable-binary fn = case core-type fn of
   _ -> False
 
 #[mutator]
-swap-non-comm: MutateCtx -> CoreExpr -> List Mutant
+swap-non-comm: Ctx -> CoreExpr -> List Mutant
 swap-non-comm ctx expression = case expression of
   CCall ty fn [a, b] ->
     if core-type-equal (core-type a) (core-type b)
@@ -173,7 +173,7 @@ swap-non-comm ctx expression = case expression of
   _ -> []
 
 #[mutator]
-rebracket-non-assoc: MutateCtx -> CoreExpr -> List Mutant
+rebracket-non-assoc: Ctx -> CoreExpr -> List Mutant
 rebracket-non-assoc ctx expression = case expression of
   CCall ty (CGlobal fn-ty operator) [CCall inner-ty (CGlobal inner-fn-ty inner) [a, b], c] ->
     if symbol-equal operator inner && core-type-equal ty inner-ty
@@ -186,7 +186,7 @@ rebracket-non-assoc ctx expression = case expression of
   _ -> []
 
 #[mutator]
-duplicate-non-idempotent: MutateCtx -> CoreExpr -> List Mutant
+duplicate-non-idempotent: Ctx -> CoreExpr -> List Mutant
 duplicate-non-idempotent ctx expression = case expression of
   CCall ty fn [a, b] ->
     if repeatable-binary fn && core-type-equal ty (core-type a)
@@ -196,7 +196,7 @@ duplicate-non-idempotent ctx expression = case expression of
   _ -> []
 
 #[mutator]
-flip-comparison: MutateCtx -> CoreExpr -> List Mutant
+flip-comparison: Ctx -> CoreExpr -> List Mutant
 flip-comparison ctx expression = case expression of
   CCall ty (CGlobal fn-ty operator) arguments ->
     case ctx-comparison-alternative ctx operator of
@@ -205,7 +205,7 @@ flip-comparison ctx expression = case expression of
   _ -> []
 
 #[mutator]
-flip-boolean-branch: MutateCtx -> CoreExpr -> List Mutant
+flip-boolean-branch: Ctx -> CoreExpr -> List Mutant
 flip-boolean-branch _ expression = case expression of
   CIf ty condition yes no -> [
     mutant "force branch true" (CIf ty (CBool True) yes no),
@@ -215,7 +215,7 @@ flip-boolean-branch _ expression = case expression of
   _ -> []
 
 #[mutator]
-default-mutators: MutateCtx -> CoreExpr -> List Mutant
+default-mutators: Ctx -> CoreExpr -> List Mutant
 default-mutators ctx expression =
   swap-non-comm ctx expression <> rebracket-non-assoc ctx expression
   <> duplicate-non-idempotent ctx expression <> flip-comparison ctx expression

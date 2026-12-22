@@ -4,10 +4,17 @@ import data/bytes as bytes
 import data/string as string
 import data/bool as bool
 import data/list as list
-import text/json/value
-import text/json/codec
+import text/json/value (
+  SyntacticError, syntactic-offset, syntactic-pointer, Error, SyntaxError, SemanticError,
+  semantic-offset, semantic-pointer, semantic-type-option, semantic-kind-byte, semantic-reported-bytes,
+  error-offset, error-path, StringKind, Value)
+import text/json/codec (
+  default-policies, configure-policies, continue-after-type-errors, WriteOptions, ReadOptions,
+  read-options, type-with-read-identity, JsonType, structural-type, methods, type-with-methods,
+  Decoded, decoded-value, decoded-error, decoded-fatal, decoded-result, decoded-ok, decoded-failure,
+  decoded-with-error, marshal, update-with, update-value, marshal-value, string-type, int64-type)
 import text/json/dynamic
-import data/array
+import data/array as array
 import data/machine
 
 -- | Keep the selected source length opaque to front-end evaluation.
@@ -51,22 +58,22 @@ no-error: ExpectedError -> Bool
 no-error expected = case expected of NoError -> True; other -> False
 
 -- | Observe the original public error family, common getters and dedicated metadata together.
-error-is: JsonError -> ExpectedError -> Bool
+error-is: Error -> ExpectedError -> Bool
 error-is actual expected = case expected of
   NoError -> False
-  LegacySyntax offset -> case actual of JsonSyntaxError at message -> at == offset && json-error-offset actual == offset; other -> False
+  LegacySyntax offset -> case actual of SyntaxError at message -> at == offset && error-offset actual == offset; other -> False
   NativeSyntax offset pointer -> case actual of
-    JsonSyntacticError info cause -> json-syntactic-offset info == offset && json-syntactic-pointer info == pointer && json-error-offset actual == offset && json-error-path actual == pointer
+    SyntacticError info cause -> syntactic-offset info == offset && syntactic-pointer info == pointer && error-offset actual == offset && error-path actual == pointer
     other -> False
   Semantic offset pointer kind label reported -> case actual of
-    JsonSemanticError info cause -> json-semantic-offset info == offset && json-semantic-pointer info == pointer && eq-u8 (json-semantic-kind-byte info) kind && identity-is (json-semantic-type-option info) label && same (json-semantic-reported-bytes info) reported && json-error-offset actual == offset
+    SemanticError info cause -> semantic-offset info == offset && semantic-pointer info == pointer && eq-u8 (semantic-kind-byte info) kind && identity-is (semantic-type-option info) label && same (semantic-reported-bytes info) reported && error-offset actual == offset
     other -> False
 
 -- | Inspect both public decoded-result entry points without replacing the original diagnostic.
-outcome-is: forall a. JsonDecoded a -> ExpectedError -> Bool
+outcome-is: forall a. Decoded a -> ExpectedError -> Bool
 outcome-is decoded expected =
-  (case json-decoded-error decoded of None -> no-error expected; Some error -> error-is error expected)
-    && (case json-decoded-result decoded of Ok value -> no-error expected; Err error -> error-is error expected)
+  (case decoded-error decoded of None -> no-error expected; Some error -> error-is error expected)
+    && (case decoded-result decoded of Ok value -> no-error expected; Err error -> error-is error expected)
 
 -- | One unchanged reference row contains its index, policy, source, full state, error and callback observations.
 data Observation
@@ -74,16 +81,16 @@ data Observation
   | Observe: Nat -> Bool -> String -> String -> ExpectedError -> Nat -> String -> Observation
 
 -- | Change only the requested reporting policy while retaining all other established defaults.
-options-for: Bool -> JsonReadOptions
-options-for legacy = json-read-options False False (json-configure-policies json-default-policies [json-continue-after-type-errors legacy])
+options-for: Bool -> ReadOptions
+options-for legacy = read-options False False (configure-policies default-policies [continue-after-type-errors legacy])
 
 -- | Give integer conversions their independently observed application identity.
 integer-type: JsonType I64
-integer-type = json-type-with-read-identity "int" "" json-int64-type
+integer-type = type-with-read-identity "int" "" int64-type
 
 -- | Compare full serialized application state after conversion.
 state-is: forall a. JsonType a -> a -> String -> Bool
-state-is descriptor value expected = case json-marshal descriptor value of Err error -> False; Ok bytes -> same bytes expected
+state-is descriptor value expected = case marshal descriptor value of Err error -> False; Ok bytes -> same bytes expected
 
 -- | Callback observations travel in an immutable advanced application value.
 data Hook
@@ -95,8 +102,8 @@ prior-value: Hook
 prior-value = HookValue "prior" 0 (bytes/new 0)
 
 -- | Encode only application payload, retaining callback observations separately.
-hook-encode: JsonWriteOptions -> Hook -> Result JsonError Bytes
-hook-encode options value = case value of HookValue payload count argument -> json-marshal-value json-string-type options payload
+hook-encode: WriteOptions -> Hook -> Result Error Bytes
+hook-encode options value = case value of HookValue payload count argument -> marshal-value string-type options payload
 
 -- | Return the exact callback count from the advanced application value.
 hook-count: Hook -> Nat
@@ -107,20 +114,20 @@ hook-argument: Hook -> Bytes
 hook-argument value = case value of HookValue payload count argument -> argument
 
 -- | Preserve the ordinary payload conversion when no text callback is eligible.
-ordinary-update: JsonReadOptions -> JsonValue -> Hook -> JsonDecoded Hook
+ordinary-update: ReadOptions -> Value -> Hook -> Decoded Hook
 ordinary-update options source prior = case prior of
   HookValue payload count argument ->
-    let decoded = json-update-value json-string-type options source payload in
-    case json-decoded-error decoded of None -> json-decoded-ok (HookValue (json-decoded-value decoded) count argument); Some error -> if json-decoded-fatal decoded then json-decoded-failure prior error else json-decoded-with-error prior error
+    let decoded = update-value string-type options source payload in
+    case decoded-error decoded of None -> decoded-ok (HookValue (decoded-value decoded) count argument); Some error -> if decoded-fatal decoded then decoded-failure prior error else decoded-with-error prior error
 
 -- | Record a complete decoded text argument and its exact invocation count.
-text-update: JsonReadOptions -> Bytes -> Hook -> JsonDecoded Hook
+text-update: ReadOptions -> Bytes -> Hook -> Decoded Hook
 text-update options input prior = case prior of
-  HookValue payload count argument -> json-decoded-ok (HookValue (string/concat "method:" (case from-bytes input of None -> ""; Some value -> value)) (count + 1) input)
+  HookValue payload count argument -> decoded-ok (HookValue (string/concat "method:" (case from-bytes input of None -> ""; Some value -> value)) (count + 1) input)
 
 -- | Install text conversion without changing ordinary null behavior or callback selection.
 selected-type: JsonType Hook
-selected-type = json-type-with-methods (json-structural-type "main.textHook" JsonStringKind (\unit -> HookValue "" 0 (bytes/new 0)) (\value -> False) (\value -> False) hook-encode ordinary-update) (json-methods None None None (Some text-update))
+selected-type = type-with-methods (structural-type "main.textHook" StringKind (\unit -> HookValue "" 0 (bytes/new 0)) (\value -> False) (\value -> False) hook-encode ordinary-update) (methods None None None (Some text-update))
 
 -- | Compare every state byte while preserving separate callback observations.
 model-state: Hook -> String -> Bool
@@ -130,8 +137,8 @@ model-state value expected = state-is selected-type value expected
 check-row: Observation -> Nat
 check-row row = case row of
   Observe index legacy wire expected error calls argument ->
-    let decoded = json-update-with selected-type (options-for legacy) (input-bytes wire) prior-value in
-    let value = json-decoded-value decoded in
+    let decoded = update-with selected-type (options-for legacy) (input-bytes wire) prior-value in
+    let value = decoded-value decoded in
     if bool/not (model-state value expected) then index * 16 + 1
     else if bool/not (outcome-is decoded error) then index * 16 + 2
     else if bool/not (hook-count value == calls) then index * 16 + 3

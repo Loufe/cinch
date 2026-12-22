@@ -1,6 +1,8 @@
 -- | Configuration records and pre-flight validators for Kafka Producer,
 -- Consumer, Consumer Group, Transaction, and Admin clients.
 
+import kafka/network/connection as connection
+import kafka/errors as errors
 import data/list as list
 import data/bool
 import data/core
@@ -8,24 +10,24 @@ import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/option hiding (map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, length, concat)
+import data/string hiding (sb-is-empty, length, concat)
 import kafka/common
-import kafka/errors
-import kafka/protocol/compression/types
-import kafka/network/connection
+import kafka/errors (ConfigurationError, mk-kafka-error)
+import kafka/protocol/compression/types (Codec, NoCompression)
+import kafka/network/connection (default-config)
 
-export ProducerConfig (..), default-producer-config, validate-producer-config
-export ConsumerConfig (..), default-consumer-config, validate-consumer-config
-export GroupConfig (..), default-group-config
-export CommitMode, CommitSync, CommitAsync, CommitManual
+export ProducerConfig (..), default-producer, validate-producer
+export ConsumerConfig (..), default-consumer, validate-consumer
+export GroupConfig (..), default-group
+export CommitMode, Sync, Async, Manual
 export ErrorPolicy, LogAndRaise, SkipRecord, StopLoop
-export AdminConfig (..), default-admin-config
-export TransactionConfig (..), default-transaction-config
+export AdminConfig (..), default-admin
+export TransactionConfig (..), default-transaction
 
 data ProducerConfig = {
-  connection: ConnectionConfig,
+  connection: connection/Config,
   acks: Acks,
-  compression: CompressionCodec,
+  compression: Codec,
   batch-size: I32,
   linger-ms: I32,
   max-request-size: I32,
@@ -35,9 +37,9 @@ data ProducerConfig = {
   idempotent: Bool,
 
 }
-default-producer-config: ProducerConfig
-default-producer-config = ProducerConfig {
-  connection = default-connection-config,
+default-producer: ProducerConfig
+default-producer = ProducerConfig {
+  connection = default-config,
   acks = AcksAll,
   compression = NoCompression,
   batch-size = 16384,
@@ -49,8 +51,8 @@ default-producer-config = ProducerConfig {
   idempotent = False
 }
 
-validate-producer-config: ProducerConfig -> Result KafkaError Unit
-validate-producer-config cfg =
+validate-producer: ProducerConfig -> Result errors/Error Unit
+validate-producer cfg =
   let errs0 = if lt-i64 cfg.retry-backoff-ms 0 then list/Cons "retry-backoff-ms must be >= 0" list/Nil else list/Nil in
   let errs1 = if le-i32 cfg.batch-size 0 then list/Cons "batch-size must be > 0" errs0 else errs0 in
   let errs2 = if lt-i32 cfg.linger-ms 0 then list/Cons "linger-ms must be >= 0" errs1 else errs1 in
@@ -69,7 +71,7 @@ validate-producer-config cfg =
     _ -> Err (mk-kafka-error (ConfigurationError (reverse errs6)) "invalid producer configuration")
 
 data ConsumerConfig = {
-  connection: ConnectionConfig,
+  connection: connection/Config,
   group-id: String,
   auto-offset-reset: OffsetReset,
   enable-auto-commit: Bool,
@@ -85,9 +87,9 @@ data ConsumerConfig = {
   heartbeat-interval-ms: I32,
 
 }
-default-consumer-config: String -> ConsumerConfig
-default-consumer-config gid = ConsumerConfig {
-  connection = default-connection-config,
+default-consumer: String -> ConsumerConfig
+default-consumer gid = ConsumerConfig {
+  connection = default-config,
   group-id = gid,
   auto-offset-reset = OffsetEarliest,
   enable-auto-commit = False,
@@ -103,8 +105,8 @@ default-consumer-config gid = ConsumerConfig {
   heartbeat-interval-ms = 3000
 }
 
-validate-consumer-config: ConsumerConfig -> Result KafkaError Unit
-validate-consumer-config cfg =
+validate-consumer: ConsumerConfig -> Result errors/Error Unit
+validate-consumer cfg =
   let errs0 = if le-i32 cfg.auto-commit-interval-ms 0 then list/Cons "auto-commit-interval-ms must be > 0" list/Nil else list/Nil in
   let errs1 = if le-i32 cfg.max-poll-records 0 then list/Cons "max-poll-records must be > 0" errs0 else errs0 in
   let errs2 = if le-i32 cfg.fetch-max-bytes 0 then list/Cons "fetch-max-bytes must be > 0" errs1 else errs1 in
@@ -118,9 +120,9 @@ validate-consumer-config cfg =
 -- Managed loops acknowledge only successful handlers, never fetched positions.
 -- Manual mode uses that same acknowledgement set when auto-commit is enabled.
 data CommitMode
-  | CommitSync: CommitMode
-  | CommitAsync: CommitMode
-  | CommitManual: CommitMode
+  | Sync: CommitMode
+  | Async: CommitMode
+  | Manual: CommitMode
 
 data ErrorPolicy
   | LogAndRaise: ErrorPolicy
@@ -137,25 +139,25 @@ data GroupConfig = {
   close-timeout-ms: I32,
 
 }
-default-group-config: String -> list/List String -> GroupConfig
-default-group-config gid ts = GroupConfig {
-  consumer = default-consumer-config gid,
+default-group: String -> list/List String -> GroupConfig
+default-group gid ts = GroupConfig {
+  consumer = default-consumer gid,
   topics = ts,
   assignor-name = "range",
-  commit-mode = CommitSync,
+  commit-mode = Sync,
   on-error = LogAndRaise,
   poll-timeout-ms = 1000,
   close-timeout-ms = 30000
 }
 
 data AdminConfig = {
-  connection: ConnectionConfig,
+  connection: connection/Config,
   default-timeout-ms: I32,
 
 }
-default-admin-config: AdminConfig
-default-admin-config = AdminConfig {
-  connection = default-connection-config,
+default-admin: AdminConfig
+default-admin = AdminConfig {
+  connection = default-config,
   default-timeout-ms = 30000
 }
 
@@ -165,10 +167,10 @@ data TransactionConfig = {
   transaction-timeout-ms: I32,
 
 }
-default-transaction-config: String -> TransactionConfig
-default-transaction-config txid = TransactionConfig {
+default-transaction: String -> TransactionConfig
+default-transaction txid = TransactionConfig {
   producer = ProducerConfig {
-    connection = default-connection-config,
+    connection = default-config,
     acks = AcksAll,
     compression = NoCompression,
     batch-size = 16384,

@@ -21,6 +21,7 @@
 --      Tier 3 (O(1) lazy 1-step ViewProxy at opaque/Rank-2 boundaries),
 --      recording fired fast paths for `specialization.sites`.
 
+import data/hash-map as hash-map
 import data/list as list
 import cinch/ast as ast
 import data/bool as bool
@@ -37,10 +38,10 @@ import cinch/parse/type (parse-scheme)
 import cinch/report (Diagnostic)
 import cinch/document
 import text/lex/token (Span)
-import text/parse (ParseOutcome, Parsed, Failed)
+import text/parse (Outcome, Parsed, Failed)
 import text/scan (string-starts-with, string-ends-with, string-drop, string-take, string-index-of)
 import text/show (nat-to-string)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (map, reverse, find, any, elem)
 import data/machine (wrapping-add-u64)
 import data/string (to-bytes, length)
@@ -468,8 +469,8 @@ apply-exprs sp head args = case args of
 prepare-represent-decls: list/List Decl -> (list/List Decl, list/List ReprSpec, list/List Diagnostic)
 prepare-represent-decls ds = case prepare-repr-loop ds ds [] [] [] [] of
   (out, specs, errors) ->
-    let edges = carrier-edges specs hash-map-empty in
-    (out, specs, errors <> check-carriers specs edges hash-map-empty)
+    let edges = carrier-edges specs empty in
+    (out, specs, errors <> check-carriers specs edges empty)
 
 -- Represent conversions are directed. A named instance can start a path
 -- explicitly, but cannot supply an implicit edge in somebody else's path.
@@ -479,25 +480,25 @@ carrier-edges specs edges = case specs of
   rspec : rest ->
     let key = rspec.repr-target-key in
     carrier-edges rest (if rspec.repr-implicit && key /= "" then
-      hash-map-insert key (repr-ast-type-key (rspec.repr-carrier-ast)) edges else edges)
+      hash-map/insert key (repr-ast-type-key (rspec.repr-carrier-ast)) edges else edges)
 
 -- Each implicit target has a unique successor. A pending entry is a back
 -- edge. Finished paths share the terminal carrier of their common suffix.
 #[diverges]
 carrier-end: String -> HashMap String String -> HashMap String (Option String) -> (Option String, HashMap String (Option String))
-carrier-end key edges answers = case hash-map-lookup key answers of
+carrier-end key edges answers = case hash-map/lookup key answers of
   Some known -> (known, answers)
-  None -> case hash-map-lookup key edges of
+  None -> case hash-map/lookup key edges of
     None -> (Some key, answers)
-    Some next -> case carrier-end next edges (hash-map-insert key None answers) of
-      (out, done) -> (out, hash-map-insert key out done)
+    Some next -> case carrier-end next edges (hash-map/insert key None answers) of
+      (out, done) -> (out, hash-map/insert key out done)
 
 -- Named overrides can return to their own target in the middle of
 -- an implicit path. Keep the shadowed traversal out of the shared table.
 selected-end: ReprSpec -> String -> HashMap String String -> HashMap String (Option String) -> (Option String, HashMap String (Option String))
 selected-end rspec carrier edges answers =
   if rspec.repr-implicit then carrier-end carrier edges answers
-  else case carrier-end carrier edges (hash-map-insert (rspec.repr-target-key) None hash-map-empty) of
+  else case carrier-end carrier edges (hash-map/insert (rspec.repr-target-key) None empty) of
     (out, local-answers) -> (out, answers)
 
 check-carriers: list/List ReprSpec -> HashMap String String -> HashMap String (Option String) -> list/List Diagnostic
@@ -1416,7 +1417,7 @@ lower-represent-program specs defs = case specs of
       [] -> (defs, [])
       _ : _ ->
         let init-scope = implicit-lr-scope lrs in
-        let ls0 = LowerState lrs defs [] hash-map-empty 0 [] False in
+        let ls0 = LowerState lrs defs [] empty 0 [] False in
         let (lowered, ls1) = lower-defs-loop init-scope defs ls0 [] in
         let combined = lowered <> reverse (ls1.ls-extra-defs)
             final-defs = if ls1.ls-used-proxy then map (patch-repr-runtime-def lrs) combined else combined
@@ -1861,12 +1862,12 @@ wrap-boundary-args lazy-proxy lrs scope raw-tys args = case (raw-tys, args) of
 ensure-poly-spec: list/List (String, LowerRepr) -> CoreDefinition -> list/List UType -> LowerState -> (String, LowerState)
 ensure-poly-spec scope poly-def actuals ls =
   let key = (poly-def.name) <> "|" <> type-keys-str actuals <> "|" <> scope-keys-str scope in
-  case hash-map-lookup key (ls.ls-spec-cache) of
+  case hash-map/lookup key (ls.ls-spec-cache) of
     Some existing -> (existing, ls)
     None ->
       let idx = ls.ls-spec-counter in
       let spec-name = (poly-def.name) <> "_repr_" <> nat-to-string idx in
-      let cache1 = hash-map-insert key spec-name (ls.ls-spec-cache) in
+      let cache1 = hash-map/insert key spec-name (ls.ls-spec-cache) in
       let ls1 = LowerState (ls.ls-all-lrs) (ls.ls-orig-defs) (ls.ls-extra-defs) cache1 (idx + 1) (ls.ls-sites) (ls.ls-used-proxy) in
       let bpairs = zip-quant-actuals (scheme-params (poly-def.scheme)) actuals in
       let rpairs = repr-opening-rigid-pairs (scheme-params (poly-def.scheme)) (poly-def.openings) actuals in

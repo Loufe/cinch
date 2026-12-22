@@ -6,51 +6,51 @@
 -- 16-byte SIMD classifiers skip complete ordinary spans over checked byte buffers.
 -- Checked bulk copies write percent triplets and ordinary runs.
 
-import text/url/error
+import text/url/error (InvalidEscape, InvalidHost, Failure, failure)
 import data/bytes
 import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/wide
 
-export UrlEncoding, UrlPath, UrlPathSegment, UrlHost, UrlZone, UrlUserPassword, UrlQueryComponent, UrlFragment
-export url-escape, url-unescape, url-escaped-length, url-unescape-path-hint, url-unescape-fragment-hint
-export url-path-escape, url-path-unescape, url-query-escape, url-query-unescape
-export url-path-escape-text, url-query-escape-text
+export Encoding, Path, PathSegment, Host, Zone, UserPassword, QueryComponent, Fragment
+export escape, unescape, escaped-length, unescape-path-hint, unescape-fragment-hint
+export path-escape, path-unescape, query-escape, query-unescape
+export path-escape-text, query-escape-text
 
 -- | The independent byte grammar of one URL component.
-data UrlEncoding
+data Encoding
   -- | A complete path, preserving path separators and path punctuation.
-  | UrlPath: UrlEncoding
+  | Path: Encoding
   -- | One path segment, escaping slashes, semicolons, commas and question marks.
-  | UrlPathSegment: UrlEncoding
+  | PathSegment: Encoding
   -- | A complete host and optional port, preserving accepted host punctuation.
-  | UrlHost: UrlEncoding
+  | Host: Encoding
   -- | An IPv6 zone identifier, with restricted percent-decoded bytes.
-  | UrlZone: UrlEncoding
+  | Zone: Encoding
   -- | One username or password, escaping structural authority delimiters.
-  | UrlUserPassword: UrlEncoding
+  | UserPassword: Encoding
   -- | One query key or value, using plus for spaces and escaping reserved bytes.
-  | UrlQueryComponent: UrlEncoding
+  | QueryComponent: Encoding
   -- | A fragment, preserving its allowed reserved punctuation.
-  | UrlFragment: UrlEncoding
+  | Fragment: Encoding
 
 -- | Select the private machine policy identifier once at the public boundary.
-encoding-mode: UrlEncoding -> U8
+encoding-mode: Encoding -> U8
 encoding-mode encoding = case encoding of
-  UrlPath -> 1
-  UrlPathSegment -> 2
-  UrlHost -> 3
-  UrlZone -> 4
-  UrlUserPassword -> 5
-  UrlQueryComponent -> 6
-  UrlFragment -> 7
+  Path -> 1
+  PathSegment -> 2
+  Host -> 3
+  Zone -> 4
+  UserPassword -> 5
+  QueryComponent -> 6
+  Fragment -> 7
 
 -- | Preserve valid pchar spellings in explicit raw path/fragment hints.
-hint-mode: UrlEncoding -> U8
-hint-mode encoding = case encoding of UrlFragment -> 9; other -> 8
+hint-mode: Encoding -> U8
+hint-mode encoding = case encoding of Fragment -> 9; other -> 8
 
 -- | Copy one checked source interval without retaining a mutable caller alias.
 part: Bytes -> Nat -> Nat -> Bytes
@@ -183,8 +183,8 @@ count-input input mode =
   else count-fragment input 0 0
 
 -- | Exact percent-encoded byte count; query-space substitution does not change length.
-url-escaped-length: UrlEncoding -> Bytes -> Nat
-url-escaped-length encoding input =
+escaped-length: Encoding -> Bytes -> Nat
+escaped-length encoding input =
   let mode = encoding-mode encoding in let counts = count-input input mode in
   len input + 2 * word-natural (bit-and-u64 counts 9223372036854775807)
 
@@ -272,8 +272,8 @@ encode-from input start out oi mode table =
   else ()
 
 -- | Encode one complete component into fresh bytes, preserving no caller aliases.
-url-escape: UrlEncoding -> Bytes -> Bytes
-url-escape encoding input =
+escape: Encoding -> Bytes -> Bytes
+escape encoding input =
   let mode = encoding-mode encoding in let counts = count-input input mode in
   let percent = word-natural (bit-and-u64 counts 9223372036854775807) in
   let out = new (len input + percent * 2) in
@@ -306,14 +306,14 @@ decoded-pair input at = if at + 3 <= len input then
   else 256
 
 -- | Preserve at most three original bytes in a malformed-escape diagnostic.
-bad-escape: Bytes -> Nat -> UrlFailure
+bad-escape: Bytes -> Nat -> Failure
 bad-escape input at =
   let remaining = saturating-sub (len input) at in
   let n = if remaining < 3 then remaining else (3: Nat) in
-  url-failure UrlInvalidEscape at (part input at n)
+  failure InvalidEscape at (part input at n)
 
 -- | Validate one percent triplet and host/zone restrictions before any output is allocated.
-validate-percent: Bytes -> Nat -> U8 -> Result UrlFailure Nat
+validate-percent: Bytes -> Nat -> U8 -> Result Failure Nat
 validate-percent input at mode =
   let decoded = decoded-pair input at in
   if ge-u16 decoded 256 then Err (bad-escape input at)
@@ -360,7 +360,7 @@ validation-skip input i mode =
 
 -- | Validate all special bytes, counting escapes after 16-byte SIMD ordinary-span scans.
 #[decreases(len input - i, 1)]
-validate-from: Bytes -> Nat -> U8 -> U64 -> Result UrlFailure U64
+validate-from: Bytes -> Nat -> U8 -> U64 -> Result Failure U64
 validate-from input i mode counts = if i < len input then
   let si = to-i64 i in
   if 0 <= si && si < len-i64 input then
@@ -376,7 +376,7 @@ validate-from input i mode counts = if i < len input then
 
 -- | Check one scalar percent, plus or host byte with precise original component offsets.
 #[decreases(len input - i, 0)]
-validate-one: Bytes -> Nat -> U8 -> U64 -> Result UrlFailure U64
+validate-one: Bytes -> Nat -> U8 -> U64 -> Result Failure U64
 validate-one input i mode counts = if i < len input then
   let byte = get input i in
   if byte == 37 then case validate-percent input i mode of
@@ -385,7 +385,7 @@ validate-one input i mode counts = if i < len input then
   else if eq-u8 mode 6 && byte == 43 then validate-from input (i + 1) mode (bit-or-u64 counts 9223372036854775808)
   else if (eq-u8 mode 3 || eq-u8 mode 4) && byte < 128 then
     let raw = wrapping-i64-to-u8 (to-i64 byte) in let action = classify-one raw mode in
-    if ne-u8 action 0 then Err (url-failure UrlInvalidHost i (part input i 1))
+    if ne-u8 action 0 then Err (failure InvalidHost i (part input i 1))
     else validate-from input (i + 1) mode counts
   else validate-from input (i + 1) mode counts
   else Ok counts
@@ -409,8 +409,8 @@ decode-from input start out oi mode =
   else ()
 
 -- | Decode a complete component to fresh arbitrary bytes, or return a precise failure without partial output.
-url-unescape: UrlEncoding -> Bytes -> Result UrlFailure Bytes
-url-unescape encoding input =
+unescape: Encoding -> Bytes -> Result Failure Bytes
+unescape encoding input =
   let mode = encoding-mode encoding in case validate-from input 0 mode 0 of
     Err error -> Err error
     Ok counts ->
@@ -422,13 +422,13 @@ url-unescape encoding input =
       else Err (bad-escape input 0)
 
 -- | Verify the additional character policy of a raw path/fragment hint before percent decoding.
-hint-valid-from: Bytes -> Nat -> U8 -> Option UrlFailure
+hint-valid-from: Bytes -> Nat -> U8 -> Option Failure
 hint-valid-from input i mode =
   if i <= len input then
     let bad = hint-scan-i64 input (to-i64 i) mode in
     if 0 <= bad then
       let at = from-i64 bad in
-      if at < len input then Some (url-failure UrlInvalidEscape at (part input at 1))
+      if at < len input then Some (failure InvalidEscape at (part input at 1))
       else None
     else None
   else None
@@ -459,43 +459,43 @@ hint-scan-tail input i mode =
   else len-i64 input
 
 -- | Decode a raw path/fragment hint only when all original characters and percent triplets are valid.
-unescape-hint: UrlEncoding -> Bytes -> Result UrlFailure Bytes
+unescape-hint: Encoding -> Bytes -> Result Failure Bytes
 unescape-hint encoding input =
   let mode = hint-mode encoding in case hint-valid-from input 0 mode of
     Some error -> Err error
-    None -> url-unescape encoding input
+    None -> unescape encoding input
 
 -- | Decode a raw path hint only when its pchar spellings and percent triplets are valid.
-url-unescape-path-hint: Bytes -> Result UrlFailure Bytes
-url-unescape-path-hint input = unescape-hint UrlPath input
+unescape-path-hint: Bytes -> Result Failure Bytes
+unescape-path-hint input = unescape-hint Path input
 
 -- | Decode a raw fragment hint only when its pchar spellings and percent triplets are valid.
-url-unescape-fragment-hint: Bytes -> Result UrlFailure Bytes
-url-unescape-fragment-hint input = unescape-hint UrlFragment input
+unescape-fragment-hint: Bytes -> Result Failure Bytes
+unescape-fragment-hint input = unescape-hint Fragment input
 
 -- | Escape one arbitrary-byte path segment, including every slash inside the segment.
-url-path-escape: Bytes -> Bytes
-url-path-escape input = url-escape UrlPathSegment input
+path-escape: Bytes -> Bytes
+path-escape input = escape PathSegment input
 
 -- | Percent-decode a path component without treating plus as a space.
-url-path-unescape: Bytes -> Result UrlFailure Bytes
-url-path-unescape input = url-unescape UrlPathSegment input
+path-unescape: Bytes -> Result Failure Bytes
+path-unescape input = unescape PathSegment input
 
 -- | Escape one arbitrary-byte query key or value, using plus for space.
-url-query-escape: Bytes -> Bytes
-url-query-escape input = url-escape UrlQueryComponent input
+query-escape: Bytes -> Bytes
+query-escape input = escape QueryComponent input
 
 -- | Decode a query key or value, mapping plus to space and retaining arbitrary decoded bytes.
-url-query-unescape: Bytes -> Result UrlFailure Bytes
-url-query-unescape input = url-unescape UrlQueryComponent input
+query-unescape: Bytes -> Result Failure Bytes
+query-unescape input = unescape QueryComponent input
 
 -- | Escape UTF-8 text as an ASCII path segment; decoding remains byte based.
-url-path-escape-text: String -> String
-url-path-escape-text text = case from-bytes (url-path-escape (to-bytes text)) of Some out -> out; None -> empty
+path-escape-text: String -> String
+path-escape-text text = case from-bytes (path-escape (to-bytes text)) of Some out -> out; None -> empty
 
 -- | Escape UTF-8 text as an ASCII query component; decoding remains byte based.
-url-query-escape-text: String -> String
-url-query-escape-text text = case from-bytes (url-query-escape (to-bytes text)) of Some out -> out; None -> empty
+query-escape-text: String -> String
+query-escape-text text = case from-bytes (query-escape (to-bytes text)) of Some out -> out; None -> empty
 
 -- | Bitmask of URL policy modes (bits 1..9) that allow an ASCII byte verbatim.
 -- Dense byte switch lowers via LLVM SwitchToLookupTable to a constant read-only table.

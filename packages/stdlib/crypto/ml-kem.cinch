@@ -13,27 +13,28 @@
 -- SIMD SHAKE128/SHAKE256 matrix and noise expansion.
 -- Effect.Crypto draws seeds and randomness from the operating system.
 
+import crypto/constant-time as constant-time
 import data/bool as bool
 import data/nat as nat
 import data/bytes as bytes
 import algebra/arithmetic
 import algebra/bits
-import crypto/constant-time
+import crypto/constant-time (bytes-equal)
 import data/bytes hiding (set)
-import data/bytes/build
+import data/bytes/build as build
 import data/wide
 import data/machine
 import data/nat hiding (rem)
 import data/result
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import prim/wide (Avx2, Avx512Bw, ArmSme2, ArmSmeFa64)
 import text/sha3
 import text/show (nat-to-string)
 
-export MlKemParameters, MlKem768, MlKem1024, mlkem-shared-key-size, mlkem-seed-size, mlkem-encapsulation-key-size, mlkem-ciphertext-size
-export MlKemError, MlKemInvalidSeedSize, MlKemInvalidEncapsulationKey, MlKemInvalidCiphertextSize, MlKemInvalidRandomnessSize, mlkem-error-message
-export MlKemDecapsulationKey (..), mlkem-decapsulation-key, mlkem-decapsulation-key-bytes, mlkem-decapsulation-key-parameters, mlkem-encapsulation-key-of
-export MlKemEncapsulationKey (..), mlkem-encapsulation-key, mlkem-encapsulation-key-bytes, mlkem-encapsulation-key-parameters
+export Parameters, MlKem768, MlKem1024, mlkem-shared-key-size, mlkem-seed-size, mlkem-encapsulation-key-size, mlkem-ciphertext-size
+export Error, InvalidSeedSize, InvalidEncapsulationKey, InvalidCiphertextSize, InvalidRandomnessSize, mlkem-error-message
+export DecapsulationKey (..), mlkem-decapsulation-key, mlkem-decapsulation-key-bytes, mlkem-decapsulation-key-parameters, mlkem-encapsulation-key-of
+export EncapsulationKey (..), mlkem-encapsulation-key, mlkem-encapsulation-key-bytes, mlkem-encapsulation-key-parameters
 export mlkem-encapsulate-with, mlkem-decapsulate
 
 -- ---------------------------------------------------------------------
@@ -41,22 +42,22 @@ export mlkem-encapsulate-with, mlkem-decapsulate
 -- ---------------------------------------------------------------------
 
 -- | An ML-KEM parameter set.
-data MlKemParameters
+data Parameters
   -- | k = 3, du = 10, dv = 4 (security category 3).
-  | MlKem768: MlKemParameters
+  | MlKem768: Parameters
   -- | k = 4, du = 11, dv = 5 (security category 5).
-  | MlKem1024: MlKemParameters
+  | MlKem1024: Parameters
 
 -- | The module rank k.
-rank: MlKemParameters -> Nat
+rank: Parameters -> Nat
 rank p = case p of MlKem768 -> 3; MlKem1024 -> 4
 
 -- | Bits per compressed coefficient of u.
-du: MlKemParameters -> Nat
+du: Parameters -> Nat
 du p = case p of MlKem768 -> 10; MlKem1024 -> 11
 
 -- | Bits per compressed coefficient of v.
-dv: MlKemParameters -> Nat
+dv: Parameters -> Nat
 dv p = case p of MlKem768 -> 4; MlKem1024 -> 5
 
 -- | Shared keys are 32 bytes.
@@ -68,77 +69,77 @@ mlkem-seed-size: Nat
 mlkem-seed-size = 64
 
 -- | Encapsulation-key bytes: 1184 for ML-KEM-768 and 1568 for ML-KEM-1024.
-mlkem-encapsulation-key-size: MlKemParameters -> Nat
+mlkem-encapsulation-key-size: Parameters -> Nat
 mlkem-encapsulation-key-size p = 384 * rank p + 32
 
 -- | Ciphertext bytes: 1088 for ML-KEM-768 and 1568 for ML-KEM-1024.
-mlkem-ciphertext-size: MlKemParameters -> Nat
+mlkem-ciphertext-size: Parameters -> Nat
 mlkem-ciphertext-size p = 32 * (du p * rank p + dv p)
 
 -- | A rejected input.
-data MlKemError
+data Error
   -- | Seeds are 64 bytes; the length given.
-  | MlKemInvalidSeedSize: Nat -> MlKemError
+  | InvalidSeedSize: Nat -> Error
   -- | An encapsulation key of the wrong length or with a coefficient of at least q.
-  | MlKemInvalidEncapsulationKey: MlKemError
+  | InvalidEncapsulationKey: Error
   -- | A ciphertext of the wrong length; the length given.
-  | MlKemInvalidCiphertextSize: Nat -> MlKemError
+  | InvalidCiphertextSize: Nat -> Error
   -- | Encapsulation randomness is 32 bytes; the length given.
-  | MlKemInvalidRandomnessSize: Nat -> MlKemError
+  | InvalidRandomnessSize: Nat -> Error
 
 -- | Render an error.
-mlkem-error-message: MlKemError -> String
+mlkem-error-message: Error -> String
 mlkem-error-message error = case error of
-  MlKemInvalidSeedSize n -> concat "mlkem: invalid seed length " (nat-to-string n)
-  MlKemInvalidEncapsulationKey -> "mlkem: invalid encapsulation key"
-  MlKemInvalidCiphertextSize n -> concat "mlkem: invalid ciphertext length " (nat-to-string n)
-  MlKemInvalidRandomnessSize n -> concat "mlkem: invalid randomness length " (nat-to-string n)
+  InvalidSeedSize n -> concat "mlkem: invalid seed length " (nat-to-string n)
+  InvalidEncapsulationKey -> "mlkem: invalid encapsulation key"
+  InvalidCiphertextSize n -> concat "mlkem: invalid ciphertext length " (nat-to-string n)
+  InvalidRandomnessSize n -> concat "mlkem: invalid randomness length " (nat-to-string n)
 
 -- ---------------------------------------------------------------------
 -- Keys (flat contiguous Bytes for t-hat [k*512], s-hat [k*512], A-hat [k*k*512]).
 -- ---------------------------------------------------------------------
 
 -- | An encapsulation key: parameters, its bytes, contiguous t-hat (k * 512 B), contiguous A-hat (k * k * 512 B), and H of the bytes.
-data MlKemEncapsulationKey
+data EncapsulationKey
   -- | Fields in the order listed above.
-  | MlKemEncapsulationKey: MlKemParameters -> Bytes -> Bytes -> Bytes -> Bytes -> MlKemEncapsulationKey
+  | EncapsulationKey: Parameters -> Bytes -> Bytes -> Bytes -> Bytes -> EncapsulationKey
 
 -- | A decapsulation key: its seed, contiguous s-hat (k * 512 B), its encapsulation key, and the rejection secret z.
-data MlKemDecapsulationKey
+data DecapsulationKey
   -- | Fields in the order listed above.
-  | MlKemDecapsulationKey: Bytes -> Bytes -> MlKemEncapsulationKey -> Bytes -> MlKemDecapsulationKey
+  | DecapsulationKey: Bytes -> Bytes -> EncapsulationKey -> Bytes -> DecapsulationKey
 
 -- | The encapsulation key's parameter set.
-mlkem-encapsulation-key-parameters: MlKemEncapsulationKey -> MlKemParameters
-mlkem-encapsulation-key-parameters ek = case ek of MlKemEncapsulationKey p b t a h -> p
+mlkem-encapsulation-key-parameters: EncapsulationKey -> Parameters
+mlkem-encapsulation-key-parameters ek = case ek of EncapsulationKey p b t a h -> p
 
 -- | The encapsulation key's bytes.
-mlkem-encapsulation-key-bytes: MlKemEncapsulationKey -> Bytes
-mlkem-encapsulation-key-bytes ek = case ek of MlKemEncapsulationKey p b t a h -> copy b
+mlkem-encapsulation-key-bytes: EncapsulationKey -> Bytes
+mlkem-encapsulation-key-bytes ek = case ek of EncapsulationKey p b t a h -> copy b
 
 -- | The decapsulation key's 64-byte seed, from which it can be rebuilt.
-mlkem-decapsulation-key-bytes: MlKemDecapsulationKey -> Bytes
-mlkem-decapsulation-key-bytes dk = case dk of MlKemDecapsulationKey seed s ek z -> copy seed
+mlkem-decapsulation-key-bytes: DecapsulationKey -> Bytes
+mlkem-decapsulation-key-bytes dk = case dk of DecapsulationKey seed s ek z -> copy seed
 
 -- | The decapsulation key's parameter set.
-mlkem-decapsulation-key-parameters: MlKemDecapsulationKey -> MlKemParameters
-mlkem-decapsulation-key-parameters dk = case dk of MlKemDecapsulationKey seed s ek z -> mlkem-encapsulation-key-parameters ek
+mlkem-decapsulation-key-parameters: DecapsulationKey -> Parameters
+mlkem-decapsulation-key-parameters dk = case dk of DecapsulationKey seed s ek z -> mlkem-encapsulation-key-parameters ek
 
 -- | The public encapsulation key of a decapsulation key.
-mlkem-encapsulation-key-of: MlKemDecapsulationKey -> MlKemEncapsulationKey
-mlkem-encapsulation-key-of dk = case dk of MlKemDecapsulationKey seed s ek z -> ek
+mlkem-encapsulation-key-of: DecapsulationKey -> EncapsulationKey
+mlkem-encapsulation-key-of dk = case dk of DecapsulationKey seed s ek z -> ek
 
 -- | Derive a decapsulation key from a 64-byte seed d || z (FIPS 203 Algorithms 13 and 16).
-mlkem-decapsulation-key: MlKemParameters -> Bytes -> Result MlKemError MlKemDecapsulationKey
+mlkem-decapsulation-key: Parameters -> Bytes -> Result Error DecapsulationKey
 mlkem-decapsulation-key p seed =
-  if bool/not (len seed == 64) then Err (MlKemInvalidSeedSize (len seed))
+  if bool/not (len seed == 64) then Err (InvalidSeedSize (len seed))
   else
     let
       k = rank p
       g-in = new 33
       _ = copy-range g-in seed 0 0 32
       _ = put g-in 32 k
-      expanded = sha3-sum512 g-in
+      expanded = sum512 g-in
       rho = slice expanded 0 32
       sigma = slice expanded 32 64
       a = matrix rho k
@@ -147,7 +148,7 @@ mlkem-decapsulation-key p seed =
       t = new (512 * k)
       _ = keygen-t-rows a se t k 0
       ek-bytes = encode-ek t rho k
-    in Ok (MlKemDecapsulationKey (copy seed) s (MlKemEncapsulationKey p ek-bytes t a (sha3-sum256 ek-bytes)) (slice seed 32 64))
+    in Ok (DecapsulationKey (copy seed) s (EncapsulationKey p ek-bytes t a (sum256 ek-bytes)) (slice seed 32 64))
 
 -- | Compute every row `t[row] = A[row, :] * s + e[row]` in contiguous buffers (`se` holds `s` at `0..k-1` and `e` at `k..2k-1`).
 keygen-t-rows: Bytes -> Bytes -> Bytes -> Nat -> Nat -> Unit
@@ -162,17 +163,17 @@ keygen-t-rows a se t k row =
     in keygen-t-rows a se t k (row + 1)
 
 -- | Parse and check an encapsulation key: the right length, and every coefficient below q (FIPS 203 section 7.2).
-mlkem-encapsulation-key: MlKemParameters -> Bytes -> Result MlKemError MlKemEncapsulationKey
+mlkem-encapsulation-key: Parameters -> Bytes -> Result Error EncapsulationKey
 mlkem-encapsulation-key p b =
-  if bool/not (len b == mlkem-encapsulation-key-size p) then Err MlKemInvalidEncapsulationKey
+  if bool/not (len b == mlkem-encapsulation-key-size p) then Err InvalidEncapsulationKey
   else
     let
       k = rank p
       t = new (512 * k)
     in if decode12-vec-into b t 0 k then
       let rho = slice b (384 * k) (len b) in
-      Ok (MlKemEncapsulationKey p (copy b) t (matrix rho k) (sha3-sum256 b))
-    else Err MlKemInvalidEncapsulationKey
+      Ok (EncapsulationKey p (copy b) t (matrix rho k) (sum256 b))
+    else Err InvalidEncapsulationKey
 
 -- | Encode contiguous `t` (k * 512 bytes) followed by 32-byte `rho` into one encapsulation-key buffer.
 encode-ek: Bytes -> Bytes -> Nat -> Bytes
@@ -405,22 +406,22 @@ cbd-fill-at stream sbase out out-base v = with (add = WrappingAddI64) in
 
 -- | Encapsulate with explicit 32-byte randomness m (FIPS 203 Algorithm 17): the shared key and the ciphertext.
 -- The randomness must be fresh and secret for each call; Effect.Crypto supplies it from the operating system.
-mlkem-encapsulate-with: MlKemEncapsulationKey -> Bytes -> Result MlKemError (Bytes, Bytes)
+mlkem-encapsulate-with: EncapsulationKey -> Bytes -> Result Error (Bytes, Bytes)
 mlkem-encapsulate-with ek m =
-  if bool/not (len m == 32) then Err (MlKemInvalidRandomnessSize (len m))
+  if bool/not (len m == 32) then Err (InvalidRandomnessSize (len m))
   else case ek of
-    MlKemEncapsulationKey p b t a h ->
+    EncapsulationKey p b t a h ->
       let
         g-in = new 64
         _ = copy-range g-in m 0 0 32
         _ = if 32 <= len h then copy-range g-in h 32 0 32 else ()
-        g = sha3-sum512 g-in
+        g = sum512 g-in
       in Ok (slice g 0 32, encrypt ek m (slice g 32 64))
 
 -- | K-PKE encryption (FIPS 203 Algorithm 14), using one contiguous noise buffer for y, e1, and e2.
-encrypt: MlKemEncapsulationKey -> Bytes -> Bytes -> Bytes
+encrypt: EncapsulationKey -> Bytes -> Bytes -> Bytes
 encrypt ek m r = case ek of
-  MlKemEncapsulationKey p b t a h ->
+  EncapsulationKey p b t a h ->
     let
       k = rank p
       du-bits = du p
@@ -462,11 +463,11 @@ zero-poly buf off = with (add = WrappingAddI64) in
 
 -- | Decapsulate (FIPS 203 Algorithm 18): the shared key, or the rejection key J(z || c) when the ciphertext
 -- does not re-encrypt to itself. The choice is made in constant time.
-mlkem-decapsulate: MlKemDecapsulationKey -> Bytes -> Result MlKemError Bytes
+mlkem-decapsulate: DecapsulationKey -> Bytes -> Result Error Bytes
 mlkem-decapsulate dk c = case dk of
-  MlKemDecapsulationKey seed s ek z -> case ek of
-    MlKemEncapsulationKey p b t a h ->
-      if bool/not (len c == mlkem-ciphertext-size p) then Err (MlKemInvalidCiphertextSize (len c))
+  DecapsulationKey seed s ek z -> case ek of
+    EncapsulationKey p b t a h ->
+      if bool/not (len c == mlkem-ciphertext-size p) then Err (InvalidCiphertextSize (len c))
       else
         let
           k = rank p
@@ -482,15 +483,15 @@ mlkem-decapsulate dk c = case dk of
           g-in = new 64
           _ = copy-range g-in m 0 0 32
           _ = if 32 <= len h then copy-range g-in h 32 0 32 else ()
-          g = sha3-sum512 g-in
+          g = sum512 g-in
           key = slice g 0 32
           rej-in = new (32 + len c)
           _ = if 32 <= len z then copy-range rej-in z 0 0 32 else ()
           _ = copy-range rej-in c 32 0 (len c)
           rejected = shake256-sum rej-in 32
-          same = constant-bytes-equal (encrypt ek m (slice g 32 64)) c
+          same = bytes-equal (encrypt ek m (slice g 32 64)) c
           chosen = copy rejected
-        in case constant-copy same chosen key of Ok done -> Ok chosen; Err e -> Ok chosen
+        in case constant-time/copy same chosen key of Ok done -> Ok chosen; Err e -> Ok chosen
 
 -- | Decompress the k polynomials of u directly into contiguous `u-hat` (`k * 512` bytes) and NTT each in place.
 #[diverges]
@@ -555,7 +556,7 @@ sample-ntt seed =
     out = new 512
     n = rej-sample-fast stream (len-i64 stream) out 0 0
   in if n >= 256 then out
-  else case shake-read (sha3-state-update shake128-state seed) 840 of
+  else case shake-read (state-update shake128-state seed) 840 of
     (st, reader) ->
       let
         out2 = new 512
@@ -568,7 +569,7 @@ sample-from: Bytes -> ShakeReader -> Bytes -> Nat -> Nat -> Unit
 sample-from stream reader out i count =
   if count >= 256 then ()
   else if i + 3 > len stream then
-    (case shake-reader-read reader 168 of (more, next) -> sample-from (bytes-concat [slice stream i (len stream), more]) next out 0 count)
+    (case shake-reader-read reader 168 of (more, next) -> sample-from (build/concat [slice stream i (len stream), more]) next out 0 count)
   else
     let
       b0 = u8-to-nat (get-u8 stream i)

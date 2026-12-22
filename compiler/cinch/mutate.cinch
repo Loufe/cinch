@@ -4,6 +4,7 @@
 -- `bv_decide` equivalent-mutant filtering, and single-binary mutant schemata
 -- construction for `cinch mutate`.
 
+import data/hash-map as hash-map
 import data/char as char
 import data/list as list
 import data/bool as bool
@@ -27,7 +28,7 @@ import cinch/temporal-mc/value (McString, McTuple, McUnit, McValue)
 import cinch/temporal-mc/types (McContext, MkMcContext, mc-fields-from-list, mc-fields-to-list, unpack-list-val, pack-list-val)
 import cinch/temporal-mc/eval (mc-eval-def)
 import data/char (code, from-code)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (reverse, elem, length-nat, any, find, concat-map, map, filter, filter-map)
 import data/nat (to-int)
 import data/option (Option, None, Some, maybe)
@@ -145,10 +146,10 @@ collect-cf-attrs ds acc = case ds of
 build-cf-key-set: list/List (Span, String, CompileFailSpec) -> HashMap String Bool -> HashMap String Bool
 build-cf-key-set items acc = case items of
   [] -> acc
-  (_, key, _) : rest -> build-cf-key-set rest (hash-map-insert key True acc)
+  (_, key, _) : rest -> build-cf-key-set rest (hash-map/insert key True acc)
 
 is-cf-key: HashMap String Bool -> String -> Bool
-is-cf-key keys k = case hash-map-lookup k keys of
+is-cf-key keys k = case hash-map/lookup k keys of
   Some True -> True
   other -> False
 
@@ -208,7 +209,7 @@ extract-cf-modules ms mod-acc case-acc = case ms of
       Err errs -> Err errs
       Ok [] -> extract-cf-modules rest (m : mod-acc) case-acc
       Ok attrs ->
-        let keys = build-cf-key-set attrs hash-map-empty in
+        let keys = build-cf-key-set attrs empty in
         case partition-cf-decls keys ds [] [] of
           (clean-ds, cf-ds) ->
             let clean-mod = Module m.span m.name (decl-spine m.span clean-ds)
@@ -356,7 +357,7 @@ collect-skipped-decls: String -> list/List Decl -> HashMap String Bool -> HashMa
 collect-skipped-decls mname ds acc = case ds of
   [] -> acc
   (DMutateAttr _ fname (Ok mspec)) : rest -> case mutate-attr-kind mspec of
-    MutateSkipKind -> collect-skipped-decls mname rest (hash-map-insert (mname <> "." <> fname) True acc)
+    MutateSkipKind -> collect-skipped-decls mname rest (hash-map/insert (mname <> "." <> fname) True acc)
     other -> collect-skipped-decls mname rest acc
   _ : rest -> collect-skipped-decls mname rest acc
 
@@ -368,7 +369,7 @@ collect-entries-decls mname ds skipped plugins acc = case ds of
     Ok mspec -> case mutate-attr-kind mspec of
       MutateCheckKind ->
         let key = mname <> "." <> fname in
-        (case hash-map-lookup key skipped of
+        (case hash-map/lookup key skipped of
           Some True -> Err [mut-diag sp ("`" <> fname <> "` cannot carry both `#[check_mutations]` and `#[skip_mutations]`")]
           other -> collect-entries-decls mname rest skipped plugins ((MutationEntry { module = mname, fn = fname, span = sp, mutators = mutate-attr-mutators mspec }) : acc))
       other -> collect-entries-decls mname rest skipped plugins acc
@@ -379,7 +380,7 @@ collect-entries-mods ms plugins acc = case ms of
   [] -> Ok acc
   m : rest ->
     let ds = module-decls m
-        skipped = collect-skipped-decls m.name ds hash-map-empty
+        skipped = collect-skipped-decls m.name ds empty
     in case collect-entries-decls m.name ds skipped plugins [] of
       Err errs -> Err errs
       Ok entries -> collect-entries-mods rest plugins (acc <> entries)
@@ -408,8 +409,8 @@ collect-fallback-decls mname ds skipped plugins fn-filter extra-muts seen acc = 
   [] -> reverse acc
   (DFun sp fname _) : rest ->
     let qname = mname <> "." <> fname in
-    let is-skip = case hash-map-lookup qname skipped of Some True -> True; other -> False in
-    let is-seen = case hash-map-lookup qname seen of Some True -> True; other -> False in
+    let is-skip = case hash-map/lookup qname skipped of Some True -> True; other -> False in
+    let is-seen = case hash-map/lookup qname seen of Some True -> True; other -> False in
     let is-plug = elem qname plugins in
     let matches = case fn-filter of
           None -> True
@@ -417,7 +418,7 @@ collect-fallback-decls mname ds skipped plugins fn-filter extra-muts seen acc = 
     if is-skip || is-seen || is-plug || fname == "main" || bool/not matches then
       collect-fallback-decls mname rest skipped plugins fn-filter extra-muts seen acc
     else
-      collect-fallback-decls mname rest skipped plugins fn-filter extra-muts (hash-map-insert qname True seen) ((MutationEntry { module = mname, fn = fname, span = sp, mutators = extra-muts }) : acc)
+      collect-fallback-decls mname rest skipped plugins fn-filter extra-muts (hash-map/insert qname True seen) ((MutationEntry { module = mname, fn = fname, span = sp, mutators = extra-muts }) : acc)
   _ : rest -> collect-fallback-decls mname rest skipped plugins fn-filter extra-muts seen acc
 
 collect-fallback-mods: list/List Module -> list/List String -> Option String -> list/List String -> list/List MutationEntry -> list/List MutationEntry
@@ -425,8 +426,8 @@ collect-fallback-mods ms plugins fn-filter extra-muts acc = case ms of
   [] -> acc
   m : rest ->
     let ds = module-decls m
-        skipped = collect-skipped-decls m.name ds hash-map-empty
-        here = collect-fallback-decls m.name ds skipped plugins fn-filter extra-muts hash-map-empty []
+        skipped = collect-skipped-decls m.name ds empty
+        here = collect-fallback-decls m.name ds skipped plugins fn-filter extra-muts empty []
     in collect-fallback-mods rest plugins fn-filter extra-muts (acc <> here)
 
 -- Entry selector for `cinch mutate` CLI: uses explicit `#[check_mutations]`
@@ -474,7 +475,7 @@ prepare-mutation-modules modules entries = case modules of
           selectors = entry-selector-expressions selected
           expression = TName sp "effect/test/mutate.CoreExpr"
           mutant = TName sp "effect/test/mutate.Mutant"
-          context = TName sp "effect/test/mutate.MutateCtx"
+          context = TName sp "effect/test/mutate.Ctx"
           plugin = TFun sp context (TFun sp expression (mutation-list-type sp mutant))
           metadata = JObj "symbols" (mutation-names-json (map (\entry -> entry.fn) selected)) (JObj "helper" (JStr helper) JObjEnd)
           imports = (if m.name == "data/core" then [] else [DImport sp "data/core" [] (Some "data/core") [] [] []]) <> (if m.name == "effect/test/mutate" then [] else [DImport sp "effect/test/mutate" [] (Some "effect/test/mutate") [] [] []])
@@ -530,7 +531,7 @@ mutate-checked-clauses copyable checked definition home name selected before sou
         definitions = elaboration-native-core elab
         datas = elaboration-data elab
         instances = elaboration-instances elab
-        context = MkMcContext home definitions datas instances (elaboration-method-scope elab) hash-map-empty
+        context = MkMcContext home definitions datas instances (elaboration-method-scope elab) empty
     in (case typed-clause-mutations context instances (elaboration-intrinsic-origins elab) (elaboration-mutation-globals elab) (elaboration-closed-mutation-quotes elab) copyable (definition.givens) (definition.name) datas definitions (elaboration-mutation-laws elab) home (mutation-source-spelling (checked.surface) home) (restricted-clause-binders (definition.scheme) checked-pats) selected body checked-body of
       Err message -> Err message
       Ok found -> case wrap-clause-mutants home name (reverse before) pats rest found next-id [] of

@@ -1,6 +1,7 @@
 -- Independent reference checking over retained global contracts. The context
 -- comes from checked declarations/interfaces, never from a term's annotations.
 -- Full term typing, totality and semantic proof authority are separate checks.
+import data/hash-map as hash-map
 import data/list as list
 import data/string as string
 import data/bool as bool
@@ -24,7 +25,7 @@ import cinch/target (TargetProfile)
 import cinch/total (total-function-equal)
 import cinch/export-type (export-global)
 import text/lex/token (Span)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (all, elem, find, filter-map, concat-map, map, lookup)
 import text/scan (string-starts-with)
 import algebra/semigroup
@@ -130,7 +131,7 @@ equal-type-in fams proms a b = valid-type a && valid-type b && unify-without-ind
 lookup-global: String -> list/List CoreGlobal -> Option CoreGlobal
 lookup-global name declarations = find (\declaration -> name == global-name declaration) declarations
 lookup-base-global: String -> HashMap String CoreGlobal -> Option CoreGlobal
-lookup-base-global name declarations = case hash-map-lookup name declarations of Some declaration -> Some (base-global declaration); None -> None
+lookup-base-global name declarations = case hash-map/lookup name declarations of Some declaration -> Some (base-global declaration); None -> None
 same-global: CoreGlobal -> CoreGlobal -> Bool
 same-global first second = global-primitive-equal first second && global-name first == global-name second && scheme-equivalent (global-scheme first) (global-scheme second) && same-body first second && (case (base-global first, base-global second) of
   (GlobalValue a role sc, GlobalValue b other ty) -> role == other
@@ -162,20 +163,20 @@ data GlobalDeclarations = {
   unique: Bool,
 }
 empty-global-declarations: GlobalDeclarations
-empty-global-declarations = GlobalDeclarations [] hash-map-empty True
+empty-global-declarations = GlobalDeclarations [] empty True
 indexed-global-declaration: String -> GlobalDeclarations -> Option CoreGlobal
-indexed-global-declaration name (GlobalDeclarations declarations index unique) = hash-map-lookup name index
+indexed-global-declaration name (GlobalDeclarations declarations index unique) = hash-map/lookup name index
 -- Index the first declaration with each name. The ordered list is still
 -- needed for deterministic validation, including rejected duplicates.
 insert-global-declaration: CoreGlobal -> GlobalDeclarations -> GlobalDeclarations
 insert-global-declaration declaration globals = case globals of
   GlobalDeclarations declarations index unique -> let name = global-name declaration in
-    let previous = hash-map-lookup name index in
+    let previous = hash-map/lookup name index in
     (case global-insertion declaration previous of
       KeepGlobals -> globals
-      PrependGlobal -> GlobalDeclarations (declaration : declarations) (hash-map-insert name declaration index)
+      PrependGlobal -> GlobalDeclarations (declaration : declarations) (hash-map/insert name declaration index)
         (unique && (case previous of None -> True; Some prior -> False))
-      MergeIntrinsic merged -> GlobalDeclarations (replace-intrinsic name merged declarations) (hash-map-insert name merged index) unique)
+      MergeIntrinsic merged -> GlobalDeclarations (replace-intrinsic name merged declarations) (hash-map/insert name merged index) unique)
 role-valid: String -> Bool
 role-valid role = elem role ["value", "external", "foreign", "constructor", "builtin", "intrinsic", "instance", "implicit-instance", "instance-method", "operation", "compiler-core-value"]
 root-name: UType -> Option String
@@ -193,16 +194,16 @@ checked-global-index: list/List CoreGlobal -> HashMap String CoreGlobal -> Optio
 checked-global-index declarations table = case declarations of
   [] -> Some table
   declaration : rest -> let name = global-name declaration in
-    (case hash-map-lookup name table of
+    (case hash-map/lookup name table of
       Some prior -> None
       None -> if global-header-closed declaration then
-        checked-global-index rest (hash-map-insert name declaration table)
+        checked-global-index rest (hash-map/insert name declaration table)
         else None)
 global-header-closed: CoreGlobal -> Bool
 global-header-closed declaration = global-primitive-valid declaration && string/length (global-name declaration) > 0 && all contract-scheme-closed (global-schemes declaration)
   && decision-global declaration && body-declaration-valid declaration && global-role-valid declaration
 globals-closed: list/List CoreGlobal -> Bool
-globals-closed declarations = case checked-global-index declarations hash-map-empty of
+globals-closed declarations = case checked-global-index declarations empty of
   None -> False
   Some table -> let bindings = declaration-bodies declarations in
     guarded-bindings-closed (declaration-guarded-bodies declarations) &&
@@ -214,7 +215,7 @@ globals-closed declarations = case checked-global-index declarations hash-map-em
 -- proposition-valued scheme and an impure constructor are the same `False`
 -- and need different fixes.
 globals-refusal: list/List CoreGlobal -> Option String
-globals-refusal declarations = case first-unclosed-global declarations hash-map-empty of
+globals-refusal declarations = case first-unclosed-global declarations empty of
   Some reason -> Some reason
   None -> if bool/not (guarded-bindings-closed (declaration-guarded-bodies declarations)) then Some "a guarded body is not closed"
     else case check-body-bindings (declaration-bodies declarations) of
@@ -225,12 +226,12 @@ first-unclosed-global declarations names = case declarations of
   [] -> None
   declaration : rest -> let name = global-name declaration in
     if string/length name == 0 then Some "a declaration has an empty name"
-    else if (case hash-map-lookup name names of Some present -> True; None -> False) then Some (string/concat name " is declared twice")
+    else if (case hash-map/lookup name names of Some present -> True; None -> False) then Some (string/concat name " is declared twice")
     else if bool/not (all contract-scheme-closed (global-schemes declaration)) then Some (string/concat name (string/concat " (scheme is not a closed contract: " (string/concat (scheme-refusal-of (global-schemes declaration)) ")")))
     else if bool/not (decision-global declaration) then Some (string/concat name " (decision constructor disagrees with its scheme)")
     else if bool/not (body-declaration-valid declaration) then Some (string/concat name " (body declaration is invalid)")
     else if bool/not (global-role-valid declaration) then Some (string/concat name " (role or method owner is invalid)")
-    else first-unclosed-global rest (hash-map-insert name () names)
+    else first-unclosed-global rest (hash-map/insert name () names)
 -- The first scheme of a declaration that is not a closed contract, with the
 -- clause that refused it.
 scheme-refusal-of: list/List Scheme -> String
@@ -254,7 +255,7 @@ close-globals declarations = close-globals-with-definitions declarations []
 close-globals-with-definitions: list/List CoreGlobal -> list/List CoreDefinition -> Option CoreGlobals
 close-globals-with-definitions declarations definitions = close-globals-with-source-data None declarations definitions []
 close-globals-with-source-data: Option TargetProfile -> list/List CoreGlobal -> list/List CoreDefinition -> list/List CoreData -> Option CoreGlobals
-close-globals-with-source-data profile declarations definitions datas = case checked-global-index declarations hash-map-empty of
+close-globals-with-source-data profile declarations definitions datas = case checked-global-index declarations empty of
   None -> None
   Some index -> close-global-bodies profile declarations index definitions datas
 -- The builder retains every conflicting name in the ordered list. Its
@@ -276,7 +277,7 @@ close-global-bodies profile declarations index definitions datas =
         if bool/not (structural-core-context-valid definitions bodies && structural-core-definitions-authorized bodies definitions && checked-declarations-authorized bodies declarations && bodies-match bindings bindings sources datas) then None else
           let scope = with-proof-core-sources sources (with-guarded-bindings guarded (with-checked-body-bindings bodies (make-proof-scope [] []))) in
           if core-proof-definitions-total scope definitions then
-            Some (CoreGlobals declarations index (Some sources) datas bodies guarded (body-dependents bindings hash-map-empty)) else None
+            Some (CoreGlobals declarations index (Some sources) datas bodies guarded (body-dependents bindings empty)) else None
 
 body-dependents: list/List BodyBinding -> HashMap String (list/List BodyBinding) -> HashMap String (list/List BodyBinding)
 body-dependents bindings table = case bindings of
@@ -286,8 +287,8 @@ body-dependents bindings table = case bindings of
 add-body-dependencies: BodyBinding -> list/List String -> HashMap String (list/List BodyBinding) -> HashMap String (list/List BodyBinding)
 add-body-dependencies binding names table = case names of
   [] -> table
-  name : rest -> let prior = case hash-map-lookup name table of Some members -> members; None -> [] in
-    add-body-dependencies binding rest (hash-map-insert name (binding : prior) table)
+  name : rest -> let prior = case hash-map/lookup name table of Some members -> members; None -> [] in
+    add-body-dependencies binding rest (hash-map/insert name (binding : prior) table)
 first-unmatched-body: list/List BodyBinding -> list/List BodyBinding -> TotalCoreSources -> list/List CoreData -> Option String
 first-unmatched-body all bindings sources datas = case bindings of
   [] -> None
@@ -343,7 +344,7 @@ changed-bodies-match: HashMap String (list/List BodyBinding) -> list/List BodyBi
 changed-bodies-match dependents bindings definition sources datas = case sources of
   None -> True
   Some indexed -> case export-global (definition.name) of
-    Ok native -> (case hash-map-lookup native dependents of
+    Ok native -> (case hash-map/lookup native dependents of
       Some uses -> bodies-match bindings uses (replace-source-definition indexed definition native) datas
       None -> True)
     Err error -> True

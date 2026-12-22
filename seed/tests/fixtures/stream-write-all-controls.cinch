@@ -35,7 +35,7 @@ poison out at = if at < len out then let written = set out at 255 in poison out 
 
 -- | Observe one small telemetry counter without allocating a mathematical integer per byte.
 counter: Bytes -> Nat -> Nat
-counter stats at = if at + 4 <= len stats then u32-to-nat (bytes-read-le32 stats (to-i64 at)) else 0
+counter stats at = if at + 4 <= len stats then u32-to-nat (read-le32 stats (to-i64 at)) else 0
 
 -- | Store one regression counter through four checked byte writes.
 set-counter: Bytes -> Nat -> Nat -> Unit
@@ -62,13 +62,13 @@ nat-to-u64 n = case checked-to-i64 n of
 
 -- | Build a continuation whose captured epoch must agree with independently observable state.
 fixture-sink: forall r. (io: Io r) => U32 -> Nat -> Bytes -> Bytes -> Bytes -> Option Bytes -> Nat -> ByteWriter
-fixture-sink mode limit original out stats previous epoch = stream-writer (\offer -> fixture-write mode limit original out stats previous epoch offer)
+fixture-sink mode limit original out stats previous epoch = writer (\offer -> fixture-write mode limit original out stats previous epoch offer)
 
 -- | Accept a prefix or return a named protocol failure, preserving the exact next continuation.
 fixture-write: forall r. (io: Io r) => U32 -> Nat -> Bytes -> Bytes -> Bytes -> Option Bytes -> Nat -> Bytes -> [IO] (Result StreamError U64, ByteWriter)
 fixture-write mode limit original out stats previous epoch offer =
   let observed-epoch = counter stats 4 in
-  if observed-epoch /= epoch then (Err (StreamInvalidCount (nat-to-u64 epoch) (nat-to-u64 observed-epoch)), fixture-sink mode limit original out stats previous epoch)
+  if observed-epoch /= epoch then (Err (InvalidCount (nat-to-u64 epoch) (nat-to-u64 observed-epoch)), fixture-sink mode limit original out stats previous epoch)
   else
     let old-poison = case previous of None -> (); Some bytes -> poison bytes 0 in
     let sent = counter stats 0 in let offered = counter stats 8 + len offer in
@@ -78,8 +78,8 @@ fixture-write mode limit original out stats previous epoch offer =
     let maximum = if epoch > 0 && len offer > counter stats 16 then set-counter stats 16 (len offer) else () in
     let identity = if epoch == 0 then set-counter stats 20 (if eq-i64 (bytes-data offer) (bytes-data original) then 1 else 0) else () in
     let next = fixture-sink mode limit original out stats (Some offer) (epoch + 1) in
-    if offered > len original * 4 then (Err (StreamClosed "offer budget"), next)
-    else if eq-u32 mode 2 && sent >= limit then (Err (StreamClosed "fixture"), next)
+    if offered > len original * 4 then (Err (Closed "offer budget"), next)
+    else if eq-u32 mode 2 && sent >= limit then (Err (Closed "fixture"), next)
     else if eq-u32 mode 4 && sent >= limit then (Ok (wrapping-add-u64 (wrapping-i64-to-u64 (len-i64 offer)) 1), next)
     else
       let allowed = accepted-limit mode epoch sent limit in
@@ -89,7 +89,7 @@ fixture-write mode limit original out stats previous epoch offer =
       if sent + count <= len out && count <= len offer then
         let copied = copy-range out offer sent 0 count in
         let progress = set-counter stats 0 (sent + count) in (Ok (nat-to-u64 count), next)
-      else (Err (StreamInvalidCount (wrapping-i64-to-u64 (len-i64 out)) (nat-to-u64 (sent + count))), next)
+      else (Err (InvalidCount (wrapping-i64-to-u64 (len-i64 out)) (nat-to-u64 (sent + count))), next)
 
 -- | Compare acknowledged progress and independently copied bytes after successful completion.
 success-state: Bytes -> Bytes -> Bytes -> Nat -> Bool
@@ -108,7 +108,7 @@ success-case: forall r. (io: Io r) => U32 -> Nat -> [IO] Bool
 success-case mode size =
   let original = new size in let prepared = fill-input original 0 in
   let expected = part original 0 size in let out = new size in let stats = new 32 in
-  case stream-write-all (fixture-sink mode size original out stats None 0) original of
+  case write-all (fixture-sink mode size original out stats None 0) original of
     (Err error, next) -> do
       _ <- trace mode size stats
       False
@@ -122,18 +122,18 @@ success-case mode size =
 error-continuation: forall r. (io: Io r) => U32 -> ByteWriter -> Bytes -> [IO] Bool
 error-continuation mode sink stats =
   let before = counter stats 4 in
-  case stream-write sink (new 1) of
-    (Err (StreamClosed label), next) -> eq-u32 mode 2 && label == "fixture" && counter stats 4 == before + 1
+  case write sink (new 1) of
+    (Err (Closed label), next) -> eq-u32 mode 2 && label == "fixture" && counter stats 4 == before + 1
     (Ok count, next) -> eq-u32 mode 3 && count == 0 && counter stats 4 == before + 1
-    (Err (StreamInvalidCount required actual), next) -> eq-u32 mode 4 && required == 1 && actual == 2 && counter stats 4 == before + 1
+    (Err (InvalidCount required actual), next) -> eq-u32 mode 4 && required == 1 && actual == 2 && counter stats 4 == before + 1
     other -> False
 
 -- | Compare named write failures against their original input and actual offered window.
 expected-error: U32 -> U64 -> U64 -> StreamError -> Bool
 expected-error mode size last-offer error = case error of
-  StreamClosed label -> eq-u32 mode 2 && label == "fixture"
-  StreamShortWrite required actual -> eq-u32 mode 3 && eq-u64 required size && actual == 17
-  StreamInvalidCount required actual -> eq-u32 mode 4 && eq-u64 required last-offer && eq-u64 actual (wrapping-add-u64 required 1)
+  Closed label -> eq-u32 mode 2 && label == "fixture"
+  ShortWrite required actual -> eq-u32 mode 3 && eq-u64 required size && actual == 17
+  InvalidCount required actual -> eq-u32 mode 4 && eq-u64 required last-offer && eq-u64 actual (wrapping-add-u64 required 1)
   other -> False
 
 -- | Validate exact accepted prefixes and unchanged zero/invalid-count/error contracts.
@@ -142,7 +142,7 @@ error-case mode =
   let size = u32-to-nat (runtime-size 64) in let limit = (17: Nat) in
   let original = new size in let prepared = fill-input original 0 in
   let expected = part original 0 size in let out = new size in let stats = new 32 in
-  case stream-write-all (fixture-sink mode limit original out stats None 0) original of
+  case write-all (fixture-sink mode limit original out stats None 0) original of
     (Ok count, next) -> False
     (Err error, next) ->
       let prefix-ok = counter stats 0 == limit && same (part expected 0 limit) (part out 0 limit) in
@@ -156,10 +156,10 @@ error-case mode =
 empty-case: forall r. (io: Io r) => [IO] Bool
 empty-case unit =
   let original = new 1 in let stats = new 32 in
-  case stream-write-all (fixture-sink 5 1 original (new 1) stats None 0) (new 0) of
+  case write-all (fixture-sink 5 1 original (new 1) stats None 0) (new 0) of
     (Err error, next) -> False
     (Ok count, next) ->
-      if count == 0 && counter stats 4 == 0 then case stream-write next original of
+      if count == 0 && counter stats 4 == 0 then case write next original of
         (Ok accepted, after) -> do
           _ <- trace 6 0 stats
           accepted == 1 && counter stats 4 == 1

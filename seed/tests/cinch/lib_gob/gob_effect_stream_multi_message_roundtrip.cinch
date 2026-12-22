@@ -7,18 +7,23 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/gob
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/gob (
+  StreamEndOfInput, StreamFormatFailure, stream-error-message, stream-encoder, stream-encoder-sink,
+  stream-encoder-state, stream-encode, stream-encode-all, stream-decoder, stream-decoder-state,
+  stream-decode, stream-decode-all)
 import effect/stream
-import text/gob
+import text/gob (
+  GobType, TInt, TString, type-struct, type-eq, GobInt, struct, field-int, value-eq, UnknownTypeId,
+  TypeMismatch, error-message, encoder-type-id, decoder-type, encode, decode-as)
 
 -- | Point struct type.
 point-type: GobType
-point-type = gob-type-struct "Point" [("X", GobTInt), ("Y", GobTInt)]
+point-type = type-struct "Point" [("X", TInt), ("Y", TInt)]
 
 -- | Build a ByteReader that delivers at most 1 byte per stream-read call.
 one-byte-reader: Bytes -> Nat -> ByteReader
-one-byte-reader buf pos = stream-reader (\n ->
+one-byte-reader buf pos = reader (\n ->
   if pos >= len buf then (Ok (new 0), one-byte-reader buf pos)
   else
     let out = new 1 in
@@ -27,97 +32,97 @@ one-byte-reader buf pos = stream-reader (\n ->
 
 -- | Build a ByteWriter that accepts at most 2 bytes per stream-write call, delegating to an inner sink.
 two-byte-writer: ByteWriter -> ByteWriter
-two-byte-writer inner = stream-writer (\chunk ->
+two-byte-writer inner = writer (\chunk ->
   let take = if len chunk <= 2 then len chunk else 2 in
   if take <= len chunk then
     let prefix = new take in
     let copied = copy-range prefix chunk 0 0 take in
-    case stream-write inner prefix of
+    case write inner prefix of
       (Err e, next-inner) -> (Err e, two-byte-writer next-inner)
       (Ok k, next-inner) -> (Ok k, two-byte-writer next-inner)
   else (Ok 0, two-byte-writer inner))
 
 -- | Check streaming encode/decode with type-ID reuse, chunking, short writes, and helpers.
 main: [IO r] Int
-main = let enc0 = gob-stream-encoder (two-byte-writer writer-buffer) in
-  let p1 = gob-struct "Point" [("X", GobInt 10), ("Y", GobInt 20)] in
-  let p2 = gob-struct "Point" [("X", GobInt 0), ("Y", GobInt (wrapping-neg-i64 5))] in
-  let p3 = gob-struct "Point" [("X", GobInt 99), ("Y", GobInt 0)] in
+main = let enc0 = stream-encoder (two-byte-writer writer-buffer) in
+  let p1 = struct "Point" [("X", GobInt 10), ("Y", GobInt 20)] in
+  let p2 = struct "Point" [("X", GobInt 0), ("Y", GobInt (wrapping-neg-i64 5))] in
+  let p3 = struct "Point" [("X", GobInt 99), ("Y", GobInt 0)] in
   -- First Point transmits type descriptor + value
-  case gob-stream-encode enc0 point-type p1 of
+  case stream-encode enc0 point-type p1 of
     (Err _, _) -> 1
     (Ok n1, enc1) ->
       -- Verify type ID 65 was assigned and recorded
-      let tid-ok = case gob-encoder-type-id (gob-stream-encoder-state enc1) point-type of
+      let tid-ok = case encoder-type-id (stream-encoder-state enc1) point-type of
             Some tid -> eq-i64 tid 65
             None -> False in
       if not tid-ok then 2
       else
         -- Second Point reuses type ID 65 -> strictly fewer bytes than first!
-        case gob-stream-encode enc1 point-type p2 of
+        case stream-encode enc1 point-type p2 of
           (Err _, _) -> 3
           (Ok n2, enc2) ->
             if not (n2 < n1) then 4
             else
               -- Type mismatch must fail cleanly without corrupting stream
-              case gob-stream-encode enc2 point-type (GobInt 7) of
+              case stream-encode enc2 point-type (GobInt 7) of
                 (Ok _, _) -> 5
                 (Err err-mm, enc2b) ->
                   let mm-ok = case err-mm of
-                        GobStreamFormatFailure (GobTypeMismatch _) -> True
+                        StreamFormatFailure (TypeMismatch _) -> True
                         _ -> False in
                   if not mm-ok then 6
                   else
                     -- Encode third Point via regular buffered writer to test gob-stream-encode-all too
-                    let enc-b0 = gob-stream-encoder writer-buffer in
-                    case gob-stream-encode-all enc-b0 [(point-type, p1), (point-type, p2), (point-type, p3)] of
+                    let enc-b0 = stream-encoder writer-buffer in
+                    case stream-encode-all enc-b0 [(point-type, p1), (point-type, p2), (point-type, p3)] of
                       (Err _, _) -> 7
-                      (Ok _, enc-b1) -> case writer-bytes (gob-stream-encoder-sink enc-b1) of
+                      (Ok _, enc-b1) -> case writer-bytes (stream-encoder-sink enc-b1) of
                         None -> 8
                         Some wire ->
                           -- Decode via 1-byte-at-a-time chunked ByteReader!
-                          let dec0 = gob-stream-decoder (one-byte-reader wire 0) in
-                          case gob-stream-decode dec0 of
+                          let dec0 = stream-decoder (one-byte-reader wire 0) in
+                          case stream-decode dec0 of
                             (Err _, _) -> 9
                             (Ok r1, dec1) -> case r1 of
                               (t1, v1) ->
-                                if not (gob-type-eq t1 point-type && gob-value-eq v1 p1) then 10
+                                if not (type-eq t1 point-type && value-eq v1 p1) then 10
                                 else
                                   -- Inspect registered decoder type 65
-                                  let dec-ty-ok = case gob-decoder-type (gob-stream-decoder-state dec1) 65 of
-                                        Ok dt -> gob-type-eq dt point-type
+                                  let dec-ty-ok = case decoder-type (stream-decoder-state dec1) 65 of
+                                        Ok dt -> type-eq dt point-type
                                         Err _ -> False in
                                   if not dec-ty-ok then 11
                                   else
                                     -- Check typed struct field accessors on decoded v1
-                                    let fields-ok = case gob-field-int "X" v1 of
-                                          Ok x -> (case gob-field-int "Y" v1 of
+                                    let fields-ok = case field-int "X" v1 of
+                                          Ok x -> (case field-int "Y" v1 of
                                             Ok y -> eq-i64 x 10 && eq-i64 y 20
                                             Err _ -> False)
                                           Err _ -> False in
                                     if not fields-ok then 12
                                     else
                                       -- Decode remaining two values via gob-stream-decode-all
-                                      case gob-stream-decode-all dec1 of
+                                      case stream-decode-all dec1 of
                                         (Err _, _) -> 13
                                         (Ok rest, dec2) ->
                                           let rest-ok = case rest of
                                                 Cons (_, v2) (Cons (_, v3) Nil) ->
-                                                  gob-value-eq v2 p2 && gob-value-eq v3 p3
+                                                  value-eq v2 p2 && value-eq v3 p3
                                                 _ -> False in
                                           if not rest-ok then 14
                                           else
                                             -- Next decode must return GobStreamEndOfInput
-                                            case gob-stream-decode dec2 of
-                                              (Err GobStreamEndOfInput, _) ->
+                                            case stream-decode dec2 of
+                                              (Err StreamEndOfInput, _) ->
                                                 -- Also verify gob-decode-as rejects mismatched type
-                                                case gob-encode GobTInt (GobInt 5) of
+                                                case encode TInt (GobInt 5) of
                                                   Err _ -> 15
-                                                  Ok ib -> case gob-decode-as GobTString ib of
-                                                    Err (GobTypeMismatch _) ->
+                                                  Ok ib -> case decode-as TString ib of
+                                                    Err (TypeMismatch _) ->
                                                       -- Verify error message helpers return non-empty text
-                                                      if byte-length (gob-stream-error-message GobStreamEndOfInput) > 0
-                                                        && byte-length (gob-error-message (GobUnknownTypeId 99)) > 0
+                                                      if byte-length (stream-error-message StreamEndOfInput) > 0
+                                                        && byte-length (error-message (UnknownTypeId 99)) > 0
                                                       then 200
                                                       else 17
                                                     _ -> 16

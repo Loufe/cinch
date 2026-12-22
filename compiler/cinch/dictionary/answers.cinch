@@ -1,10 +1,11 @@
 -- A query-local table for open dictionaries. An answer is a
 -- substitution (the instantiated head), never permission to bypass the
 -- ordinary evidence checker. The caller rechecks the unique joint answer.
+import data/hash-map as hash-map
 import data/list as list
 import cinch/type/syntax (KType, ReplaceMeta, Store, UType, carrier-tree, merge-ids, store-error-count)
 import cinch/type/subst (fresh-meta, normalize, normalized-free-metas, same-shape, transform-type, unify)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-values, hash-map-size)
+import data/hash-map (HashMap, empty)
 import data/list (map, all, elem, length-nat, foldl, split-at)
 import cinch/parallel (chunk-list)
 import text/lex/token (Span)
@@ -73,7 +74,7 @@ branches key head trials jobs = case trials of
 
 save-generator: String -> Generator -> Search -> Search
 save-generator key gen state =
-  Search { ..state, generators = hash-map-insert key gen (state.generators) }
+  Search { ..state, generators = hash-map/insert key gen (state.generators) }
 
 -- A consumer/answer pair enters the queue exactly once. A repeated demand
 -- subscribes to an existing generator and drains its earlier answers.
@@ -82,14 +83,14 @@ subscribe waiter goal state jobs =
   let st = waiter.snapshot in
   case (state.identify) st goal of
     None -> None
-    Some key -> case hash-map-lookup key (state.generators) of
+    Some key -> case hash-map/lookup key (state.generators) of
       Some gen ->
         let next = Generator { ..gen, waiting = waiter : gen.waiting } in
         Some (save-generator key next state, send-known waiter (gen.answers) jobs)
       None -> case (state.expand) st goal of
         None -> None
         Some trials ->
-          let gen = Generator [] hash-map-empty [waiter] in
+          let gen = Generator [] empty [waiter] in
           Some (save-generator key gen state, branches key goal trials jobs)
 
 complete: Consumer -> Search -> list/List Job -> Option (Search, list/List Job)
@@ -102,12 +103,12 @@ complete waiter state jobs =
       else case state.winner of
         None -> Some (Search { ..state, winner = Some (results, st) }, jobs)
         Some (old, _) -> if equal-results old results then Some (state, jobs) else None
-    (Some key, [head]) -> case (hash-map-lookup key (state.generators), (state.identify) st head) of
-      (Some gen, Some identity) -> case hash-map-lookup identity (gen.seen) of
+    (Some key, [head]) -> case (hash-map/lookup key (state.generators), (state.identify) st head) of
+      (Some gen, Some identity) -> case hash-map/lookup identity (gen.seen) of
         Some _ -> Some (state, jobs)
         None ->
           let answer = Answer head (normalized-free-metas st head)
-              next = Generator (answer : gen.answers) (hash-map-insert identity True (gen.seen)) (gen.waiting) in
+              next = Generator (answer : gen.answers) (hash-map/insert identity True (gen.seen)) (gen.waiting) in
           Some (save-generator key next state, notify-all answer (gen.waiting) jobs)
       other -> None
     other -> None
@@ -157,22 +158,22 @@ fact-domain state goal trials acc = case trials of
   ([], st) : rest ->
     let head = normalize st goal in
     case (normalized-free-metas st head, (state.identify) st head) of
-      ([], Some key) -> case hash-map-lookup key acc of
+      ([], Some key) -> case hash-map/lookup key acc of
         Some old -> if same-shape old head then fact-domain state goal rest acc else None
-        None -> fact-domain state goal rest (hash-map-insert key head acc)
+        None -> fact-domain state goal rest (hash-map/insert key head acc)
       other -> None
   other -> None
 
 domain-for: Search -> Store -> UType -> HashMap String Domain -> Option (Domain, HashMap String Domain)
 domain-for state st goal seen = case (state.identify) st goal of
   None -> None
-  Some key -> case hash-map-lookup key seen of
+  Some key -> case hash-map/lookup key seen of
     Some domain -> Some (domain, seen)
     None -> case (state.expand) st goal of
       None -> None
-      Some trials -> case fact-domain state goal trials hash-map-empty of
+      Some trials -> case fact-domain state goal trials empty of
         None -> None
-        Some domain -> Some (domain, hash-map-insert key domain seen)
+        Some domain -> Some (domain, hash-map/insert key domain seen)
 
 -- A covering goal binds every variable in the conjunction. Starting with
 -- Permit a b lets us check Choose a and Choose b by lookup, without ever
@@ -184,7 +185,7 @@ covering slots probes = case probes of
     let best = covering slots rest in
     if not (all (\id -> elem id (p.slots)) slots) then best else case best of
       None -> Some p
-      Some q -> if hash-map-size (p.index.rows) < hash-map-size (q.index.rows) then Some p else best
+      Some q -> if hash-map/size (p.index.rows) < hash-map/size (q.index.rows) then Some p else best
 
 prepare: Search -> Store -> list/List UType -> HashMap String Domain -> list/List Nat -> list/List Probe -> Option (Probe, list/List Probe)
 prepare state st goals seen slots probes = case goals of
@@ -206,7 +207,7 @@ accepts st probes = case probes of
     -- Ground heads have no slots to alpha-rename. Their key is the
     -- canonical carrier tree, independent of generator state.
     case normalized-free-metas st head of
-      [] -> case hash-map-lookup (canonical-json (carrier-tree head)) (p.index.rows) of
+      [] -> case hash-map/lookup (canonical-json (carrier-tree head)) (p.index.rows) of
         Some old -> if same-shape old head then accepts st rest else None
         None -> Some False
       other -> None
@@ -261,11 +262,11 @@ join-facts sp st source probes rows =
 
 unique-substitution: Span -> (Store -> UType -> Option String) -> (Store -> UType -> Option (list/List (list/List UType, Store))) -> Store -> list/List UType -> Option Store
 unique-substitution sp identify expand st goals =
-  let state = Search identify expand hash-map-empty None
+  let state = Search identify expand empty None
       joined = case goals of
-        _ : _ : _ -> case prepare state st goals hash-map-empty [] [] of
+        _ : _ : _ -> case prepare state st goals empty [] [] of
           None -> None
-          Some (source, probes) -> join-facts sp st (source.goal) probes (hash-map-values (source.index.rows))
+          Some (source, probes) -> join-facts sp st (source.goal) probes (hash-map/values (source.index.rows))
         other -> None in
   case joined of
     Some solution -> solution

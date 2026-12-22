@@ -44,7 +44,7 @@ import data/list (List, Nil, Cons)
 import data/machine (u8-to-nat, wrapping-i64-to-u8)
 import data/nat hiding (from-i64)
 import data/option
-import data/string hiding (len, from-int, from-i64)
+import data/string hiding (sb-len, from-int, from-i64)
 import text/show (nat-to-string, int-to-string)
 import algebra/semigroup
 
@@ -63,7 +63,7 @@ export otlp-export, any-value, attributes
 -- dash-delimited fields (a later version may carry trailing fields,
 -- which are ignored), version not `ff`, version `00` with no
 -- trailing data, and neither id all zeros.
-parse-traceparent: forall r. String -> Option (TraceContext r)
+parse-traceparent: forall r. String -> Option (Context r)
 parse-traceparent s = case to-bytes s of
   b ->
     if bytes/len b < 55 then None
@@ -77,14 +77,14 @@ parse-traceparent s = case to-bytes s of
           None -> None
           Some f ->
             if id-valid b 3 32 && id-valid b 36 16 then
-              Some (TraceContext (nat-to-u8-clamped v) (slice s 3 35) (slice s 36 52) (nat-to-u8-clamped f))
+              Some (Context (nat-to-u8-clamped v) (slice s 3 35) (slice s 36 52) (nat-to-u8-clamped f))
             else None
 
 -- Format the context back to its `traceparent` header: parse and
 -- format round trip exactly (the header is canonical lowercase).
-format-traceparent: forall r. TraceContext r -> String
+format-traceparent: forall r. Context r -> String
 format-traceparent ctx = case ctx of
-  TraceContext v trace-id span-id f ->
+  Context v trace-id span-id f ->
     concat (hex2 (u8-to-nat v))
       (concat "-" (concat trace-id
         (concat "-" (concat span-id
@@ -138,9 +138,9 @@ hex-char d =
 -- `resourceSpans` the span trees (flattened with parent links). The
 -- trace context stamps every signal: its trace id, the parent span
 -- id of the roots (the incoming span) and the span's trace flags.
-otlp-export: forall r. TraceContext r -> Json -> List Json -> Json
+otlp-export: forall r. Context r -> Json -> List Json -> Json
 otlp-export ctx resource recs = case ctx of
-  TraceContext _ _ parent _ -> case collect ctx parent 1 recs of
+  Context _ _ parent _ -> case collect ctx parent 1 recs of
     Signals logs metrics spans _ ->
       fields [
         ("resourceLogs", arr [scope-group "scopeLogs" "logRecords" "Effect.Log" logs resource]),
@@ -163,7 +163,7 @@ data Signals
   | Signals: List Json -> List Json -> List Json -> Nat -> Signals
 
 #[diverges]
-collect: forall r. TraceContext r -> String -> Nat -> List Json -> Signals
+collect: forall r. Context r -> String -> Nat -> List Json -> Signals
 collect ctx parent next recs = case recs of
   Nil -> Signals Nil Nil Nil next
   Cons r rest ->
@@ -199,9 +199,9 @@ is-end-mark r = case obj-lookup "span-end" r of
   Some _ -> True
   None -> False
 
-span-json: forall r. TraceContext r -> String -> String -> Json -> Json
+span-json: forall r. Context r -> String -> String -> Json -> Json
 span-json ctx me parent r = case ctx of
-  TraceContext _ trace-id _ f ->
+  Context _ trace-id _ f ->
     fields [
       ("traceId", str trace-id),
       ("spanId", str me),
@@ -210,9 +210,9 @@ span-json ctx me parent r = case ctx of
       ("flags", nat-json (u8-to-nat f)),
       ("attributes", attributes (obj-val "fields" r))]
 
-log-json: forall r. TraceContext r -> String -> Json -> Json
+log-json: forall r. Context r -> String -> Json -> Json
 log-json ctx parent r = case ctx of
-  TraceContext _ trace-id _ _ ->
+  Context _ trace-id _ _ ->
     fields [
       ("severityNumber", nat-json (severity-number (obj-str "level" r))),
       ("severityText", str (severity-text (obj-str "level" r))),

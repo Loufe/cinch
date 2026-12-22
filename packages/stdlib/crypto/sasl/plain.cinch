@@ -4,24 +4,24 @@
 import data/bytes as bytes
 import data/string as string
 import algebra/arithmetic
-import crypto/constant-time
+import crypto/constant-time (bytes-equal)
 import data/bool
 import data/bytes hiding (len)
-import data/bytes/build
-import data/bytes-builder
+import data/bytes/build as build
+import data/bytes-builder (with-capacity, push-u8, push-bytes, finish)
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import text/digest
-import text/hex
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import text/digest (Md5, bytes)
+import text/hex (encode)
 
-export PlainCredentials (..)
-export plain-mechanism-name, plain-initial-response, plain-initial-response-authzid
-export plain-parse-response, plain-verify-password
+export Credentials (..)
+export mechanism-name, initial-response, initial-response-authzid
+export parse-response, verify-password
 export external-mechanism-name, external-initial-response, external-parse-response
 export anonymous-mechanism-name, anonymous-initial-response, anonymous-parse-response
 export cram-md5-mechanism-name, cram-md5-response, cram-md5-verify
@@ -30,10 +30,10 @@ export cram-md5-mechanism-name, cram-md5-response, cram-md5-verify
 -- PLAIN (RFC 4616)
 -- ---------------------------------------------------------------------------
 
-plain-mechanism-name: String
-plain-mechanism-name = "PLAIN"
+mechanism-name: String
+mechanism-name = "PLAIN"
 
-data PlainCredentials = {
+data Credentials = {
   authzid: Option String,
   authcid: String,
   password: String,
@@ -51,8 +51,8 @@ contains-nul b = has-nul-byte b 0 (len-i64 b)
 
 -- | Encode SASL/PLAIN initial response: `authzid NUL authcid NUL password`.
 -- Rejects embedded NUL bytes in any field per RFC 4616 §2.
-plain-initial-response-authzid: Option String -> String -> String -> Result String Bytes
-plain-initial-response-authzid authzid-opt authcid password =
+initial-response-authzid: Option String -> String -> String -> Result String Bytes
+initial-response-authzid authzid-opt authcid password =
   let az-b = case authzid-opt of None -> new 0; Some s -> to-bytes s in
   let ac-b = to-bytes authcid in
   let pw-b = to-bytes password in
@@ -62,14 +62,14 @@ plain-initial-response-authzid authzid-opt authcid password =
     Err "sasl plain: authcid must not be empty"
   else
     let total = wrapping-add-i64 (wrapping-add-i64 (len-i64 az-b) (len-i64 ac-b)) (wrapping-add-i64 (len-i64 pw-b) 2) in
-    let bb0 = bb-with-capacity total in
-    let bb1 = bb-push-u8 (bb-push-bytes bb0 az-b) 0 in
-    let bb2 = bb-push-u8 (bb-push-bytes bb1 ac-b) 0 in
-    Ok (bb-finish (bb-push-bytes bb2 pw-b))
+    let bb0 = with-capacity total in
+    let bb1 = push-u8 (push-bytes bb0 az-b) 0 in
+    let bb2 = push-u8 (push-bytes bb1 ac-b) 0 in
+    Ok (finish (push-bytes bb2 pw-b))
 
 -- | Encode SASL/PLAIN initial response with empty `authzid`: `\0username\0password`.
-plain-initial-response: String -> String -> Result String Bytes
-plain-initial-response user pass = plain-initial-response-authzid None user pass
+initial-response: String -> String -> Result String Bytes
+initial-response user pass = initial-response-authzid None user pass
 
 find-nul: Bytes -> I64 -> I64 -> Option I64
 find-nul b i n =
@@ -90,8 +90,8 @@ slice-i64 src start len =
   else new 0
 
 -- | Server-side RFC 4616 PLAIN parser.
-plain-parse-response: Bytes -> Result String PlainCredentials
-plain-parse-response raw =
+parse-response: Bytes -> Result String Credentials
+parse-response raw =
   let n = len-i64 raw in
   case find-nul raw 0 n of
     None -> Err "sasl plain: missing first NUL separator"
@@ -111,13 +111,13 @@ plain-parse-response raw =
                   if eq-i64 (len-i64 ac-b) 0 then Err "sasl plain: empty authcid"
                   else
                     let az-opt = if eq-i64 (len-i64 az-b) 0 then None else Some az in
-                    Ok (PlainCredentials { authzid = az-opt, authcid = ac, password = pw })
+                    Ok (Credentials { authzid = az-opt, authcid = ac, password = pw })
                 _ -> Err "sasl plain: invalid UTF-8 in credentials"
 
 -- | Constant-time password equality check.
-plain-verify-password: String -> String -> Bool
-plain-verify-password provided expected =
-  constant-bytes-equal (to-bytes provided) (to-bytes expected)
+verify-password: String -> String -> Bool
+verify-password provided expected =
+  bytes-equal (to-bytes provided) (to-bytes expected)
 
 -- ---------------------------------------------------------------------------
 -- EXTERNAL (RFC 4422 Appendix A)
@@ -167,12 +167,12 @@ cram-md5-mechanism-name = "CRAM-MD5"
 
 hmac-md5-bytes: Bytes -> Bytes -> Bytes
 hmac-md5-bytes key msg =
-  let k0 = if bytes/len key > 64 then digest-bytes DigestMd5 key else key in
+  let k0 = if bytes/len key > 64 then bytes Md5 key else key in
   let ipad = new 64 in
   let opad = new 64 in
   let _ = fill-md5-pads k0 ipad opad 0 in
-  let inner = digest-bytes DigestMd5 (bytes-concat [ipad, msg]) in
-  digest-bytes DigestMd5 (bytes-concat [opad, inner])
+  let inner = bytes Md5 (build/concat [ipad, msg]) in
+  bytes Md5 (build/concat [opad, inner])
 
 fill-md5-pads: Bytes -> Bytes -> Bytes -> I64 -> Unit
 fill-md5-pads k ipad opad i =
@@ -186,10 +186,10 @@ fill-md5-pads k ipad opad i =
 -- | Compute CRAM-MD5 client response: `"<username> <hex(HMAC-MD5(password, challenge))>"`.
 cram-md5-response: String -> String -> Bytes -> Bytes
 cram-md5-response username password challenge =
-  let mac-hex = hex-encode (hmac-md5-bytes (to-bytes password) challenge) in
+  let mac-hex = encode (hmac-md5-bytes (to-bytes password) challenge) in
   to-bytes (string/concat username (string/concat " " mac-hex))
 
 -- | Constant-time CRAM-MD5 server verification.
 cram-md5-verify: String -> String -> Bytes -> Bytes -> Bool
 cram-md5-verify expected-user expected-pass challenge response =
-  constant-bytes-equal response (cram-md5-response expected-user expected-pass challenge)
+  bytes-equal response (cram-md5-response expected-user expected-pass challenge)

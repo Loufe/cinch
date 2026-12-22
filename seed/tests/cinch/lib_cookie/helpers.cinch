@@ -1,11 +1,16 @@
 -- | Reference cookie consumers.
+import text/cookie as cookie
+import data/cookie-jar as cookie-jar
 import data/list as list
 import data/string as string
 import data/bytes as bytes
-import data/cookie-jar
-import text/cookie
+import data/cookie-jar (CookieJar, set-cookies, cookies, set-cookies-url, cookies-url)
+import text/cookie (
+  Cookie, name, value, quoted, domain, expires, raw-expires, max-age, secure, http-only, same-site,
+  partitioned, cookie-unparsed, SameSite, SameSiteUnset, SameSiteDefault, SameSiteLax, SameSiteStrict,
+  SameSiteNone, error-message, parse-set, parse, read, string)
 import text/show (int-to-string)
-import text/url (url-parse-text)
+import text/url (parse-text)
 -- | A flag as text.
 flag: Bool -> String
 flag b = if b then "1" else "0"
@@ -19,9 +24,9 @@ same-site-number s = case s of
   SameSiteUnset -> "0"
 -- | Every field of a parsed cookie.
 summary: Cookie -> String
-summary c = join [cookie-name c, cookie-value c, flag (cookie-quoted c), cookie-path c, cookie-domain c,
-  (case cookie-expires c of Some t -> int-to-string t; None -> "-"), cookie-raw-expires c, int-to-string (cookie-max-age c),
-  flag (cookie-secure c), flag (cookie-http-only c), same-site-number (cookie-same-site c), flag (cookie-partitioned c),
+summary c = join [name c, value c, flag (quoted c), cookie/path c, domain c,
+  (case expires c of Some t -> int-to-string t; None -> "-"), raw-expires c, int-to-string (max-age c),
+  flag (secure c), flag (http-only c), same-site-number (same-site c), flag (partitioned c),
   join (cookie-unparsed c) ","] "|"
 -- | Request cookies as a Cookie header carries them.
 pairs: list/List Cookie -> String
@@ -30,25 +35,25 @@ pairs cs = join (pair-texts cs) "; "
 pair-texts: list/List Cookie -> list/List String
 pair-texts cs = case cs of
   list/Nil -> list/Nil
-  list/Cons c rest -> list/Cons (concat-all [cookie-name c, "=", (if cookie-quoted c then concat-all ["\"", cookie-value c, "\""] else cookie-value c)]) (pair-texts rest)
+  list/Cons c rest -> list/Cons (concat-all [name c, "=", (if quoted c then concat-all ["\"", value c, "\""] else value c)]) (pair-texts rest)
 -- | A Set-Cookie row.
 set-row: String -> String -> Bool
-set-row line want = case cookie-parse-set line of
+set-row line want = case parse-set line of
   Ok c -> summary c == want
-  Err e -> string/concat "error: " (cookie-error-message e) == want
+  Err e -> string/concat "error: " (error-message e) == want
 -- | A strict Cookie row.
 strict-row: String -> String -> Bool
-strict-row line want = case cookie-parse line of
+strict-row line want = case parse line of
   Ok cs -> pairs cs == want
-  Err e -> string/concat "error: " (cookie-error-message e) == want
+  Err e -> string/concat "error: " (error-message e) == want
 -- | A lenient Cookie row.
 read-row: String -> String -> String -> Bool
-read-row line filter want = pairs (cookie-read line filter) == want
+read-row line filter want = pairs (read line filter) == want
 -- | A serialization and validation row.
 string-row: Cookie -> String -> String -> Bool
-string-row c text valid = cookie-string c == text && (case cookie-valid c of
+string-row c text valid = string c == text && (case cookie/valid c of
   Ok u -> valid == ""
-  Err e -> cookie-error-message e == valid)
+  Err e -> error-message e == valid)
 -- | A jar step: store Set-Cookie lines from a response, or ask what a request sends.
 data Step
   -- | URL, seconds, the URL's scheme, host and path, and Set-Cookie lines.
@@ -62,7 +67,7 @@ base = 1700000000
 parsed: list/List String -> list/List Cookie
 parsed lines = case lines of
   list/Nil -> list/Nil
-  list/Cons l rest -> (case cookie-parse-set l of
+  list/Cons l rest -> (case parse-set l of
     Ok c -> list/Cons c (parsed rest)
     Err e -> parsed rest)
 -- | Run steps, through parsed URLs or the reference's URL fields.
@@ -71,15 +76,15 @@ steps jar by-url xs = case xs of
   list/Nil -> True
   list/Cons x rest -> (case x of
     Put url t scheme host path lines ->
-      if by-url then (case url-parse-text url of
-        Ok u -> steps (jar-set-cookies-url jar u (parsed lines) (base + t)) by-url rest
+      if by-url then (case parse-text url of
+        Ok u -> steps (set-cookies-url jar u (parsed lines) (base + t)) by-url rest
         Err e -> False)
-      else steps (jar-set-cookies jar scheme host path (parsed lines) (base + t)) by-url rest
+      else steps (set-cookies jar scheme host path (parsed lines) (base + t)) by-url rest
     Ask url t scheme host path want ->
-      if by-url then (case url-parse-text url of
-        Ok u -> (case jar-cookies-url jar u (base + t) of (cs, next) -> pairs cs == want && steps next by-url rest)
+      if by-url then (case parse-text url of
+        Ok u -> (case cookies-url jar u (base + t) of (cs, next) -> pairs cs == want && steps next by-url rest)
         Err e -> False)
-      else (case jar-cookies jar scheme host path (base + t) of
+      else (case cookies jar scheme host path (base + t) of
         (cs, next) -> pairs cs == want && steps next by-url rest))
 -- | Whether text ends with a suffix.
 ends: String -> String -> Bool
@@ -105,7 +110,7 @@ test-psl d =
   else last-label d
 -- | A jar scenario, optionally through parsed URLs.
 scenario: Bool -> Bool -> list/List Step -> Bool
-scenario psl by-url xs = steps (cookie-jar-new (if psl then Some test-psl else None)) by-url xs
+scenario psl by-url xs = steps (cookie-jar/new (if psl then Some test-psl else None)) by-url xs
 -- | The index of the first failing row, or 200.
 first: list/List Bool -> Int -> Int
 first values i = case values of list/Nil -> 200; list/Cons x rest -> if x then first rest (i + 1) else i

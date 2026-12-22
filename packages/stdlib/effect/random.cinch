@@ -24,17 +24,17 @@ import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 
-export RandomError, EmptyBound, EmptyRange
-export random-bytes, random-u64, random-u64-below, random-u64-in-range
-export hex-of-bytes, random-hex
+export Error, EmptyBound, EmptyRange
+export bytes, u64, u64-below, u64-in-range
+export hex-of-bytes, hex
 
 
 -- | Invalid bounds and intervals for otherwise well-formed random draws.
-data RandomError
-  | EmptyBound: RandomError
-  | EmptyRange: RandomError
+data Error
+  | EmptyBound: Error
+  | EmptyRange: Error
 
 -- | Obtain an owned entropy buffer through the recognized runtime intrinsic.
 -- The checker pins this signature exactly (`Nat -> Bytes`), so the
@@ -55,28 +55,28 @@ u64-to-nat w = case checked-u64-to-i64 w of
 -- `n = 0` is the
 -- legal empty request. Every draw here names this call; nothing holds
 -- state between calls.
-random-bytes: U64 -> [IO] Bytes
-random-bytes n = raw-random-bytes (u64-to-nat n)
+bytes: U64 -> [IO] Bytes
+bytes n = raw-random-bytes (u64-to-nat n)
 
 -- | Draw one full machine word of entropy as a `U64`, uniform over
 -- `0 .. 2^64 - 1` (eight bytes, so no acceptance region is needed).
 -- The draw is bound before it is read (the `draw-below-u64` shape below):
 -- one binding keeps the value read identical to the value drawn, and
 -- it preserves the explicit lifetime of the buffer during decoding.
-random-u64: [IO] U64
-random-u64 = do
-  b <- random-bytes 8
+u64: [IO] U64
+u64 = do
+  b <- bytes 8
   if 8 <= len-i64 b then load-le64-at b 0 else 0
 
 -- | Draw a uniform value below `bound` by rejection sampling over
 -- `byte-width-u64 bound` bytes, accepting only a whole multiple of the bound.
 -- `bound = 0` is `Err EmptyBound`; bound one makes an empty provider
 -- request and returns zero.
-random-u64-below: U64 -> [IO] Result RandomError U64
-random-u64-below bound =
+u64-below: U64 -> [IO] Result Error U64
+u64-below bound =
   if eq-u64 bound 0 then Err EmptyBound
   else if eq-u64 bound 1 then do
-    _ <- random-bytes 0
+    _ <- bytes 0
     Ok 0
   else draw-below-u64 bound (byte-width-u64 bound)
 
@@ -84,10 +84,10 @@ random-u64-below bound =
 -- upper): the offset draw shifted by `lo`. An empty range (`hi <= lo`,
 -- which also covers an inverted one) is `Err EmptyRange`; `hi - lo` is
 -- only formed after that guard, so the subtraction cannot underflow.
-random-u64-in-range: U64 -> U64 -> [IO] Result RandomError U64
-random-u64-in-range lo hi =
+u64-in-range: U64 -> U64 -> [IO] Result Error U64
+u64-in-range lo hi =
   if le-u64 hi lo then Err EmptyRange
-  else case random-u64-below (wrapping-sub-u64 hi lo) of
+  else case u64-below (wrapping-sub-u64 hi lo) of
     Err e -> Err e
     Ok d -> Ok (wrapping-add-u64 lo d)
 
@@ -106,15 +106,15 @@ hex-of-bytes b =
     None -> empty
 
 -- | Request `n` entropy bytes and render them as `2 * n` lowercase hex characters.
-random-hex: U64 -> [IO] String
-random-hex n = hex-of-bytes (random-bytes n)
+hex: U64 -> [IO] String
+hex n = hex-of-bytes (bytes n)
 
 -- | Repeat draws until one lies below the largest whole multiple of `bound`.
 -- Each residue then has the same number of accepted inputs.
 #[diverges]
-draw-below-u64: U64 -> U64 -> [IO] Result RandomError U64
+draw-below-u64: U64 -> U64 -> [IO] Result Error U64
 draw-below-u64 bound w = do
-  buf <- random-bytes w
+  buf <- bytes w
   let v = bytes-to-u64 buf 0 (len-i64 buf) 0
   case lt-u64 w 8 of
     True ->

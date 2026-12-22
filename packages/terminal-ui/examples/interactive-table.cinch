@@ -9,16 +9,24 @@
 --   Enter      : open/close row detail modal
 --   q / Esc    : close modal or quit
 
+import terminal-ui/table as table
+import terminal-ui/style as style
+import terminal-ui/app as app
 import data/string as string
 import algebra/arithmetic
 import data/bool
 import data/list
 import data/nat
 import data/option hiding (map)
-import data/string hiding (is-empty, from-int, length, from-i64, concat)
+import data/string hiding (sb-is-empty, from-int, length, from-i64, concat)
 import relation/eq
 import text/show
-import terminal-ui
+import terminal-ui (
+  hex-or, rounded, join-lines, Rect, Fixed, Fill, vertical, split, fg, bg, bold, faint, Buffer,
+  buf-set-string, key-event-to-string, Event, Key, view-canvas, Cmd, cmd-none, cmd-quit, cmd-set-title,
+  config-fullscreen, run-program-with, Column, col, focused, selected-row, block-new, block-title,
+  block-border, block-border-style, block-inner, block-draw, TabsModel, tabs-new, tabs-selected,
+  tabs-select, tabs-divider, tabs-style, tabs-highlight-style, tabs-draw, modal-draw)
 
 data Msg
   | OnEvent: Event -> Msg
@@ -26,7 +34,7 @@ data Msg
 
 data Model = {
   it-tabs: TabsModel,
-  it-table: TableModel,
+  it-table: table/Model,
   it-modal: Bool,
 
 }
@@ -44,14 +52,14 @@ all-rows =
   , ["artifact-cdn", "global", "v5.1.0", "16/16", "6 ms", "Healthy"]
   ]
 
-table-cols: List TableColumn
+table-cols: List Column
 table-cols =
-  [ table-col "SERVICE" 18
-  , table-col "REGION" 12
-  , table-col "VERSION" 10
-  , table-col "REPLICAS" 10
-  , table-col "P95" 8
-  , table-col "STATUS" 10
+  [ col "SERVICE" 18
+  , col "REGION" 12
+  , col "VERSION" 10
+  , col "REPLICAS" 10
+  , col "P95" 8
+  , col "STATUS" 10
   ]
 
 row-status: List String -> String
@@ -74,16 +82,16 @@ init-model: Model
 init-model =
   let tabs = tabs-new ["1. All (10)", "2. Healthy (7)", "3. Degraded (3)"]
         |> tabs-divider " │ "
-        |> tabs-style (style-new |> style-fg (color-hex-or "#A6ADC8"))
-        |> tabs-highlight-style (style-new |> style-bold True |> style-fg (color-hex-or "#1E1E2E") |> style-bg (color-hex-or "#89B4FA"))
+        |> tabs-style (style/new |> fg (hex-or "#A6ADC8"))
+        |> tabs-highlight-style (style/new |> bold True |> fg (hex-or "#1E1E2E") |> bg (hex-or "#89B4FA"))
   in
-  let tbl = table-new table-cols all-rows |> table-height 14 |> table-focused True in
+  let tbl = table/new table-cols all-rows |> table/height 14 |> focused True in
   Model tabs tbl False
 
 apply-tab: Nat -> Model -> Model
 apply-tab idx m =
   let tabs2 = tabs-select idx m.it-tabs in
-  let tbl2 = m.it-table |> table-rows (rows-for-tab idx) |> table-goto-top in
+  let tbl2 = m.it-table |> table/rows (rows-for-tab idx) |> table/goto-top in
   Model tabs2 tbl2 False
 
 nth-or: Nat -> String -> List String -> String
@@ -111,26 +119,26 @@ format-row-detail opt = case opt of
 
 draw-view: Model -> Rect -> Buffer -> Buffer
 draw-view m area buf =
-  let rows = layout-split (layout-vertical [Fixed 3, Fill 1, Fixed 1]) area in
+  let rows = split (vertical [Fixed 3, Fill 1, Fixed 1]) area in
   case rows of
     Cons r-tabs (Cons r-tbl (Cons r-foot _)) ->
       let tab-blk = block-new
             |> block-title " Cluster Deployments — Status Filter "
-            |> block-border border-rounded
-            |> block-border-style (style-new |> style-fg (color-hex-or "#89B4FA"))
+            |> block-border rounded
+            |> block-border-style (style/new |> fg (hex-or "#89B4FA"))
       in
       let b1 = buf |> block-draw r-tabs tab-blk |> tabs-draw (block-inner tab-blk r-tabs) m.it-tabs in
       let tbl-blk = block-new
             |> block-title " Services (Enter to inspect) "
-            |> block-border border-rounded
-            |> block-border-style (style-new |> style-fg (color-hex-or "#CBA6F7"))
+            |> block-border rounded
+            |> block-border-style (style/new |> fg (hex-or "#CBA6F7"))
       in
-      let b2 = b1 |> block-draw r-tbl tbl-blk |> table-draw (block-inner tbl-blk r-tbl) m.it-table in
-      let b3 = buf-set-string r-foot.x r-foot.y " j/k: select  •  g/G: top/bottom  •  1-3/Tab: filter  •  Enter: detail modal  •  q: quit" (style-new |> style-faint True) b2 in
+      let b2 = b1 |> block-draw r-tbl tbl-blk |> table/draw (block-inner tbl-blk r-tbl) m.it-table in
+      let b3 = buf-set-string r-foot.x r-foot.y " j/k: select  •  g/G: top/bottom  •  1-3/Tab: filter  •  Enter: detail modal  •  q: quit" (style/new |> faint True) b2 in
       if m.it-modal then
-        case format-row-detail (table-selected-row m.it-table) of
+        case format-row-detail (selected-row m.it-table) of
           (mtitle, mbody) ->
-            modal-draw 52 12 mtitle mbody (style-new |> style-fg (color-hex-or "#F5C2E7")) b3
+            modal-draw 52 12 mtitle mbody (style/new |> fg (hex-or "#F5C2E7")) b3
       else b3
     _ -> buf
 
@@ -138,7 +146,7 @@ update-model: Msg -> Model -> (Model, Cmd Msg)
 update-model msg m = case msg of
   Quit -> (m, cmd-quit)
   OnEvent ev -> case ev of
-    EventKey ke ->
+    Key ke ->
       let k = key-event-to-string ke in
       if k == "ctrl+c" then (m, cmd-quit)
       else if m.it-modal then
@@ -153,14 +161,14 @@ update-model msg m = case msg of
       else if k == "tab" then
         let next-t = if tabs-selected m.it-tabs >= 2 then 0 else tabs-selected m.it-tabs + 1 in
         (apply-tab next-t m, cmd-none)
-      else if k == "g" then (Model m.it-tabs (table-goto-top m.it-table) False, cmd-none)
-      else if k == "G" then (Model m.it-tabs (table-goto-bottom m.it-table) False, cmd-none)
-      else (Model m.it-tabs (table-update ev m.it-table) False, cmd-none)
+      else if k == "g" then (Model m.it-tabs (table/goto-top m.it-table) False, cmd-none)
+      else if k == "G" then (Model m.it-tabs (table/goto-bottom m.it-table) False, cmd-none)
+      else (Model m.it-tabs (table/update ev m.it-table) False, cmd-none)
     _ -> (m, cmd-none)
 
 main: [IO] Int
 main = do
-  let app = app-new
+  let app = app/new
         (init-model, cmd-set-title "Interactive Deployments Table")
         update-model
         (\ev -> Some (OnEvent ev))

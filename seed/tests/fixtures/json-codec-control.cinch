@@ -1,8 +1,16 @@
 -- | Source ownership, original spans, bounded documents and every lexical chunk split.
+import text/json/value as value
 import data/bytes as bytes
 import data/bool as bool
 import data/string as string
-import text/json/value
+import text/json/value (
+  Error, error-message, error-offset, zero-number, empty-number, number-text, number-int64,
+  number-float64, raw-from-bytes, raw-bytes, document-value, document-input, value-start, value-end,
+  source, value-number, value-string, array-length, array-get, object-members, object-lookup, valid,
+  quote, LexState, lex-start, LexEnd, LexNeedInput, LexToken, LexFailure, lexeme-start, lexeme-end,
+  lexeme-tag, LexTag, JsonLexNull, JsonLexTrue, JsonLexFalse, JsonLexNumber, JsonLexString,
+  JsonLexArrayStart, JsonLexArrayEnd, JsonLexObjectStart, JsonLexObjectEnd, JsonLexColon, JsonLexComma,
+  lex-read)
 import data/machine
 import data/list
 
@@ -31,25 +39,25 @@ fill out at end byte = if at < end && end <= bytes/len out then let written = by
 ownership: Unit -> Bool
 ownership unit =
   let input = to-bytes " {\"a\":1,\"\\u0061\":2,\"b\":[true,{\"x\":\"yes\"}]} " in
-  case json-document input of
+  case value/document input of
     Err error -> False
     Ok document ->
       let changed = if bytes/len input > 2 then bytes/set input 2 120 else () in
-      let exported = json-document-input document in
+      let exported = document-input document in
       let changed = if bytes/len exported > 2 then bytes/set exported 2 120 else () in
-      let value = json-document-value document in
-      let raw = json-raw-from-bytes (json-value-source value) in
-      let changed = case json-raw-bytes raw of None -> (); Some bytes -> if bytes/len bytes > 0 then bytes/set bytes 0 120 else () in
-      (case json-object-lookup value "a" of
+      let value = document-value document in
+      let raw = raw-from-bytes (source value) in
+      let changed = case raw-bytes raw of None -> (); Some bytes -> if bytes/len bytes > 0 then bytes/set bytes 0 120 else () in
+      (case object-lookup value "a" of
         None -> False
-        Some number -> json-value-start number == 17 && (case json-value-number number of None -> False; Some text -> json-number-text text == "2"))
-        && (case json-object-members value of None -> False; Some members -> length members == 3)
-        && (case json-object-lookup value "b" of
+        Some number -> value-start number == 17 && (case value-number number of None -> False; Some text -> number-text text == "2"))
+        && (case object-members value of None -> False; Some members -> length members == 3)
+        && (case object-lookup value "b" of
           None -> False
-          Some array -> (case json-array-length array of None -> False; Some count -> count == 2)
-            && (case json-array-get array 1 of None -> False; Some object -> case json-object-lookup object "x" of None -> False; Some leaf -> case json-value-string leaf of None -> False; Some text -> text == "yes"))
-        && (case json-raw-bytes raw of None -> False; Some bytes -> json-valid bytes)
-        && json-value-start value == 1 && json-value-end value + 1 == bytes/len input
+          Some array -> (case array-length array of None -> False; Some count -> count == 2)
+            && (case array-get array 1 of None -> False; Some object -> case object-lookup object "x" of None -> False; Some leaf -> case value-string leaf of None -> False; Some text -> text == "yes"))
+        && (case raw-bytes raw of None -> False; Some bytes -> valid bytes)
+        && value-start value == 1 && value-end value + 1 == bytes/len input
 
 -- | Construct a long valid string using checked tail writes rather than unrelated text producers.
 large-string: Nat -> Bytes
@@ -61,12 +69,12 @@ large-string size =
 bounded-string: Unit -> Bool
 bounded-string unit =
   let size = u32-to-nat (runtime-size 65536) in let input = large-string size in
-  case json-document input of
+  case value/document input of
     Err error -> False
-    Ok document -> case json-value-string (json-document-value document) of
+    Ok document -> case value-string (document-value document) of
       None -> False
-      Some text -> byte-length text == size && same (json-quote text False) input
-        && (case json-compact input of Err error -> False; Ok compact -> same compact input)
+      Some text -> byte-length text == size && same (quote text False) input
+        && (case value/compact input of Err error -> False; Ok compact -> same compact input)
 
 -- | Construct an arbitrarily deep syntax-only control using an explicit writable buffer.
 nested: Nat -> Bytes
@@ -76,42 +84,42 @@ nested depth =
 
 -- | Validation accepts the documented nesting limit and refuses the next opening delimiter.
 bounded-depth: Unit -> Bool
-bounded-depth unit = json-valid (nested (u32-to-nat (runtime-size 10000))) && bool/not (json-valid (nested (u32-to-nat (runtime-size 10001))))
+bounded-depth unit = valid (nested (u32-to-nat (runtime-size 10000))) && bool/not (valid (nested (u32-to-nat (runtime-size 10001))))
 
 -- | Give each lexical category a stable comparison code without relying on deriving support.
-tag-code: JsonLexTag -> Nat
+tag-code: LexTag -> Nat
 tag-code tag = case tag of
   JsonLexNull -> 1; JsonLexTrue -> 2; JsonLexFalse -> 3; JsonLexNumber -> 4; JsonLexString -> 5
   JsonLexArrayStart -> 6; JsonLexArrayEnd -> 7; JsonLexObjectStart -> 8; JsonLexObjectEnd -> 9; JsonLexColon -> 10; JsonLexComma -> 11
 
 -- | Resume within the same owned chunk after a token, or request the next independent chunk.
-lex-chunk: Bytes -> Nat -> Nat -> Nat -> JsonLexState -> Bytes -> Nat -> Nat -> Result JsonError Nat
+lex-chunk: Bytes -> Nat -> Nat -> Nat -> LexState -> Bytes -> Nat -> Nat -> Result Error Nat
 lex-chunk whole split base size state chunk at checksum =
-  case json-lex-read state chunk at base (base + size == bytes/len whole) of
-    JsonLexEnd next -> Ok checksum
-    JsonLexFailure error next -> Err error
-    JsonLexToken token next ->
-      let code = tag-code (json-lexeme-tag token) + json-lexeme-start token * 17 + json-lexeme-end token * 31 in
-      lex-chunk whole split base size json-lex-start chunk next (checksum * 131 + code)
-    JsonLexNeedInput next-state next -> lex-next whole split (base + size) next-state checksum
+  case lex-read state chunk at base (base + size == bytes/len whole) of
+    LexEnd next -> Ok checksum
+    LexFailure error next -> Err error
+    LexToken token next ->
+      let code = tag-code (lexeme-tag token) + lexeme-start token * 17 + lexeme-end token * 31 in
+      lex-chunk whole split base size lex-start chunk next (checksum * 131 + code)
+    LexNeedInput next-state next -> lex-next whole split (base + size) next-state checksum
 
 -- | Supply the next bounded independent interval without retaining an earlier source buffer.
-lex-next: Bytes -> Nat -> Nat -> JsonLexState -> Nat -> Result JsonError Nat
+lex-next: Bytes -> Nat -> Nat -> LexState -> Nat -> Result Error Nat
 lex-next whole split base state checksum =
   let remaining = if base <= bytes/len whole then bytes/len whole - base else 0 in
   let size = if remaining < split then remaining else split in
   lex-chunk whole split base size state (part whole base size) 0 checksum
 
 -- | Compare exact lexical progress and named errors across chunk boundaries.
-same-lex: Result JsonError Nat -> Result JsonError Nat -> Bool
+same-lex: Result Error Nat -> Result Error Nat -> Bool
 same-lex left right = case left of
   Ok expected -> case right of Ok actual -> expected == actual; Err error -> False
-  Err expected -> case right of Ok actual -> False; Err actual -> json-error-offset expected == json-error-offset actual && json-error-message expected == json-error-message actual
+  Err expected -> case right of Ok actual -> False; Err actual -> error-offset expected == error-offset actual && error-message expected == error-message actual
 
 -- | Exercise every chunk width, including all one-byte scalar, number and escape boundaries.
 every-width: Bytes -> Nat -> Bool
 every-width input width = if width <= bytes/len input + 1 then
-  if same-lex (lex-next input (bytes/len input + 1) 0 json-lex-start 0) (lex-next input width 0 json-lex-start 0) then every-width input (width + 1) else False
+  if same-lex (lex-next input (bytes/len input + 1) 0 lex-start 0) (lex-next input width 0 lex-start 0) then every-width input (width + 1) else False
   else True
 
 -- | Cover nested tokens, escaped names, malformed escapes, exact exponents and unexpected Unicode scalars.
@@ -124,9 +132,9 @@ chunks unit = every-width (to-bytes " {\"é\": [true, null, -12.34e+56, \"😀\\
 
 -- | The absent-spelling default remains distinct from an explicit numeric zero.
 number-default: Unit -> Bool
-number-default unit = json-number-text json-empty-number == "" && json-number-text json-zero-number == "0"
-  && (case json-number-int64 json-empty-number of Err error -> True; Ok value -> False)
-  && (case json-number-float64 json-empty-number of Err error -> True; Ok value -> False)
+number-default unit = number-text empty-number == "" && number-text zero-number == "0"
+  && (case number-int64 empty-number of Err error -> True; Ok value -> False)
+  && (case number-float64 empty-number of Err error -> True; Ok value -> False)
 
 -- | Report a failing control while keeping the same ordinary runtime memory limits.
 main: [IO] Int

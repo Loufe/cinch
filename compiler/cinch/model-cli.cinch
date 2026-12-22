@@ -7,6 +7,8 @@
 --   cinch model trace <file.cinch> <MachineName> [--state <N> | --deadlock | --where <pred>]
 --   cinch model dot <file.cinch> <MachineName> [-o <out.dot>]
 
+import data/hash-map as hash-map
+import effect/fs as fs
 import data/list as list
 import data/bytes as bytes
 import data/char as char
@@ -28,21 +30,21 @@ import cinch/temporal-mc/types (McActionReport, McContractReport, McRefinesRepor
 import data/bool
 import data/bytes (len)
 import data/char (code)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (length-nat, map, reverse, any, find, foldl, foldr, zip, nth, take)
 import data/machine (wrapping-add-i64, wrapping-sub-i64)
 import data/nat (to-i64, to-int, saturating-sub)
 import data/option (Option, Some, None, from)
 import data/option as option
 import function/combinators (snd)
-import data/path (path-from-string)
+import data/path (from-string)
 import data/result (Result, Ok, Err)
 import data/string (pack, compare, concat, concat-all, from-bytes, join, length, to-bytes, unpack)
-import effect/fs (fs-read, fs-write)
-import effect/process (command, process-run)
+import effect/fs (read)
+import effect/process (command, run)
 import prim/sys (write)
 import text/lex/token (Span)
-import text/parse (Parsed, Failed, ParseError, EFail, EUnexpected, bundle-errors, error-messages, render-item)
+import text/parse (Parsed, Failed, Error, EFail, EUnexpected, bundle-errors, error-messages, render-item)
 import text/scan (string-drop, string-ends-with, string-lines, string-starts-with, string-strip, string-take)
 import text/show (nat-to-string)
 
@@ -50,7 +52,7 @@ export run-model-cli
 
 model-exe-bases: [IO] list/List String
 model-exe-bases =
-  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+  case run (command (from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
     Ok (0, bs) -> case from-bytes bs of
       Some raw ->
         let exe = string-strip raw in
@@ -94,7 +96,7 @@ write-stderr text = write-fd-loop 2 (to-bytes text) 0
 
 env-model-fail-on-capped: Unit -> [IO] Bool
 env-model-fail-on-capped u =
-  case process-run (command (path-from-string "printenv") ["CINCH_MODEL_FAIL_ON_CAPPED"]) "" of
+  case run (command (from-string "printenv") ["CINCH_MODEL_FAIL_ON_CAPPED"]) "" of
     Ok (0, out-bytes) -> case from-bytes out-bytes of
       Some raw ->
         let v = string-strip raw in
@@ -139,11 +141,11 @@ find-pkg-root dir depth =
   if depth == 0 then None
   else
     let marker = join-path-str dir "package.toml" in
-    case fs-read (path-from-string marker) of
+    case read (from-string marker) of
       Ok _ -> Some dir
       Err _ ->
         let ws-marker = join-path-str dir "packages.toml" in
-        case fs-read (path-from-string ws-marker) of
+        case read (from-string ws-marker) of
           Ok _ -> Some dir
           Err _ ->
             if dir == "." || dir == "/" || dir == "" then None
@@ -222,7 +224,7 @@ extract-import-names lines acc = case lines of
 first-existing-file: list/List String -> [IO] Option (String, String)
 first-existing-file candidates = case candidates of
   [] -> None
-  p : rest -> case fs-read (path-from-string p) of
+  p : rest -> case read (from-string p) of
     Ok bs -> case from-bytes bs of
       Some txt -> Some (p, txt)
       None -> first-existing-file rest
@@ -249,14 +251,14 @@ load-file-closure: String -> Option String -> list/List LoadedInterface
   -> list/List String -> HashMap String Bool -> list/List (String, String) -> [IO] Result String (list/List (String, String))
 load-file-closure root pkg-root ifaces queue visited ordered = case queue of
   [] -> Ok ordered
-  path : rest -> case hash-map-lookup path visited of
+  path : rest -> case hash-map/lookup path visited of
     Some True -> load-file-closure root pkg-root ifaces rest visited ordered
-    other -> case fs-read (path-from-string path) of
+    other -> case read (from-string path) of
       Err _ -> Err (path <> ": failed to read file")
       Ok bs -> case from-bytes bs of
         None -> Err (path <> ": file is not valid UTF-8")
         Some text -> do
-          let visited2 = hash-map-insert path True visited
+          let visited2 = hash-map/insert path True visited
           let imports = extract-import-names (string-lines text) []
           deps <- resolve-imported-paths root pkg-root ifaces imports []
           load-file-closure root pkg-root ifaces (deps <> rest) visited2 ((path, text) : ordered)
@@ -269,7 +271,7 @@ join-file-texts files = case files of
 
 -- ------------------------------------------- parse / elaborate / inspect
 
-render-parse-errors: list/List ParseError -> String
+render-parse-errors: list/List Error -> String
 render-parse-errors errs = case errs of
   [] -> "parse error"
   e : rest ->
@@ -333,7 +335,7 @@ load-and-inspect manifest-opt file where-opt =
     Ok ifaces -> do
       let root = parent-dir file
       pkg-root <- find-pkg-root root 8
-      case load-file-closure root pkg-root ifaces [file] hash-map-empty [] of
+      case load-file-closure root pkg-root ifaces [file] empty [] of
         Err msg -> Err msg
         Ok ordered-files ->
           let bundle-text = join-file-texts ordered-files
@@ -836,7 +838,7 @@ cli-dot manifest-opt args =
           Some report ->
             let dot = report-to-dot report in
             case out-opt of
-              Some p -> case fs-write (path-from-string p) (to-bytes (dot <> "\n")) of
+              Some p -> case fs/write (from-string p) (to-bytes (dot <> "\n")) of
                 Ok _ -> 0
                 Err _ -> do
                   write-stderr ("cinch model dot: failed to write " <> p <> "\n")

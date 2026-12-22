@@ -27,12 +27,12 @@ import data/list
 import data/machine
 import data/wide
 import data/bytes hiding (from-list, len)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/hash
 import data/ip-addr
 import text/show (Show, show)
 
-export NetIpError, NetIpInvalidAddr, NetIpInvalidAddrPort, NetIpInvalidPrefix, NetIpInvalidPrefixBits, NetIpInvalidBinary
+export Error, InvalidAddr, InvalidAddrPort, InvalidPrefix, InvalidPrefixBits, InvalidBinary
 export netip-error-message
 export Addr, ipv4-unspecified, ipv6-unspecified, ipv6-loopback, ipv6-link-local-all-nodes, ipv6-link-local-all-routers
 export parse-addr, addr-from4, addr-from16, addr-from-slice, addr-from-u32, addr-from-u128
@@ -59,40 +59,40 @@ export prefix-marshal-binary, prefix-unmarshal-binary
 -- ---------------------------------------------------------------------
 
 -- | Why parsing or constructing an address, address-port, or prefix failed.
-data NetIpError
+data Error
   -- | Input text could not be parsed as an IPv4 or IPv6 address.
-  | NetIpInvalidAddr: String -> NetIpError
+  | InvalidAddr: String -> Error
   -- | Input text could not be parsed as an IP address and port.
-  | NetIpInvalidAddrPort: String -> NetIpError
+  | InvalidAddrPort: String -> Error
   -- | Input text could not be parsed as a CIDR prefix.
-  | NetIpInvalidPrefix: String -> NetIpError
+  | InvalidPrefix: String -> Error
   -- | Requested prefix length was outside `[0, bit-len]` for the address family.
-  | NetIpInvalidPrefixBits: I64 -> U64 -> NetIpError
+  | InvalidPrefixBits: I64 -> U64 -> Error
   -- | Binary representation had an unexpected length or malformed zone text.
-  | NetIpInvalidBinary: String -> NetIpError
+  | InvalidBinary: String -> Error
 
 -- | Human-readable diagnostic message for a `NetIpError`.
-netip-error-message: NetIpError -> String
+netip-error-message: Error -> String
 netip-error-message err = case err of
-  NetIpInvalidAddr msg -> string/concat "invalid IP address: " msg
-  NetIpInvalidAddrPort msg -> string/concat "invalid address-port: " msg
-  NetIpInvalidPrefix msg -> string/concat "invalid prefix: " msg
-  NetIpInvalidPrefixBits bits max-bits ->
+  InvalidAddr msg -> string/concat "invalid IP address: " msg
+  InvalidAddrPort msg -> string/concat "invalid address-port: " msg
+  InvalidPrefix msg -> string/concat "invalid prefix: " msg
+  InvalidPrefixBits bits max-bits ->
     concat-all ["prefix length ", string/from-i64 bits, " out of range [0, ", from-u64 max-bits, "]"]
-  NetIpInvalidBinary msg -> string/concat "invalid binary encoding: " msg
+  InvalidBinary msg -> string/concat "invalid binary encoding: " msg
 
 -- | Structural equality on `NetIpError`.
-instance Eq_NetIpError: Eq NetIpError
+instance Eq_NetIpError: Eq Error
   (==) a b = case a of
-    NetIpInvalidAddr x -> case b of NetIpInvalidAddr y -> x == y; _ -> False
-    NetIpInvalidAddrPort x -> case b of NetIpInvalidAddrPort y -> x == y; _ -> False
-    NetIpInvalidPrefix x -> case b of NetIpInvalidPrefix y -> x == y; _ -> False
-    NetIpInvalidPrefixBits x1 x2 -> case b of NetIpInvalidPrefixBits y1 y2 -> x1 == y1 && x2 == y2; _ -> False
-    NetIpInvalidBinary x -> case b of NetIpInvalidBinary y -> x == y; _ -> False
+    InvalidAddr x -> case b of InvalidAddr y -> x == y; _ -> False
+    InvalidAddrPort x -> case b of InvalidAddrPort y -> x == y; _ -> False
+    InvalidPrefix x -> case b of InvalidPrefix y -> x == y; _ -> False
+    InvalidPrefixBits x1 x2 -> case b of InvalidPrefixBits y1 y2 -> x1 == y1 && x2 == y2; _ -> False
+    InvalidBinary x -> case b of InvalidBinary y -> x == y; _ -> False
   (/=) a b = not (a == b)
 
 -- | Render a `NetIpError` via its message text.
-instance Show_NetIpError: Show NetIpError
+instance Show_NetIpError: Show Error
   show err = netip-error-message err
 
 -- ---------------------------------------------------------------------
@@ -357,13 +357,13 @@ addr-from-slice b =
 
 -- | Parse an IPv4 or IPv6 address string (including IPv4-mapped IPv6 and
 -- IPv6 scoped addressing zones such as `fe80::1%eth0`).
-parse-addr: String -> Result NetIpError Addr
+parse-addr: String -> Result Error Addr
 parse-addr s =
   let b = to-bytes s in
   parse-addr-dispatch b 0 (len-i64 b)
 
 -- | Scan for the first `.`, `:`, or `%` to choose the IPv4 or IPv6 parser.
-parse-addr-dispatch: Bytes -> I64 -> I64 -> Result NetIpError Addr
+parse-addr-dispatch: Bytes -> I64 -> I64 -> Result Error Addr
 parse-addr-dispatch b i n = with (add = WrappingAddI64) in
   if 0 <= i && i < n && i < len-i64 b then
     let c = get-u8-at b i in
@@ -372,56 +372,56 @@ parse-addr-dispatch b i n = with (add = WrappingAddI64) in
         Ok v -> Ok (AddrV4 v)
         Err e -> Err e
     else if eq-u8 c 58 then parse-ipv6-bytes b n
-    else if eq-u8 c 37 then Err (NetIpInvalidAddr "missing IPv6 address")
+    else if eq-u8 c 37 then Err (InvalidAddr "missing IPv6 address")
     else parse-addr-dispatch b (i + 1) n
-  else Err (NetIpInvalidAddr "unable to parse IP")
+  else Err (InvalidAddr "unable to parse IP")
 
 -- | Parse four strict dotted-decimal IPv4 octets in `b[start..end)`.
-parse-ipv4-slice: Bytes -> I64 -> I64 -> Result NetIpError U32
+parse-ipv4-slice: Bytes -> I64 -> I64 -> Result Error U32
 parse-ipv4-slice b start end = parse-ipv4-loop b start start end 0 0 0 0
 
 -- | Tail-recursive strict IPv4 scanner rejecting leading zeros, empty fields, and overflow.
-parse-ipv4-loop: Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> U32 -> Result NetIpError U32
+parse-ipv4-loop: Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> U32 -> Result Error U32
 parse-ipv4-loop b start i end pos dig-len val acc =
   with (add = WrappingAddI64) in with (mul = WrappingMulI64) in
   if 0 <= i && i < end && i < len-i64 b then
     let c = get-u8-at b i in
     if ge-u8 c 48 && le-u8 c 57 then
       if dig-len == 1 && val == 0 then
-        Err (NetIpInvalidAddr "IPv4 field has octet with leading zero")
+        Err (InvalidAddr "IPv4 field has octet with leading zero")
       else
         let next-val = val * 10 + u8-to-i64 (wrapping-sub-u8 c 48) in
         if next-val > 255 then
-          Err (NetIpInvalidAddr "IPv4 field has value >255")
+          Err (InvalidAddr "IPv4 field has value >255")
         else
           parse-ipv4-loop b start (i + 1) end pos (dig-len + 1) next-val acc
     else if eq-u8 c 46 then
       if i == start || i + 1 == end || dig-len == 0 then
-        Err (NetIpInvalidAddr "IPv4 field must have at least one digit")
+        Err (InvalidAddr "IPv4 field must have at least one digit")
       else if pos == 3 then
-        Err (NetIpInvalidAddr "IPv4 address too long")
+        Err (InvalidAddr "IPv4 address too long")
       else
         let byte-u32 = if 0 <= val && val <= 255 then wrapping-i64-to-u32 val else 0 in
         let next-acc = bit-or-u32 (wrapping-shl-u32 acc 8) byte-u32 in
         parse-ipv4-loop b start (i + 1) end (pos + 1) 0 0 next-acc
-    else Err (NetIpInvalidAddr "unexpected character in IPv4 address")
+    else Err (InvalidAddr "unexpected character in IPv4 address")
   else
     if pos < 3 || dig-len == 0 then
-      Err (NetIpInvalidAddr "IPv4 address too short")
+      Err (InvalidAddr "IPv4 address too short")
     else
       let byte-u32 = if 0 <= val && val <= 255 then wrapping-i64-to-u32 val else 0 in
       Ok (bit-or-u32 (wrapping-shl-u32 acc 8) byte-u32)
 
 -- | Parse an IPv6 address (with optional `%zone`) from UTF-8 bytes.
-parse-ipv6-bytes: Bytes -> I64 -> Result NetIpError Addr
+parse-ipv6-bytes: Bytes -> I64 -> Result Error Addr
 parse-ipv6-bytes b n = with (add = WrappingAddI64) in
   let pct = find-byte b 0 n 37 in
   if pct < n then
-    if pct + 1 >= n then Err (NetIpInvalidAddr "zone must be a non-empty string")
+    if pct + 1 >= n then Err (InvalidAddr "zone must be a non-empty string")
     else
       let zone-bytes = bytes-slice b (pct + 1) n in
       case from-bytes zone-bytes of
-        None -> Err (NetIpInvalidAddr "invalid UTF-8 in zone")
+        None -> Err (InvalidAddr "invalid UTF-8 in zone")
         Some zone ->
           case parse-ipv6-body b pct of
             Ok v -> Ok (AddrV6 v zone)
@@ -432,9 +432,9 @@ parse-ipv6-bytes b n = with (add = WrappingAddI64) in
       Err e -> Err e
 
 -- | Parse the IPv6 address body in `b[0..end)` (before any `%zone`).
-parse-ipv6-body: Bytes -> I64 -> Result NetIpError U128
+parse-ipv6-body: Bytes -> I64 -> Result Error U128
 parse-ipv6-body b end =
-  if end <= 0 then Err (NetIpInvalidAddr "missing IPv6 address")
+  if end <= 0 then Err (InvalidAddr "missing IPv6 address")
   else
     let buf = new 16 in
     if end >= 2 && end <= len-i64 b && eq-u8 (get-u8-at b 0) 58 && eq-u8 (get-u8-at b 1) 58 then
@@ -443,24 +443,24 @@ parse-ipv6-body b end =
     else parse-ipv6-loop b 0 end buf 0 None
 
 -- | Scan up to four hexadecimal digits starting at `pos` in `b[0..end)`.
-scan-hex-group: Bytes -> I64 -> I64 -> I64 -> U32 -> Result NetIpError (I64, I64, U32)
+scan-hex-group: Bytes -> I64 -> I64 -> I64 -> U32 -> Result Error (I64, I64, U32)
 scan-hex-group b pos end digits acc = with (add = WrappingAddI64) in
   if 0 <= pos && pos < end && pos < len-i64 b then
     case hex-byte-value (get-u8-at b pos) of
       None -> Ok (pos, digits, acc)
       Some d ->
         if digits >= 4 then
-          Err (NetIpInvalidAddr "each IPv6 group must have at most 4 hex digits")
+          Err (InvalidAddr "each IPv6 group must have at most 4 hex digits")
         else
           let next-acc = bit-or-u32 (wrapping-shl-u32 acc 4) d in
           scan-hex-group b (pos + 1) end (digits + 1) next-acc
   else Ok (pos, digits, acc)
 
 -- | Tail-recursive IPv6 parser supporting `::` compression and trailing embedded IPv4.
-parse-ipv6-loop: Bytes -> I64 -> I64 -> Bytes -> I64 -> Option I64 -> Result NetIpError U128
+parse-ipv6-loop: Bytes -> I64 -> I64 -> Bytes -> I64 -> Option I64 -> Result Error U128
 parse-ipv6-loop b pos end buf out-idx ellipsis = with (add = WrappingAddI64) in
   if out-idx >= 16 then
-    if pos < end then Err (NetIpInvalidAddr "trailing garbage after IPv6 address")
+    if pos < end then Err (InvalidAddr "trailing garbage after IPv6 address")
     else finish-ipv6 buf out-idx ellipsis
   else
     case scan-hex-group b pos end 0 0 of
@@ -468,7 +468,7 @@ parse-ipv6-loop b pos end buf out-idx ellipsis = with (add = WrappingAddI64) in
       Ok scanned -> case scanned of
         (next-pos, digits, acc) ->
           if digits == 0 then
-            Err (NetIpInvalidAddr "each colon-separated field must have at least one digit")
+            Err (InvalidAddr "each colon-separated field must have at least one digit")
           else if 0 <= next-pos && next-pos < end && next-pos < len-i64 b && eq-u8 (get-u8-at b next-pos) 46 then
             parse-ipv6-embedded-v4 b pos end buf out-idx ellipsis
           else
@@ -481,26 +481,26 @@ parse-ipv6-loop b pos end buf out-idx ellipsis = with (add = WrappingAddI64) in
             if next-pos == end then finish-ipv6 buf next-out ellipsis
             else if 0 <= next-pos && next-pos < len-i64 b && eq-u8 (get-u8-at b next-pos) 58 then
               if next-pos + 1 == end then
-                Err (NetIpInvalidAddr "colon must be followed by more characters")
+                Err (InvalidAddr "colon must be followed by more characters")
               else
                 let after-colon = next-pos + 1 in
                 if 0 <= after-colon && after-colon < len-i64 b && eq-u8 (get-u8-at b after-colon) 58 then
                   case ellipsis of
-                    Some _ -> Err (NetIpInvalidAddr "multiple :: in IPv6 address")
+                    Some _ -> Err (InvalidAddr "multiple :: in IPv6 address")
                     None ->
                       if after-colon + 1 == end then finish-ipv6 buf next-out (Some next-out)
                       else parse-ipv6-loop b (after-colon + 1) end buf next-out (Some next-out)
                 else parse-ipv6-loop b after-colon end buf next-out ellipsis
-            else Err (NetIpInvalidAddr "unexpected character, want colon")
+            else Err (InvalidAddr "unexpected character, want colon")
 
 -- | Parse a trailing dotted-decimal IPv4 suffix inside an IPv6 address.
-parse-ipv6-embedded-v4: Bytes -> I64 -> I64 -> Bytes -> I64 -> Option I64 -> Result NetIpError U128
+parse-ipv6-embedded-v4: Bytes -> I64 -> I64 -> Bytes -> I64 -> Option I64 -> Result Error U128
 parse-ipv6-embedded-v4 b pos end buf out-idx ellipsis = with (add = WrappingAddI64) in
   let bad-place = (case ellipsis of None -> out-idx /= 12; Some _ -> False) in
   if bad-place then
-    Err (NetIpInvalidAddr "embedded IPv4 address must replace the final 2 fields")
+    Err (InvalidAddr "embedded IPv4 address must replace the final 2 fields")
   else if out-idx + 4 > 16 then
-    Err (NetIpInvalidAddr "too many hex fields to fit an embedded IPv4")
+    Err (InvalidAddr "too many hex fields to fit an embedded IPv4")
   else
     case parse-ipv4-slice b pos end of
       Err e -> Err e
@@ -509,11 +509,11 @@ parse-ipv6-embedded-v4 b pos end buf out-idx ellipsis = with (add = WrappingAddI
         finish-ipv6 buf (out-idx + 4) ellipsis
 
 -- | Expand any `::` ellipsis into zeros and assemble the final 128-bit IPv6 value.
-finish-ipv6: Bytes -> I64 -> Option I64 -> Result NetIpError U128
+finish-ipv6: Bytes -> I64 -> Option I64 -> Result Error U128
 finish-ipv6 buf out-idx ellipsis =
   if out-idx < 16 then
     case ellipsis of
-      None -> Err (NetIpInvalidAddr "IPv6 address too short")
+      None -> Err (InvalidAddr "IPv6 address too short")
       Some ell ->
         let gap = wrapping-sub-i64 16 out-idx in
         let tail-len = if ell <= out-idx then wrapping-sub-i64 out-idx ell else 0 in
@@ -527,7 +527,7 @@ finish-ipv6 buf out-idx ellipsis =
         Ok (read-be-u128 out 0)
   else
     case ellipsis of
-      Some _ -> Err (NetIpInvalidAddr "the :: must expand to at least one field of zeros")
+      Some _ -> Err (InvalidAddr "the :: must expand to at least one field of zeros")
       None -> Ok (read-be-u128 buf 0)
 
 -- ---------------------------------------------------------------------
@@ -663,11 +663,11 @@ addr-prev a = case a of
     None -> None
 
 -- | Mask the address to its top `bits` bits, stripping any IPv6 zone, to form a canonical `Prefix`.
-addr-prefix: Addr -> I64 -> Result NetIpError Prefix
+addr-prefix: Addr -> I64 -> Result Error Prefix
 addr-prefix a bits =
   let max-bits = addr-bit-len a in
   if bits < 0 || gt-u64 (wrapping-i64-to-u64 bits) max-bits then
-    Err (NetIpInvalidPrefixBits bits max-bits)
+    Err (InvalidPrefixBits bits max-bits)
   else
     let b = wrapping-i64-to-u64 bits in
     let masked = (case a of
@@ -960,7 +960,7 @@ addr-marshal-binary a = case a of
     out
 
 -- | Decode an address from the binary format produced by `addr-marshal-binary`.
-addr-unmarshal-binary: Bytes -> Result NetIpError Addr
+addr-unmarshal-binary: Bytes -> Result Error Addr
 addr-unmarshal-binary b =
   let n = len-i64 b in
   if n == 4 then Ok (AddrV4 (read-be-u32 b 0))
@@ -969,8 +969,8 @@ addr-unmarshal-binary b =
     let zb = bytes-slice b 16 n in
     case from-bytes zb of
       Some z -> Ok (AddrV6 (read-be-u128 b 0) z)
-      None -> Err (NetIpInvalidBinary "invalid UTF-8 in IPv6 zone")
-  else Err (NetIpInvalidBinary "unexpected byte length for Addr")
+      None -> Err (InvalidBinary "invalid UTF-8 in IPv6 zone")
+  else Err (InvalidBinary "unexpected byte length for Addr")
 
 -- ---------------------------------------------------------------------
 -- Conversions with Data.IpAddr.
@@ -1097,36 +1097,36 @@ addr-port-port ap = case ap of MkAddrPort _ port -> port
 
 -- | Parse an unsigned decimal 16-bit port number from `b[start..end)`.
 -- Accepts base-10 ASCII digits in `[0, 65535]` (including leading zeros).
-parse-port-slice: Bytes -> I64 -> I64 -> Result NetIpError U16
+parse-port-slice: Bytes -> I64 -> I64 -> Result Error U16
 parse-port-slice b start end =
-  if start >= end then Err (NetIpInvalidAddrPort "empty port")
+  if start >= end then Err (InvalidAddrPort "empty port")
   else parse-port-loop b start end 0
 
 -- | Tail-recursive decimal port parser checking overflow against `65535`.
-parse-port-loop: Bytes -> I64 -> I64 -> U64 -> Result NetIpError U16
+parse-port-loop: Bytes -> I64 -> I64 -> U64 -> Result Error U16
 parse-port-loop b i end acc = with (add = WrappingAddI64) in
   if 0 <= i && i < end && i < len-i64 b then
     let c = get-u8-at b i in
     if ge-u8 c 48 && le-u8 c 57 then
       let next = wrapping-add-u64 (wrapping-mul-u64 acc 10) (u8-to-u64 (wrapping-sub-u8 c 48)) in
-      if gt-u64 next 65535 then Err (NetIpInvalidAddrPort "port out of range")
+      if gt-u64 next 65535 then Err (InvalidAddrPort "port out of range")
       else parse-port-loop b (i + 1) end next
-    else Err (NetIpInvalidAddrPort "invalid character in port")
+    else Err (InvalidAddrPort "invalid character in port")
   else
     if le-u64 acc 65535 then Ok (wrapping-u64-to-u16 acc)
-    else Err (NetIpInvalidAddrPort "port out of range")
+    else Err (InvalidAddrPort "port out of range")
 
 -- | Parse an `ip:port` (IPv4) or `[ip]:port` (IPv6) string into an `AddrPort`.
 -- Performs no name resolution: both address and port must be numeric.
-parse-addr-port: String -> Result NetIpError AddrPort
+parse-addr-port: String -> Result Error AddrPort
 parse-addr-port s = with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
   let b = to-bytes s in
   let n = len-i64 b in
   case rfind-byte b n 58 of
-    None -> Err (NetIpInvalidAddrPort "not an ip:port")
+    None -> Err (InvalidAddrPort "not an ip:port")
     Some colon ->
-      if colon <= 0 then Err (NetIpInvalidAddrPort "no IP")
-      else if colon + 1 >= n then Err (NetIpInvalidAddrPort "no port")
+      if colon <= 0 then Err (InvalidAddrPort "no IP")
+      else if colon + 1 >= n then Err (InvalidAddrPort "no port")
       else
         case parse-port-slice b (colon + 1) n of
           Err e -> Err e
@@ -1135,28 +1135,28 @@ parse-addr-port s = with (add = WrappingAddI64) in with (sub = WrappingSubI64) i
             if bracketed then
               let c1 = wrapping-sub-i64 colon 1 in
               if colon < 2 || not (0 <= c1 && c1 < n && eq-u8 (get-u8-at b c1) 93) then
-                Err (NetIpInvalidAddrPort "missing ]")
+                Err (InvalidAddrPort "missing ]")
               else
                 let ip-bytes = bytes-slice b 1 (colon - 1) in
                 case from-bytes ip-bytes of
-                  None -> Err (NetIpInvalidAddrPort "invalid UTF-8 in IP")
+                  None -> Err (InvalidAddrPort "invalid UTF-8 in IP")
                   Some ip-str ->
                     case parse-addr ip-str of
                       Err e -> Err e
                       Ok ip ->
                         if addr-is4 ip then
-                          Err (NetIpInvalidAddrPort "square brackets can only be used with IPv6 addresses")
+                          Err (InvalidAddrPort "square brackets can only be used with IPv6 addresses")
                         else Ok (MkAddrPort ip port)
             else
               let ip-bytes = bytes-slice b 0 colon in
               case from-bytes ip-bytes of
-                None -> Err (NetIpInvalidAddrPort "invalid UTF-8 in IP")
+                None -> Err (InvalidAddrPort "invalid UTF-8 in IP")
                 Some ip-str ->
                   case parse-addr ip-str of
                     Err e -> Err e
                     Ok ip ->
                       if addr-is6 ip then
-                        Err (NetIpInvalidAddrPort "IPv6 addresses must be surrounded by square brackets")
+                        Err (InvalidAddrPort "IPv6 addresses must be surrounded by square brackets")
                       else Ok (MkAddrPort ip port)
 
 -- | Format an `AddrPort` as `ip:port` for IPv4 or `[ip]:port` for IPv6.
@@ -1201,10 +1201,10 @@ addr-port-marshal-binary ap = case ap of
     out
 
 -- | Decode an `AddrPort` from the binary format produced by `addr-port-marshal-binary`.
-addr-port-unmarshal-binary: Bytes -> Result NetIpError AddrPort
+addr-port-unmarshal-binary: Bytes -> Result Error AddrPort
 addr-port-unmarshal-binary b =
   let n = len-i64 b in
-  if n < 2 then Err (NetIpInvalidBinary "unexpected byte length for AddrPort")
+  if n < 2 then Err (InvalidBinary "unexpected byte length for AddrPort")
   else
     let addr-len = wrapping-sub-i64 n 2 in
     case addr-unmarshal-binary (bytes-slice b 0 addr-len) of
@@ -1216,7 +1216,7 @@ addr-port-unmarshal-binary b =
           let hi = u8-to-u16 (get-u8-at b a1) in
           let port = bit-or-u16 lo (wrapping-shl-u16 hi 8) in
           Ok (MkAddrPort ip port)
-        else Err (NetIpInvalidBinary "unexpected byte length for AddrPort")
+        else Err (InvalidBinary "unexpected byte length for AddrPort")
 
 -- | Structural equality on `AddrPort`.
 instance Eq_AddrPort: Eq AddrPort
@@ -1250,57 +1250,57 @@ instance Show_AddrPort: Show AddrPort
 -- | Construct a `Prefix` from an `Addr` and bit length without masking host bits.
 -- Strips any IPv6 zone from `ip`. Fails with `NetIpInvalidPrefixBits` if `bits`
 -- is outside `[0, addr-bit-len ip]`.
-prefix-from: Addr -> I64 -> Result NetIpError Prefix
+prefix-from: Addr -> I64 -> Result Error Prefix
 prefix-from ip bits =
   let max-bits = addr-bit-len ip in
   if bits < 0 || gt-u64 (wrapping-i64-to-u64 bits) max-bits then
-    Err (NetIpInvalidPrefixBits bits max-bits)
+    Err (InvalidPrefixBits bits max-bits)
   else
     Ok (MkPrefix (addr-with-zone ip "") (wrapping-i64-to-u64 bits))
 
 -- | Parse a strict non-negative prefix bit length in `b[start..end)` (no leading zeros, no sign).
-parse-prefix-bits: Bytes -> I64 -> I64 -> U64 -> Result NetIpError U64
+parse-prefix-bits: Bytes -> I64 -> I64 -> U64 -> Result Error U64
 parse-prefix-bits b start end max-bits = with (sub = WrappingSubI64) in
-  if start >= end then Err (NetIpInvalidPrefix "empty prefix length")
+  if start >= end then Err (InvalidPrefix "empty prefix length")
   else
     let first = if 0 <= start && start < len-i64 b then get-u8-at b start else 0 in
     if end - start > 1 && (lt-u8 first 49 || gt-u8 first 57) then
-      Err (NetIpInvalidPrefix "bad bits after slash")
+      Err (InvalidPrefix "bad bits after slash")
     else parse-prefix-bits-loop b start end max-bits 0
 
 -- | Tail-recursive decimal scanner for prefix bit lengths.
-parse-prefix-bits-loop: Bytes -> I64 -> I64 -> U64 -> U64 -> Result NetIpError U64
+parse-prefix-bits-loop: Bytes -> I64 -> I64 -> U64 -> U64 -> Result Error U64
 parse-prefix-bits-loop b i end max-bits acc = with (add = WrappingAddI64) in
   if 0 <= i && i < end && i < len-i64 b then
     let c = get-u8-at b i in
     if ge-u8 c 48 && le-u8 c 57 then
       let next = wrapping-add-u64 (wrapping-mul-u64 acc 10) (u8-to-u64 (wrapping-sub-u8 c 48)) in
-      if gt-u64 next max-bits then Err (NetIpInvalidPrefix "prefix length out of range")
+      if gt-u64 next max-bits then Err (InvalidPrefix "prefix length out of range")
       else parse-prefix-bits-loop b (i + 1) end max-bits next
-    else Err (NetIpInvalidPrefix "bad bits after slash")
+    else Err (InvalidPrefix "bad bits after slash")
   else
     if le-u64 acc max-bits then Ok acc
-    else Err (NetIpInvalidPrefix "prefix length out of range")
+    else Err (InvalidPrefix "prefix length out of range")
 
 -- | Parse a CIDR prefix string such as `"192.168.1.0/24"` or `"2001:db8::/32"`.
 -- Host bits are preserved (call `prefix-masked` to zero them). IPv6 zones and
 -- leading zeros in the bit length are rejected.
-parse-prefix: String -> Result NetIpError Prefix
+parse-prefix: String -> Result Error Prefix
 parse-prefix s = with (add = WrappingAddI64) in
   let b = to-bytes s in
   let n = len-i64 b in
   case rfind-byte b n 47 of
-    None -> Err (NetIpInvalidPrefix "no '/'")
+    None -> Err (InvalidPrefix "no '/'")
     Some slash ->
       let ip-bytes = bytes-slice b 0 slash in
       case from-bytes ip-bytes of
-        None -> Err (NetIpInvalidPrefix "invalid UTF-8 in prefix")
+        None -> Err (InvalidPrefix "invalid UTF-8 in prefix")
         Some ip-str ->
           case parse-addr ip-str of
-            Err e -> Err (NetIpInvalidPrefix (netip-error-message e))
+            Err e -> Err (InvalidPrefix (netip-error-message e))
             Ok ip ->
               if addr-is6 ip && addr-zone ip /= "" then
-                Err (NetIpInvalidPrefix "IPv6 zones cannot be present in a prefix")
+                Err (InvalidPrefix "IPv6 zones cannot be present in a prefix")
               else
                 let max-bits = addr-bit-len ip in
                 case parse-prefix-bits b (slash + 1) n max-bits of
@@ -1396,14 +1396,14 @@ prefix-marshal-binary p = case p of
     out
 
 -- | Decode a `Prefix` from the binary format produced by `prefix-marshal-binary`.
-prefix-unmarshal-binary: Bytes -> Result NetIpError Prefix
+prefix-unmarshal-binary: Bytes -> Result Error Prefix
 prefix-unmarshal-binary b =
   let n = len-i64 b in
-  if n < 1 then Err (NetIpInvalidBinary "unexpected byte length for Prefix")
+  if n < 1 then Err (InvalidBinary "unexpected byte length for Prefix")
   else
     let addr-len = wrapping-sub-i64 n 1 in
     if addr-len /= 4 && addr-len /= 16 then
-      Err (NetIpInvalidBinary "unexpected byte length for Prefix")
+      Err (InvalidBinary "unexpected byte length for Prefix")
     else
       case addr-unmarshal-binary (bytes-slice b 0 addr-len) of
         Err e -> Err e

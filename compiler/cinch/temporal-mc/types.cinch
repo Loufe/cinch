@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/int as int
 import data/nat as nat
@@ -23,7 +24,7 @@ import cinch/total (total-decimal-value)
 import cinch/type/syntax (UType, UCon, UApp, UFun, UFunEff, UPi, UUsageArrow, URow, UEnd, URefine, URequire)
 import cinch/type (scheme-requirements)
 import data/char (eq, code, from-code)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/int (add, sub, mul, neg, div, rem, from-i64, checked-to-i64)
 import data/list (all, drop, elem, filter, find, foldl, length-nat, not-elem, nth, replicate, reverse, take)
 import data/machine
@@ -188,7 +189,7 @@ data McNativeSession = {
   dictionaries: HashMap Nat McDictionaryObject,
 }
 mc-native-session: McNativeSession
-mc-native-session = McNativeSession 0 0 hash-map-empty 0 hash-map-empty
+mc-native-session = McNativeSession 0 0 empty 0 empty
 
 data McMatch
   | McMatchOk: McValue -> Nat -> McMatch
@@ -984,7 +985,7 @@ mc-bytes-string values fuel =
     Ok _ -> case from-bytes bytes of Some text -> Ok (McString text, fuel - size - 1); None -> Err "checked String constructor received invalid UTF-8"
 mc-byte-buffer: McNativeSession -> McValue -> Result String McByteBuffer
 mc-byte-buffer session value = case value of
-  McBytes id -> (case hash-map-lookup id (session.buffers) of Some buffer -> Ok buffer; None -> Err "byte handle belongs to a missing native session")
+  McBytes id -> (case hash-map/lookup id (session.buffers) of Some buffer -> Ok buffer; None -> Err "byte handle belongs to a missing native session")
   McByteLiteral bytes -> Ok (McByteBuffer (length-nat bytes) bytes)
   other -> Err "checked byte primitive received a non-buffer value"
 mc-byte-list-equal: list/List Nat -> list/List Nat -> Bool
@@ -1004,7 +1005,7 @@ mc-byte-replace index count replacement bytes = if index == 0 then replacement <
   [] -> []
   first : rest -> first : mc-byte-replace (index - 1) count replacement rest
 mc-store-bytes: McNativeSession -> Nat -> McByteBuffer -> McNativeSession
-mc-store-bytes session id buffer = McNativeSession (session.next-buffer) (session.allocated) (hash-map-insert id buffer (session.buffers)) (session.next-dictionary) (session.dictionaries)
+mc-store-bytes session id buffer = McNativeSession (session.next-buffer) (session.allocated) (hash-map/insert id buffer (session.buffers)) (session.next-dictionary) (session.dictionaries)
 mc-byte-compare: list/List Nat -> list/List Nat -> Nat -> Result String (Int, Nat)
 mc-byte-compare a b fuel = if fuel == 0 then Err "native byte comparison exhausted evaluation fuel" else case (a, b) of
   ([], []) -> Ok (0, fuel - 1)
@@ -1078,7 +1079,7 @@ mc-runtime-primitive session operation values fuel = case values of
     else if operation == "cinch.runtime.bytesNew" then
       if a < 0 || a >= to-int fuel || a > sub 1048576 (to-int (session.allocated)) then Err "native byte allocation exhausted evaluation or heap budget" else
       let size = from-int a in let id = session.next-buffer in
-      let buffers = hash-map-insert id (McByteBuffer size (mc-zero-bytes size)) (session.buffers) in
+      let buffers = hash-map/insert id (McByteBuffer size (mc-zero-bytes size)) (session.buffers) in
       Ok (McBytes id, fuel - size, McNativeSession (id + 1) (session.allocated + size) buffers (session.next-dictionary) (session.dictionaries))
     else mc-primitive-result session (mc-eval-prim operation values fuel)
   [McChar c] -> if operation == "char-code" then Ok (McInt (to-int (char/code c)), fuel, session) else mc-primitive-result session (mc-eval-prim operation values fuel)
@@ -1097,7 +1098,7 @@ mc-runtime-primitive session operation values fuel = case values of
     else mc-byte-wide-read session operation buffer index fuel
   [McBytes id, McInt index, McInt value] ->
     if operation == "cinch.runtime.bytesSet" || operation == "cinch.runtime.bytesSetU8" || operation == "cinch.runtime.bytesSetU8At" then
-      (case hash-map-lookup id (session.buffers) of
+      (case hash-map/lookup id (session.buffers) of
         None -> Err "byte write refers to a missing native session buffer"
         Some buffer -> if index < 0 || index >= to-int (buffer.size) || value < 0 || value > 255 then Err "checked byte write is out of bounds or range" else
           let offset = from-int index in
@@ -1106,7 +1107,7 @@ mc-runtime-primitive session operation values fuel = case values of
           Ok (McUnit, fuel - offset - 1, mc-store-bytes session id changed))
     else mc-byte-wide-write session operation id index value fuel
   [McBytes destination, source, McInt di, McInt si, McInt count] | operation == "cinch.runtime.bytesCopy" ->
-    (case (hash-map-lookup destination (session.buffers), mc-byte-buffer session source) of
+    (case (hash-map/lookup destination (session.buffers), mc-byte-buffer session source) of
       (Some out, Ok input) -> if di < 0 || si < 0 || count < 0 || add di count > to-int (out.size) || add si count > to-int (input.size) then Err "checked byte copy is out of bounds" else
         let cost = from-int di + from-int si + from-int count + 1 in
         if cost >= fuel then Err "native byte copy exhausted evaluation fuel" else
@@ -1139,7 +1140,7 @@ mc-byte-wide-read session operation value index fuel = case (mc-byte-wide-size o
     Ok (McInt (mc-byte-word count (mc-byte-drop (from-int index) (buffer.contents))), fuel - cost, session)
   other -> Err ("unsupported native checked primitive: " <> operation)
 mc-byte-wide-write: McNativeSession -> String -> Nat -> Int -> Int -> Nat -> Result String (McValue, Nat, McNativeSession)
-mc-byte-wide-write session operation id index value fuel = case (mc-byte-wide-size operation, hash-map-lookup id (session.buffers)) of
+mc-byte-wide-write session operation id index value fuel = case (mc-byte-wide-size operation, hash-map/lookup id (session.buffers)) of
   (Some count, Some buffer) -> if not (elem operation ["cinch.runtime.bytesStoreLe32", "cinch.runtime.bytesStoreLe32At", "cinch.runtime.bytesStoreLe64", "cinch.runtime.bytesStoreLe64At"]) then Err "byte load used as a store" else
     if index < 0 || add index (to-int count) > to-int (buffer.size) then Err "checked wide byte write is out of bounds" else
     let cost = from-int index + count + 1 in if cost >= fuel then Err "native wide byte write exhausted fuel" else
@@ -1176,7 +1177,7 @@ mc-eval-ordinary-prim op vals fuel = case vals of
   other -> Err (concat-all ["unsupported primitive `", op, "` in temporal model checker"])
 
 mc-store-dictionary: McNativeSession -> Nat -> McDictionaryObject -> McNativeSession
-mc-store-dictionary session id object = McNativeSession (session.next-buffer) (session.allocated) (session.buffers) (session.next-dictionary) (hash-map-insert id object (session.dictionaries))
+mc-store-dictionary session id object = McNativeSession (session.next-buffer) (session.allocated) (session.buffers) (session.next-dictionary) (hash-map/insert id object (session.dictionaries))
 mc-strict-slot: CoreInstance -> CoreDefinition -> Bool
 mc-strict-slot factory definition = case definition.clauses of
   (CoreClause sp patterns body) : rest -> mc-pattern-arity patterns == 0
@@ -1257,7 +1258,7 @@ mc-dependency-children term = case term of
   CAlternative sp pattern body rest -> [body, rest]
   other -> []
 mc-dependencies-ready: HashMap Nat McValue -> list/List Nat -> Bool
-mc-dependencies-ready initialized slots = all (\slot -> is-some (hash-map-lookup slot initialized)) slots
+mc-dependencies-ready initialized slots = all (\slot -> is-some (hash-map/lookup slot initialized)) slots
 mc-ready-field: McDictionaryObject -> list/List CoreDictionaryField -> list/List CoreDictionaryField -> Nat -> Result String (CoreDictionaryField, list/List CoreDictionaryField, Nat)
 mc-ready-field object before fields fuel = case fields of
   [] -> Err "cyclic strict dictionary values need recursive environment lowering"

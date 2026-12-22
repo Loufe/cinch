@@ -6,8 +6,8 @@ import data/bytes as bytes
 import algebra/arithmetic
 import data/bool
 import data/bytes hiding (len)
-import data/bytes/build
-import data/bytes-builder
+import data/bytes/build as build
+import data/bytes-builder (BytesBuilder, with-capacity, push-u8, push-bytes, finish)
 import data/char
 import data/core
 import data/list hiding (Nil, Cons, List)
@@ -15,23 +15,23 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
 
 export oauthbearer-mechanism-name
-export OAuthBearerConfig (..), OAuthBearerParsed (..)
+export Config (..), Parsed (..)
 export oauthbearer-initial-response, oauthbearer-error-ack
 export oauthbearer-reauth-delay-ms, oauthbearer-parse-initial-response
 
 oauthbearer-mechanism-name: String
 oauthbearer-mechanism-name = "OAUTHBEARER"
 
-data OAuthBearerConfig = {
+data Config = {
   token: String,
   authzid: Option String,
   extensions: list/List (String, String),
 
 }
-data OAuthBearerParsed = {
+data Parsed = {
   authzid: Option String,
   token: String,
   extensions: list/List (String, String),
@@ -41,25 +41,25 @@ push-extensions: BytesBuilder %1 -> list/List (String, String) -> BytesBuilder
 push-extensions bb xs = case xs of
   list/Nil -> bb
   list/Cons (k, v) rest ->
-    let bb1 = bb-push-bytes bb (to-bytes k) in
-    let bb2 = bb-push-u8 bb1 61 in -- '='
-    let bb3 = bb-push-bytes bb2 (to-bytes v) in
-    let bb4 = bb-push-u8 bb3 1 in -- 0x01
+    let bb1 = push-bytes bb (to-bytes k) in
+    let bb2 = push-u8 bb1 61 in -- '='
+    let bb3 = push-bytes bb2 (to-bytes v) in
+    let bb4 = push-u8 bb3 1 in -- 0x01
     push-extensions bb4 rest
 
 -- | Build the RFC 7628 client initial response:
 -- `n,[a=<authzid>],\x01auth=Bearer <token>\x01[<k>=<v>\x01]*\x01`
-oauthbearer-initial-response: OAuthBearerConfig -> Bytes
+oauthbearer-initial-response: Config -> Bytes
 oauthbearer-initial-response cfg =
   let gs2 = (case cfg.authzid of
     None -> "n,,"
     Some az -> string/concat "n,a=" (string/concat az ",")) in
-  let bb0 = bb-with-capacity 128 in
-  let bb1 = bb-push-u8 (bb-push-bytes bb0 (to-bytes gs2)) 1 in
-  let bb2 = bb-push-bytes (bb-push-bytes bb1 (to-bytes "auth=Bearer ")) (to-bytes cfg.token) in
-  let bb3 = bb-push-u8 bb2 1 in
+  let bb0 = with-capacity 128 in
+  let bb1 = push-u8 (push-bytes bb0 (to-bytes gs2)) 1 in
+  let bb2 = push-bytes (push-bytes bb1 (to-bytes "auth=Bearer ")) (to-bytes cfg.token) in
+  let bb3 = push-u8 bb2 1 in
   let bb4 = push-extensions bb3 cfg.extensions in
-  bb-finish (bb-push-u8 bb4 1)
+  finish (push-u8 bb4 1)
 
 -- | RFC 7628 §3.2.2 dummy client response (`\x01`) acknowledging a server JSON error.
 oauthbearer-error-ack: Bytes
@@ -146,7 +146,7 @@ parse-kv-parts parts tok-opt exts = case parts of
             parse-kv-parts rest tok-opt (list/Cons (k, v) exts)
 
 -- | Parse an RFC 7628 client initial response on the server side.
-oauthbearer-parse-initial-response: Bytes -> Result String OAuthBearerParsed
+oauthbearer-parse-initial-response: Bytes -> Result String Parsed
 oauthbearer-parse-initial-response raw =
   case split-soh raw 0 0 (len-i64 raw) list/Nil of
     list/Cons gs2-b rest ->
@@ -158,5 +158,5 @@ oauthbearer-parse-initial-response raw =
             Ok az ->
               case parse-kv-parts rest None list/Nil of
                 Err e -> Err e
-                Ok (tok, exts) -> Ok (OAuthBearerParsed { authzid = az, token = tok, extensions = exts })
+                Ok (tok, exts) -> Ok (Parsed { authzid = az, token = tok, extensions = exts })
     list/Nil -> Err "oauthbearer: empty initial response"

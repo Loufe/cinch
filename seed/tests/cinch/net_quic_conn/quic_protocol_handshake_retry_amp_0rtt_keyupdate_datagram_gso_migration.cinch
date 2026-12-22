@@ -1,4 +1,6 @@
 
+import net/quic/conn as conn
+import net/quic/endpoint as endpoint
 import data/bool
 import data/bytes
 import data/machine
@@ -8,9 +10,16 @@ import engine/types
 import net/tls/quic-bridge
 import net/quic/types
 import net/quic/packet
-import net/quic/stream
-import net/quic/conn
-import net/quic/endpoint
+import net/quic/stream as stream
+import net/quic/conn (
+  rx-retry, Conn, new-client, new-server, set-zero-rtt-key, step-crypto, needs-crypto-step,
+  key-update-refresh, poll-tx-capped, initiate-key-update, open-stream, stream-find, stream-write,
+  stream-read, stream-fin-reached, send-datagram, recv-datagram, is-established, handshake-confirmed,
+  addr-validated, active-peer-addr, is-path-validating, migration-count, tx-key-phase, rx-key-phase,
+  zero-rtt-accepted, zero-rtt-rejected, bytes-recv-unvalidated, bytes-sent-unvalidated, amp-blocks)
+import net/quic/endpoint (
+  ep-rx-new-conn, ep-rx-retry-sent, ep-slot-none, Endpoint, set-require-retry, connect, conn-at,
+  active-count, retries-sent, poll-gso-burst)
 import prim/atomic
 
 fill-pat: I64 -> U32 -> U32 -> U8 -> [MVar] Unit
@@ -31,22 +40,22 @@ verify-pat addr i n seed =
       else False
 
 -- Pump one direction between two QuicConns until no packets remain (bounded).
-pump-conn-dir: QuicConn -> QuicConn -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U32
+pump-conn-dir: Conn -> Conn -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U32
 pump-conn-dir src dst src-addr buf now-ns lim =
   if eq-u32 lim 0 then 0
   else do
-    _s1 <- if quic-conn-needs-crypto-step src then (do { _ <- quic-conn-step-crypto src now-ns; () }) else ()
-    p <- quic-conn-poll-tx src buf 2048 now-ns
+    _s1 <- if needs-crypto-step src then (do { _ <- step-crypto src now-ns; () }) else ()
+    p <- conn/poll-tx src buf 2048 now-ns
     if eq-u8 p.tx-ok 0 then 0
       else do
-        _rx <- quic-conn-on-datagram dst buf p.tx-len src-addr (wrapping-add-u64 now-ns 1000000)
-        _s2 <- if quic-conn-needs-crypto-step dst then (do { _ <- quic-conn-step-crypto dst (wrapping-add-u64 now-ns 1000000); () }) else ()
+        _rx <- conn/on-datagram dst buf p.tx-len src-addr (wrapping-add-u64 now-ns 1000000)
+        _s2 <- if needs-crypto-step dst then (do { _ <- step-crypto dst (wrapping-add-u64 now-ns 1000000); () }) else ()
         wrapping-add-u32 1 (pump-conn-dir src dst src-addr buf (wrapping-add-u64 now-ns 100000) (wrapping-sub-u32 lim 1))
 
-handshake-pair: QuicConn -> QuicConn -> U64 -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U64
+handshake-pair: Conn -> Conn -> U64 -> U64 -> I64 -> U64 -> U32 -> [IO, MVar] U64
 handshake-pair cli srv cli-addr srv-addr buf now-ns rounds =
   if eq-u32 rounds 0 then now-ns
-  else if quic-conn-is-established cli && quic-conn-is-established srv && quic-conn-handshake-confirmed cli && quic-conn-handshake-confirmed srv then now-ns
+  else if is-established cli && is-established srv && handshake-confirmed cli && handshake-confirmed srv then now-ns
   else do
     _a <- pump-conn-dir cli srv cli-addr buf now-ns 8
     let t1 = wrapping-add-u64 now-ns 5000000
@@ -56,59 +65,59 @@ handshake-pair cli srv cli-addr srv-addr buf now-ns rounds =
 -- Test A: Strict 3x anti-amplification before address validation
 test-anti-amplification: I64 -> [IO, MVar] Int
 test-anti-amplification buf = do
-  let srv-scid = quic-cid-encode-core (core-id 1) 101 0 8
-  let cli-scid = quic-cid-encode-core (core-id 0) 202 0 8
-  let odcid = quic-cid-encode-core (core-id 0) 303 0 8
+  let srv-scid = cid-encode-core (core-id 1) 101 0 8
+  let cli-scid = cid-encode-core (core-id 0) 202 0 8
+  let odcid = cid-encode-core (core-id 0) 303 0 8
   let cli-addr = (0x01001111: U64)
   let srv-addr = (0x02002222: U64)
-  cli <- quic-conn-new-client cli-scid odcid srv-addr 1200 1000 11
-  srv <- quic-conn-new-server srv-scid cli-scid odcid cli-addr 1200 1000 22
-  if not (quic-conn-is-valid cli) || not (quic-conn-is-valid srv) then do
-      _0 <- quic-conn-destroy cli
-      _1 <- quic-conn-destroy srv
+  cli <- new-client cli-scid odcid srv-addr 1200 1000 11
+  srv <- new-server srv-scid cli-scid odcid cli-addr 1200 1000 22
+  if not (conn/is-valid cli) || not (conn/is-valid srv) then do
+      _0 <- conn/destroy cli
+      _1 <- conn/destroy srv
       19
     else do
       -- Feed a tiny 30-byte unauthenticated probe to server -> budget = 90 bytes
       _z <- fill-pat buf 0 30 7
-      _r0 <- quic-conn-on-datagram srv buf 30 cli-addr 2000
-      rx0 <- quic-conn-bytes-recv-unvalidated srv
+      _r0 <- conn/on-datagram srv buf 30 cli-addr 2000
+      rx0 <- bytes-recv-unvalidated srv
       -- Now feed a real 1200-byte Client Initial -> budget = 3 * 1230 = 3690 bytes
-      p0 <- quic-conn-poll-tx cli buf 2048 3000
+      p0 <- conn/poll-tx cli buf 2048 3000
       let ok-init = ne-u8 p0.tx-ok 0 && ge-u32 p0.tx-len 1200
-      _r1 <- quic-conn-on-datagram srv buf p0.tx-len cli-addr 4000
-      _sc <- quic-conn-step-crypto srv 4000
-      t1 <- quic-conn-poll-tx srv buf 2048 5000
-      t2 <- quic-conn-poll-tx srv buf 2048 6000
-      sent-u <- quic-conn-bytes-sent-unvalidated srv
-      recv-u <- quic-conn-bytes-recv-unvalidated srv
+      _r1 <- conn/on-datagram srv buf p0.tx-len cli-addr 4000
+      _sc <- step-crypto srv 4000
+      t1 <- conn/poll-tx srv buf 2048 5000
+      t2 <- conn/poll-tx srv buf 2048 6000
+      sent-u <- bytes-sent-unvalidated srv
+      recv-u <- bytes-recv-unvalidated srv
       let amp-ok = le-u64 sent-u (wrapping-mul-u64 recv-u 3)
       -- Verify explicit 3x anti-amplification block on unvalidated server:
-      cli2 <- quic-conn-new-client cli-scid odcid srv-addr 1200 1000 31
-      srv2 <- quic-conn-new-server srv-scid cli-scid odcid cli-addr 1200 1000 33
-      blk-ok <- (if not (quic-conn-is-valid cli2) || not (quic-conn-is-valid srv2) then False
+      cli2 <- new-client cli-scid odcid srv-addr 1200 1000 31
+      srv2 <- new-server srv-scid cli-scid odcid cli-addr 1200 1000 33
+      blk-ok <- (if not (conn/is-valid cli2) || not (conn/is-valid srv2) then False
         else do
-          p-small <- quic-conn-poll-tx-capped cli2 buf 2048 256 2000
-          _r2 <- quic-conn-on-datagram srv2 buf p-small.tx-len cli-addr 3000
-          _sc2 <- quic-conn-step-crypto srv2 3000
-          _s1 <- quic-conn-poll-tx srv2 buf 2048 4000
-          _s2 <- quic-conn-poll-tx srv2 buf 2048 5000
-          _to1 <- quic-conn-on-timeout srv2 2000000000
-          _s3 <- quic-conn-poll-tx srv2 buf 2048 2000001000
-          _s4 <- quic-conn-poll-tx srv2 buf 2048 2000002000
-          _to2 <- quic-conn-on-timeout srv2 6000000000
-          _s5 <- quic-conn-poll-tx srv2 buf 2048 6000001000
-          _s6 <- quic-conn-poll-tx srv2 buf 2048 6000002000
-          _to3 <- quic-conn-on-timeout srv2 16000000000
-          _s7 <- quic-conn-poll-tx srv2 buf 2048 16000001000
-          _s8 <- quic-conn-poll-tx srv2 buf 2048 16000002000
-          blks <- quic-conn-amp-blocks srv2
-          su2 <- quic-conn-bytes-sent-unvalidated srv2
-          ru2 <- quic-conn-bytes-recv-unvalidated srv2
+          p-small <- poll-tx-capped cli2 buf 2048 256 2000
+          _r2 <- conn/on-datagram srv2 buf p-small.tx-len cli-addr 3000
+          _sc2 <- step-crypto srv2 3000
+          _s1 <- conn/poll-tx srv2 buf 2048 4000
+          _s2 <- conn/poll-tx srv2 buf 2048 5000
+          _to1 <- conn/on-timeout srv2 2000000000
+          _s3 <- conn/poll-tx srv2 buf 2048 2000001000
+          _s4 <- conn/poll-tx srv2 buf 2048 2000002000
+          _to2 <- conn/on-timeout srv2 6000000000
+          _s5 <- conn/poll-tx srv2 buf 2048 6000001000
+          _s6 <- conn/poll-tx srv2 buf 2048 6000002000
+          _to3 <- conn/on-timeout srv2 16000000000
+          _s7 <- conn/poll-tx srv2 buf 2048 16000001000
+          _s8 <- conn/poll-tx srv2 buf 2048 16000002000
+          blks <- amp-blocks srv2
+          su2 <- bytes-sent-unvalidated srv2
+          ru2 <- bytes-recv-unvalidated srv2
           gt-u64 blks 0 && le-u64 su2 (wrapping-mul-u64 ru2 3))
-      _d1 <- quic-conn-destroy cli2
-      _d2 <- quic-conn-destroy srv2
-      _dc <- quic-conn-destroy cli
-      _ds <- quic-conn-destroy srv
+      _d1 <- conn/destroy cli2
+      _d2 <- conn/destroy srv2
+      _dc <- conn/destroy cli
+      _ds <- conn/destroy srv
       if not ok-init then 10
         else if ne-u64 rx0 30 then 11
         else if not amp-ok then 12
@@ -117,13 +126,13 @@ test-anti-amplification buf = do
         else 0
 
 #[diverges]
-deliver-gso-segments: QuicConn -> I64 -> U32 -> U32 -> U32 -> U64 -> U64 -> [MVar] U32
+deliver-gso-segments: Conn -> I64 -> U32 -> U32 -> U32 -> U64 -> U64 -> [MVar] U32
 deliver-gso-segments srv buf off total seg-sz src-addr now-ns =
   if ge-u32 off total then 0
   else do
     let rem = wrapping-sub-u32 total off
     let chunk = if lt-u32 rem seg-sz then rem else seg-sz
-    _rx <- quic-conn-on-datagram srv (wrapping-add-i64 buf (u32-to-i64 off)) chunk src-addr now-ns
+    _rx <- conn/on-datagram srv (wrapping-add-i64 buf (u32-to-i64 off)) chunk src-addr now-ns
     wrapping-add-u32 1 (deliver-gso-segments srv buf (wrapping-add-u32 off chunk) total seg-sz src-addr (wrapping-add-u64 now-ns 1000))
 
 -- Test C: 0-RTT early data + AntiReplayFilter acceptance & replay rejection
@@ -135,56 +144,56 @@ test-zero-rtt-anti-replay dma = do
   ar <- anti-replay-new 64 10000000000
   let zsec = from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
   let ticket-nonce = (0xfeedfacecafebeef: U64)
-  let c1-scid = quic-cid-encode-core (core-id 0) 401 0 8
-  let s1-scid = quic-cid-encode-core (core-id 1) 402 0 8
-  let od1 = quic-cid-encode-core (core-id 0) 403 0 8
+  let c1-scid = cid-encode-core (core-id 0) 401 0 8
+  let s1-scid = cid-encode-core (core-id 1) 402 0 8
+  let od1 = cid-encode-core (core-id 0) 403 0 8
   let cli-addr = (0x01003001: U64)
   let srv-addr = (0x02003002: U64)
-  c1 <- quic-conn-new-client c1-scid od1 srv-addr 1200 1000 1
-  s1 <- quic-conn-new-server s1-scid c1-scid od1 cli-addr 1200 1000 2
-  if not (quic-conn-is-valid c1) || not (quic-conn-is-valid s1) then do
-      _0 <- quic-conn-destroy c1
-      _1 <- quic-conn-destroy s1
+  c1 <- new-client c1-scid od1 srv-addr 1200 1000 1
+  s1 <- new-server s1-scid c1-scid od1 cli-addr 1200 1000 2
+  if not (conn/is-valid c1) || not (conn/is-valid s1) then do
+      _0 <- conn/destroy c1
+      _1 <- conn/destroy s1
       _dar <- anti-replay-destroy ar
       58
     else do
-      _ar1 <- quic-conn-set-anti-replay s1 ar
-      _zk1 <- quic-conn-set-zero-rtt-key c1 zsec ticket-nonce
-      _zk2 <- quic-conn-set-zero-rtt-key s1 zsec ticket-nonce
+      _ar1 <- conn/set-anti-replay s1 ar
+      _zk1 <- set-zero-rtt-key c1 zsec ticket-nonce
+      _zk2 <- set-zero-rtt-key s1 zsec ticket-nonce
       _fp <- fill-pat data-buf 0 32 77
-      _dg <- quic-conn-send-datagram c1 data-buf 32
-      p-init <- quic-conn-poll-tx c1 pkt-buf 2048 2000
-      _rx-i <- quic-conn-on-datagram s1 pkt-buf p-init.tx-len cli-addr 3000
-      _sc-s <- quic-conn-step-crypto s1 3000
-      p-zrtt <- quic-conn-poll-tx c1 pkt-buf 2048 4000
-      _rx-z <- quic-conn-on-datagram s1 pkt-buf p-zrtt.tx-len cli-addr 5000
-      acc1 <- quic-conn-zero-rtt-accepted s1
-      dg1 <- quic-conn-recv-datagram s1 rx-buf 64
+      _dg <- send-datagram c1 data-buf 32
+      p-init <- conn/poll-tx c1 pkt-buf 2048 2000
+      _rx-i <- conn/on-datagram s1 pkt-buf p-init.tx-len cli-addr 3000
+      _sc-s <- step-crypto s1 3000
+      p-zrtt <- conn/poll-tx c1 pkt-buf 2048 4000
+      _rx-z <- conn/on-datagram s1 pkt-buf p-zrtt.tx-len cli-addr 5000
+      acc1 <- zero-rtt-accepted s1
+      dg1 <- recv-datagram s1 rx-buf 64
       ok1 <- acc1 && eq-u32 dg1 32 && verify-pat rx-buf 0 32 77
-      _d1 <- quic-conn-destroy c1
-      _d2 <- quic-conn-destroy s1
-      c2 <- quic-conn-new-client c1-scid od1 srv-addr 1200 6000 3
-      s2 <- quic-conn-new-server s1-scid c1-scid od1 cli-addr 1200 6000 4
-      if not (quic-conn-is-valid c2) || not (quic-conn-is-valid s2) then do
-          _0 <- quic-conn-destroy c2
-          _1 <- quic-conn-destroy s2
+      _d1 <- conn/destroy c1
+      _d2 <- conn/destroy s1
+      c2 <- new-client c1-scid od1 srv-addr 1200 6000 3
+      s2 <- new-server s1-scid c1-scid od1 cli-addr 1200 6000 4
+      if not (conn/is-valid c2) || not (conn/is-valid s2) then do
+          _0 <- conn/destroy c2
+          _1 <- conn/destroy s2
           _dar <- anti-replay-destroy ar
           59
         else do
-          _ar2 <- quic-conn-set-anti-replay s2 ar
-          _zk3 <- quic-conn-set-zero-rtt-key c2 zsec ticket-nonce
-          _zk4 <- quic-conn-set-zero-rtt-key s2 zsec ticket-nonce
-          _dg2 <- quic-conn-send-datagram c2 data-buf 32
-          p-i2 <- quic-conn-poll-tx c2 pkt-buf 2048 7000
-          _rx-i2 <- quic-conn-on-datagram s2 pkt-buf p-i2.tx-len cli-addr 8000
-          _sc-s2 <- quic-conn-step-crypto s2 8000
-          p-z2 <- quic-conn-poll-tx c2 pkt-buf 2048 9000
-          _rx-z2 <- quic-conn-on-datagram s2 pkt-buf p-z2.tx-len cli-addr 10000
-          rej2 <- quic-conn-zero-rtt-rejected s2 && not (quic-conn-zero-rtt-accepted s2)
-          dg2 <- quic-conn-recv-datagram s2 rx-buf 64
+          _ar2 <- conn/set-anti-replay s2 ar
+          _zk3 <- set-zero-rtt-key c2 zsec ticket-nonce
+          _zk4 <- set-zero-rtt-key s2 zsec ticket-nonce
+          _dg2 <- send-datagram c2 data-buf 32
+          p-i2 <- conn/poll-tx c2 pkt-buf 2048 7000
+          _rx-i2 <- conn/on-datagram s2 pkt-buf p-i2.tx-len cli-addr 8000
+          _sc-s2 <- step-crypto s2 8000
+          p-z2 <- conn/poll-tx c2 pkt-buf 2048 9000
+          _rx-z2 <- conn/on-datagram s2 pkt-buf p-z2.tx-len cli-addr 10000
+          rej2 <- zero-rtt-rejected s2 && not (zero-rtt-accepted s2)
+          dg2 <- recv-datagram s2 rx-buf 64
           ar-rej <- anti-replay-rejects ar
-          _d3 <- quic-conn-destroy c2
-          _d4 <- quic-conn-destroy s2
+          _d3 <- conn/destroy c2
+          _d4 <- conn/destroy s2
           _dar <- anti-replay-destroy ar
           if not ok1 then 51
             else if not rej2 then 52
@@ -203,113 +212,113 @@ test-full-protocol-checked dma = do
   let cli-addr = (0x01001001: U64)
   let mig-addr = (0x01002002: U64)
   let srv-addr = (0x02004433: U64)
-  cli-ep <- quic-endpoint-new (core-id 0) 8 1200 0x11223344 0xdeadbeef
-  srv-ep <- quic-endpoint-new (core-id 1) 8 1200 0x55667788 0xcafebabe
-  if not (quic-endpoint-is-valid cli-ep) || not (quic-endpoint-is-valid srv-ep) then do
-      _dc <- quic-endpoint-destroy cli-ep
-      _ds <- quic-endpoint-destroy srv-ep
+  cli-ep <- endpoint/new (core-id 0) 8 1200 0x11223344 0xdeadbeef
+  srv-ep <- endpoint/new (core-id 1) 8 1200 0x55667788 0xcafebabe
+  if not (endpoint/is-valid cli-ep) || not (endpoint/is-valid srv-ep) then do
+      _dc <- endpoint/destroy cli-ep
+      _ds <- endpoint/destroy srv-ep
       49
     else do
       rc <- run-full-protocol cli-ep srv-ep pkt-buf retry-buf gso-buf data-buf rx-buf cli-addr mig-addr srv-addr
-      _dc <- quic-endpoint-destroy cli-ep
-      _ds <- quic-endpoint-destroy srv-ep
+      _dc <- endpoint/destroy cli-ep
+      _ds <- endpoint/destroy srv-ep
       rc
 
-run-full-protocol: QuicEndpoint -> QuicEndpoint -> I64 -> I64 -> I64 -> I64 -> I64 -> U64 -> U64 -> U64 -> [IO, MVar] Int
+run-full-protocol: Endpoint -> Endpoint -> I64 -> I64 -> I64 -> I64 -> I64 -> U64 -> U64 -> U64 -> [IO, MVar] Int
 run-full-protocol cli-ep srv-ep pkt-buf retry-buf gso-buf data-buf rx-buf cli-addr mig-addr srv-addr = do
-  _req <- quic-endpoint-set-require-retry srv-ep 1
-  cslot <- quic-endpoint-connect cli-ep srv-addr 10000 777
+  _req <- set-require-retry srv-ep 1
+  cslot <- connect cli-ep srv-addr 10000 777
   if eq-u32 cslot ep-slot-none then 20
     else do
-      cli <- quic-endpoint-conn-at cli-ep cslot
-      p1 <- quic-conn-poll-tx cli pkt-buf 2048 11000
+      cli <- conn-at cli-ep cslot
+      p1 <- conn/poll-tx cli pkt-buf 2048 11000
       if eq-u8 p1.tx-ok 0 || lt-u32 p1.tx-len 1200 then 21
         else do
-          r1 <- quic-endpoint-on-datagram srv-ep pkt-buf p1.tx-len cli-addr 12000 retry-buf 1024
-          if ne-u8 r1.eprx-status ep-rx-retry-sent || eq-u32 r1.eprx-retry-len 0 || ne-u32 (quic-endpoint-active-count srv-ep) 0 then 22
-            else if ne-u64 (quic-endpoint-retries-sent srv-ep) 1 then 23
+          r1 <- endpoint/on-datagram srv-ep pkt-buf p1.tx-len cli-addr 12000 retry-buf 1024
+          if ne-u8 r1.eprx-status ep-rx-retry-sent || eq-u32 r1.eprx-retry-len 0 || ne-u32 (active-count srv-ep) 0 then 22
+            else if ne-u64 (retries-sent srv-ep) 1 then 23
             else do
-              cr1 <- quic-conn-on-datagram cli retry-buf r1.eprx-retry-len srv-addr 13000
-              if ne-u8 cr1 quic-rx-retry then 24
+              cr1 <- conn/on-datagram cli retry-buf r1.eprx-retry-len srv-addr 13000
+              if ne-u8 cr1 rx-retry then 24
                 else do
-                  _sc1 <- quic-conn-step-crypto cli 13000
-                  p2 <- quic-conn-poll-tx cli pkt-buf 2048 14000
+                  _sc1 <- step-crypto cli 13000
+                  p2 <- conn/poll-tx cli pkt-buf 2048 14000
                   if eq-u8 p2.tx-ok 0 || lt-u32 p2.tx-len 1200 then 25
                     else do
-                      r2 <- quic-endpoint-on-datagram srv-ep pkt-buf p2.tx-len cli-addr 15000 retry-buf 1024
+                      r2 <- endpoint/on-datagram srv-ep pkt-buf p2.tx-len cli-addr 15000 retry-buf 1024
                       if ne-u8 r2.eprx-status ep-rx-new-conn || eq-u32 r2.eprx-slot ep-slot-none then 26
                         else do
-                          srv <- quic-endpoint-conn-at srv-ep r2.eprx-slot
-                          if not (quic-conn-addr-validated srv) then 27
+                          srv <- conn-at srv-ep r2.eprx-slot
+                          if not (addr-validated srv) then 27
                             else do
                               t-est <- handshake-pair cli srv cli-addr srv-addr pkt-buf 16000 12
-                              if not (quic-conn-is-established cli && quic-conn-is-established srv && quic-conn-handshake-confirmed cli && quic-conn-handshake-confirmed srv) then 28
+                              if not (is-established cli && is-established srv && handshake-confirmed cli && handshake-confirmed srv) then 28
                                 else do
                                   -- RFC 9221 DATAGRAM
                                   _d0 <- fill-pat data-buf 0 64 91
-                                  _ds1 <- quic-conn-send-datagram cli data-buf 64
+                                  _ds1 <- send-datagram cli data-buf 64
                                   _pm1 <- pump-conn-dir cli srv cli-addr pkt-buf t-est 4
-                                  dg-got <- quic-conn-recv-datagram srv rx-buf 128
+                                  dg-got <- recv-datagram srv rx-buf 128
                                   if ne-u32 dg-got 64 || not (verify-pat rx-buf 0 64 91) then 29
                                     else do
                                       -- 1-RTT KeyUpdate (0 -> 1 -> 0)
-                                      ku-ok1 <- quic-conn-initiate-key-update cli
-                                      if not ku-ok1 || ne-u8 (quic-conn-tx-key-phase cli) 1 then 30
+                                      ku-ok1 <- initiate-key-update cli
+                                      if not ku-ok1 || ne-u8 (tx-key-phase cli) 1 then 30
                                         else do
                                           _d1 <- fill-pat data-buf 0 48 123
-                                          _ds2 <- quic-conn-send-datagram cli data-buf 48
+                                          _ds2 <- send-datagram cli data-buf 48
                                           _pm2 <- pump-conn-dir cli srv cli-addr pkt-buf (wrapping-add-u64 t-est 5000000) 4
-                                          dg2 <- quic-conn-recv-datagram srv rx-buf 128
+                                          dg2 <- recv-datagram srv rx-buf 128
                                           if ne-u32 dg2 48 || not (verify-pat rx-buf 0 48 123) then 31
-                                            else if ne-u8 (quic-conn-rx-key-phase srv) 1 || ne-u8 (quic-conn-tx-key-phase srv) 1 then 32
+                                            else if ne-u8 (rx-key-phase srv) 1 || ne-u8 (tx-key-phase srv) 1 then 32
                                             else do
                                               _d2 <- fill-pat data-buf 0 32 55
-                                              _ds3 <- quic-conn-send-datagram srv data-buf 32
+                                              _ds3 <- send-datagram srv data-buf 32
                                               _pm3 <- pump-conn-dir srv cli srv-addr pkt-buf (wrapping-add-u64 t-est 10000000) 4
-                                              dg3 <- quic-conn-recv-datagram cli rx-buf 128
+                                              dg3 <- recv-datagram cli rx-buf 128
                                               if ne-u32 dg3 32 || not (verify-pat rx-buf 0 32 55) then 33
                                                 else do
-                                                  _rf1 <- quic-conn-key-update-refresh cli
-                                                  _rf2 <- quic-conn-key-update-refresh srv
-                                                  ku-ok2 <- quic-conn-initiate-key-update cli
-                                                  _ds4 <- quic-conn-send-datagram cli data-buf 32
+                                                  _rf1 <- key-update-refresh cli
+                                                  _rf2 <- key-update-refresh srv
+                                                  ku-ok2 <- initiate-key-update cli
+                                                  _ds4 <- send-datagram cli data-buf 32
                                                   _pm4 <- pump-conn-dir cli srv cli-addr pkt-buf (wrapping-add-u64 t-est 15000000) 4
-                                                  dg4 <- quic-conn-recv-datagram srv rx-buf 128
-                                                  if not ku-ok2 || ne-u8 (quic-conn-tx-key-phase cli) 0 || ne-u8 (quic-conn-rx-key-phase srv) 0 || ne-u32 dg4 32 then 34
+                                                  dg4 <- recv-datagram srv rx-buf 128
+                                                  if not ku-ok2 || ne-u8 (tx-key-phase cli) 0 || ne-u8 (rx-key-phase srv) 0 || ne-u32 dg4 32 then 34
                                                     else do
                                                       -- UDP_GSO Burst Packing
-                                                      sslot <- quic-conn-open-stream cli 0
+                                                      sslot <- open-stream cli 0
                                                       _fp <- fill-pat data-buf 0 6144 41
-                                                      wr <- quic-conn-stream-write cli sslot data-buf 6144 1
+                                                      wr <- stream-write cli sslot data-buf 6144 1
                                                       let t-gso = wrapping-add-u64 t-est 25000000
-                                                      gso <- quic-endpoint-poll-gso-burst cli-ep gso-buf 16384 8 t-gso
+                                                      gso <- poll-gso-burst cli-ep gso-buf 16384 8 t-gso
                                                       if ne-u32 wr 6144 || lt-u32 gso.gso-pkt-count 5 || ne-u32 gso.gso-seg-size 1200 then 35
                                                         else do
                                                           _del <- deliver-gso-segments srv gso-buf 0 gso.gso-total-len gso.gso-seg-size cli-addr t-gso
                                                           _tail <- pump-conn-dir cli srv cli-addr pkt-buf (wrapping-add-u64 t-gso 5000000) 4
-                                                          srv-s <- quic-conn-stream-find srv (StreamId 0)
-                                                          rd <- quic-conn-stream-read srv srv-s rx-buf 8192
-                                                          if ne-u32 rd 6144 || not (verify-pat rx-buf 0 6144 41) || not (quic-conn-stream-fin-reached srv srv-s) then 36
+                                                          srv-s <- stream-find srv (StreamId 0)
+                                                          rd <- stream-read srv srv-s rx-buf 8192
+                                                          if ne-u32 rd 6144 || not (verify-pat rx-buf 0 6144 41) || not (stream-fin-reached srv srv-s) then 36
                                                             else do
                                                               -- NAT Connection Migration (PATH_CHALLENGE / PATH_RESPONSE)
                                                               _ak <- pump-conn-dir srv cli srv-addr pkt-buf (wrapping-add-u64 t-gso 10000000) 4
-                                                              _ds5 <- quic-conn-send-datagram cli data-buf 24
+                                                              _ds5 <- send-datagram cli data-buf 24
                                                               let t-mig = wrapping-add-u64 t-gso 20000000
-                                                              pmig <- quic-conn-poll-tx cli pkt-buf 2048 t-mig
-                                                              _rxm <- quic-conn-on-datagram srv pkt-buf pmig.tx-len mig-addr (wrapping-add-u64 t-mig 1000000)
-                                                              if not (quic-conn-is-path-validating srv) || ne-u64 (quic-conn-active-peer-addr srv) cli-addr then 37
+                                                              pmig <- conn/poll-tx cli pkt-buf 2048 t-mig
+                                                              _rxm <- conn/on-datagram srv pkt-buf pmig.tx-len mig-addr (wrapping-add-u64 t-mig 1000000)
+                                                              if not (is-path-validating srv) || ne-u64 (active-peer-addr srv) cli-addr then 37
                                                                 else do
-                                                                  pch <- quic-conn-poll-tx srv pkt-buf 2048 (wrapping-add-u64 t-mig 2000000)
+                                                                  pch <- conn/poll-tx srv pkt-buf 2048 (wrapping-add-u64 t-mig 2000000)
                                                                   if eq-u8 pch.tx-ok 0 || ne-u64 pch.tx-peer-addr mig-addr then 38
                                                                     else do
-                                                                      _rxc <- quic-conn-on-datagram cli pkt-buf pch.tx-len srv-addr (wrapping-add-u64 t-mig 3000000)
-                                                                      prs <- quic-conn-poll-tx cli pkt-buf 2048 (wrapping-add-u64 t-mig 4000000)
+                                                                      _rxc <- conn/on-datagram cli pkt-buf pch.tx-len srv-addr (wrapping-add-u64 t-mig 3000000)
+                                                                      prs <- conn/poll-tx cli pkt-buf 2048 (wrapping-add-u64 t-mig 4000000)
                                                                       if eq-u8 prs.tx-ok 0 then 39
                                                                         else do
-                                                                          _rxv <- quic-conn-on-datagram srv pkt-buf prs.tx-len mig-addr (wrapping-add-u64 t-mig 5000000)
-                                                                          if quic-conn-is-path-validating srv then 40
-                                                                            else if ne-u64 (quic-conn-active-peer-addr srv) mig-addr then 41
-                                                                            else if ne-u64 (quic-conn-migration-count srv) 1 then 42
+                                                                          _rxv <- conn/on-datagram srv pkt-buf prs.tx-len mig-addr (wrapping-add-u64 t-mig 5000000)
+                                                                          if is-path-validating srv then 40
+                                                                            else if ne-u64 (active-peer-addr srv) mig-addr then 41
+                                                                            else if ne-u64 (migration-count srv) 1 then 42
                                                                             else 0
 
 main: [IO, MVar] Int

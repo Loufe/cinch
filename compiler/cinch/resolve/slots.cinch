@@ -1,5 +1,6 @@
 -- Resolve named applications after lexical renaming, before kind and
 -- positivity checks. Only the declaration contract survives this pass.
+import data/hash-map as hash-map
 import data/list as list
 import cinch/ast as ast
 import cinch/ast
@@ -14,7 +15,7 @@ import text/lex/token (Span)
 import text/show (nat-to-string)
 import text/scan (join, string-split-on)
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-empty, hash-map-is-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (map, filter, filter-map, foldl, any, elem, lookup, reverse, map-accum)
 
 export lower-slots, read-type
@@ -150,7 +151,7 @@ fill st site defaults values prefix acc missing = case defaults of
 
 #[diverges]
 apply-slots: Scope -> Span -> String -> TypeExpr -> Option String -> (Scope, TypeExpr)
-apply-slots st sp head fields tail = case hash-map-lookup head st.headers of
+apply-slots st sp head fields tail = case hash-map/lookup head st.headers of
   Some (DTypeSlots _ _ params defaults) | elem head st.visiting ->
     (problem st sp "cyclic named type default", TName sp head)
   Some (DTypeSlots _ _ params defaults) ->
@@ -274,7 +275,7 @@ term st expr = case expr of
 #[diverges]
 lower: Scope -> Decl -> (Scope, Decl)
 lower st d = case d of
-  DFun s name clauses | not (hash-map-is-empty st.headers) -> case map-accum clause st clauses of
+  DFun s name clauses | not (hash-map/is-empty st.headers) -> case map-accum clause st clauses of
     (next, bodies) -> (next, DFun s name bodies)
   DEffect s name ps ops -> case map-accum field-type st ops of (next, values) -> (next, DEffect s name ps values)
   DOpenData s name owner ps cs -> case map-accum field-type st cs of (next, values) -> (next, DOpenData s name owner ps values)
@@ -330,7 +331,7 @@ read-type sp text = case parse-scheme "type slot" (to-bytes text) of
     let bindings = filter-map (\name -> case string-split-on "." name of
           first : second : rest -> Some (name, TName sp (interface-global name))
           _ -> None) (type-references ty)
-    in case walk bindings (Scope hash-map-empty [] False 0 [] [] []) ty of (_, result) -> Some result
+    in case walk bindings (Scope empty [] False 0 [] [] []) ty of (_, result) -> Some result
   _ -> None
 
 #[diverges]
@@ -356,20 +357,20 @@ import-headers sp table rows = case rows of
   JArr row rest -> case (field "identity" row, read-slots sp (field "slots" row)) of
     (JStr identity, Some (ps, values)) ->
       let name = interface-global identity
-      in import-headers sp (hash-map-insert name (DTypeSlots sp name ps values) table) rest
+      in import-headers sp (hash-map/insert name (DTypeSlots sp name ps values) table) rest
     _ -> import-headers sp table rest
   _ -> table
 
 index-header: HashMap String Decl -> Decl -> HashMap String Decl
 index-header table d = case d of
-  DTypeSlots _ name _ _ -> hash-map-insert name d table
+  DTypeSlots _ name _ _ -> hash-map/insert name d table
   DInterface sp _ _ doc -> import-headers sp table (field "type_slots" (field "exports" doc))
   _ -> table
 
 #[diverges]
 lower-slots: list/List Decl -> (list/List Decl, list/List Diagnostic)
 lower-slots decls =
-  let headers = foldl index-header hash-map-empty decls
+  let headers = foldl index-header empty decls
       start = Scope headers [] False 0 [] [] []
       (done, expanded) = map-accum lower start decls
   in (expanded, reverse done.errors)

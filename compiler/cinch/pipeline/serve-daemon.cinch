@@ -4,19 +4,20 @@
 -- Keeps the compiler process warm across repeated `cinch check` invocations,
 -- caching check outcomes in RAM keyed by path+content FNV-1a digest.
 
+import data/hash-map as hash-map
 import data/nat as nat
 import data/list as list
 import algebra/semigroup ((<>))
 import cinch/soa/index (nat-to-u64-clamped)
 import data/bool (not)
 import data/bytes (get-u8-at, len-i64, load-le32-at, new)
-import data/bytes-builder (bb-finish, bb-push-bytes, bb-push-u32-le, bb-push-u8, bb-with-capacity)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/bytes-builder (finish, push-bytes, push-u32-le, push-u8, with-capacity)
+import data/hash-map (HashMap, empty)
 import data/machine (bit-xor-u64, eq-u8, wrapping-u32-to-u64, wrapping-u64-to-i64, wrapping-u64-to-u32)
 import data/option (Option, None, Some)
-import data/path (path-from-string)
+import data/path (from-string)
 import data/string (from-bytes, from-u64, length, to-bytes)
-import effect/fs (fs-read)
+import effect/fs (read)
 import text/fnv (fnv64a)
 import text/scan (string-drop, string-starts-with, string-strip)
 import text/show (int-to-string, nat-to-string)
@@ -57,11 +58,11 @@ encode-frame: U8 -> Bytes -> Bytes
 encode-frame tag payload =
   let plen = len-i64 payload
       u-len = wrapping-u64-to-u32 (nat-to-u64-clamped (if 0 <= plen then nat/from-i64 plen else 0))
-      b0 = bb-with-capacity 64
-      b1 = bb-push-u8 b0 tag
-      b2 = bb-push-u32-le b1 u-len
-      b3 = bb-push-bytes b2 payload
-  in bb-finish b3
+      b0 = with-capacity 64
+      b1 = push-u8 b0 tag
+      b2 = push-u32-le b1 u-len
+      b3 = push-bytes b2 payload
+  in finish b3
 
 send-frame: I64 -> U8 -> Bytes -> Result String Unit
 send-frame fd tag payload =
@@ -114,19 +115,19 @@ serve-loop check-hook listener cache count = case raw-net-accept listener of
         in 0
       else if eq-u8 tag req-check then
         let path-s = case from-bytes payload of Some s -> string-strip s; None -> ""
-        in case fs-read (path-from-string path-s) of
+        in case read (from-string path-s) of
           Err _ ->
             let _ = reply-and-close client resp-err ("read failed: " <> path-s)
             in serve-loop check-hook listener cache count
           Ok src ->
             let key = from-u64 (bit-xor-u64 (fnv64a payload) (fnv64a src)) in
-            case hash-map-lookup key cache of
+            case hash-map/lookup key cache of
               Some code ->
                 let _ = reply-and-close client resp-ok ("ok code=" <> int-to-string code <> " cache_hit=true")
                 in serve-loop check-hook listener cache count
               None -> do
                 code <- check-hook path-s
-                let next-cache = hash-map-insert key code cache
+                let next-cache = hash-map/insert key code cache
                 let _ = reply-and-close client resp-ok ("ok code=" <> int-to-string code <> " cache_hit=false")
                 serve-loop check-hook listener next-cache (count + 1)
       else
@@ -191,7 +192,7 @@ run-serve-daemon-cli check-hook args = case parse-serve-args args None None of
           1
         Ok listener -> do
           _ <- write-str ("cinch --serve: listening on " <> sock <> "\n")
-          code <- serve-loop check-hook listener hash-map-empty 0
+          code <- serve-loop check-hook listener empty 0
           let _ = ignore-res (raw-listener-close listener)
               _ = raw-fs-remove (to-bytes sock) False
           code

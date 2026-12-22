@@ -5,6 +5,7 @@
 -- in memory across requests, and compiles each requested module in an isolated
 -- per-request phase arena with bit-for-bit parity against `--emit-object`.
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import algebra/semigroup
@@ -32,12 +33,12 @@ import cinch/pipeline/cli (
   pipeline-interface-failed
 )
 import cinch/target (TargetProfile)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (map, sort-by)
 import data/ordering (Ordering, LT, EQ, GT)
-import data/path (path-from-string)
+import data/path (from-string)
 import data/string (compare, to-bytes, length)
-import effect/fs (fs-read)
+import effect/fs (read)
 import text/parse (Bundle, Failed, Parsed, render-bundle)
 import text/show (int-to-string)
 
@@ -129,7 +130,7 @@ parse-serve-request line = case parse-json "<serve-object>" (to-bytes line) of
   _ -> Err "invalid JSON in serve-object request"
 
 read-layer-delta: String -> [IO] Result String Json
-read-layer-delta file = case fs-read (path-from-string file) of
+read-layer-delta file = case read (from-string file) of
   Err _ -> Err ("cannot read layer delta: " <> file)
   Ok bytes -> case parse-json file bytes of
     Parsed doc [] -> Ok doc
@@ -158,14 +159,14 @@ load-request-layers: list/List LayerRef ->
   [IO] Result String (list/List CachedLayer, WorkerCache)
 load-request-layers refs cache = case refs of
   [] -> Ok ([], cache)
-  ref : rest -> case (if ref.ref-pending then None else hash-map-lookup (ref.ref-key) (cache.layers)) of
+  ref : rest -> case (if ref.ref-pending then None else hash-map/lookup (ref.ref-key) (cache.layers)) of
     Some cached -> case load-request-layers rest cache of
       Err msg -> Err msg
       Ok (more, cache1) -> Ok (cached : more, cache1)
     None -> case load-single-layer ref of
       Err msg -> Err msg
       Ok loaded ->
-        let cache1 = if ref.ref-pending then cache else WorkerCache (hash-map-insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
+        let cache1 = if ref.ref-pending then cache else WorkerCache (hash-map/insert (ref.ref-key) loaded (cache.layers)) (cache-interface-contracts (cache.contracts) (loaded.layer-projection)) in
         case load-request-layers rest cache1 of
           Err msg -> Err msg
           Ok (more, cache2) -> Ok (loaded : more, cache2)
@@ -190,7 +191,7 @@ add-scope prior layer =
       header = entry.scope-header
   in LayerIndexes (prior.indexed-provider) (add-projection (prior.indexed-nominals) (layer.layer-projection))
     (add-resolution-scope entry (prior.indexed-scopes))
-    (hash-map-insert (header.name) header (prior.indexed-fixities)) (prior.pending-layers)
+    (hash-map/insert (header.name) header (prior.indexed-fixities)) (prior.pending-layers)
 
 -- Only complete prefixes enter the cache. A preview can occur anywhere
 -- in topological order, so defer its entire ABI suffix, in that order.
@@ -233,10 +234,10 @@ finish-provider provider layers = case layers of
 -- Keep reusable state outside the phase arena and leave it before returning.
 run-served-module: ServeObjectBase -> ContractCache -> ServeObjectRequest -> list/List CachedLayer -> list/List LayerPrefix -> [IO] (Int, list/List LayerPrefix)
 run-served-module base contracts req layers previous =
-  let ir = path-from-string (req.req-ir) in
+  let ir = from-string (req.req-ir) in
   case (case req.req-output of
     ObjectClient _ _ _ -> Ok ()
-    LibraryLayer path _ -> replace-object-package (path-from-string path) (to-bytes "")) of
+    LibraryLayer path _ -> replace-object-package (from-string path) (to-bytes "")) of
     Err _ -> (pipeline-write-failed, previous)
     Ok _ ->
       let added-ifaces = map (\l -> (l: CachedLayer).layer-iface) layers
@@ -262,7 +263,7 @@ run-served-module base contracts req layers previous =
 
 emit-served-module: ServeObjectBase -> ContractCache -> ServeObjectRequest -> ValidatedInterfaces -> LayerIndexes -> [IO] Int
 emit-served-module base contracts req admitted (LayerIndexes provider index scopes fixities pending) =
-  let ir = path-from-string (req.req-ir)
+  let ir = from-string (req.req-ir)
       name = req.req-name
       source = req.req-source
       tuning = base.base-tuning
@@ -275,12 +276,12 @@ emit-served-module base contracts req admitted (LayerIndexes provider index scop
         (\module-name src -> parse-for-tuning client module-name src fixities)
         (prepare-object-client-cached scopes contracts client profile admitted) source ir
     LibraryLayer path preview -> do
-      let abi = path-from-string path
+      let abi = from-string path
       roots-res <- if length (req.req-roots) == 0 then Ok []
                    else read-object-unit-roots (req.req-roots)
       case roots-res of
         Err msg -> write-failure ir ("bootstrap.object: " <> msg) pipeline-emit-refused
-        Ok requested -> case fs-read (path-from-string source) of
+        Ok requested -> case read (from-string source) of
           Err _ -> write-failure ir "bootstrap.object: cannot read source" pipeline-read-failed
           Ok bytes -> case parse-for-tuning tuning name bytes fixities of
             Failed bundle -> write-failure ir (render-bundle bundle) pipeline-parse-failed
@@ -309,7 +310,7 @@ serve-object-loop newline cr base cache previous = case read-stdin-line newline 
         _ -> serve-object-loop newline cr base cache previous
       Ok req -> case load-request-layers (req.req-layers) cache of
         Err msg -> do
-          status <- write-failure (path-from-string (req.req-ir)) ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
+          status <- write-failure (from-string (req.req-ir)) ("bootstrap.interfaces: " <> msg) pipeline-interface-failed
           _ <- ioWrite (to-bytes ("{\"status\":" <> int-to-string status <> "}\n"))
           serve-object-loop newline cr base cache previous
         Ok (layers, next-cache) -> case run-served-module base (next-cache.contracts) req layers previous of
@@ -329,11 +330,11 @@ serve-object-worker-tuned tuning inlining profile manifest configuration =
         else
           let
             prepared = map prepare-interface-scope ((base-ctx.base-validated).interfaces-members)
-            scopes = foldl (\m entry -> hash-map-insert ((entry: PreparedScope).scope-header.name) entry m) hash-map-empty prepared
+            scopes = foldl (\m entry -> hash-map/insert ((entry: PreparedScope).scope-header.name) entry m) empty prepared
             fixities = module-name-index (map (\entry -> (entry: PreparedScope).scope-header) prepared)
             projections = map project-interface ((base-ctx.base-validated).interfaces-members)
             contracts = foldl cache-interface-contracts empty-contract-cache projections
             nominals = foldl add-projection empty-nominal-index projections
             base = ServeObjectBase base-ctx (LayerIndexes provider nominals (prepare-resolution-cache scopes (base-ctx.base-validated)) fixities []) tuning (effective-inlining tuning inlining) profile
           in case ioWrite (to-bytes "ready\n") of
-            _ -> serve-object-loop (to-bytes "\n") (to-bytes "\r") base (WorkerCache hash-map-empty contracts) []
+            _ -> serve-object-loop (to-bytes "\n") (to-bytes "\r") base (WorkerCache empty contracts) []

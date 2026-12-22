@@ -25,10 +25,10 @@ export stream-priority-default, stream-priority-make, stream-priority-make-raw
 export stream-priority-is-incremental, stream-priority-eq
 
 -- RFC 9218 Section 5 / RFC 8941 Structured Fields header parser
-export parse-priority-header-dma
+export parse-header-dma
 
 -- O(1) DMA-backed 8-bucket intrusive PriorityScheduler
-export PriorityScheduler (..), prio-slot-none
+export Scheduler (..), prio-slot-none
 export prio-sched-new, prio-sched-destroy
 export prio-sched-enqueue, prio-sched-remove, prio-sched-reprioritize
 export prio-sched-next, prio-sched-next-opt
@@ -66,9 +66,9 @@ addr-at base off = wrapping-u64-to-i64 (wrapping-add-u64 base off)
 -- highest urgency), `prio-incremental` in `{0, 1}` (default `0`).
 #[repr(C, value)]
 data StreamPriority = {
-  prio-urgency: U8,
-  prio-incremental: U8,
-  prio-pad: U16,
+  urgency: U8,
+  incremental: U8,
+  pad: U16,
 
 }
 -- | Default RFC 9218 priority (`u=3, i=?0`).
@@ -99,13 +99,13 @@ stream-priority-make urg inc =
 #[inline(always)]
 #[no-alloc]
 stream-priority-is-incremental: StreamPriority -> Bool
-stream-priority-is-incremental p = ne-u8 p.prio-incremental 0
+stream-priority-is-incremental p = ne-u8 p.incremental 0
 
 #[inline(always)]
 #[no-alloc]
 stream-priority-eq: StreamPriority -> StreamPriority -> Bool
 stream-priority-eq a b =
-  both (eq-u8 a.prio-urgency b.prio-urgency) (eq-u8 a.prio-incremental b.prio-incremental)
+  both (eq-u8 a.urgency b.urgency) (eq-u8 a.incremental b.incremental)
 
 -- =========================================================================
 -- 2. RFC 9218 Structured Fields `Priority` Header Parser (#[no-alloc])
@@ -242,8 +242,8 @@ parse-priority-loop addr pos len urg inc = do
 -- Defaults to `StreamPriority { prio-urgency = 3, prio-incremental = 0 }` and
 -- ignores unknown members, parameters, and out-of-range values per RFC 9218.
 #[no-alloc]
-parse-priority-header-dma: I64 -> U32 -> [MVar] StreamPriority
-parse-priority-header-dma addr len =
+parse-header-dma: I64 -> U32 -> [MVar] StreamPriority
+parse-header-dma addr len =
   if eq-i64 addr 0 then stream-priority-default ()
   else if eq-u32 len 0 then stream-priority-default ()
   else do
@@ -259,8 +259,8 @@ parse-priority-header-dma addr len =
 -- | Handle to a DMA-backed RFC 9218 8-urgency-bucket priority scheduler.
 -- Allocated once in `prio-sched-new`; all steady-state operations mutate the
 -- backing DMA slab in place with zero heap allocations and zero atomic RC.
-data PriorityScheduler = {
-  ps-base: U64,
+data Scheduler = {
+  base: U64,
 
 }
 -- | Sentinel stream-slot returned by `prio-sched-next` when no streams are active.
@@ -452,7 +452,7 @@ init-nodes-loop base i cap =
 -- | Allocate and initialize a DMA-backed RFC 9218 `PriorityScheduler` for
 -- stream slots `0 .. max-streams - 1`. Returns `None` if `max-streams == 0`,
 -- `max-streams > 16777216`, or DMA mapping fails.
-prio-sched-new: U32 -> [IO, MVar] Option PriorityScheduler
+prio-sched-new: U32 -> [IO, MVar] Option Scheduler
 prio-sched-new max-streams =
   if eq-u32 max-streams 0 then None
   else if gt-u32 max-streams max-sched-cap then None
@@ -468,55 +468,55 @@ prio-sched-new max-streams =
         _ <- raw-store-u64 (addr-at base off-slab-size) aligned
         _ <- init-bucket-heads base 0
         _ <- init-nodes-loop base 0 max-streams
-        Some (PriorityScheduler base)
+        Some (Scheduler base)
 
 -- | Unmap the DMA slab owned by `sched`.
-prio-sched-destroy: PriorityScheduler -> [IO, MVar] Unit
+prio-sched-destroy: Scheduler -> [IO, MVar] Unit
 prio-sched-destroy sched =
-  if eq-u64 sched.ps-base 0 then ()
+  if eq-u64 sched.base 0 then ()
   else do
-    sz <- raw-load-u64 (addr-at sched.ps-base off-slab-size)
-    _ <- engine-dma-free sched.ps-base sz
+    sz <- raw-load-u64 (addr-at sched.base off-slab-size)
+    _ <- engine-dma-free sched.base sz
     ()
 
 -- | Return the number of currently active (enqueued) streams in `sched`.
 #[inline(always)]
 #[no-alloc]
-prio-sched-active-count: PriorityScheduler -> [MVar] U32
+prio-sched-active-count: Scheduler -> [MVar] U32
 prio-sched-active-count sched =
-  if eq-u64 sched.ps-base 0 then 0
-  else raw-load-u32 (addr-at sched.ps-base off-active-count)
+  if eq-u64 sched.base 0 then 0
+  else raw-load-u32 (addr-at sched.base off-active-count)
 
 -- | Return the fixed stream slot capacity of `sched`.
 #[inline(always)]
 #[no-alloc]
-prio-sched-capacity: PriorityScheduler -> [MVar] U32
+prio-sched-capacity: Scheduler -> [MVar] U32
 prio-sched-capacity sched =
-  if eq-u64 sched.ps-base 0 then 0
-  else raw-load-u32 (addr-at sched.ps-base off-capacity)
+  if eq-u64 sched.base 0 then 0
+  else raw-load-u32 (addr-at sched.base off-capacity)
 
 -- | Return the 8-bit non-empty urgency bucket bitmask (`bit u == 1` iff bucket `u` is non-empty).
 #[inline(always)]
 #[no-alloc]
-prio-sched-bucket-mask: PriorityScheduler -> [MVar] U8
+prio-sched-bucket-mask: Scheduler -> [MVar] U8
 prio-sched-bucket-mask sched =
-  if eq-u64 sched.ps-base 0 then 0
-  else raw-load-u8 (addr-at sched.ps-base off-bucket-mask)
+  if eq-u64 sched.base 0 then 0
+  else raw-load-u8 (addr-at sched.base off-bucket-mask)
 
 -- | Enqueue `stream-slot` at `prio` in O(1) (`#[no-alloc]`).
 -- Returns `False` if `stream-slot` is out of range or already enqueued.
 #[no-alloc]
-prio-sched-enqueue: PriorityScheduler -> U32 -> StreamPriority -> [MVar] Bool
+prio-sched-enqueue: Scheduler -> U32 -> StreamPriority -> [MVar] Bool
 prio-sched-enqueue sched slot prio =
-  let base = sched.ps-base in
+  let base = sched.base in
   if eq-u64 base 0 then b-false
   else do
     cap <- raw-load-u32 (addr-at base off-capacity)
     if ge-u32 slot cap then b-false
       else if ne-u8 (node-load-enqueued base slot) 0 then b-false
       else do
-        let u = if gt-u8 prio.prio-urgency 7 then 7 else prio.prio-urgency
-        let inc = if ne-u8 prio.prio-incremental 0 then 1 else 0
+        let u = if gt-u8 prio.urgency 7 then 7 else prio.urgency
+        let inc = if ne-u8 prio.incremental 0 then 1 else 0
         _ <- node-store-urg base slot u
         _ <- node-store-inc base slot inc
         _ <- node-store-enqueued base slot 1
@@ -528,9 +528,9 @@ prio-sched-enqueue sched slot prio =
 -- | Remove `stream-slot` from the scheduler in O(1) (`#[no-alloc]`).
 -- Returns `False` if `stream-slot` is out of range or not currently enqueued.
 #[no-alloc]
-prio-sched-remove: PriorityScheduler -> U32 -> [MVar] Bool
+prio-sched-remove: Scheduler -> U32 -> [MVar] Bool
 prio-sched-remove sched slot =
-  let base = sched.ps-base in
+  let base = sched.base in
   if eq-u64 base 0 then b-false
   else do
     cap <- raw-load-u32 (addr-at base off-capacity)
@@ -549,9 +549,9 @@ prio-sched-remove sched slot =
 -- if urgency is unchanged, updates `incremental` in place.
 -- Returns `False` if `stream-slot` is out of range or not currently enqueued.
 #[no-alloc]
-prio-sched-reprioritize: PriorityScheduler -> U32 -> StreamPriority -> [MVar] Bool
+prio-sched-reprioritize: Scheduler -> U32 -> StreamPriority -> [MVar] Bool
 prio-sched-reprioritize sched slot new-prio =
-  let base = sched.ps-base in
+  let base = sched.base in
   if eq-u64 base 0 then b-false
   else do
     cap <- raw-load-u32 (addr-at base off-capacity)
@@ -559,8 +559,8 @@ prio-sched-reprioritize sched slot new-prio =
       else if eq-u8 (node-load-enqueued base slot) 0 then b-false
       else do
         old-u <- node-load-urg base slot
-        let new-u = if gt-u8 new-prio.prio-urgency 7 then 7 else new-prio.prio-urgency
-        let new-inc = if ne-u8 new-prio.prio-incremental 0 then 1 else 0
+        let new-u = if gt-u8 new-prio.urgency 7 then 7 else new-prio.urgency
+        let new-inc = if ne-u8 new-prio.incremental 0 then 1 else 0
         _ <- node-store-inc base slot new-inc
         if eq-u8 old-u new-u then b-true
           else do
@@ -576,9 +576,9 @@ prio-sched-reprioritize sched slot new-prio =
 --     (1-store round-robin: `head = next[slot]`).
 --   * If `incremental == 0`, keeps the slot at the head of bucket `u` (strict FIFO).
 #[no-alloc]
-prio-sched-next: PriorityScheduler -> [MVar] U32
+prio-sched-next: Scheduler -> [MVar] U32
 prio-sched-next sched =
-  let base = sched.ps-base in
+  let base = sched.base in
   if eq-u64 base 0 then prio-slot-none
   else do
     mask <- raw-load-u8 (addr-at base off-bucket-mask)
@@ -592,7 +592,7 @@ prio-sched-next sched =
         slot
 
 -- | Convenience `Option U32` wrapper around `prio-sched-next`.
-prio-sched-next-opt: PriorityScheduler -> [MVar] Option U32
+prio-sched-next-opt: Scheduler -> [MVar] Option U32
 prio-sched-next-opt sched = do
   s <- prio-sched-next sched
   if eq-u32 s prio-slot-none then None else Some s

@@ -1,6 +1,7 @@
 -- Validate the producer contracts before passing an object to codegen.
 -- Checking scalar reexports needs inference. Keep that dependency here
 -- so the backend can build independently of the checker.
+import data/hash-map as hash-map
 import data/list as list
 import data/bytes as bytes
 import data/bool as bool
@@ -15,17 +16,17 @@ import cinch/runtime-abi (runtime-abi-int)
 import cinch/runtime-artifact (SelectedRuntimeArtifact, read-selected-runtime-artifact)
 import cinch/builtin (scalar-intrinsic)
 import cinch/infer/alloc (scalar-interface-contract-matches)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import cinch/document
 import data/string as string
 import data/nat (to-i64)
-import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-bytes-slice, bb-push-u8, bb-finish)
-import text/json (json-space-end, json-value-end)
+import data/bytes-builder (BytesBuilder, with-capacity, push-bytes-slice, push-u8, finish)
+import text/json (space-end, value-end)
 import text/lex (bytes-slice)
-import text/parse (ParseOutcome, Parsed)
+import text/parse (Outcome, Parsed)
 import algebra/semigroup
-import data/path (path-from-string)
-import effect/fs (fs-read)
+import data/path (from-string)
+import effect/fs (read)
 import effect/sequencing (ResultSequencing, OptionSequencing)
 import data/list (any, foldl)
 import cinch/object (RuntimeObject, runtime-inventory, byte-at, field)
@@ -128,12 +129,12 @@ scalar-reexport-only wanted represented = let doc = wanted.doc in let exports = 
 -- | Preserve represented module hashes and separately classify code-free external aliases.
 matching-interfaces: list/List LoadedInterface -> list/List LoadedInterface -> Bool
 matching-interfaces wanted actual =
-  matching-interface-list wanted (index-object-interfaces (reverse actual) hash-map-empty) wanted actual
+  matching-interface-list wanted (index-object-interfaces (reverse actual) empty) wanted actual
 index-object-interfaces: list/List LoadedInterface -> HashMap String LoadedInterface -> HashMap String LoadedInterface
-index-object-interfaces actual indexed = foldl (\acc first -> hash-map-insert ((first: LoadedInterface).name) first acc) indexed actual
+index-object-interfaces actual indexed = foldl (\acc first -> hash-map/insert ((first: LoadedInterface).name) first acc) indexed actual
 matching-interface-list: list/List LoadedInterface -> HashMap String LoadedInterface -> list/List LoadedInterface -> list/List LoadedInterface -> Bool
 matching-interface-list remaining indexed wanted actual =
-  all (\first -> case hash-map-lookup ((first: LoadedInterface).name) indexed of
+  all (\first -> case hash-map/lookup ((first: LoadedInterface).name) indexed of
     Some represented -> first.hash == represented.hash
     None -> foreign-interface-only first wanted || scalar-reexport-only first actual) remaining
 
@@ -257,30 +258,30 @@ key-spells: Bytes -> Nat -> Nat -> Bytes -> Bool
 key-spells src at end word = end == at + bytes/len word && spells src at word 0
 -- The offset of the bracket that opens the top-level `interfaces` member, or 0.
 contract-table: Bytes -> Nat
-contract-table src = let open = json-space-end src 0 in
-  if byte-at src open == 123 then contract-table-from src (json-space-end src (open + 1)) (to-bytes "\"interfaces\"") else 0
+contract-table src = let open = space-end src 0 in
+  if byte-at src open == 123 then contract-table-from src (space-end src (open + 1)) (to-bytes "\"interfaces\"") else 0
 #[diverges]
 contract-table-from: Bytes -> Nat -> Bytes -> Nat
 contract-table-from src at word =
   if byte-at src at == 34 then
-    let key-end = json-value-end src at
-        colon = json-space-end src key-end
+    let key-end = value-end src at
+        colon = space-end src key-end
     in if key-end == 0 || byte-at src colon /= 58 then 0 else
-      let value = json-space-end src (colon + 1) in
+      let value = space-end src (colon + 1) in
       if key-spells src at key-end word then (if byte-at src value == 91 then value else 0)
-      else let after = json-value-end src value in
-        let next = json-space-end src after in
-        if after == 0 || byte-at src next /= 44 then 0 else contract-table-from src (json-space-end src (next + 1)) word
+      else let after = value-end src value in
+        let next = space-end src after in
+        if after == 0 || byte-at src next /= 44 then 0 else contract-table-from src (space-end src (next + 1)) word
   else 0
 -- From an element's first byte to the offset after the table's closing
 -- bracket, or 0.
 #[diverges]
 carve-rows: Bytes -> Nat -> Nat -> Bytes -> (String -> Bytes -> Nat -> Option Nat) -> Carved -> (Nat, Carved)
 carve-rows src at ordinal word known carved =
-  case (if byte-at src at == 123 then carve-row src (json-space-end src (at + 1)) ordinal word known "" carved else (json-value-end src at, carved)) of
+  case (if byte-at src at == 123 then carve-row src (space-end src (at + 1)) ordinal word known "" carved else (value-end src at, carved)) of
     (after, next) -> if after == 0 then (0, next) else
-      let close = json-space-end src after in
-      if byte-at src close == 44 then carve-rows src (json-space-end src (close + 1)) (ordinal + 1) word known next
+      let close = space-end src after in
+      if byte-at src close == 44 then carve-rows src (space-end src (close + 1)) (ordinal + 1) word known next
       else if byte-at src close == 93 then (close + 1, next)
       else (0, next)
 -- From a member's opening quotation mark to the offset after the row's
@@ -290,18 +291,18 @@ carve-row: Bytes -> Nat -> Nat -> Bytes -> (String -> Bytes -> Nat -> Option Nat
 carve-row src at ordinal word known hint carved =
   if byte-at src at == 125 then (at + 1, carved)
   else if byte-at src at == 34 then
-    let key-end = json-value-end src at
-        colon = json-space-end src key-end
+    let key-end = value-end src at
+        colon = space-end src key-end
     in if key-end == 0 || byte-at src colon /= 58 then (0, carved) else
-      let value = json-space-end src (colon + 1) in
+      let value = space-end src (colon + 1) in
       let is-contract = key-spells src at key-end word && byte-at src value == 123 in
-      let after = if is-contract then (case known hint src value of Some end -> end; None -> json-value-end src value) else json-value-end src value in
+      let after = if is-contract then (case known hint src value of Some end -> end; None -> value-end src value) else value-end src value in
       if after == 0 then (0, carved) else
         let next = if is-contract then carve-span src value after ordinal carved else carved
-            close = json-space-end src after
+            close = space-end src after
         in if byte-at src close == 44 then
           let hash = if key-spells src at key-end (to-bytes "\"iface_hash\"") then literal-contract-hash src value after else hint in
-          carve-row src (json-space-end src (close + 1)) ordinal word known hash next
+          carve-row src (space-end src (close + 1)) ordinal word known hash next
         else if byte-at src close == 125 then (close + 1, next)
         else (0, next)
   else (0, carved)
@@ -322,14 +323,14 @@ carve-span src value after ordinal carved = case carved of
     if value <= bytes/len src then
       let off = nat-to-i64-clamped copied
           len = if copied <= value then nat-to-i64-clamped (value - copied) else 0
-          p1 = bb-push-bytes-slice pieces src off len
-          p2 = bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 p1 110) 117) 108) 108
+          p1 = push-bytes-slice pieces src off len
+          p2 = push-u8 (push-u8 (push-u8 (push-u8 p1 110) 117) 108) 108
       in Carved p2 after ((ordinal, value, after) : spans)
     else carved
 carve-contracts: ValidatedInterfaces -> Bytes -> Option (Bytes, list/List (Nat, Nat, Nat))
 carve-contracts validated src = let table = contract-table src in
   if table == 0 then None else
-    (case carve-rows src (json-space-end src (table + 1)) 0 (to-bytes "\"interface\"") (known-contract-end validated) (Carved (bb-with-capacity 4096) 0 []) of
+    (case carve-rows src (space-end src (table + 1)) 0 (to-bytes "\"interface\"") (known-contract-end validated) (Carved (with-capacity 4096) 0 []) of
       (after, Carved pieces copied spans) -> if after == 0 then None else
         (case spans of
           [] -> None
@@ -337,7 +338,7 @@ carve-contracts validated src = let table = contract-table src in
             if end <= bytes/len src then
               let off = nat-to-i64-clamped copied
                   len = if copied <= end then nat-to-i64-clamped (end - copied) else 0
-              in Some (bb-finish (bb-push-bytes-slice pieces src off len), reverse spans)
+              in Some (finish (push-bytes-slice pieces src off len), reverse spans)
             else None))
 
 -- The build driver supplies cryptographic identities for both artifacts.
@@ -368,7 +369,7 @@ data RuntimeObjectConfig = {
 runtime-object-input-files: RuntimeObjectConfig -> list/List String
 runtime-object-input-files configuration = [configuration.object-file, configuration.object-metadata-file] <> (case configuration.runtime-file of Some file -> [file]; None -> [])
 read-runtime-object-config: String -> [IO] Result String RuntimeObjectConfig
-read-runtime-object-config path = case fs-read (path-from-string path) of
+read-runtime-object-config path = case read (from-string path) of
   Err error -> Err "cannot read runtime object configuration"
   Ok bytes -> case parse-json path bytes of
     Parsed doc [] -> (case (field "schema" doc, field "target" doc, field "object" doc, field "metadata" doc, field "object_sha256" doc, field "metadata_sha256" doc) of
@@ -398,7 +399,7 @@ read-packed-client configuration = case configuration of
   RuntimeObjectConfig triple object-file package-file object-hash package-hash runtime-file ->
     case read-package-source package-file of
       Err message -> Err ("bootstrap.interfaces: " <> message)
-      Ok package -> case fs-read (path-from-string object-file) of
+      Ok package -> case read (from-string object-file) of
         Err error -> Err "bootstrap.object: cannot read runtime object artifacts"
         Ok code -> if sha256-hex package == package-hash && sha256-hex code == object-hash then
           Ok (PackedClient triple object-file object-hash package-hash code package)
@@ -428,7 +429,7 @@ admit-runtime-object-mode reclaim interfaces configuration = admit-runtime-objec
 admit-runtime-object-artifacts: Option ValidatedInterfaces -> Bool -> Bool -> list/List LoadedInterface -> RuntimeObjectConfig -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 admit-runtime-object-artifacts validated carve reclaim interfaces configuration = case configuration of
   RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash runtime-file ->
-    (case (fs-read (path-from-string object-file), fs-read (path-from-string metadata-file)) of
+    (case (read (from-string object-file), read (from-string metadata-file)) of
       (Ok code, Ok metadata) -> if sha256-hex code == object-hash && sha256-hex metadata == metadata-hash then
         parse-runtime-object-bytes validated carve reclaim expected-triple interfaces object-file metadata-file code metadata
         else Err "runtime object artifact digest mismatch"
@@ -472,7 +473,7 @@ admit-runtime-object-view carve reclaim validated configuration =
 admit-runtime-object-package-client: Bool -> ValidatedInterfaces -> RuntimeObjectConfig -> PackageSnapshot -> [IO] Result String (RuntimeObject, Json, String, Bytes)
 admit-runtime-object-package-client reclaim validated configuration package-snapshot = case configuration of
   RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash runtime-file ->
-    (case fs-read (path-from-string object-file) of
+    (case read (from-string object-file) of
       Err error -> Err "cannot read runtime object artifacts"
       Ok code -> if sha256-hex code /= object-hash then Err "runtime object artifact digest mismatch" else
         (case authenticated-snapshot-abi metadata-hash package-snapshot of

@@ -66,48 +66,60 @@
 --   - the unreachable `None` of `broken-down-from-timestamp-at-offset`
 --     (an offset outside +-93599) reads as the civil fields alone.
 
+import text/time/rfc9557 as rfc9557
+import text/time/strtime as strtime
+import text/time/iso as iso
+import text/time/scan as scan
+import data/time/zone as time-zone
 import data/machine
 import data/option
 import data/result hiding (from, map)
 import data/bytes hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import relation/eq
 import relation/ord
-import text/time/scan
-import text/time/iso
-import text/time/strtime
-import text/time/rfc9557
-import data/time/timestamp
+import text/time/scan (string-of-bytes, put-byte)
+import text/time/iso (
+  OffsetOutOfRange, offset-seconds, timestamp-from-string-with-offset,
+  timestamp-from-string-with-offset-lenient, date-length, write-date, time-length, write-time,
+  offset-length, write-offset)
+import text/time/strtime (
+  BrokenDown, broken-down-offset, broken-down-unix-seconds, broken-down-zone-name,
+  broken-down-with-zone-abbreviation, broken-down-with-zone-name, broken-down-from-datetime,
+  broken-down-from-timestamp-at-offset, broken-down-to-datetime, broken-down-to-timestamp, Format,
+  strftime-format, strftime, strptime)
+import text/time/rfc9557 hiding (Error, DateTime, MissingTime, TrailingInput, Ambiguous, OutOfRange, error-position, Reject, Offset)
+import data/time/timestamp (Timestamp)
 import data/time/date-time (DateTime)
 import data/time/date-time as DT
-import data/time/offset
-import data/time/zone
-import data/time/zoned
+import data/time/offset (Offset, from-seconds, to-seconds, timestamp-to-datetime)
+import data/time/zone (Disambiguation, Compatible, Zone, fixed)
+import data/time/zoned (Zoned, from-timestamp, timestamp, time-zone, offset, abbreviation)
 import effect/time/zone
 
-export ZonedTextError, ZonedTextRfc9557, ZonedTextStrtime, ZonedTextLookup, ZonedTextMissingZone
+export TextError, TextRfc9557, TextStrtime, TextLookup, TextMissingZone
 export timestamp-to-string-at, timestamp-to-string-at-precision
 export timestamp-and-offset-from-string, timestamp-and-offset-from-string-lenient
-export broken-down-from-zoned, broken-down-from-timestamp-at
-export zoned-strftime, zoned-strftime-format, timestamp-strftime-at
-export broken-down-to-zoned-in, broken-down-to-zoned-at-offset, broken-down-to-zoned
-export zoned-text-lookup
-export zoned-from-string, zoned-from-string-lenient, zoned-from-string-with
-export zoned-strptime
+export to-broken-down, broken-down-from-timestamp-at
+export strftime, strftime-format, timestamp-strftime-at
+export broken-down-to-in, broken-down-to-at-offset, from-broken-down
+export text-lookup
+export from-string, from-string-lenient, from-string-with
+export strptime
 
 
 -- Which stage refused.
-data ZonedTextError
+data TextError
   -- The RFC 9557 text, or the resolution of a civil reading and an
   -- offset in the zone (`Rfc9557OffsetMismatch`, `Rfc9557Ambiguous`,
   -- `Rfc9557OutOfRange`).
-  | ZonedTextRfc9557: Rfc9557Error -> ZonedTextError
+  | TextRfc9557: rfc9557/Error -> TextError
   -- The format, the input, or the fields (no date, a contradiction).
-  | ZonedTextStrtime: StrtimeError -> ZonedTextError
+  | TextStrtime: strtime/Error -> TextError
   -- The database has no usable zone of the name the text carries.
-  | ZonedTextLookup: TzLookupError -> ZonedTextError
+  | TextLookup: TzLookupError -> TextError
   -- The fields carry neither a zone name nor an offset.
-  | ZonedTextMissingZone: ZonedTextError
+  | TextMissingZone: TextError
 
 -- -----------------------------------------------------------------
 -- RFC 3339 at an `Offset`.
@@ -118,38 +130,38 @@ data ZonedTextError
 -- Total (header).
 timestamp-to-string-at: Offset -> Timestamp -> String
 timestamp-to-string-at o ts =
-  let dt = offset-timestamp-to-datetime o ts in
-  scan-string-of-bytes (at-bytes (iso-fraction-digits (DT/time-part dt)) dt (offset-to-seconds o))
+  let dt = timestamp-to-datetime o ts in
+  string-of-bytes (at-bytes (iso/fraction-digits (DT/part dt)) dt (to-seconds o))
 
 -- Exactly `digits` fraction digits, truncating.
 timestamp-to-string-at-precision: (digits: InRange 0 9 I64) -> Offset -> Timestamp -> String
 timestamp-to-string-at-precision digits o ts =
-  scan-string-of-bytes (at-bytes digits (offset-timestamp-to-datetime o ts) (offset-to-seconds o))
+  string-of-bytes (at-bytes digits (timestamp-to-datetime o ts) (to-seconds o))
 
 at-bytes: (digits: InRange 0 9 I64) -> DateTime -> I64 -> Bytes
 at-bytes digits dt off =
   let d = DT/date-part dt in
-  let b = scan-new (wrapping-add-i64 (wrapping-add-i64 (wrapping-add-i64 (iso-date-length d) 1) (iso-time-length digits)) (iso-offset-length off)) in
-  let j = scan-put-byte b (iso-write-date b 0 d) 84 in
-  let u = iso-write-offset b (iso-write-time b j digits (DT/time-part dt)) off in
+  let b = scan/new (wrapping-add-i64 (wrapping-add-i64 (wrapping-add-i64 (date-length d) 1) (time-length digits)) (offset-length off)) in
+  let j = put-byte b (write-date b 0 d) 84 in
+  let u = write-offset b (write-time b j digits (DT/part dt)) off in
   b
 
 -- An RFC 3339 timestamp as the instant and the offset it was written
 -- at (strict: Text.Time.Iso's grammar).
-timestamp-and-offset-from-string: String -> Result IsoError (Timestamp, Offset)
+timestamp-and-offset-from-string: String -> Result iso/Error (Timestamp, Offset)
 timestamp-and-offset-from-string s = typed-offset (timestamp-from-string-with-offset s)
 
-timestamp-and-offset-from-string-lenient: String -> Result IsoError (Timestamp, Offset)
+timestamp-and-offset-from-string-lenient: String -> Result iso/Error (Timestamp, Offset)
 timestamp-and-offset-from-string-lenient s = typed-offset (timestamp-from-string-with-offset-lenient s)
 
 -- The parser keeps offsets within +-93599, so `offset-from-seconds`
 -- answers `Some`; its `None` arm is unreachable and reports the range.
-typed-offset: Result IsoError (Timestamp, IsoOffset) -> Result IsoError (Timestamp, Offset)
+typed-offset: Result iso/Error (Timestamp, iso/Offset) -> Result iso/Error (Timestamp, Offset)
 typed-offset r = case r of
   Err e -> Err e
   Ok p -> case p of
-    (ts, written) -> case offset-from-seconds (iso-offset-seconds written) of
-      None -> Err (IsoOffsetOutOfRange 0)
+    (ts, written) -> case from-seconds (offset-seconds written) of
+      None -> Err (OffsetOutOfRange 0)
       Some o -> Ok (ts, o)
 
 -- -----------------------------------------------------------------
@@ -158,43 +170,43 @@ typed-offset r = case r of
 
 -- The civil reading at `o`, that offset and the Unix second.
 broken-down-from-timestamp-at: Offset -> Timestamp -> BrokenDown
-broken-down-from-timestamp-at o ts = case broken-down-from-timestamp-at-offset (offset-to-seconds o) ts of
+broken-down-from-timestamp-at o ts = case broken-down-from-timestamp-at-offset (to-seconds o) ts of
   Some b -> b
-  None -> broken-down-from-datetime (offset-timestamp-to-datetime o ts)
+  None -> broken-down-from-datetime (timestamp-to-datetime o ts)
 
 -- Everything a `Zoned` knows (header).
-broken-down-from-zoned: Zoned -> BrokenDown
-broken-down-from-zoned x =
-  let name = zone-name (zoned-time-zone x) in
-  let b = broken-down-with-zone-abbreviation (zoned-abbreviation x) (broken-down-from-timestamp-at (zoned-offset x) (zoned-timestamp x)) in
-  if rfc9557-valid-zone-name name then broken-down-with-zone-name name b else b
+to-broken-down: Zoned -> BrokenDown
+to-broken-down x =
+  let name = time-zone/name (time-zone x) in
+  let b = broken-down-with-zone-abbreviation (abbreviation x) (broken-down-from-timestamp-at (offset x) (timestamp x)) in
+  if valid-zone-name name then broken-down-with-zone-name name b else b
 
-zoned-strftime: String -> Zoned -> Result StrtimeError String
-zoned-strftime fmt x = strftime fmt (broken-down-from-zoned x)
+strftime: String -> Zoned -> Result strtime/Error String
+strftime fmt x = strtime/strftime fmt (to-broken-down x)
 
 -- With a format compiled once (`strtime-format-compile`).
-zoned-strftime-format: Format -> Zoned -> Result StrtimeError String
-zoned-strftime-format f x = strftime-format f (broken-down-from-zoned x)
+strftime-format: Format -> Zoned -> Result strtime/Error String
+strftime-format f x = strtime/strftime-format f (to-broken-down x)
 
 -- The instant read at `o`: `%z` prints the offset; `%Z` and `%Q` have
 -- no zone to name (`%Q` prints the offset).
-timestamp-strftime-at: Offset -> String -> Timestamp -> Result StrtimeError String
-timestamp-strftime-at o fmt ts = strftime fmt (broken-down-from-timestamp-at o ts)
+timestamp-strftime-at: Offset -> String -> Timestamp -> Result strtime/Error String
+timestamp-strftime-at o fmt ts = strtime/strftime fmt (broken-down-from-timestamp-at o ts)
 
 -- -----------------------------------------------------------------
 -- strptime results to a `Zoned`.
 -- -----------------------------------------------------------------
 
 -- The fields read in `z` (header).
-broken-down-to-zoned-in: OffsetConflict -> Disambiguation -> TimeZone -> BrokenDown -> Result ZonedTextError Zoned
-broken-down-to-zoned-in conflict strategy z b = case broken-down-unix-seconds b of
+broken-down-to-in: OffsetConflict -> Disambiguation -> Zone -> BrokenDown -> Result TextError Zoned
+broken-down-to-in conflict strategy z b = case broken-down-unix-seconds b of
   Some _ -> (case broken-down-to-timestamp b of
-    Err e -> Err (ZonedTextStrtime e)
-    Ok ts -> Ok (zoned-from-timestamp z ts))
+    Err e -> Err (TextStrtime e)
+    Ok ts -> Ok (from-timestamp z ts))
   None -> case broken-down-to-datetime b of
-    Err e -> Err (ZonedTextStrtime e)
+    Err e -> Err (TextStrtime e)
     Ok dt -> case zoned-resolve-datetime conflict strategy z dt (written-offset b) of
-      Err e -> Err (ZonedTextRfc9557 e)
+      Err e -> Err (TextRfc9557 e)
       Ok x -> Ok x
 
 -- The `%z` field as a written offset. The field is within +-93599
@@ -202,30 +214,30 @@ broken-down-to-zoned-in conflict strategy z b = case broken-down-unix-seconds b 
 -- of `offset-from-seconds` is unreachable and reads as no offset.
 written-offset: BrokenDown -> ZonedTextOffset
 written-offset b = case broken-down-offset b of
-  None -> ZonedTextNoOffset
-  Some s -> case offset-from-seconds s of
-    None -> ZonedTextNoOffset
-    Some o -> ZonedTextNumeric o
+  None -> TextNoOffset
+  Some s -> case from-seconds s of
+    None -> TextNoOffset
+    Some o -> TextNumeric o
 
 -- The instant the fields name at their own offset, in the
 -- fixed-offset zone of that offset. `StrtimeMissingOffset` when there
 -- is none.
-broken-down-to-zoned-at-offset: BrokenDown -> Result ZonedTextError Zoned
-broken-down-to-zoned-at-offset b = case written-offset b of
-  ZonedTextNumeric o -> (case broken-down-to-timestamp b of
-    Err e -> Err (ZonedTextStrtime e)
-    Ok ts -> Ok (zoned-from-timestamp (zone-fixed o) ts))
-  ZonedTextNoOffset -> Err (ZonedTextStrtime StrtimeMissingOffset)
-  ZonedTextZulu -> Err (ZonedTextStrtime StrtimeMissingOffset)
+broken-down-to-at-offset: BrokenDown -> Result TextError Zoned
+broken-down-to-at-offset b = case written-offset b of
+  TextNumeric o -> (case broken-down-to-timestamp b of
+    Err e -> Err (TextStrtime e)
+    Ok ts -> Ok (from-timestamp (fixed o) ts))
+  TextNoOffset -> Err (TextStrtime strtime/MissingOffset)
+  TextZulu -> Err (TextStrtime strtime/MissingOffset)
 
 -- With the defaults: in `Some zone`; at the offset for `None`;
 -- `ZonedTextMissingZone` when there is neither.
-broken-down-to-zoned: Option TimeZone -> BrokenDown -> Result ZonedTextError Zoned
-broken-down-to-zoned zone b = case zone of
-  Some z -> broken-down-to-zoned-in OffsetReject Compatible z b
+from-broken-down: Option Zone -> BrokenDown -> Result TextError Zoned
+from-broken-down zone b = case zone of
+  Some z -> broken-down-to-in rfc9557/Reject Compatible z b
   None -> case broken-down-offset b of
-    None -> Err ZonedTextMissingZone
-    Some _ -> broken-down-to-zoned-at-offset b
+    None -> Err TextMissingZone
+    Some _ -> broken-down-to-at-offset b
 
 -- -----------------------------------------------------------------
 -- The effectful step and the conveniences.
@@ -233,45 +245,45 @@ broken-down-to-zoned zone b = case zone of
 
 -- The zone a text's annotation names: a database lookup for a name,
 -- `zone-fixed` (no lookup) for an offset.
-zoned-text-lookup: TzDb -> ZonedText -> [IO] Result TzLookupError TimeZone
-zoned-text-lookup db t = case zoned-text-zone t of
-  ZoneAnnotationOffset o -> Ok (zone-fixed o)
-  ZoneAnnotationName name -> tzdb-lookup db name
+text-lookup: TzDb -> ZonedText -> [IO] Result TzLookupError Zone
+text-lookup db t = case zoned-text-zone t of
+  rfc9557/Offset o -> Ok (fixed o)
+  Name name -> tzdb-lookup db name
 
 -- Parse (strict), look the zone up, resolve with `OffsetReject` and
 -- the compatible strategy.
-zoned-from-string: TzDb -> String -> [IO] Result ZonedTextError Zoned
-zoned-from-string db s = zoned-from-string-with OffsetReject Compatible db s
+from-string: TzDb -> String -> [IO] Result TextError Zoned
+from-string db s = from-string-with rfc9557/Reject Compatible db s
 
 -- The same with the lenient grammar (a date with no time is the
 -- first instant of that day in the zone).
-zoned-from-string-lenient: TzDb -> String -> [IO] Result ZonedTextError Zoned
-zoned-from-string-lenient db s = case parse-zoned-text-lenient s of
-  Err e -> Err (ZonedTextRfc9557 e)
-  Ok t -> resolve-looked-up OffsetReject Compatible db t
+from-string-lenient: TzDb -> String -> [IO] Result TextError Zoned
+from-string-lenient db s = case parse-zoned-text-lenient s of
+  Err e -> Err (TextRfc9557 e)
+  Ok t -> resolve-looked-up rfc9557/Reject Compatible db t
 
 -- Strict, with the conflict policy and the strategy chosen.
-zoned-from-string-with: OffsetConflict -> Disambiguation -> TzDb -> String -> [IO] Result ZonedTextError Zoned
-zoned-from-string-with conflict strategy db s = case parse-zoned-text s of
-  Err e -> Err (ZonedTextRfc9557 e)
+from-string-with: OffsetConflict -> Disambiguation -> TzDb -> String -> [IO] Result TextError Zoned
+from-string-with conflict strategy db s = case parse-zoned-text s of
+  Err e -> Err (TextRfc9557 e)
   Ok t -> resolve-looked-up conflict strategy db t
 
-resolve-looked-up: OffsetConflict -> Disambiguation -> TzDb -> ZonedText -> [IO] Result ZonedTextError Zoned
-resolve-looked-up conflict strategy db t = case zoned-text-lookup db t of
-  Err e -> Err (ZonedTextLookup e)
+resolve-looked-up: OffsetConflict -> Disambiguation -> TzDb -> ZonedText -> [IO] Result TextError Zoned
+resolve-looked-up conflict strategy db t = case text-lookup db t of
+  Err e -> Err (TextLookup e)
   Ok z -> case zoned-text-resolve conflict strategy z t of
-    Err e -> Err (ZonedTextRfc9557 e)
+    Err e -> Err (TextRfc9557 e)
     Ok x -> Ok x
 
 -- `strptime`, then the zone: the `%Q` name looked up in `db` when
 -- one was read, otherwise the `%z` offset as a fixed zone, otherwise
 -- `ZonedTextMissingZone`. (`%Q` also reads a numeric offset, which
 -- arrives here as the offset field.)
-zoned-strptime: TzDb -> String -> String -> [IO] Result ZonedTextError Zoned
-zoned-strptime db fmt input = case strptime fmt input of
-  Err e -> Err (ZonedTextStrtime e)
+strptime: TzDb -> String -> String -> [IO] Result TextError Zoned
+strptime db fmt input = case strtime/strptime fmt input of
+  Err e -> Err (TextStrtime e)
   Ok b -> case broken-down-zone-name b of
-    None -> broken-down-to-zoned None b
+    None -> from-broken-down None b
     Some name -> case tzdb-lookup db name of
-      Err e -> Err (ZonedTextLookup e)
-      Ok z -> broken-down-to-zoned (Some z) b
+      Err e -> Err (TextLookup e)
+      Ok z -> from-broken-down (Some z) b

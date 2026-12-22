@@ -1,10 +1,13 @@
 -- | Independent JSON value and formatting consumer with runtime inputs and complete byte comparisons.
+import text/json/value as value
 import data/nat as nat
 import data/bytes as bytes
 import data/bool as bool
 import data/list as list
 import data/string as string
-import text/json/value
+import text/json/value (
+  Error, SyntaxError, number-text, number-int64, number-float64, document-value, document-input,
+  source, value-string, indent-bytes, compact, indent, html-escape, quote-bytes)
 import data/machine
 -- | Keep input preparation live through front-end evaluation.
 prim runtime-size: U32 -> U32
@@ -28,45 +31,45 @@ runtime-bytes input =
 same-bytes: Bytes -> Bytes -> Bool
 same-bytes left right = eq-i64 (bytes/compare left right) 0
 -- | Compare syntax failures using original offsets and neutral JSON diagnostic text.
-syntax-error: JsonError -> Nat -> String -> Bool
-syntax-error actual offset message = case actual of JsonSyntaxError at text -> at == offset && text == message; other -> False
+syntax-error: Error -> Nat -> String -> Bool
+syntax-error actual offset message = case actual of SyntaxError at text -> at == offset && text == message; other -> False
 -- | Check validation and exact retained raw source for a complete valid document.
 valid-case: Bytes -> Bytes -> Bool
-valid-case input raw = json-valid input && (case json-document input of Err error -> False; Ok document -> same-bytes (json-value-source (json-document-value document)) raw && same-bytes (json-document-input document) input)
+valid-case input raw = value/valid input && (case value/document input of Err error -> False; Ok document -> same-bytes (source (document-value document)) raw && same-bytes (document-input document) input)
 -- | Check named syntax failure before a document or output can escape.
 invalid-case: Bytes -> Nat -> String -> Bool
-invalid-case input offset message = bool/not (json-valid input) && (case json-document input of Err error -> syntax-error error offset message; Ok document -> False)
+invalid-case input offset message = bool/not (value/valid input) && (case value/document input of Err error -> syntax-error error offset message; Ok document -> False)
 -- | Compare the entire compact output or its exact original syntax refusal.
 compact-case: Bytes -> Bytes -> Bool -> Nat -> String -> Bool
-compact-case input expected valid offset message = case json-compact input of
+compact-case input expected valid offset message = case compact input of
   Ok out -> valid && same-bytes out expected
   Err error -> bool/not valid && syntax-error error offset message
 -- | Compare indentation, including arbitrary line prefixes and preserved trailing whitespace.
 indent-case: Bytes -> String -> String -> Bytes -> Bool -> Nat -> String -> Bool
-indent-case input prefix step expected valid offset message = case json-indent input prefix step of
+indent-case input prefix step expected valid offset message = case indent input prefix step of
   Ok out -> valid && same-bytes out expected
   Err error -> bool/not valid && syntax-error error offset message
 -- | Compare raw-byte indentation fragments independently of scalar text validity.
 indent-byte-case: Bytes -> Bytes -> Bytes -> Bytes -> Bool -> Nat -> String -> Bool
-indent-byte-case input prefix step expected valid offset message = case json-indent-bytes input prefix step of
+indent-byte-case input prefix step expected valid offset message = case indent-bytes input prefix step of
   Ok out -> valid && same-bytes out expected
   Err error -> bool/not valid && syntax-error error offset message
 -- | Compare quoted arbitrary bytes and their decoded replacement-scalar text.
 quote-case: Bytes -> Bool -> Bytes -> Bytes -> Bool
 quote-case input html expected decoded =
-  let out = json-quote-bytes input html in same-bytes out expected && (case json-document out of
+  let out = quote-bytes input html in same-bytes out expected && (case value/document out of
     Err error -> False
-    Ok document -> case json-value-string (json-document-value document) of None -> False; Some text -> same-bytes (to-bytes text) decoded)
+    Ok document -> case value-string (document-value document) of None -> False; Some text -> same-bytes (to-bytes text) decoded)
 -- | Compare valid number spellings and integer/float conversions without a rounding-based oracle.
 number-case: String -> Bool -> I64 -> Bool -> U64 -> Bool
-number-case text integer-ok integer float-ok bits = case json-number text of
+number-case text integer-ok integer float-ok bits = case value/number text of
   Err error -> False
-  Ok number -> json-number-text number == text
-    && (case json-number-int64 number of Ok actual -> integer-ok && eq-i64 actual integer; Err error -> bool/not integer-ok)
-    && (case json-number-float64 number of Ok actual -> float-ok && eq-u64 (float-bits actual) bits; Err error -> bool/not float-ok)
+  Ok number -> number-text number == text
+    && (case number-int64 number of Ok actual -> integer-ok && eq-i64 actual integer; Err error -> bool/not integer-ok)
+    && (case number-float64 number of Ok actual -> float-ok && eq-u64 (float-bits actual) bits; Err error -> bool/not float-ok)
 -- | Reject malformed number spellings at construction rather than admitting an invalid number value.
 number-invalid: String -> Bool
-number-invalid text = case json-number text of Err error -> True; Ok value -> False
+number-invalid text = case value/number text of Err error -> True; Ok value -> False
 -- | Preserve a failing fixture index within a bounded group.
 first-failure: list/List Bool -> Nat -> Nat
 first-failure checks index = case checks of list/Nil -> 0; list/Cons first rest -> if first then first-failure rest (index + 1) else index
@@ -79,7 +82,7 @@ check-batch0: Unit -> Nat
 check-batch0 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "")) 0 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "")) (to-bytes "") False 0 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes ""))) (to-bytes "")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes ""))) (to-bytes "")),
     (indent-case (runtime-bytes (to-bytes "")) "" "  " (to-bytes "") False 0 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "")) "P:" "\t" (to-bytes "") False 0 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "")) "" "" (to-bytes "") False 0 "unexpected end of JSON input")] 1
@@ -89,7 +92,7 @@ check-batch1: Unit -> Nat
 check-batch1 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes " ")) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes " ")) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes " "))) (to-bytes " ")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes " "))) (to-bytes " ")),
     (indent-case (runtime-bytes (to-bytes " ")) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes " ")) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes " ")) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 7
@@ -99,7 +102,7 @@ check-batch2: Unit -> Nat
 check-batch2 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "null")) (to-bytes "null")),
     (compact-case (runtime-bytes (to-bytes "null")) (to-bytes "null") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "null"))) (to-bytes "null")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "null"))) (to-bytes "null")),
     (indent-case (runtime-bytes (to-bytes "null")) "" "  " (to-bytes "null") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "null")) "P:" "\t" (to-bytes "null") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "null")) "" "" (to-bytes "null") True 0 "")] 13
@@ -109,7 +112,7 @@ check-batch3: Unit -> Nat
 check-batch3 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes " true \r\n")) (to-bytes "true")),
     (compact-case (runtime-bytes (to-bytes " true \r\n")) (to-bytes "true") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes " true \r\n"))) (to-bytes " true \r\n")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes " true \r\n"))) (to-bytes " true \r\n")),
     (indent-case (runtime-bytes (to-bytes " true \r\n")) "" "  " (to-bytes "true \r\n") True 0 ""),
     (indent-case (runtime-bytes (to-bytes " true \r\n")) "P:" "\t" (to-bytes "true \r\n") True 0 ""),
     (indent-case (runtime-bytes (to-bytes " true \r\n")) "" "" (to-bytes "true \r\n") True 0 "")] 19
@@ -119,7 +122,7 @@ check-batch4: Unit -> Nat
 check-batch4 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "false")) (to-bytes "false")),
     (compact-case (runtime-bytes (to-bytes "false")) (to-bytes "false") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "false"))) (to-bytes "false")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "false"))) (to-bytes "false")),
     (indent-case (runtime-bytes (to-bytes "false")) "" "  " (to-bytes "false") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "false")) "P:" "\t" (to-bytes "false") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "false")) "" "" (to-bytes "false") True 0 "")] 25
@@ -129,7 +132,7 @@ check-batch5: Unit -> Nat
 check-batch5 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "0")) (to-bytes "0")),
     (compact-case (runtime-bytes (to-bytes "0")) (to-bytes "0") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "0"))) (to-bytes "0")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "0"))) (to-bytes "0")),
     (indent-case (runtime-bytes (to-bytes "0")) "" "  " (to-bytes "0") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "0")) "P:" "\t" (to-bytes "0") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "0")) "" "" (to-bytes "0") True 0 "")] 31
@@ -139,7 +142,7 @@ check-batch6: Unit -> Nat
 check-batch6 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "-0")) (to-bytes "-0")),
     (compact-case (runtime-bytes (to-bytes "-0")) (to-bytes "-0") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "-0"))) (to-bytes "-0")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "-0"))) (to-bytes "-0")),
     (indent-case (runtime-bytes (to-bytes "-0")) "" "  " (to-bytes "-0") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "-0")) "P:" "\t" (to-bytes "-0") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "-0")) "" "" (to-bytes "-0") True 0 "")] 37
@@ -149,7 +152,7 @@ check-batch7: Unit -> Nat
 check-batch7 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "0.00")) (to-bytes "0.00")),
     (compact-case (runtime-bytes (to-bytes "0.00")) (to-bytes "0.00") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "0.00"))) (to-bytes "0.00")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "0.00"))) (to-bytes "0.00")),
     (indent-case (runtime-bytes (to-bytes "0.00")) "" "  " (to-bytes "0.00") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "0.00")) "P:" "\t" (to-bytes "0.00") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "0.00")) "" "" (to-bytes "0.00") True 0 "")] 43
@@ -159,7 +162,7 @@ check-batch8: Unit -> Nat
 check-batch8 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "1e+09")) (to-bytes "1e+09")),
     (compact-case (runtime-bytes (to-bytes "1e+09")) (to-bytes "1e+09") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1e+09"))) (to-bytes "1e+09")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1e+09"))) (to-bytes "1e+09")),
     (indent-case (runtime-bytes (to-bytes "1e+09")) "" "  " (to-bytes "1e+09") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "1e+09")) "P:" "\t" (to-bytes "1e+09") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "1e+09")) "" "" (to-bytes "1e+09") True 0 "")] 49
@@ -169,7 +172,7 @@ check-batch9: Unit -> Nat
 check-batch9 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "1e9999")) (to-bytes "1e9999")),
     (compact-case (runtime-bytes (to-bytes "1e9999")) (to-bytes "1e9999") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1e9999"))) (to-bytes "1e9999")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1e9999"))) (to-bytes "1e9999")),
     (indent-case (runtime-bytes (to-bytes "1e9999")) "" "  " (to-bytes "1e9999") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "1e9999")) "P:" "\t" (to-bytes "1e9999") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "1e9999")) "" "" (to-bytes "1e9999") True 0 "")] 55
@@ -179,7 +182,7 @@ check-batch10: Unit -> Nat
 check-batch10 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "[1,2,3]")) (to-bytes "[1,2,3]")),
     (compact-case (runtime-bytes (to-bytes "[1,2,3]")) (to-bytes "[1,2,3]") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[1,2,3]"))) (to-bytes "[1,2,3]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[1,2,3]"))) (to-bytes "[1,2,3]")),
     (indent-case (runtime-bytes (to-bytes "[1,2,3]")) "" "  " (to-bytes "[\n  1,\n  2,\n  3\n]") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "[1,2,3]")) "P:" "\t" (to-bytes "[\nP:\t1,\nP:\t2,\nP:\t3\nP:]") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "[1,2,3]")) "" "" (to-bytes "[\n1,\n2,\n3\n]") True 0 "")] 61
@@ -189,7 +192,7 @@ check-batch11: Unit -> Nat
 check-batch11 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "{}")) (to-bytes "{}")),
     (compact-case (runtime-bytes (to-bytes "{}")) (to-bytes "{}") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{}"))) (to-bytes "{}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{}"))) (to-bytes "{}")),
     (indent-case (runtime-bytes (to-bytes "{}")) "" "  " (to-bytes "{}") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "{}")) "P:" "\t" (to-bytes "{}") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "{}")) "" "" (to-bytes "{}") True 0 "")] 67
@@ -199,7 +202,7 @@ check-batch12: Unit -> Nat
 check-batch12 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "[]")) (to-bytes "[]")),
     (compact-case (runtime-bytes (to-bytes "[]")) (to-bytes "[]") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[]"))) (to-bytes "[]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[]"))) (to-bytes "[]")),
     (indent-case (runtime-bytes (to-bytes "[]")) "" "  " (to-bytes "[]") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "[]")) "P:" "\t" (to-bytes "[]") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "[]")) "" "" (to-bytes "[]") True 0 "")] 73
@@ -209,7 +212,7 @@ check-batch13: Unit -> Nat
 check-batch13 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}")) (to-bytes "{\"a\":1,\"a\":2}")),
     (compact-case (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}")) (to-bytes "{\"a\":1,\"a\":2}") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}"))) (to-bytes "{\"a\":1,\"a\":2}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}"))) (to-bytes "{\"a\":1,\"a\":2}")),
     (indent-case (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}")) "" "  " (to-bytes "{\n  \"a\": 1,\n  \"a\": 2\n}") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}")) "P:" "\t" (to-bytes "{\nP:\t\"a\": 1,\nP:\t\"a\": 2\nP:}") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "{\"a\":1,\"a\":2}")) "" "" (to-bytes "{\n\"a\": 1,\n\"a\": 2\n}") True 0 "")] 79
@@ -219,7 +222,7 @@ check-batch14: Unit -> Nat
 check-batch14 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")) (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")),
     (compact-case (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")) (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}"))) (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}"))) (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")),
     (indent-case (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")) "" "  " (to-bytes "{\n  \"x\": [\n    true,\n    null,\n    {\n      \"é\": \"漢😀\"\n    }\n  ]\n}") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")) "P:" "\t" (to-bytes "{\nP:\t\"x\": [\nP:\t\ttrue,\nP:\t\tnull,\nP:\t\t{\nP:\t\t\t\"é\": \"漢😀\"\nP:\t\t}\nP:\t]\nP:}") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "{\"x\":[true,null,{\"é\":\"漢😀\"}]}")) "" "" (to-bytes "{\n\"x\": [\ntrue,\nnull,\n{\n\"é\": \"漢😀\"\n}\n]\n}") True 0 "")] 85
@@ -229,7 +232,7 @@ check-batch15: Unit -> Nat
 check-batch15 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\"")) (to-bytes "\"\\uD83D\\uDE00\"")),
     (compact-case (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\"")) (to-bytes "\"\\uD83D\\uDE00\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\""))) (to-bytes "\"\\uD83D\\uDE00\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\""))) (to-bytes "\"\\uD83D\\uDE00\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\"")) "" "  " (to-bytes "\"\\uD83D\\uDE00\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\"")) "P:" "\t" (to-bytes "\"\\uD83D\\uDE00\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD83D\\uDE00\"")) "" "" (to-bytes "\"\\uD83D\\uDE00\"") True 0 "")] 91
@@ -239,7 +242,7 @@ check-batch16: Unit -> Nat
 check-batch16 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"\\uD800\"")) (to-bytes "\"\\uD800\"")),
     (compact-case (runtime-bytes (to-bytes "\"\\uD800\"")) (to-bytes "\"\\uD800\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\uD800\""))) (to-bytes "\"\\uD800\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\uD800\""))) (to-bytes "\"\\uD800\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\"")) "" "  " (to-bytes "\"\\uD800\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\"")) "P:" "\t" (to-bytes "\"\\uD800\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\"")) "" "" (to-bytes "\"\\uD800\"") True 0 "")] 97
@@ -249,7 +252,7 @@ check-batch17: Unit -> Nat
 check-batch17 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"\\uDC00\"")) (to-bytes "\"\\uDC00\"")),
     (compact-case (runtime-bytes (to-bytes "\"\\uDC00\"")) (to-bytes "\"\\uDC00\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\uDC00\""))) (to-bytes "\"\\uDC00\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\uDC00\""))) (to-bytes "\"\\uDC00\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\uDC00\"")) "" "  " (to-bytes "\"\\uDC00\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uDC00\"")) "P:" "\t" (to-bytes "\"\\uDC00\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uDC00\"")) "" "" (to-bytes "\"\\uDC00\"") True 0 "")] 103
@@ -259,7 +262,7 @@ check-batch18: Unit -> Nat
 check-batch18 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"\\uD800\\u0041\"")) (to-bytes "\"\\uD800\\u0041\"")),
     (compact-case (runtime-bytes (to-bytes "\"\\uD800\\u0041\"")) (to-bytes "\"\\uD800\\u0041\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\uD800\\u0041\""))) (to-bytes "\"\\uD800\\u0041\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\uD800\\u0041\""))) (to-bytes "\"\\uD800\\u0041\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\\u0041\"")) "" "  " (to-bytes "\"\\uD800\\u0041\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\\u0041\"")) "P:" "\t" (to-bytes "\"\\uD800\\u0041\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\\u0041\"")) "" "" (to-bytes "\"\\uD800\\u0041\"") True 0 "")] 109
@@ -269,7 +272,7 @@ check-batch19: Unit -> Nat
 check-batch19 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\"")) (to-bytes "\"\\uD800\\uD800\\uDC00\"")),
     (compact-case (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\"")) (to-bytes "\"\\uD800\\uD800\\uDC00\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\""))) (to-bytes "\"\\uD800\\uD800\\uDC00\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\""))) (to-bytes "\"\\uD800\\uD800\\uDC00\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\"")) "" "  " (to-bytes "\"\\uD800\\uD800\\uDC00\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\"")) "P:" "\t" (to-bytes "\"\\uD800\\uD800\\uDC00\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\\uD800\\uD800\\uDC00\"")) "" "" (to-bytes "\"\\uD800\\uD800\\uDC00\"") True 0 "")] 115
@@ -279,7 +282,7 @@ check-batch20: Unit -> Nat
 check-batch20 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "01")) 2 "invalid character '1' after top-level value"),
     (compact-case (runtime-bytes (to-bytes "01")) (to-bytes "") False 2 "invalid character '1' after top-level value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "01"))) (to-bytes "01")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "01"))) (to-bytes "01")),
     (indent-case (runtime-bytes (to-bytes "01")) "" "  " (to-bytes "") False 2 "invalid character '1' after top-level value"),
     (indent-case (runtime-bytes (to-bytes "01")) "P:" "\t" (to-bytes "") False 2 "invalid character '1' after top-level value"),
     (indent-case (runtime-bytes (to-bytes "01")) "" "" (to-bytes "") False 2 "invalid character '1' after top-level value")] 121
@@ -289,7 +292,7 @@ check-batch21: Unit -> Nat
 check-batch21 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "-")) 0 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "-")) (to-bytes "") False 0 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "-"))) (to-bytes "-")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "-"))) (to-bytes "-")),
     (indent-case (runtime-bytes (to-bytes "-")) "" "  " (to-bytes "") False 0 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "-")) "P:" "\t" (to-bytes "") False 0 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "-")) "" "" (to-bytes "") False 0 "unexpected end of JSON input")] 127
@@ -299,7 +302,7 @@ check-batch22: Unit -> Nat
 check-batch22 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "1.")) 0 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "1.")) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1."))) (to-bytes "1.")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1."))) (to-bytes "1.")),
     (indent-case (runtime-bytes (to-bytes "1.")) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "1.")) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "1.")) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 133
@@ -309,7 +312,7 @@ check-batch23: Unit -> Nat
 check-batch23 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "1e")) 0 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "1e")) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1e"))) (to-bytes "1e")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1e"))) (to-bytes "1e")),
     (indent-case (runtime-bytes (to-bytes "1e")) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "1e")) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "1e")) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 139
@@ -319,7 +322,7 @@ check-batch24: Unit -> Nat
 check-batch24 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "1e+")) 0 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "1e+")) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1e+"))) (to-bytes "1e+")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1e+"))) (to-bytes "1e+")),
     (indent-case (runtime-bytes (to-bytes "1e+")) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "1e+")) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "1e+")) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 145
@@ -329,7 +332,7 @@ check-batch25: Unit -> Nat
 check-batch25 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[1,]")) 4 "invalid character ']' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes "[1,]")) (to-bytes "") False 4 "invalid character ']' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[1,]"))) (to-bytes "[1,]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[1,]"))) (to-bytes "[1,]")),
     (indent-case (runtime-bytes (to-bytes "[1,]")) "" "  " (to-bytes "") False 4 "invalid character ']' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "[1,]")) "P:" "\t" (to-bytes "") False 4 "invalid character ']' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "[1,]")) "" "" (to-bytes "") False 4 "invalid character ']' looking for beginning of value")] 151
@@ -339,7 +342,7 @@ check-batch26: Unit -> Nat
 check-batch26 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "{\"x\":}")) 6 "invalid character '}' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes "{\"x\":}")) (to-bytes "") False 6 "invalid character '}' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{\"x\":}"))) (to-bytes "{\"x\":}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{\"x\":}"))) (to-bytes "{\"x\":}")),
     (indent-case (runtime-bytes (to-bytes "{\"x\":}")) "" "  " (to-bytes "") False 6 "invalid character '}' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "{\"x\":}")) "P:" "\t" (to-bytes "") False 6 "invalid character '}' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "{\"x\":}")) "" "" (to-bytes "") False 6 "invalid character '}' looking for beginning of value")] 157
@@ -349,7 +352,7 @@ check-batch27: Unit -> Nat
 check-batch27 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "{x:1}")) 2 "invalid character 'x' looking for beginning of object key string"),
     (compact-case (runtime-bytes (to-bytes "{x:1}")) (to-bytes "") False 2 "invalid character 'x' looking for beginning of object key string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{x:1}"))) (to-bytes "{x:1}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{x:1}"))) (to-bytes "{x:1}")),
     (indent-case (runtime-bytes (to-bytes "{x:1}")) "" "  " (to-bytes "") False 2 "invalid character 'x' looking for beginning of object key string"),
     (indent-case (runtime-bytes (to-bytes "{x:1}")) "P:" "\t" (to-bytes "") False 2 "invalid character 'x' looking for beginning of object key string"),
     (indent-case (runtime-bytes (to-bytes "{x:1}")) "" "" (to-bytes "") False 2 "invalid character 'x' looking for beginning of object key string")] 163
@@ -359,7 +362,7 @@ check-batch28: Unit -> Nat
 check-batch28 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[}")) 2 "invalid character '}' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes "[}")) (to-bytes "") False 2 "invalid character '}' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[}"))) (to-bytes "[}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[}"))) (to-bytes "[}")),
     (indent-case (runtime-bytes (to-bytes "[}")) "" "  " (to-bytes "") False 2 "invalid character '}' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "[}")) "P:" "\t" (to-bytes "") False 2 "invalid character '}' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "[}")) "" "" (to-bytes "") False 2 "invalid character '}' looking for beginning of value")] 169
@@ -369,7 +372,7 @@ check-batch29: Unit -> Nat
 check-batch29 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "{]")) 2 "invalid character ']' looking for beginning of object key string"),
     (compact-case (runtime-bytes (to-bytes "{]")) (to-bytes "") False 2 "invalid character ']' looking for beginning of object key string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{]"))) (to-bytes "{]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{]"))) (to-bytes "{]")),
     (indent-case (runtime-bytes (to-bytes "{]")) "" "  " (to-bytes "") False 2 "invalid character ']' looking for beginning of object key string"),
     (indent-case (runtime-bytes (to-bytes "{]")) "P:" "\t" (to-bytes "") False 2 "invalid character ']' looking for beginning of object key string"),
     (indent-case (runtime-bytes (to-bytes "{]")) "" "" (to-bytes "") False 2 "invalid character ']' looking for beginning of object key string")] 175
@@ -379,7 +382,7 @@ check-batch30: Unit -> Nat
 check-batch30 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "truex")) 5 "invalid character 'x' after top-level value"),
     (compact-case (runtime-bytes (to-bytes "truex")) (to-bytes "") False 5 "invalid character 'x' after top-level value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "truex"))) (to-bytes "truex")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "truex"))) (to-bytes "truex")),
     (indent-case (runtime-bytes (to-bytes "truex")) "" "  " (to-bytes "") False 5 "invalid character 'x' after top-level value"),
     (indent-case (runtime-bytes (to-bytes "truex")) "P:" "\t" (to-bytes "") False 5 "invalid character 'x' after top-level value"),
     (indent-case (runtime-bytes (to-bytes "truex")) "" "" (to-bytes "") False 5 "invalid character 'x' after top-level value")] 181
@@ -389,7 +392,7 @@ check-batch31: Unit -> Nat
 check-batch31 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "true false")) 6 "invalid character 'f' after top-level value"),
     (compact-case (runtime-bytes (to-bytes "true false")) (to-bytes "") False 6 "invalid character 'f' after top-level value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "true false"))) (to-bytes "true false")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "true false"))) (to-bytes "true false")),
     (indent-case (runtime-bytes (to-bytes "true false")) "" "  " (to-bytes "") False 6 "invalid character 'f' after top-level value"),
     (indent-case (runtime-bytes (to-bytes "true false")) "P:" "\t" (to-bytes "") False 6 "invalid character 'f' after top-level value"),
     (indent-case (runtime-bytes (to-bytes "true false")) "" "" (to-bytes "") False 6 "invalid character 'f' after top-level value")] 187
@@ -399,7 +402,7 @@ check-batch32: Unit -> Nat
 check-batch32 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\x00\"")) 3 "invalid escape sequence `\\x` in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\x00\"")) (to-bytes "") False 3 "invalid escape sequence `\\x` in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\x00\""))) (to-bytes "\"\\x00\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\x00\""))) (to-bytes "\"\\x00\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\x00\"")) "" "  " (to-bytes "") False 3 "invalid escape sequence `\\x` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\x00\"")) "P:" "\t" (to-bytes "") False 3 "invalid escape sequence `\\x` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\x00\"")) "" "" (to-bytes "") False 3 "invalid escape sequence `\\x` in string")] 193
@@ -409,7 +412,7 @@ check-batch33: Unit -> Nat
 check-batch33 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u12xz\"")) 7 "invalid escape sequence `\\u12xz` in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\u12xz\"")) (to-bytes "") False 7 "invalid escape sequence `\\u12xz` in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u12xz\""))) (to-bytes "\"\\u12xz\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u12xz\""))) (to-bytes "\"\\u12xz\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\u12xz\"")) "" "  " (to-bytes "") False 7 "invalid escape sequence `\\u12xz` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12xz\"")) "P:" "\t" (to-bytes "") False 7 "invalid escape sequence `\\u12xz` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12xz\"")) "" "" (to-bytes "") False 7 "invalid escape sequence `\\u12xz` in string")] 199
@@ -419,7 +422,7 @@ check-batch34: Unit -> Nat
 check-batch34 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"unterminated")) 13 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "\"unterminated")) (to-bytes "") False 13 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"unterminated"))) (to-bytes "\"unterminated")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"unterminated"))) (to-bytes "\"unterminated")),
     (indent-case (runtime-bytes (to-bytes "\"unterminated")) "" "  " (to-bytes "") False 13 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "\"unterminated")) "P:" "\t" (to-bytes "") False 13 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "\"unterminated")) "" "" (to-bytes "") False 13 "unexpected end of JSON input")] 205
@@ -429,7 +432,7 @@ check-batch35: Unit -> Nat
 check-batch35 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"line\nfeed\"")) 6 "invalid character '\\n' in string"),
     (compact-case (runtime-bytes (to-bytes "\"line\nfeed\"")) (to-bytes "") False 6 "invalid character '\\n' in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"line\nfeed\""))) (to-bytes "\"line\nfeed\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"line\nfeed\""))) (to-bytes "\"line\nfeed\"")),
     (indent-case (runtime-bytes (to-bytes "\"line\nfeed\"")) "" "  " (to-bytes "") False 6 "invalid character '\\n' in string"),
     (indent-case (runtime-bytes (to-bytes "\"line\nfeed\"")) "P:" "\t" (to-bytes "") False 6 "invalid character '\\n' in string"),
     (indent-case (runtime-bytes (to-bytes "\"line\nfeed\"")) "" "" (to-bytes "") False 6 "invalid character '\\n' in string")] 211
@@ -439,7 +442,7 @@ check-batch36: Unit -> Nat
 check-batch36 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[1 2]")) 4 "invalid character '2' after array element"),
     (compact-case (runtime-bytes (to-bytes "[1 2]")) (to-bytes "") False 4 "invalid character '2' after array value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[1 2]"))) (to-bytes "[1 2]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[1 2]"))) (to-bytes "[1 2]")),
     (indent-case (runtime-bytes (to-bytes "[1 2]")) "" "  " (to-bytes "") False 4 "invalid character '2' after array value"),
     (indent-case (runtime-bytes (to-bytes "[1 2]")) "P:" "\t" (to-bytes "") False 4 "invalid character '2' after array value"),
     (indent-case (runtime-bytes (to-bytes "[1 2]")) "" "" (to-bytes "") False 4 "invalid character '2' after array value")] 217
@@ -449,7 +452,7 @@ check-batch37: Unit -> Nat
 check-batch37 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "{\"a\" 1}")) 6 "invalid character '1' after object key"),
     (compact-case (runtime-bytes (to-bytes "{\"a\" 1}")) (to-bytes "") False 6 "invalid character '1' after object key"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{\"a\" 1}"))) (to-bytes "{\"a\" 1}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{\"a\" 1}"))) (to-bytes "{\"a\" 1}")),
     (indent-case (runtime-bytes (to-bytes "{\"a\" 1}")) "" "  " (to-bytes "") False 6 "invalid character '1' after object key"),
     (indent-case (runtime-bytes (to-bytes "{\"a\" 1}")) "P:" "\t" (to-bytes "") False 6 "invalid character '1' after object key"),
     (indent-case (runtime-bytes (to-bytes "{\"a\" 1}")) "" "" (to-bytes "") False 6 "invalid character '1' after object key")] 223
@@ -459,7 +462,7 @@ check-batch38: Unit -> Nat
 check-batch38 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}")) 8 "invalid character '\"' after object key:value pair"),
     (compact-case (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}")) (to-bytes "") False 8 "invalid character '\"' after object key:value pair"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}"))) (to-bytes "{\"a\":1 \"b\":2}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}"))) (to-bytes "{\"a\":1 \"b\":2}")),
     (indent-case (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}")) "" "  " (to-bytes "") False 8 "invalid character '\"' after object key:value pair"),
     (indent-case (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}")) "P:" "\t" (to-bytes "") False 8 "invalid character '\"' after object key:value pair"),
     (indent-case (runtime-bytes (to-bytes "{\"a\":1 \"b\":2}")) "" "" (to-bytes "") False 8 "invalid character '\"' after object key:value pair")] 229
@@ -469,7 +472,7 @@ check-batch39: Unit -> Nat
 check-batch39 unit = first-failure [
     (valid-case (runtime-bytes (bytes/from-list [34,255,34])) (bytes/from-list [34,255,34])),
     (compact-case (runtime-bytes (bytes/from-list [34,255,34])) (bytes/from-list [34,255,34]) True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,255,34]))) (bytes/from-list [34,255,34])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,255,34]))) (bytes/from-list [34,255,34])),
     (indent-case (runtime-bytes (bytes/from-list [34,255,34])) "" "  " (bytes/from-list [34,255,34]) True 0 ""),
     (indent-case (runtime-bytes (bytes/from-list [34,255,34])) "P:" "\t" (bytes/from-list [34,255,34]) True 0 ""),
     (indent-case (runtime-bytes (bytes/from-list [34,255,34])) "" "" (bytes/from-list [34,255,34]) True 0 "")] 235
@@ -479,7 +482,7 @@ check-batch40: Unit -> Nat
 check-batch40 unit = first-failure [
     (valid-case (runtime-bytes (bytes/from-list [34,237,160,128,34])) (bytes/from-list [34,237,160,128,34])),
     (compact-case (runtime-bytes (bytes/from-list [34,237,160,128,34])) (bytes/from-list [34,237,160,128,34]) True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,237,160,128,34]))) (bytes/from-list [34,237,160,128,34])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,237,160,128,34]))) (bytes/from-list [34,237,160,128,34])),
     (indent-case (runtime-bytes (bytes/from-list [34,237,160,128,34])) "" "  " (bytes/from-list [34,237,160,128,34]) True 0 ""),
     (indent-case (runtime-bytes (bytes/from-list [34,237,160,128,34])) "P:" "\t" (bytes/from-list [34,237,160,128,34]) True 0 ""),
     (indent-case (runtime-bytes (bytes/from-list [34,237,160,128,34])) "" "" (bytes/from-list [34,237,160,128,34]) True 0 "")] 241
@@ -489,7 +492,7 @@ check-batch41: Unit -> Nat
 check-batch41 unit = first-failure [
     (valid-case (runtime-bytes (bytes/from-list [34,192,175,34])) (bytes/from-list [34,192,175,34])),
     (compact-case (runtime-bytes (bytes/from-list [34,192,175,34])) (bytes/from-list [34,192,175,34]) True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,192,175,34]))) (bytes/from-list [34,192,175,34])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,192,175,34]))) (bytes/from-list [34,192,175,34])),
     (indent-case (runtime-bytes (bytes/from-list [34,192,175,34])) "" "  " (bytes/from-list [34,192,175,34]) True 0 ""),
     (indent-case (runtime-bytes (bytes/from-list [34,192,175,34])) "P:" "\t" (bytes/from-list [34,192,175,34]) True 0 ""),
     (indent-case (runtime-bytes (bytes/from-list [34,192,175,34])) "" "" (bytes/from-list [34,192,175,34]) True 0 "")] 247
@@ -499,7 +502,7 @@ check-batch42: Unit -> Nat
 check-batch42 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "﻿1")) 3 "invalid character '\\ufeff' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes "﻿1")) (to-bytes "") False 3 "invalid character '\\ufeff' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "﻿1"))) (to-bytes "﻿1")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "﻿1"))) (to-bytes "﻿1")),
     (indent-case (runtime-bytes (to-bytes "﻿1")) "" "  " (to-bytes "") False 3 "invalid character '\\ufeff' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "﻿1")) "P:" "\t" (to-bytes "") False 3 "invalid character '\\ufeff' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "﻿1")) "" "" (to-bytes "") False 3 "invalid character '\\ufeff' looking for beginning of value")] 253
@@ -509,7 +512,7 @@ check-batch43: Unit -> Nat
 check-batch43 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\u{0}")) 1 "invalid character '\\x00' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes "\u{0}")) (to-bytes "") False 1 "invalid character '\\x00' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\u{0}"))) (to-bytes "\u{0}")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\u{0}"))) (to-bytes "\u{0}")),
     (indent-case (runtime-bytes (to-bytes "\u{0}")) "" "  " (to-bytes "") False 1 "invalid character '\\x00' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "\u{0}")) "P:" "\t" (to-bytes "") False 1 "invalid character '\\x00' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "\u{0}")) "" "" (to-bytes "") False 1 "invalid character '\\x00' looking for beginning of value")] 259
@@ -519,7 +522,7 @@ check-batch44: Unit -> Nat
 check-batch44 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\u{0}\"")) 2 "invalid character '\\x00' in string"),
     (compact-case (runtime-bytes (to-bytes "\"\u{0}\"")) (to-bytes "") False 2 "invalid character '\\x00' in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\u{0}\""))) (to-bytes "\"\u{0}\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\u{0}\""))) (to-bytes "\"\u{0}\"")),
     (indent-case (runtime-bytes (to-bytes "\"\u{0}\"")) "" "  " (to-bytes "") False 2 "invalid character '\\x00' in string"),
     (indent-case (runtime-bytes (to-bytes "\"\u{0}\"")) "P:" "\t" (to-bytes "") False 2 "invalid character '\\x00' in string"),
     (indent-case (runtime-bytes (to-bytes "\"\u{0}\"")) "" "" (to-bytes "") False 2 "invalid character '\\x00' in string")] 265
@@ -529,7 +532,7 @@ check-batch45: Unit -> Nat
 check-batch45 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "  -")) 2 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "  -")) (to-bytes "") False 2 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "  -"))) (to-bytes "  -")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "  -"))) (to-bytes "  -")),
     (indent-case (runtime-bytes (to-bytes "  -")) "" "  " (to-bytes "") False 2 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "  -")) "P:" "\t" (to-bytes "") False 2 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "  -")) "" "" (to-bytes "") False 2 "unexpected end of JSON input")] 271
@@ -539,7 +542,7 @@ check-batch46: Unit -> Nat
 check-batch46 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[ -")) 2 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "[ -")) (to-bytes "") False 2 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[ -"))) (to-bytes "[ -")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[ -"))) (to-bytes "[ -")),
     (indent-case (runtime-bytes (to-bytes "[ -")) "" "  " (to-bytes "") False 2 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "[ -")) "P:" "\t" (to-bytes "") False 2 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "[ -")) "" "" (to-bytes "") False 2 "unexpected end of JSON input")] 277
@@ -549,7 +552,7 @@ check-batch47: Unit -> Nat
 check-batch47 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[12.")) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "[12.")) (to-bytes "") False 3 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[12."))) (to-bytes "[12.")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[12."))) (to-bytes "[12.")),
     (indent-case (runtime-bytes (to-bytes "[12.")) "" "  " (to-bytes "") False 3 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "[12.")) "P:" "\t" (to-bytes "") False 3 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "[12.")) "" "" (to-bytes "") False 3 "unexpected end of JSON input")] 283
@@ -559,7 +562,7 @@ check-batch48: Unit -> Nat
 check-batch48 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "{\"n\":12e+")) 5 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "{\"n\":12e+")) (to-bytes "") False 7 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "{\"n\":12e+"))) (to-bytes "{\"n\":12e+")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "{\"n\":12e+"))) (to-bytes "{\"n\":12e+")),
     (indent-case (runtime-bytes (to-bytes "{\"n\":12e+")) "" "  " (to-bytes "") False 7 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "{\"n\":12e+")) "P:" "\t" (to-bytes "") False 7 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "{\"n\":12e+")) "" "" (to-bytes "") False 7 "unexpected end of JSON input")] 289
@@ -569,7 +572,7 @@ check-batch49: Unit -> Nat
 check-batch49 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "123.45e-")) 0 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "123.45e-")) (to-bytes "") False 6 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "123.45e-"))) (to-bytes "123.45e-")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "123.45e-"))) (to-bytes "123.45e-")),
     (indent-case (runtime-bytes (to-bytes "123.45e-")) "" "  " (to-bytes "") False 6 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "123.45e-")) "P:" "\t" (to-bytes "") False 6 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "123.45e-")) "" "" (to-bytes "") False 6 "unexpected end of JSON input")] 295
@@ -579,7 +582,7 @@ check-batch50: Unit -> Nat
 check-batch50 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "n")) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "n")) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "n"))) (to-bytes "n")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "n"))) (to-bytes "n")),
     (indent-case (runtime-bytes (to-bytes "n")) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "n")) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "n")) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 301
@@ -589,7 +592,7 @@ check-batch51: Unit -> Nat
 check-batch51 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "tru")) 3 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "tru")) (to-bytes "") False 3 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "tru"))) (to-bytes "tru")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "tru"))) (to-bytes "tru")),
     (indent-case (runtime-bytes (to-bytes "tru")) "" "  " (to-bytes "") False 3 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "tru")) "P:" "\t" (to-bytes "") False 3 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "tru")) "" "" (to-bytes "") False 3 "unexpected end of JSON input")] 307
@@ -599,7 +602,7 @@ check-batch52: Unit -> Nat
 check-batch52 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"abc\\")) 4 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "\"abc\\")) (to-bytes "") False 4 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"abc\\"))) (to-bytes "\"abc\\")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"abc\\"))) (to-bytes "\"abc\\")),
     (indent-case (runtime-bytes (to-bytes "\"abc\\")) "" "  " (to-bytes "") False 4 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "\"abc\\")) "P:" "\t" (to-bytes "") False 4 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "\"abc\\")) "" "" (to-bytes "") False 4 "unexpected end of JSON input")] 313
@@ -609,7 +612,7 @@ check-batch53: Unit -> Nat
 check-batch53 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u12")) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (to-bytes "\"\\u12")) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u12"))) (to-bytes "\"\\u12")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u12"))) (to-bytes "\"\\u12")),
     (indent-case (runtime-bytes (to-bytes "\"\\u12")) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12")) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12")) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 319
@@ -619,7 +622,7 @@ check-batch54: Unit -> Nat
 check-batch54 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u12x")) 6 "invalid escape sequence `\\u12x` in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\u12x")) (to-bytes "") False 6 "invalid escape sequence `\\u12x` in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u12x"))) (to-bytes "\"\\u12x")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u12x"))) (to-bytes "\"\\u12x")),
     (indent-case (runtime-bytes (to-bytes "\"\\u12x")) "" "  " (to-bytes "") False 6 "invalid escape sequence `\\u12x` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12x")) "P:" "\t" (to-bytes "") False 6 "invalid escape sequence `\\u12x` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12x")) "" "" (to-bytes "") False 6 "invalid escape sequence `\\u12x` in string")] 325
@@ -629,7 +632,7 @@ check-batch55: Unit -> Nat
 check-batch55 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u12x\"")) 7 "invalid escape sequence `\\u12x\"` in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\u12x\"")) (to-bytes "") False 7 "invalid escape sequence `\\u12x\"` in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u12x\""))) (to-bytes "\"\\u12x\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u12x\""))) (to-bytes "\"\\u12x\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\u12x\"")) "" "  " (to-bytes "") False 7 "invalid escape sequence `\\u12x\"` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12x\"")) "P:" "\t" (to-bytes "") False 7 "invalid escape sequence `\\u12x\"` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12x\"")) "" "" (to-bytes "") False 7 "invalid escape sequence `\\u12x\"` in string")] 331
@@ -639,7 +642,7 @@ check-batch56: Unit -> Nat
 check-batch56 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u12xZ\"")) 7 "invalid escape sequence `\\u12xZ` in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\u12xZ\"")) (to-bytes "") False 7 "invalid escape sequence `\\u12xZ` in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u12xZ\""))) (to-bytes "\"\\u12xZ\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u12xZ\""))) (to-bytes "\"\\u12xZ\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\u12xZ\"")) "" "  " (to-bytes "") False 7 "invalid escape sequence `\\u12xZ` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12xZ\"")) "P:" "\t" (to-bytes "") False 7 "invalid escape sequence `\\u12xZ` in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u12xZ\"")) "" "" (to-bytes "") False 7 "invalid escape sequence `\\u12xZ` in string")] 337
@@ -649,7 +652,7 @@ check-batch57: Unit -> Nat
 check-batch57 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "1.x")) 3 "invalid character 'x' in numeric literal"),
     (compact-case (runtime-bytes (to-bytes "1.x")) (to-bytes "") False 3 "invalid character 'x' in numeric literal"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1.x"))) (to-bytes "1.x")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1.x"))) (to-bytes "1.x")),
     (indent-case (runtime-bytes (to-bytes "1.x")) "" "  " (to-bytes "") False 3 "invalid character 'x' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "1.x")) "P:" "\t" (to-bytes "") False 3 "invalid character 'x' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "1.x")) "" "" (to-bytes "") False 3 "invalid character 'x' in numeric literal")] 343
@@ -659,7 +662,7 @@ check-batch58: Unit -> Nat
 check-batch58 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "1ex")) 3 "invalid character 'x' in numeric literal"),
     (compact-case (runtime-bytes (to-bytes "1ex")) (to-bytes "") False 3 "invalid character 'x' in numeric literal"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "1ex"))) (to-bytes "1ex")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "1ex"))) (to-bytes "1ex")),
     (indent-case (runtime-bytes (to-bytes "1ex")) "" "  " (to-bytes "") False 3 "invalid character 'x' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "1ex")) "P:" "\t" (to-bytes "") False 3 "invalid character 'x' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "1ex")) "" "" (to-bytes "") False 3 "invalid character 'x' in numeric literal")] 349
@@ -669,7 +672,7 @@ check-batch59: Unit -> Nat
 check-batch59 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "-x")) 2 "invalid character 'x' in numeric literal"),
     (compact-case (runtime-bytes (to-bytes "-x")) (to-bytes "") False 2 "invalid character 'x' in numeric literal"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "-x"))) (to-bytes "-x")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "-x"))) (to-bytes "-x")),
     (indent-case (runtime-bytes (to-bytes "-x")) "" "  " (to-bytes "") False 2 "invalid character 'x' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "-x")) "P:" "\t" (to-bytes "") False 2 "invalid character 'x' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "-x")) "" "" (to-bytes "") False 2 "invalid character 'x' in numeric literal")] 355
@@ -679,7 +682,7 @@ check-batch60: Unit -> Nat
 check-batch60 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[1. ]")) 4 "invalid character ' ' in numeric literal"),
     (compact-case (runtime-bytes (to-bytes "[1. ]")) (to-bytes "") False 4 "invalid character ' ' in numeric literal"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[1. ]"))) (to-bytes "[1. ]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[1. ]"))) (to-bytes "[1. ]")),
     (indent-case (runtime-bytes (to-bytes "[1. ]")) "" "  " (to-bytes "") False 4 "invalid character ' ' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "[1. ]")) "P:" "\t" (to-bytes "") False 4 "invalid character ' ' in numeric literal"),
     (indent-case (runtime-bytes (to-bytes "[1. ]")) "" "" (to-bytes "") False 4 "invalid character ' ' in numeric literal")] 361
@@ -689,7 +692,7 @@ check-batch61: Unit -> Nat
 check-batch61 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "[\"\\x\"]")) 4 "invalid escape sequence `\\x` in string"),
     (compact-case (runtime-bytes (to-bytes "[\"\\x\"]")) (to-bytes "") False 4 "invalid escape sequence `\\x` in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "[\"\\x\"]"))) (to-bytes "[\"\\x\"]")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "[\"\\x\"]"))) (to-bytes "[\"\\x\"]")),
     (indent-case (runtime-bytes (to-bytes "[\"\\x\"]")) "" "  " (to-bytes "") False 4 "invalid escape sequence `\\x` in string"),
     (indent-case (runtime-bytes (to-bytes "[\"\\x\"]")) "P:" "\t" (to-bytes "") False 4 "invalid escape sequence `\\x` in string"),
     (indent-case (runtime-bytes (to-bytes "[\"\\x\"]")) "" "" (to-bytes "") False 4 "invalid escape sequence `\\x` in string")] 367
@@ -699,7 +702,7 @@ check-batch62: Unit -> Nat
 check-batch62 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [34,226])) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (bytes/from-list [34,226])) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,226]))) (bytes/from-list [34,226])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,226]))) (bytes/from-list [34,226])),
     (indent-case (runtime-bytes (bytes/from-list [34,226])) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,226])) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,226])) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 373
@@ -709,7 +712,7 @@ check-batch63: Unit -> Nat
 check-batch63 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [34,226,130])) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (bytes/from-list [34,226,130])) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,226,130]))) (bytes/from-list [34,226,130])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,226,130]))) (bytes/from-list [34,226,130])),
     (indent-case (runtime-bytes (bytes/from-list [34,226,130])) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,226,130])) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,226,130])) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 379
@@ -719,7 +722,7 @@ check-batch64: Unit -> Nat
 check-batch64 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [34,194])) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (bytes/from-list [34,194])) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,194]))) (bytes/from-list [34,194])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,194]))) (bytes/from-list [34,194])),
     (indent-case (runtime-bytes (bytes/from-list [34,194])) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,194])) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,194])) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 385
@@ -729,7 +732,7 @@ check-batch65: Unit -> Nat
 check-batch65 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [34,240,144])) 1 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (bytes/from-list [34,240,144])) (to-bytes "") False 1 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,240,144]))) (bytes/from-list [34,240,144])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,240,144]))) (bytes/from-list [34,240,144])),
     (indent-case (runtime-bytes (bytes/from-list [34,240,144])) "" "  " (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,240,144])) "P:" "\t" (to-bytes "") False 1 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,240,144])) "" "" (to-bytes "") False 1 "unexpected end of JSON input")] 391
@@ -739,7 +742,7 @@ check-batch66: Unit -> Nat
 check-batch66 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [34,255])) 2 "unexpected end of JSON input"),
     (compact-case (runtime-bytes (bytes/from-list [34,255])) (to-bytes "") False 2 "unexpected end of JSON input"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,255]))) (bytes/from-list [34,255])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,255]))) (bytes/from-list [34,255])),
     (indent-case (runtime-bytes (bytes/from-list [34,255])) "" "  " (to-bytes "") False 2 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,255])) "P:" "\t" (to-bytes "") False 2 "unexpected end of JSON input"),
     (indent-case (runtime-bytes (bytes/from-list [34,255])) "" "" (to-bytes "") False 2 "unexpected end of JSON input")] 397
@@ -749,7 +752,7 @@ check-batch67: Unit -> Nat
 check-batch67 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [226])) 1 "invalid character '\\xe2' looking for beginning of value"),
     (compact-case (runtime-bytes (bytes/from-list [226])) (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [226]))) (bytes/from-list [226])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [226]))) (bytes/from-list [226])),
     (indent-case (runtime-bytes (bytes/from-list [226])) "" "  " (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [226])) "P:" "\t" (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [226])) "" "" (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value")] 403
@@ -759,7 +762,7 @@ check-batch68: Unit -> Nat
 check-batch68 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [226,130])) 1 "invalid character '\\xe2' looking for beginning of value"),
     (compact-case (runtime-bytes (bytes/from-list [226,130])) (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [226,130]))) (bytes/from-list [226,130])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [226,130]))) (bytes/from-list [226,130])),
     (indent-case (runtime-bytes (bytes/from-list [226,130])) "" "  " (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [226,130])) "P:" "\t" (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [226,130])) "" "" (to-bytes "") False 1 "invalid character '\\xe2' looking for beginning of value")] 409
@@ -769,7 +772,7 @@ check-batch69: Unit -> Nat
 check-batch69 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [192])) 1 "invalid character '\\xc0' looking for beginning of value"),
     (compact-case (runtime-bytes (bytes/from-list [192])) (to-bytes "") False 1 "invalid character '\\xc0' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [192]))) (bytes/from-list [192])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [192]))) (bytes/from-list [192])),
     (indent-case (runtime-bytes (bytes/from-list [192])) "" "  " (to-bytes "") False 1 "invalid character '\\xc0' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [192])) "P:" "\t" (to-bytes "") False 1 "invalid character '\\xc0' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [192])) "" "" (to-bytes "") False 1 "invalid character '\\xc0' looking for beginning of value")] 415
@@ -779,7 +782,7 @@ check-batch70: Unit -> Nat
 check-batch70 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [194,65])) 1 "invalid character '\\xc2' looking for beginning of value"),
     (compact-case (runtime-bytes (bytes/from-list [194,65])) (to-bytes "") False 1 "invalid character '\\xc2' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [194,65]))) (bytes/from-list [194,65])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [194,65]))) (bytes/from-list [194,65])),
     (indent-case (runtime-bytes (bytes/from-list [194,65])) "" "  " (to-bytes "") False 1 "invalid character '\\xc2' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [194,65])) "P:" "\t" (to-bytes "") False 1 "invalid character '\\xc2' looking for beginning of value"),
     (indent-case (runtime-bytes (bytes/from-list [194,65])) "" "" (to-bytes "") False 1 "invalid character '\\xc2' looking for beginning of value")] 421
@@ -789,7 +792,7 @@ check-batch71: Unit -> Nat
 check-batch71 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes " ")) 2 "invalid character '\\u00a0' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes " ")) (to-bytes "") False 2 "invalid character '\\u00a0' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes " "))) (to-bytes " ")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes " "))) (to-bytes " ")),
     (indent-case (runtime-bytes (to-bytes " ")) "" "  " (to-bytes "") False 2 "invalid character '\\u00a0' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes " ")) "P:" "\t" (to-bytes "") False 2 "invalid character '\\u00a0' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes " ")) "" "" (to-bytes "") False 2 "invalid character '\\u00a0' looking for beginning of value")] 427
@@ -799,7 +802,7 @@ check-batch72: Unit -> Nat
 check-batch72 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes " ")) 3 "invalid character '\\u2003' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes " ")) (to-bytes "") False 3 "invalid character '\\u2003' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes " "))) (to-bytes " ")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes " "))) (to-bytes " ")),
     (indent-case (runtime-bytes (to-bytes " ")) "" "  " (to-bytes "") False 3 "invalid character '\\u2003' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes " ")) "P:" "\t" (to-bytes "") False 3 "invalid character '\\u2003' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes " ")) "" "" (to-bytes "") False 3 "invalid character '\\u2003' looking for beginning of value")] 433
@@ -809,7 +812,7 @@ check-batch73: Unit -> Nat
 check-batch73 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "�")) 3 "invalid character '�' looking for beginning of value"),
     (compact-case (runtime-bytes (to-bytes "�")) (to-bytes "") False 3 "invalid character '�' looking for beginning of value"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "�"))) (to-bytes "�")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "�"))) (to-bytes "�")),
     (indent-case (runtime-bytes (to-bytes "�")) "" "  " (to-bytes "") False 3 "invalid character '�' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "�")) "P:" "\t" (to-bytes "") False 3 "invalid character '�' looking for beginning of value"),
     (indent-case (runtime-bytes (to-bytes "�")) "" "" (to-bytes "") False 3 "invalid character '�' looking for beginning of value")] 439
@@ -819,7 +822,7 @@ check-batch74: Unit -> Nat
 check-batch74 unit = first-failure [
     (invalid-case (runtime-bytes (bytes/from-list [34,92,117,49,50,255])) 6 "invalid escape sequence \"\\\\u12\\xff\" in string"),
     (compact-case (runtime-bytes (bytes/from-list [34,92,117,49,50,255])) (to-bytes "") False 6 "invalid escape sequence \"\\\\u12\\xff\" in string"),
-    (same-bytes (json-html-escape (runtime-bytes (bytes/from-list [34,92,117,49,50,255]))) (bytes/from-list [34,92,117,49,50,255])),
+    (same-bytes (html-escape (runtime-bytes (bytes/from-list [34,92,117,49,50,255]))) (bytes/from-list [34,92,117,49,50,255])),
     (indent-case (runtime-bytes (bytes/from-list [34,92,117,49,50,255])) "" "  " (to-bytes "") False 6 "invalid escape sequence \"\\\\u12\\xff\" in string"),
     (indent-case (runtime-bytes (bytes/from-list [34,92,117,49,50,255])) "P:" "\t" (to-bytes "") False 6 "invalid escape sequence \"\\\\u12\\xff\" in string"),
     (indent-case (runtime-bytes (bytes/from-list [34,92,117,49,50,255])) "" "" (to-bytes "") False 6 "invalid escape sequence \"\\\\u12\\xff\" in string")] 445
@@ -829,7 +832,7 @@ check-batch75: Unit -> Nat
 check-batch75 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u00\t\"")) 7 "invalid escape sequence \"\\\\u00\\t\\\"\" in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\u00\t\"")) (to-bytes "") False 7 "invalid escape sequence \"\\\\u00\\t\\\"\" in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u00\t\""))) (to-bytes "\"\\u00\t\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u00\t\""))) (to-bytes "\"\\u00\t\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\u00\t\"")) "" "  " (to-bytes "") False 7 "invalid escape sequence \"\\\\u00\\t\\\"\" in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u00\t\"")) "P:" "\t" (to-bytes "") False 7 "invalid escape sequence \"\\\\u00\\t\\\"\" in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u00\t\"")) "" "" (to-bytes "") False 7 "invalid escape sequence \"\\\\u00\\t\\\"\" in string")] 451
@@ -839,7 +842,7 @@ check-batch76: Unit -> Nat
 check-batch76 unit = first-failure [
     (invalid-case (runtime-bytes (to-bytes "\"\\u00`\"")) 7 "invalid escape sequence \"\\\\u00`\\\"\" in string"),
     (compact-case (runtime-bytes (to-bytes "\"\\u00`\"")) (to-bytes "") False 7 "invalid escape sequence \"\\\\u00`\\\"\" in string"),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\\u00`\""))) (to-bytes "\"\\u00`\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\\u00`\""))) (to-bytes "\"\\u00`\"")),
     (indent-case (runtime-bytes (to-bytes "\"\\u00`\"")) "" "  " (to-bytes "") False 7 "invalid escape sequence \"\\\\u00`\\\"\" in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u00`\"")) "P:" "\t" (to-bytes "") False 7 "invalid escape sequence \"\\\\u00`\\\"\" in string"),
     (indent-case (runtime-bytes (to-bytes "\"\\u00`\"")) "" "" (to-bytes "") False 7 "invalid escape sequence \"\\\\u00`\\\"\" in string")] 457
@@ -849,7 +852,7 @@ check-batch77: Unit -> Nat
 check-batch77 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"\"")) (to-bytes "\"\"")),
     (compact-case (runtime-bytes (to-bytes "\"\"")) (to-bytes "\"\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"\""))) (to-bytes "\"\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"\""))) (to-bytes "\"\"")),
     (indent-case (runtime-bytes (to-bytes "\"\"")) "" "  " (to-bytes "\"\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\"")) "P:" "\t" (to-bytes "\"\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"\"")) "" "" (to-bytes "\"\"") True 0 "")] 463
@@ -859,7 +862,7 @@ check-batch78: Unit -> Nat
 check-batch78 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"a\"")) (to-bytes "\"a\"")),
     (compact-case (runtime-bytes (to-bytes "\"a\"")) (to-bytes "\"a\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"a\""))) (to-bytes "\"a\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"a\""))) (to-bytes "\"a\"")),
     (indent-case (runtime-bytes (to-bytes "\"a\"")) "" "  " (to-bytes "\"a\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"a\"")) "P:" "\t" (to-bytes "\"a\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"a\"")) "" "" (to-bytes "\"a\"") True 0 "")] 469
@@ -869,7 +872,7 @@ check-batch79: Unit -> Nat
 check-batch79 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaa\"")) (to-bytes "\"aaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaa\"")) (to-bytes "\"aaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaa\""))) (to-bytes "\"aaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaa\""))) (to-bytes "\"aaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaa\"")) "" "" (to-bytes "\"aaaaaaa\"") True 0 "")] 475
@@ -879,7 +882,7 @@ check-batch80: Unit -> Nat
 check-batch80 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaa\"")) (to-bytes "\"aaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaa\"")) (to-bytes "\"aaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaa\""))) (to-bytes "\"aaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaa\""))) (to-bytes "\"aaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaa\"") True 0 "")] 481
@@ -889,7 +892,7 @@ check-batch81: Unit -> Nat
 check-batch81 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaa\"") True 0 "")] 487
@@ -899,7 +902,7 @@ check-batch82: Unit -> Nat
 check-batch82 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaa\"") True 0 "")] 493
@@ -909,7 +912,7 @@ check-batch83: Unit -> Nat
 check-batch83 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaa\"") True 0 "")] 499
@@ -919,7 +922,7 @@ check-batch84: Unit -> Nat
 check-batch84 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 505
@@ -929,7 +932,7 @@ check-batch85: Unit -> Nat
 check-batch85 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 511
@@ -939,7 +942,7 @@ check-batch86: Unit -> Nat
 check-batch86 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 517
@@ -949,7 +952,7 @@ check-batch87: Unit -> Nat
 check-batch87 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 523
@@ -959,7 +962,7 @@ check-batch88: Unit -> Nat
 check-batch88 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 529
@@ -969,7 +972,7 @@ check-batch89: Unit -> Nat
 check-batch89 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 535
@@ -979,7 +982,7 @@ check-batch90: Unit -> Nat
 check-batch90 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 541
@@ -989,7 +992,7 @@ check-batch91: Unit -> Nat
 check-batch91 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 547
@@ -999,7 +1002,7 @@ check-batch92: Unit -> Nat
 check-batch92 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 553
@@ -1009,7 +1012,7 @@ check-batch93: Unit -> Nat
 check-batch93 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 559
@@ -1019,7 +1022,7 @@ check-batch94: Unit -> Nat
 check-batch94 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 565
@@ -1029,7 +1032,7 @@ check-batch95: Unit -> Nat
 check-batch95 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 571
@@ -1039,7 +1042,7 @@ check-batch96: Unit -> Nat
 check-batch96 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 577
@@ -1049,7 +1052,7 @@ check-batch97: Unit -> Nat
 check-batch97 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 583
@@ -1059,7 +1062,7 @@ check-batch98: Unit -> Nat
 check-batch98 unit = first-failure [
     (valid-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (compact-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
-    (same-bytes (json-html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
+    (same-bytes (html-escape (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\""))) (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "  " (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "P:" "\t" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 ""),
     (indent-case (runtime-bytes (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"")) "" "" (to-bytes "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"") True 0 "")] 589

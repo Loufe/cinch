@@ -13,13 +13,16 @@
 --   * Interactive (`CINCH_GAME_INTERACTIVE=1`): opens an 800x600 SDL2 + OpenGL window
 --     polling `build/live/game.hotpatch.json` every frame while you play (WASD/Arrows,
 --     Space dash, R live rollback, Esc quit).
+import opengl as opengl
 import data/int as int
 import algebra/semigroup
 import data/bytes
 import data/machine
 import data/nat
-import effect/evolution
-import opengl
+import effect/evolution (
+  Module, error-message, evo-module-new, state-seed, state-repr, state-payload, rollback, call1,
+  call-state, watch-poll)
+import opengl (color4, mk-viewport, error-name, set-var, viewport-var, gl-clear-color-frame, gl-poll-error)
 import prim/machine
 import text/show
 
@@ -72,12 +75,12 @@ initial-v1-state =
   bit-or-i64 500 (wrapping-shl-i64 500 11)
 
 -- Render one OpenGL frame from the active hotpatched module's state & theme.
-render-frame: EvoModule -> I64 -> [Global, Foreign, IO] Unit
+render-frame: Module -> I64 -> [Global, Foreign, IO] Unit
 render-frame m frame = do
-  state <- evo-state-payload m
-  theme <- evo-call1 m "game_render_theme" state
-  fx <- evo-call1 m "game_visual_fx" state
-  hud <- evo-call1 m "game_read_hud" state
+  state <- state-payload m
+  theme <- call1 m "game_render_theme" state
+  fx <- call1 m "game_visual_fx" state
+  hud <- call1 m "game_read_hud" state
   let bg-rgb = bit-and-i64 (wrapping-shr-i64 theme 24) 16777215
   let ship-rgb = bit-and-i64 theme 16777215
   let bg-r = chan-f32 bg-rgb 16
@@ -112,32 +115,32 @@ render-frame m frame = do
     else ()
   gfx-present
 
-step-frames: EvoModule -> I64 -> I64 -> [Global, Foreign, IO] Unit
+step-frames: Module -> I64 -> I64 -> [Global, Foreign, IO] Unit
 step-frames m start-frame remaining =
   if le-i64 remaining 0 then ()
   else do
     input <- gfx-poll-input start-frame
-    _ <- evo-call-state m "game_tick" input
+    _ <- call-state m "game_tick" input
     render-frame m start-frame
     step-frames m (wrapping-add-i64 start-frame 1) (wrapping-sub-i64 remaining 1)
 
-interactive-loop: EvoModule -> String -> I64 -> [Global, Foreign, IO] Int
+interactive-loop: Module -> String -> I64 -> [Global, Foreign, IO] Int
 interactive-loop m manifest frame = do
-  case evo-watch-poll m manifest of
+  case watch-poll m manifest of
     Ok (Some ep) -> do
-      repr <- evo-state-repr m
+      repr <- state-repr m
       say ("[HOTPATCH] activated live epoch " <> int-to-string (int/from-i64 ep) <> " (state_repr=" <> int-to-string (int/from-i64 repr) <> ")")
     Ok None -> ()
-    Err e -> say ("[HOTPATCH] rejected (previous revision active): " <> evo-error-message e)
+    Err e -> say ("[HOTPATCH] rejected (previous revision active): " <> error-message e)
   input <- gfx-poll-input frame
   if ne-i64 (bit-and-i64 input 64) 0 then 0
     else do
       if ne-i64 (bit-and-i64 input 32) 0 then
-        case evo-rollback m of
+        case rollback m of
           Ok ep -> say ("[ROLLBACK] restored prior revision at epoch " <> int-to-string (int/from-i64 ep))
-          Err e -> say ("[ROLLBACK] refused: " <> evo-error-message e)
+          Err e -> say ("[ROLLBACK] refused: " <> error-message e)
         else ()
-      _ <- evo-call-state m "game_tick" input
+      _ <- call-state m "game_tick" input
       render-frame m frame
       interactive-loop m manifest (wrapping-add-i64 frame 1)
 
@@ -151,60 +154,60 @@ run-headless-showcase = do
     False -> do
       set-var viewport-var (mk-viewport 0 0 320 240)
       m <- evo-module-new "neon-arena"
-      _ <- evo-state-seed m 1 initial-v1-state
+      _ <- state-seed m 1 initial-v1-state
 
       -- Stage 1: Revision 1 (Neon Emerald Arena, state_repr = 1)
-      _ <- evo-watch-poll m "build/v1/game.hotpatch.json"
+      _ <- watch-poll m "build/v1/game.hotpatch.json"
       step-frames m 1 12
-      pay1 <- evo-state-payload m
-      hud1 <- evo-call1 m "game_read_hud" pay1
+      pay1 <- state-payload m
+      hud1 <- call1 m "game_read_hud" pay1
       let score1 = bit-and-i64 (wrapping-shr-i64 hud1 16) 65535
       hash1 <- gfx-fb-hash
       _ <- dump-frame "frames/01_v1_neon_emerald.ppm"
-      repr1 <- evo-state-repr m
+      repr1 <- state-repr m
       say ("[Stage 1: V1 Neon Emerald] repr=" <> int-to-string (int/from-i64 repr1) <> " score=" <> int-to-string (int/from-i64 score1) <> " fb_hash=" <> int-to-string (int/from-i64 hash1))
 
       -- Stage 2: Live Same-Schema Hot-Swap -> Revision 2 (Cyberpunk Hyperdrive, state_repr = 1)
-      _ <- evo-watch-poll m "build/v2/game.hotpatch.json"
+      _ <- watch-poll m "build/v2/game.hotpatch.json"
       step-frames m 13 12
-      pay2 <- evo-state-payload m
-      hud2 <- evo-call1 m "game_read_hud" pay2
+      pay2 <- state-payload m
+      hud2 <- call1 m "game_read_hud" pay2
       let score2 = bit-and-i64 (wrapping-shr-i64 hud2 16) 65535
       hash2 <- gfx-fb-hash
       _ <- dump-frame "frames/02_v2_cyberpunk_hyperdrive.ppm"
-      repr2 <- evo-state-repr m
+      repr2 <- state-repr m
       say ("[Stage 2: V2 Cyberpunk Swap] repr=" <> int-to-string (int/from-i64 repr2) <> " score=" <> int-to-string (int/from-i64 score2) <> " fb_hash=" <> int-to-string (int/from-i64 hash2))
 
       -- Stage 3: Live Checked Schema Migration -> Revision 3 (Solar Overdrive, state_repr 1 -> 2)
-      _ <- evo-watch-poll m "build/v3/game.hotpatch.json"
+      _ <- watch-poll m "build/v3/game.hotpatch.json"
       step-frames m 25 12
-      pay3 <- evo-state-payload m
-      hud3 <- evo-call1 m "game_read_hud" pay3
+      pay3 <- state-payload m
+      hud3 <- call1 m "game_read_hud" pay3
       let score3 = bit-and-i64 (wrapping-shr-i64 hud3 16) 65535
       let shield3 = bit-and-i64 (wrapping-shr-i64 hud3 8) 255
       let combo3 = bit-and-i64 hud3 255
       hash3 <- gfx-fb-hash
       _ <- dump-frame "frames/03_v3_solar_overdrive_migrated.ppm"
-      repr3 <- evo-state-repr m
+      repr3 <- state-repr m
       say ("[Stage 3: V3 Schema Migration 1->2] repr=" <> int-to-string (int/from-i64 repr3) <> " score=" <> int-to-string (int/from-i64 score3) <> " shield=" <> int-to-string (int/from-i64 shield3) <> " combo=" <> int-to-string (int/from-i64 combo3) <> " fb_hash=" <> int-to-string (int/from-i64 hash3))
 
       -- Stage 4: Live Authorized Rollback (GameStateV2 %1 -> GameStateV1, repr 2 -> 1)
-      rb <- evo-rollback m
+      rb <- rollback m
       step-frames m 37 4
-      pay4 <- evo-state-payload m
-      hud4 <- evo-call1 m "game_read_hud" pay4
+      pay4 <- state-payload m
+      hud4 <- call1 m "game_read_hud" pay4
       let score4 = bit-and-i64 (wrapping-shr-i64 hud4 16) 65535
       hash4 <- gfx-fb-hash
       _ <- dump-frame "frames/04_rollback_v2_restored.ppm"
       err <- gl-poll-error
-      repr4 <- evo-state-repr m
-      say ("[Stage 4: Live Rollback 2->1] repr=" <> int-to-string (int/from-i64 repr4) <> " score=" <> int-to-string (int/from-i64 score4) <> " fb_hash=" <> int-to-string (int/from-i64 hash4) <> " gl=" <> gl-error-name err)
+      repr4 <- state-repr m
+      say ("[Stage 4: Live Rollback 2->1] repr=" <> int-to-string (int/from-i64 repr4) <> " score=" <> int-to-string (int/from-i64 score4) <> " fb_hash=" <> int-to-string (int/from-i64 hash4) <> " gl=" <> error-name err)
       gfx-shutdown
 
       let distinct = ne-i64 hash1 hash2 && ne-i64 hash2 hash3 && ne-i64 hash3 hash4
       let scores-ok = eq-i64 score1 120 && eq-i64 score2 420 && eq-i64 shield3 10 && gt-i64 score4 score3
       case rb of
-        Ok _ -> if distinct && scores-ok && gl-is-ok err then 0 else 2
+        Ok _ -> if distinct && scores-ok && opengl/is-ok err then 0 else 2
         Err _ -> 3
 
 main: [Global, Foreign, IO] Int
@@ -214,7 +217,7 @@ main =
     if lt-i64 rc 0 then 1
       else do
         m <- evo-module-new "neon-arena"
-        _ <- evo-state-seed m 1 initial-v1-state
+        _ <- state-seed m 1 initial-v1-state
         say "Interactive Cinch Live-Hotpatch Arena started! Polling build/live/game.hotpatch.json..."
         code <- interactive-loop m "build/live/game.hotpatch.json" 1
         gfx-shutdown

@@ -1,6 +1,9 @@
 
-import crypto/tls
-import crypto/x509
+import crypto/tls as tls
+import crypto/tls (
+  load-x509-key-pair, config-default, config-with-server-name, config-with-roots,
+  config-with-certificate, config-with-now)
+import crypto/x509 (cert-pool-new, cert-pool-append-pem)
 import data/bool
 import data/bytes
 import data/list
@@ -8,17 +11,20 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/concurrent
-import effect/http
-import effect/http/server
-import effect/net
+import effect/http (
+  BodyTooLarge, TooManyRedirects, SsrfBlocked, RedirectDowngrade, Response, status, body,
+  options-default, options-with-redirect, options-with-ssrf, options-with-retry, options-with-tls,
+  options-with-decompress, send-url, get-with, post)
+import effect/http/server (server-config-default, handler-pure, serve-tls-listener-n)
+import effect/net (Listener, listen, listener-addr, listener-close)
 import net/http/client/policy
-import text/http
+import text/http (status-found, response-redirect)
 import text/show (nat-to-string)
 
-body-eq: HttpResponse -> String -> Bool
-body-eq r want = case from-bytes (http-body r) of
+body-eq: Response -> String -> Bool
+body-eq r want = case from-bytes (body r) of
   Some s -> s == want
   None -> False
 
@@ -41,125 +47,125 @@ parse-dec-from b i n acc =
     if c >= 48 && c <= 57 then parse-dec-from b (i + 1) n (acc * 10 + (if 48 <= c then c - 48 else 0))
     else acc
 
-server-tls-cfg: Unit -> Option TlsConfig
-server-tls-cfg _ = case tls-load-x509-key-pair (to-bytes __CHAIN_PEM__) (to-bytes __KEY_PEM__) of
+server-tls-cfg: Unit -> Option tls/Config
+server-tls-cfg _ = case load-x509-key-pair (to-bytes __CHAIN_PEM__) (to-bytes __KEY_PEM__) of
   Err _ -> None
-  Ok cert -> Some (tls-config-with-certificate cert tls-config-default)
+  Ok cert -> Some (config-with-certificate cert config-default)
 
-client-tls-cfg: Unit -> TlsConfig
+client-tls-cfg: Unit -> tls/Config
 client-tls-cfg _ =
   let pool = case cert-pool-append-pem cert-pool-new (to-bytes __ROOT_PEM__) of (p, _) -> p in
-  tls-config-with-now 1700003600
-    (tls-config-with-roots pool
-      (tls-config-with-server-name "ecdsa.test" tls-config-default))
+  config-with-now 1700003600
+    (config-with-roots pool
+      (config-with-server-name "ecdsa.test" config-default))
 
 run-tls-downgrade-check: forall r. Listener -> Nat
   -> [Async r, IO r, Cancel r, Diverge] Result Int (Int, Int)
 run-tls-downgrade-check listener port = withScope (\sc -> do
   t-srv <- spawn sc (\() -> case server-tls-cfg () of
-    None -> case net-listener-close listener of _ -> Err 1
+    None -> case listener-close listener of _ -> Err 1
     Some srv-tls ->
-      let h = http-handler-pure (\_ -> http-response-redirect status-found "http://127.0.0.1:8080/plain") in
-      let sres = http-serve-tls-listener-n http-server-config-default srv-tls listener 1 h in
-      case net-listener-close listener of
+      let h = handler-pure (\_ -> response-redirect status-found "http://127.0.0.1:8080/plain") in
+      let sres = serve-tls-listener-n server-config-default srv-tls listener 1 h in
+      case listener-close listener of
         _ -> case sres of
           Ok 1 -> Ok 1
           _ -> Err 1)
   t-cli <- spawn sc (\() ->
-    let cli-base = http-options-with-ssrf (ssrf-policy-allow-loopback ())
-          (http-options-with-retry (retry-policy-none ()) http-options-default) in
-    let tls-opts = http-options-with-tls (client-tls-cfg ()) cli-base in
+    let cli-base = options-with-ssrf (ssrf-policy-allow-loopback ())
+          (options-with-retry (retry-policy-none ()) options-default) in
+    let tls-opts = options-with-tls (client-tls-cfg ()) cli-base in
     let url = concat-all ["https://127.0.0.1:", nat-to-string port, "/secure"] in
-    case http-get-with tls-opts url of
-      Err HttpRedirectDowngrade -> Ok 1
+    case get-with tls-opts url of
+      Err RedirectDowngrade -> Ok 1
       _ -> Err 2)
   joinAllOrCancel sc t-srv t-cli)
 
 #[diverges]
 main: [Async r, IO r, Cancel r] Int
 main = let base-opts = (
-    http-options-with-ssrf (ssrf-policy-allow-loopback ())
-      (http-options-with-retry (retry-policy-none ()) http-options-default)) in
+    options-with-ssrf (ssrf-policy-allow-loopback ())
+      (options-with-retry (retry-policy-none ()) options-default)) in
 
   -- 1. 301 POST -> GET, body dropped, cross-origin Authorization/Cookie/Proxy-Authorization stripped, X-Keep kept
-  let c1 = (case http-send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r301"
+  let c1 = (case send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r301"
         [("Authorization", "Bearer secret"), ("Cookie", "sid=xyz"), ("Proxy-Authorization", "Basic abc"), ("X-Keep", "yes")]
         (Some (to-bytes "secret-body")) of
       Ok r ->
-        if http-status r == 200
+        if status r == 200
           && body-eq r "line=GET /from301 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body="
         then 0 else 1
       Err _ -> 1) in
 
   -- 2. 303 PUT -> GET, body dropped
-  let c2 = (case http-send-url base-opts "PUT" "http://127.0.0.1:__PREDIR__/r303"
+  let c2 = (case send-url base-opts "PUT" "http://127.0.0.1:__PREDIR__/r303"
         [("X-Keep", "yes")] (Some (to-bytes "put-data")) of
       Ok r ->
-        if http-status r == 200
+        if status r == 200
           && body-eq r "line=GET /from303 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body="
         then 0 else 2
       Err _ -> 2) in
 
   -- 3. 307 POST preserves method and body (still strips cross-origin Authorization)
-  let c3 = (case http-send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r307"
+  let c3 = (case send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r307"
         [("Authorization", "Bearer tok"), ("X-Keep", "yes")] (Some (to-bytes "keep-me")) of
       Ok r ->
-        if http-status r == 200
+        if status r == 200
           && body-eq r "line=POST /from307 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body=keep-me"
         then 0 else 4
       Err _ -> 4) in
 
   -- 4. 308 POST preserves method and body
-  let c4 = (case http-send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r308"
+  let c4 = (case send-url base-opts "POST" "http://127.0.0.1:__PREDIR__/r308"
         [("X-Keep", "yes")] (Some (to-bytes "keep-308")) of
       Ok r ->
-        if http-status r == 200
+        if status r == 200
           && body-eq r "line=POST /from308 HTTP/1.1|auth=false|cookie=false|pauth=false|keep=true|body=keep-308"
         then 0 else 8
       Err _ -> 8) in
 
   -- 5. SSRF blocked on redirect to cloud metadata 169.254.169.254
-  let c5 = (case http-get-with base-opts "http://127.0.0.1:__PREDIR__/rssrf" of
-      Err HttpSsrfBlocked -> 0
+  let c5 = (case get-with base-opts "http://127.0.0.1:__PREDIR__/rssrf" of
+      Err SsrfBlocked -> 0
       _ -> 16) in
 
   -- 6. Max redirect hops enforced (limit = 2)
-  let hop-opts = http-options-with-redirect (redirect-policy-with-max-hops (redirect-policy-default ()) 2) base-opts in
-  let c6 = (case http-get-with hop-opts "http://127.0.0.1:__PREDIR__/loop" of
-      Err HttpTooManyRedirects -> 0
+  let hop-opts = options-with-redirect (redirect-policy-with-max-hops (redirect-default ()) 2) base-opts in
+  let c6 = (case get-with hop-opts "http://127.0.0.1:__PREDIR__/loop" of
+      Err TooManyRedirects -> 0
       _ -> 32) in
 
   -- 7. Direct SSRF blocked under default SsrfPolicy (loopback + metadata)
-  let c7 = (case http-get-with http-options-default "http://169.254.169.254/latest/meta-data/" of
-      Err HttpSsrfBlocked -> 0
+  let c7 = (case get-with options-default "http://169.254.169.254/latest/meta-data/" of
+      Err SsrfBlocked -> 0
       _ -> 64) in
 
   -- 8. Retry safety: GET retries 503 and recovers; POST does NOT retry 503!
   let retry-opts = (
-    http-options-with-retry
-      (retry-policy-with-backoff (retry-policy-with-max-retries (retry-policy-default ()) 3) 0 0)
+    options-with-retry
+      (retry-policy-with-backoff (retry-policy-with-max-retries (retry-default ()) 3) 0 0)
       base-opts) in
-  let c8 = (case http-get-with retry-opts "http://127.0.0.1:__PRGET__/flaky" of
-      Ok r -> if http-status r == 200 && body-eq r "recovered" then 0 else 128
+  let c8 = (case get-with retry-opts "http://127.0.0.1:__PRGET__/flaky" of
+      Ok r -> if status r == 200 && body-eq r "recovered" then 0 else 128
       Err _ -> 128) in
-  let c9 = (case http-post retry-opts "http://127.0.0.1:__PRPOST__/submit" "text/plain" (to-bytes "once") of
-      Ok r -> if http-status r == 503 then 0 else 1
+  let c9 = (case post retry-opts "http://127.0.0.1:__PRPOST__/submit" "text/plain" (to-bytes "once") of
+      Ok r -> if status r == 503 then 0 else 1
       Err _ -> 1) in
 
   -- 9. Bounded gzip auto-decompression (succeeds within policy, rejects over policy cap)
-  let c10 = (case http-get-with base-opts "http://127.0.0.1:__PGZOK__/gz" of
-      Ok r -> if http-status r == 200 && body-eq r "hello gzip world" then 0 else 2
+  let c10 = (case get-with base-opts "http://127.0.0.1:__PGZOK__/gz" of
+      Ok r -> if status r == 200 && body-eq r "hello gzip world" then 0 else 2
       Err _ -> 2) in
-  let tight-gz-opts = http-options-with-decompress (DecompressPolicy 8 100 0) base-opts in
-  let c11 = (case http-get-with tight-gz-opts "http://127.0.0.1:__PGZCAP__/gz" of
-      Err HttpBodyTooLarge -> 0
+  let tight-gz-opts = options-with-decompress (DecompressPolicy 8 100 0) base-opts in
+  let c11 = (case get-with tight-gz-opts "http://127.0.0.1:__PGZCAP__/gz" of
+      Err BodyTooLarge -> 0
       _ -> 4) in
 
   -- 10. Live TLS 1.3 HTTPS -> HTTP redirect downgrade blocked!
-  let c12 = (case net-listen "127.0.0.1" 0 of
+  let c12 = (case listen "127.0.0.1" 0 of
       Err _ -> 8
-      Ok listener -> case net-listener-addr listener of
-        Err _ -> case net-listener-close listener of _ -> 8
+      Ok listener -> case listener-addr listener of
+        Err _ -> case listener-close listener of _ -> 8
         Ok addr ->
           let port = parse-addr-port addr in
           case run-tls-downgrade-check listener port of

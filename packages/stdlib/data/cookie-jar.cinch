@@ -14,17 +14,21 @@
 -- path first by text order, then oldest, then first set) with the jar that has dropped expired cookies and
 -- recorded the access. Times are Unix seconds and are passed in, so the jar is deterministic.
 
+import text/cookie as cookie
+import text/url as url
 import data/bool as bool
 import data/bytes
 import data/list
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
-import text/cookie
-import text/punycode (punycode-to-ascii)
-import text/url (Url, url-scheme, url-host, url-path)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import text/cookie (
+  Cookie, name, value, quoted, expires, max-age, secure, http-only, same-site, SameSite, SameSiteUnset,
+  SameSiteDefault, SameSiteLax, SameSiteStrict, is-ipv4, ascii-lower)
+import text/punycode (to-ascii)
+import text/url (Url)
 
-export CookieJar (..), cookie-jar-new, jar-set-cookies, jar-cookies, jar-set-cookies-url, jar-cookies-url, jar-size
+export CookieJar (..), new, set-cookies, cookies, set-cookies-url, cookies-url, size
 
 -- | A stored cookie: name, value, whether quoted, domain, path, SameSite text, Secure, HttpOnly, whether it
 -- persists, whether it is host-only, expiry, creation time, last access time and creation sequence number.
@@ -38,12 +42,12 @@ data CookieJar
   | CookieJar: Option (String -> String) -> List (String, List Entry) -> Nat -> CookieJar
 
 -- | An empty jar, optionally with a public suffix function (domain to its public suffix).
-cookie-jar-new: Option (String -> String) -> CookieJar
-cookie-jar-new psl = CookieJar psl Nil 0
+new: Option (String -> String) -> CookieJar
+new psl = CookieJar psl Nil 0
 
 -- | How many cookies the jar holds.
-jar-size: CookieJar -> Nat
-jar-size jar = case jar of CookieJar psl groups seq -> count-groups groups 0
+size: CookieJar -> Nat
+size jar = case jar of CookieJar psl groups seq -> count-groups groups 0
 
 -- | Entries across groups.
 count-groups: List (String, List Entry) -> Nat -> Nat
@@ -65,7 +69,7 @@ minus a b = if b <= a then a - b else 0
 
 -- | n bytes from an offset, copied.
 slice: Bytes -> Nat -> Nat -> Bytes
-slice b o n = let out = new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
+slice b o n = let out = bytes/new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
 
 -- | Bytes as text (empty when not UTF-8).
 text: Bytes -> String
@@ -123,15 +127,15 @@ canonical-host host =
     None -> None
     Some b ->
       let trimmed = if len b > 0 && at b (minus (len b) 1) == 46 then slice b 0 (minus (len b) 1) else b in
-      (case punycode-to-ascii (text trimmed) of
+      (case to-ascii (text trimmed) of
         Err e -> None
-        Ok ascii -> (case cookie-ascii-lower ascii of
+        Ok ascii -> (case ascii-lower ascii of
           Some lower -> Some lower
           None -> Some ""))
 
 -- | Whether a host is an IP address (anything with ":" or "%", or dotted-decimal IPv4).
 is-ip: String -> Bool
-is-ip host = let b = to-bytes host in bool/not (no-byte b 58) || bool/not (no-byte b 37) || cookie-is-ipv4 host
+is-ip host = let b = to-bytes host in bool/not (no-byte b 58) || bool/not (no-byte b 37) || is-ipv4 host
 
 -- | Whether s ends with "." and the suffix (and is longer than it).
 dot-suffix: String -> String -> Bool
@@ -182,7 +186,7 @@ domain-and-type psl host domain =
     let b0 = to-bytes domain in
     let b = if at b0 0 == 46 then slice b0 1 (minus (len b0) 1) else b0 in
     if len b == 0 || at b 0 == 46 then None
-    else case cookie-ascii-lower (text b) of
+    else case ascii-lower (text b) of
       None -> None
       Some d ->
         let db = to-bytes d in
@@ -221,17 +225,17 @@ data Change
 -- | The change a cookie makes for a host at a time.
 change-of: Option (String -> String) -> Cookie -> Int -> String -> String -> Change
 change-of psl c now def-path host =
-  let cp = to-bytes (cookie-path c) in
-  let path = if len cp == 0 || bool/not (at cp 0 == 47) then def-path else cookie-path c in
-  case domain-and-type psl host (cookie-domain c) of
+  let cp = to-bytes (cookie/path c) in
+  let path = if len cp == 0 || bool/not (at cp 0 == 47) then def-path else cookie/path c in
+  case domain-and-type psl host (cookie/domain c) of
     None -> Skip
     Some dt -> (case dt of
       (domain, host-only) ->
-        let id = concat-all [domain, ";", path, ";", cookie-name c] in
-        let make = Entry (cookie-name c) (cookie-value c) (cookie-quoted c) domain path (same-site-text (cookie-same-site c)) (cookie-secure c) (cookie-http-only c) in
-        if cookie-max-age c < 0 then Remove id
-        else if cookie-max-age c > 0 then Store (make True host-only (now + cookie-max-age c) 0 0 0)
-        else (case cookie-expires c of
+        let id = concat-all [domain, ";", path, ";", name c] in
+        let make = Entry (name c) (value c) (quoted c) domain path (same-site-text (same-site c)) (secure c) (http-only c) in
+        if max-age c < 0 then Remove id
+        else if max-age c > 0 then Store (make True host-only (now + max-age c) 0 0 0)
+        else (case expires c of
           None -> Store (make False host-only end-of-time 0 0 0)
           Some t -> if t <= now then Remove id else Store (make True host-only t 0 0 0)))
 
@@ -263,8 +267,8 @@ path-match cookie-path request =
 -- ---------------------------------------------------------------------
 
 -- | Store the cookies a response to scheme://host/path set at a time.
-jar-set-cookies: CookieJar -> String -> String -> String -> List Cookie -> Int -> CookieJar
-jar-set-cookies jar scheme host path cookies now = case cookies of
+set-cookies: CookieJar -> String -> String -> String -> List Cookie -> Int -> CookieJar
+set-cookies jar scheme host path cookies now = case cookies of
   Nil -> jar
   other ->
     if bool/not (scheme == "http" || scheme == "https") then jar
@@ -336,8 +340,8 @@ drop-group groups key = case groups of
 
 -- | The cookies to send with a request to scheme://host/path at a time, and the jar after dropping expired
 -- cookies and recording the access.
-jar-cookies: CookieJar -> String -> String -> String -> Int -> (List Cookie, CookieJar)
-jar-cookies jar scheme host path now =
+cookies: CookieJar -> String -> String -> String -> Int -> (List Cookie, CookieJar)
+cookies jar scheme host path now =
   if bool/not (scheme == "http" || scheme == "https") then (Nil, jar)
   else case canonical-host host of
     None -> (Nil, jar)
@@ -408,9 +412,9 @@ quoted-cookie: String -> String -> Bool -> Cookie
 quoted-cookie n v q = Cookie n v q "" "" None "" 0 False False SameSiteUnset False "" Nil
 
 -- | Store the cookies a response from a URL set at a time.
-jar-set-cookies-url: CookieJar -> Url -> List Cookie -> Int -> CookieJar
-jar-set-cookies-url jar u cookies now = jar-set-cookies jar (text (url-scheme u)) (text (url-host u)) (text (url-path u)) cookies now
+set-cookies-url: CookieJar -> Url -> List Cookie -> Int -> CookieJar
+set-cookies-url jar u cookies now = set-cookies jar (text (url/scheme u)) (text (url/host u)) (text (url/path u)) cookies now
 
 -- | The cookies to send with a request to a URL at a time, and the next jar.
-jar-cookies-url: CookieJar -> Url -> Int -> (List Cookie, CookieJar)
-jar-cookies-url jar u now = jar-cookies jar (text (url-scheme u)) (text (url-host u)) (text (url-path u)) now
+cookies-url: CookieJar -> Url -> Int -> (List Cookie, CookieJar)
+cookies-url jar u now = cookies jar (text (url/scheme u)) (text (url/host u)) (text (url/path u)) now

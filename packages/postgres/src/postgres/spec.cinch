@@ -11,11 +11,20 @@
 --   * Model P4 (`migration-spec`): 2-node concurrent advisory-lock migration
 --     runner with mid-DDL rollback/disconnect fault refining `AbstractLinearMigration`.
 
+import postgres/kernel as kernel
 import data/bool
 import data/machine
 import data/nat
 import data/option
-import postgres/kernel
+import postgres/kernel (
+  Connecting, AuthSaslInit, AuthSaslFinal, AuthVerified, StartupParams, Ready, PipelineBusy, CopyIn,
+  TxIdle, TxFailed, RecvAuthSasl, SendSaslInitial, RecvAuthSaslContinue, SendSaslResponse,
+  RecvAuthSaslFinalVerified, RecvAuthOkAfterSasl, RecvReadyIdle, RecvReadyFailed, SendPipelineStep,
+  SendSync, RecvErrorResponse, RecvCopyInStart, SendCopyDone, ExecListen, ExecSetGuc, ConnState,
+  conn-init, step-wire, KeepClean, UnlistenAndKeep, ResetGucAndKeep, DiscardAllAndKeep,
+  RollbackAndDiscard, DestroyConn, decide-pg-checkin, ApplyingDdl, MigrationClusterState,
+  migration-cluster-init, step-migrator-acquire, step-migrator-begin-ddl, step-migrator-commit-ddl,
+  step-migrator-fail-ddl, step-migrator-release)
 import relation/eq ((==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
@@ -53,7 +62,7 @@ module pipeline-spec
 
   -- | Concrete pipelined Extended Query + `CopyIn` state driven by `step-wire`.
   data PgPipelineModelState = {
-    conn: PgConnState,
+    conn: ConnState,
     unsynced-ops: Nat,
     batches-done: Nat,
     fault-left: Nat,
@@ -64,9 +73,9 @@ module pipeline-spec
   -- | Start from an already-authenticated `WireReady` connection.
   pipe-init: PgPipelineModelState
   pipe-init = PgPipelineModelState {
-    conn = PgConnState {
-      wire-phase = WireReady,
-      tx-status = PgTxIdle,
+    conn = ConnState {
+      wire-phase = Ready,
+      tx-status = TxIdle,
       pending-syncs = 0,
       pipeline-aborted = False,
       dirty-listen = False,
@@ -88,7 +97,7 @@ module pipeline-spec
   pipe-send-step: PgPipelineModelState -> Option PgPipelineModelState
   pipe-send-step s =
     if s.batches-done + u8-to-nat s.conn.pending-syncs >= 2 || s.unsynced-ops >= 1 then None
-    else case step-wire s.conn EvSendPipelineStep of
+    else case step-wire s.conn SendPipelineStep of
       Some next -> Some (PgPipelineModelState { ..s, conn = next, unsynced-ops = s.unsynced-ops + 1 })
       None -> None
 
@@ -96,16 +105,16 @@ module pipeline-spec
   pipe-send-sync: PgPipelineModelState -> Option PgPipelineModelState
   pipe-send-sync s =
     if s.batches-done + u8-to-nat s.conn.pending-syncs >= 2 then None
-    else if s.conn.wire-phase /= WireReady && s.unsynced-ops == 0 then None
-    else case step-wire s.conn EvSendSync of
+    else if s.conn.wire-phase /= Ready && s.unsynced-ops == 0 then None
+    else case step-wire s.conn SendSync of
       Some next -> Some (PgPipelineModelState { ..s, conn = next, unsynced-ops = 0 })
       None -> None
 
   -- | Enter `COPY ... FROM STDIN` on a synced query and finish via `CopyDone`.
   pipe-copy-in-start: PgPipelineModelState -> Option PgPipelineModelState
   pipe-copy-in-start s =
-    if not s.copy-used-in-batch && s.conn.wire-phase == WirePipelineBusy && s.conn.pending-syncs > 0 && s.unsynced-ops == 0 && not s.conn.pipeline-aborted then
-      case step-wire s.conn EvRecvCopyInStart of
+    if not s.copy-used-in-batch && s.conn.wire-phase == PipelineBusy && s.conn.pending-syncs > 0 && s.unsynced-ops == 0 && not s.conn.pipeline-aborted then
+      case step-wire s.conn RecvCopyInStart of
         Some next -> Some (PgPipelineModelState { ..s, conn = next, copy-used-in-batch = True })
         None -> None
     else None
@@ -113,8 +122,8 @@ module pipeline-spec
   -- | Finish `WireCopyIn` with `EvSendCopyDone`.
   pipe-copy-in-done: PgPipelineModelState -> Option PgPipelineModelState
   pipe-copy-in-done s =
-    if s.conn.wire-phase == WireCopyIn then
-      case step-wire s.conn EvSendCopyDone of
+    if s.conn.wire-phase == CopyIn then
+      case step-wire s.conn SendCopyDone of
         Some next -> Some (PgPipelineModelState { ..s, conn = next })
         None -> None
     else None
@@ -123,8 +132,8 @@ module pipeline-spec
   pipe-recv-err: PgPipelineModelState -> Option PgPipelineModelState
   pipe-recv-err s =
     let fl = s.fault-left in
-    if fl > 0 && s.conn.wire-phase == WirePipelineBusy && s.conn.pending-syncs > 0 then
-      case step-wire s.conn EvRecvErrorResponse of
+    if fl > 0 && s.conn.wire-phase == PipelineBusy && s.conn.pending-syncs > 0 then
+      case step-wire s.conn RecvErrorResponse of
         Some next -> Some (PgPipelineModelState { ..s, conn = next, fault-left = fl - 1 })
         None -> None
     else None
@@ -132,11 +141,11 @@ module pipeline-spec
   -- | Receive matching `ReadyForQuery` (`'Z'`) barrier from server.
   pipe-recv-rfq: PgPipelineModelState -> Option PgPipelineModelState
   pipe-recv-rfq s =
-    if s.conn.wire-phase == WirePipelineBusy && s.conn.pending-syncs > 0 && s.unsynced-ops == 0 then
-      let evt = if s.conn.pipeline-aborted then EvRecvReadyFailed else EvRecvReadyIdle in
+    if s.conn.wire-phase == PipelineBusy && s.conn.pending-syncs > 0 && s.unsynced-ops == 0 then
+      let evt = if s.conn.pipeline-aborted then RecvReadyFailed else RecvReadyIdle in
       case step-wire s.conn evt of
         Some next ->
-          let bad = (next.wire-phase == WireReady && (next.pending-syncs /= 0 || next.pipeline-aborted)) in
+          let bad = (next.wire-phase == Ready && (next.pending-syncs /= 0 || next.pipeline-aborted)) in
           Some (PgPipelineModelState {
             ..s,
             conn = next,
@@ -150,7 +159,7 @@ module pipeline-spec
   -- | Terminal idle self-loop once 2 batches complete.
   pipe-done-idle: PgPipelineModelState -> Option PgPipelineModelState
   pipe-done-idle s =
-    if s.conn.wire-phase == WireReady && s.batches-done >= 2 then Some s else None
+    if s.conn.wire-phase == Ready && s.batches-done >= 2 then Some s else None
 
   -- | Concrete Extended Query pipeline + `COPY` TLA+ machine.
   machine PgExtendedPipelineMachine
@@ -174,13 +183,13 @@ module pipeline-spec
   pgPipelineSafety: PgPipelineModelState -> Bool
   pgPipelineSafety s =
     not s.illegal-desync
-    && (s.conn.wire-phase /= WireReady || (s.conn.pending-syncs == 0 && not s.conn.pipeline-aborted))
-    && (s.conn.wire-phase /= WireCopyIn || s.conn.pending-syncs > 0)
+    && (s.conn.wire-phase /= Ready || (s.conn.pending-syncs == 0 && not s.conn.pipeline-aborted))
+    && (s.conn.wire-phase /= CopyIn || s.conn.pending-syncs > 0)
 
   -- | Liveness (`GF WireReady`): under fair `Sync`/`CopyDone`/`ReadyForQuery`, every pipeline settles to `WireReady`.
   #[liveness(PgExtendedPipelineMachine)]
   pgPipelineSettlesReady: PgPipelineModelState -> Bool
-  pgPipelineSettlesReady s = s.conn.wire-phase == WireReady && s.conn.pending-syncs == 0
+  pgPipelineSettlesReady s = s.conn.wire-phase == Ready && s.conn.pending-syncs == 0
 
 -- | Model P2: SASL SCRAM-SHA-256/-PLUS mutual authentication state machine over `step-wire`,
 -- proving rogue servers injecting premature `AuthenticationOk` can never bypass `ServerSignature`.
@@ -214,7 +223,7 @@ module sasl-spec
 
   -- | Concrete SASL handshake model state with rogue premature `AuthenticationOk` probe.
   data PgSaslModelState = {
-    conn: PgConnState,
+    conn: ConnState,
     server-sig-verified: Bool,
     bypass-succeeded: Bool,
     rogue-probes-left: Nat,
@@ -223,7 +232,7 @@ module sasl-spec
   -- | Initial `WireConnecting` state.
   sasl-model-init: PgSaslModelState
   sasl-model-init = PgSaslModelState {
-    conn = pg-conn-init,
+    conn = conn-init,
     server-sig-verified = False,
     bypass-succeeded = False,
     rogue-probes-left = 1,
@@ -232,25 +241,25 @@ module sasl-spec
   -- | Abstraction projection onto `AbstractVerifiedAuth`.
   #[refines(AbstractVerifiedAuth)]
   sasl-view: PgSaslModelState -> AbsAuthState
-  sasl-view s = AbsAuthState { ready = s.conn.wire-phase == WireReady }
+  sasl-view s = AbsAuthState { ready = s.conn.wire-phase == Ready }
 
   -- | Begin SASL SCRAM handshake (`StartupMessage` -> `AuthenticationSASL` -> `SASLInitialResponse`).
   sasl-step-begin: PgSaslModelState -> Option PgSaslModelState
   sasl-step-begin s =
-    if s.conn.wire-phase /= WireConnecting then None
-    else case step-wire s.conn EvRecvAuthSasl of
+    if s.conn.wire-phase /= Connecting then None
+    else case step-wire s.conn RecvAuthSasl of
       None -> None
-      Some c1 -> case step-wire c1 EvSendSaslInitial of
+      Some c1 -> case step-wire c1 SendSaslInitial of
         None -> None
         Some c2 -> Some (PgSaslModelState { ..s, conn = c2 })
 
   -- | Receive `AuthenticationSASLContinue` and send `SASLResponse`.
   sasl-step-continue: PgSaslModelState -> Option PgSaslModelState
   sasl-step-continue s =
-    if s.conn.wire-phase /= WireAuthSaslInit then None
-    else case step-wire s.conn EvRecvAuthSaslContinue of
+    if s.conn.wire-phase /= AuthSaslInit then None
+    else case step-wire s.conn RecvAuthSaslContinue of
       None -> None
-      Some c1 -> case step-wire c1 EvSendSaslResponse of
+      Some c1 -> case step-wire c1 SendSaslResponse of
         None -> None
         Some c2 -> Some (PgSaslModelState { ..s, conn = c2 })
 
@@ -259,8 +268,8 @@ module sasl-spec
   sasl-step-rogue-auth-ok s =
     let probes = s.rogue-probes-left in
     if probes == 0 then None
-    else if s.conn.wire-phase == WireAuthSaslInit || s.conn.wire-phase == WireAuthSaslFinal then
-      case step-wire s.conn EvRecvAuthOkAfterSasl of
+    else if s.conn.wire-phase == AuthSaslInit || s.conn.wire-phase == AuthSaslFinal then
+      case step-wire s.conn RecvAuthOkAfterSasl of
         Some leaked ->
           Some (PgSaslModelState {
             ..s,
@@ -275,20 +284,20 @@ module sasl-spec
   -- | Verify constant-time `ServerSignature` (`AuthenticationSASLFinal` `'R'` code 12).
   sasl-step-verify-final: PgSaslModelState -> Option PgSaslModelState
   sasl-step-verify-final s =
-    if s.conn.wire-phase /= WireAuthSaslFinal then None
-    else case step-wire s.conn EvRecvAuthSaslFinalVerified of
+    if s.conn.wire-phase /= AuthSaslFinal then None
+    else case step-wire s.conn RecvAuthSaslFinalVerified of
       None -> None
       Some c1 -> Some (PgSaslModelState { ..s, conn = c1, server-sig-verified = True })
 
   -- | Receive `AuthenticationOk` after verified `AuthenticationSASLFinal`, then `ReadyForQuery` (`'Z'`).
   sasl-step-finish-startup: PgSaslModelState -> Option PgSaslModelState
   sasl-step-finish-startup s =
-    if s.conn.wire-phase == WireAuthVerified then
-      case step-wire s.conn EvRecvAuthOkAfterSasl of
+    if s.conn.wire-phase == AuthVerified then
+      case step-wire s.conn RecvAuthOkAfterSasl of
         Some c1 -> Some (PgSaslModelState { ..s, conn = c1 })
         None -> None
-    else if s.conn.wire-phase == WireStartupParams then
-      case step-wire s.conn EvRecvReadyIdle of
+    else if s.conn.wire-phase == StartupParams then
+      case step-wire s.conn RecvReadyIdle of
         Some c1 -> Some (PgSaslModelState { ..s, conn = c1 })
         None -> None
     else None
@@ -296,7 +305,7 @@ module sasl-spec
   -- | Terminal ready loop.
   sasl-step-ready-loop: PgSaslModelState -> Option PgSaslModelState
   sasl-step-ready-loop s =
-    if s.conn.wire-phase == WireReady then Some s else None
+    if s.conn.wire-phase == Ready then Some s else None
 
   -- | Concrete SASL mutual-auth TLA+ machine.
   machine PgSaslAuthMachine
@@ -318,12 +327,12 @@ module sasl-spec
   pgSaslSafety: PgSaslModelState -> Bool
   pgSaslSafety s =
     not s.bypass-succeeded
-    && ((s.conn.wire-phase /= WireStartupParams && s.conn.wire-phase /= WireReady) || s.server-sig-verified)
+    && ((s.conn.wire-phase /= StartupParams && s.conn.wire-phase /= Ready) || s.server-sig-verified)
 
   -- | Liveness (`GF WireReady`): valid SASL peers always reach `WireReady`.
   #[liveness(PgSaslAuthMachine)]
   pgSaslReachesReady: PgSaslModelState -> Bool
-  pgSaslReachesReady s = s.conn.wire-phase == WireReady
+  pgSaslReachesReady s = s.conn.wire-phase == Ready
 
 -- | Model P3: PostgreSQL pool `LISTEN`/GUC/`'E'` checkin hygiene over `decide-pg-checkin`.
 module pool-listen-spec
@@ -365,15 +374,15 @@ module pool-listen-spec
     in-use: Nat,
     has-idle: Bool,
     done: Nat,
-    slot-conn: PgConnState,
+    slot-conn: ConnState,
     leaked-listen-or-tx: Bool,
   }
 
   -- | Clean ready slot template.
-  ready-clean-conn: PgConnState
-  ready-clean-conn = PgConnState {
-    wire-phase = WireReady,
-    tx-status = PgTxIdle,
+  ready-clean-conn: ConnState
+  ready-clean-conn = ConnState {
+    wire-phase = Ready,
+    tx-status = TxIdle,
     pending-syncs = 0,
     pipeline-aborted = False,
     dirty-listen = False,
@@ -400,7 +409,7 @@ module pool-listen-spec
   pgpool-step-acquire s =
     if s.in-use /= 0 || s.done >= 2 then None
     else if s.has-idle then
-      let dirty = s.slot-conn.dirty-listen || s.slot-conn.dirty-guc || s.slot-conn.tx-status /= PgTxIdle in
+      let dirty = s.slot-conn.dirty-listen || s.slot-conn.dirty-guc || s.slot-conn.tx-status /= TxIdle in
       Some (PgPoolListenState {
         ..s,
         in-use = 1,
@@ -414,7 +423,7 @@ module pool-listen-spec
   pgpool-step-listen: PgPoolListenState -> Option PgPoolListenState
   pgpool-step-listen s =
     if s.in-use == 1 && not s.slot-conn.dirty-listen then
-      case step-wire s.slot-conn EvExecListen of
+      case step-wire s.slot-conn ExecListen of
         Some c -> Some (PgPoolListenState { ..s, slot-conn = c })
         None -> None
     else None
@@ -423,7 +432,7 @@ module pool-listen-spec
   pgpool-step-guc: PgPoolListenState -> Option PgPoolListenState
   pgpool-step-guc s =
     if s.in-use == 1 && not s.slot-conn.dirty-guc then
-      case step-wire s.slot-conn EvExecSetGuc of
+      case step-wire s.slot-conn ExecSetGuc of
         Some c -> Some (PgPoolListenState { ..s, slot-conn = c })
         None -> None
     else None
@@ -431,8 +440,8 @@ module pool-listen-spec
   -- | Checked-out caller leaves transaction poisoned in `'E'` (`PgTxFailed`).
   pgpool-step-poison-tx: PgPoolListenState -> Option PgPoolListenState
   pgpool-step-poison-tx s =
-    if s.in-use == 1 && s.slot-conn.tx-status == PgTxIdle then
-      Some (PgPoolListenState { ..s, slot-conn = PgConnState { ..s.slot-conn, tx-status = PgTxFailed } })
+    if s.in-use == 1 && s.slot-conn.tx-status == TxIdle then
+      Some (PgPoolListenState { ..s, slot-conn = ConnState { ..s.slot-conn, tx-status = TxFailed } })
     else None
 
   -- | Return connection to pool strictly applying `decide-pg-checkin`.
@@ -443,14 +452,14 @@ module pool-listen-spec
       let
         verdict = decide-pg-checkin False s.slot-conn
         after-conn = case verdict of
-          PgKeepClean -> s.slot-conn
-          PgUnlistenAndKeep -> PgConnState { ..s.slot-conn, dirty-listen = False }
-          PgResetGucAndKeep -> PgConnState { ..s.slot-conn, dirty-guc = False }
-          PgDiscardAllAndKeep -> PgConnState { ..s.slot-conn, dirty-listen = False, dirty-guc = False }
-          PgRollbackAndDiscard -> ready-clean-conn
-          PgDestroyConn -> ready-clean-conn
-        keep-idle = verdict /= PgDestroyConn
-        bad-idle = keep-idle && (after-conn.dirty-listen || after-conn.dirty-guc || after-conn.tx-status /= PgTxIdle)
+          KeepClean -> s.slot-conn
+          UnlistenAndKeep -> ConnState { ..s.slot-conn, dirty-listen = False }
+          ResetGucAndKeep -> ConnState { ..s.slot-conn, dirty-guc = False }
+          DiscardAllAndKeep -> ConnState { ..s.slot-conn, dirty-listen = False, dirty-guc = False }
+          RollbackAndDiscard -> ready-clean-conn
+          DestroyConn -> ready-clean-conn
+        keep-idle = verdict /= DestroyConn
+        bad-idle = keep-idle && (after-conn.dirty-listen || after-conn.dirty-guc || after-conn.tx-status /= TxIdle)
       in Some (PgPoolListenState {
         in-use = 0,
         has-idle = keep-idle,
@@ -483,7 +492,7 @@ module pool-listen-spec
   pgPoolListenSafety: PgPoolListenState -> Bool
   pgPoolListenSafety s =
     not s.leaked-listen-or-tx
-    && (not s.has-idle || (not s.slot-conn.dirty-listen && not s.slot-conn.dirty-guc && s.slot-conn.tx-status == PgTxIdle))
+    && (not s.has-idle || (not s.slot-conn.dirty-listen && not s.slot-conn.dirty-guc && s.slot-conn.tx-status == TxIdle))
 
   -- | Liveness (`GF (in-use == 0)`): every checkout drains under fair release.
   #[liveness(PgPoolListenHygieneMachine)]
@@ -568,7 +577,7 @@ module migration-spec
   -- | Terminal converged self-loop once both nodes finish at version `2` with lock released.
   mig-both-done: MigrationClusterState -> Option MigrationClusterState
   mig-both-done s =
-    if s.db-version == 2 && s.lock-holder == 0 && s.node1 == MigDone && s.node2 == MigDone then
+    if s.db-version == 2 && s.lock-holder == 0 && s.node1 == kernel/Done && s.node2 == kernel/Done then
       Some s
     else None
 
@@ -606,7 +615,7 @@ module migration-spec
   #[invariant(PgAdvisoryMigrationMachine)]
   pgMigrationSafety: MigrationClusterState -> Bool
   pgMigrationSafety s =
-    not (s.node1 == MigApplyingDdl && s.node2 == MigApplyingDdl)
+    not (s.node1 == ApplyingDdl && s.node2 == ApplyingDdl)
     && s.applied-count <= 1
     && ((s.db-version == 2) == (s.applied-count == 1))
 
@@ -614,4 +623,4 @@ module migration-spec
   #[liveness(PgAdvisoryMigrationMachine)]
   pgMigrationConverges: MigrationClusterState -> Bool
   pgMigrationConverges s =
-    s.db-version == 2 && s.lock-holder == 0 && s.node1 == MigDone && s.node2 == MigDone
+    s.db-version == 2 && s.lock-holder == 0 && s.node1 == kernel/Done && s.node2 == kernel/Done

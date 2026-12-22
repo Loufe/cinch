@@ -1,5 +1,8 @@
 -- | Check every fixed-table entry, nearest use and escaped immutable owner against independent data.
-import image/color
+import image/color as color
+import image/color (
+  Color, Model, Palette, rgba, convert, palette-colors, palette-index, palette-convert, palette-model,
+  black, transparent, rgba8-components, rgba16)
 import image/color/palette
 import data/bool
 import data/list
@@ -26,14 +29,14 @@ index-match index expected = if index <= 9223372036854775807 then eq-i64 (to-i64
 -- | Observe exact raw byte representation and source model identity.
 raw-match: Color -> (I64, I64, I64, I64) -> Bool
 raw-match value expected = case expected of
-  (er, eg, eb, ea) -> case color-rgba8-components value of
+  (er, eg, eb, ea) -> case rgba8-components value of
     None -> False
     Some (r, g, b, a) -> eq-i64 (u8-to-i64 r) er && eq-i64 (u8-to-i64 g) eg && eq-i64 (u8-to-i64 b) eb && eq-i64 (u8-to-i64 a) ea
 
 -- | Observe every canonical channel without narrowing the public output.
 rgba-match: Color -> (I64, I64, I64, I64) -> Bool
 rgba-match value expected = case expected of
-  (er, eg, eb, ea) -> case color-rgba value of
+  (er, eg, eb, ea) -> case rgba value of
     (r, g, b, a) -> eq-i64 (u32-to-i64 r) er && eq-i64 (u32-to-i64 g) eg && eq-i64 (u32-to-i64 b) eb && eq-i64 (u32-to-i64 a) ea
 
 -- | Read raw/canonical expectations before performing pure public value comparisons.
@@ -60,11 +63,11 @@ failed: forall (r: Region). (io: Io r) => I64 -> I64 -> I64 -> [IO r] Bool
 failed table group row = eq-i32 (raw-failure table group row) 1
 
 -- | Traverse original table order and compare every raw/canonical and exact-choice observation.
-entries-match: forall (r: Region). (io: Io r) => I64 -> ColorPalette -> ColorModel -> List Color -> I64 -> I64 -> [IO r] Bool
+entries-match: forall (r: Region). (io: Io r) => I64 -> Palette -> Model -> List Color -> I64 -> I64 -> [IO r] Bool
 entries-match table palette model entries row total = case entries of
   Nil -> eq-i64 row total
   Cons value rest -> if lt-i64 row total then
-    if value-match table 0 row 0 value && index-match (color-palette-index palette value) row && optional-match table 0 row 0 (color-palette-convert palette value) && optional-match table 0 row 0 (color-convert model value) then
+    if value-match table 0 row 0 value && index-match (palette-index palette value) row && optional-match table 0 row 0 (palette-convert palette value) && optional-match table 0 row 0 (convert model value) then
       entries-match table palette model rest (wrapping-add-i64 row 1) total
     else failed table 0 row
     else failed table 0 row
@@ -76,43 +79,43 @@ query-value table row =
   let g = wrapping-i64-to-u16 (raw-field table 1 row 1) in
   let b = wrapping-i64-to-u16 (raw-field table 1 row 2) in
   let a = wrapping-i64-to-u16 (raw-field table 1 row 3) in
-  color-rgba16 r g b a
+  rgba16 r g b a
 
 -- | Check first-nearest selection and both public conversion paths for all adversarial queries.
-queries-match: forall (r: Region). (io: Io r) => I64 -> ColorPalette -> ColorModel -> I64 -> I64 -> [IO r] Bool
+queries-match: forall (r: Region). (io: Io r) => I64 -> Palette -> Model -> I64 -> I64 -> [IO r] Bool
 queries-match table palette model row total = if lt-i64 row total then
   let query = query-value table row in
   let expected = raw-field table 1 row 4 in
-  if index-match (color-palette-index palette query) expected && optional-match table 1 row 5 (color-palette-convert palette query) && optional-match table 1 row 13 (color-convert model query) then
+  if index-match (palette-index palette query) expected && optional-match table 1 row 5 (palette-convert palette query) && optional-match table 1 row 13 (convert model query) then
     queries-match table palette model (wrapping-add-i64 row 1) total
   else failed table 1 row
   else True
 
 -- | Return aliases, a caller-derived sequence and a model after factory frames have exited.
-held-values: ColorPalette -> (ColorPalette, ColorPalette, ColorPalette, ColorModel)
-held-values palette = (palette, palette, color-palette (Cons color-transparent (color-palette-colors palette)), color-palette-model palette)
+held-values: Palette -> (Palette, Palette, Palette, Model)
+held-values palette = (palette, palette, color/palette (Cons transparent (palette-colors palette)), palette-model palette)
 
 -- | Observe retained original aliases after deriving a different immutable caller-owned sequence.
-owner-match: ColorPalette -> Nat -> Bool
+owner-match: Palette -> Nat -> Bool
 owner-match palette count = case held-values palette of
   (original, alias, changed, model) ->
-    let first = case color-palette-colors original of Nil -> False; Cons value rest -> raw-match value (0, 0, 0, 255) in
-    let selected = case color-convert model color-black of None -> False; Some value -> raw-match value (0, 0, 0, 255) in
-    first && selected && length-nat (color-palette-colors original) == count && length-nat (color-palette-colors alias) == count && length-nat (color-palette-colors changed) == count + 1 && color-palette-index changed color-transparent == 0
+    let first = case palette-colors original of Nil -> False; Cons value rest -> raw-match value (0, 0, 0, 255) in
+    let selected = case convert model black of None -> False; Some value -> raw-match value (0, 0, 0, 255) in
+    first && selected && length-nat (palette-colors original) == count && length-nat (palette-colors alias) == count && length-nat (palette-colors changed) == count + 1 && palette-index changed transparent == 0
 
 -- | Rebuild both immutable values repeatedly with runtime-opaque control and bounded runtime stack.
 owners-match: I64 -> Bool
 owners-match count = if gt-i64 count 0 then
-  if owner-match (color-palette-plan9 ()) 256 && owner-match (color-palette-web-safe ()) 216 then owners-match (wrapping-sub-i64 count 1) else False
+  if owner-match (palette-plan9 ()) 256 && owner-match (palette-web-safe ()) 216 then owners-match (wrapping-sub-i64 count 1) else False
   else True
 
 -- | Execute every ordered entry, independent query and retained factory-owner observation.
 main: [IO r] Int
 main = with (io = newIO ()) in
-  let plan9 = color-palette-plan9 () in
-  let web = color-palette-web-safe () in
-  let plan9-model = color-palette-model plan9 in
-  let web-model = color-palette-model web in
-  if entries-match 0 plan9 plan9-model (color-palette-colors plan9) 0 (raw-count 0 0) && entries-match 1 web web-model (color-palette-colors web) 0 (raw-count 1 0) then
+  let plan9 = palette-plan9 () in
+  let web = palette-web-safe () in
+  let plan9-model = palette-model plan9 in
+  let web-model = palette-model web in
+  if entries-match 0 plan9 plan9-model (palette-colors plan9) 0 (raw-count 0 0) && entries-match 1 web web-model (palette-colors web) 0 (raw-count 1 0) then
     if queries-match 0 plan9 plan9-model 0 (raw-count 0 1) && queries-match 1 web web-model 0 (raw-count 1 1) then (if owners-match (raw-owner-count 0) then 0 else 3) else 2
   else 1

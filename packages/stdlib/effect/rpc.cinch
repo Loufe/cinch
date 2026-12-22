@@ -5,11 +5,14 @@
 -- acceptor loop, an HTTP POST JSON-RPC 2.0 handler returning 204 for notifications, and
 -- stateful clients threading sequence numbers and read buffers without ambient mutable state.
 
+import text/rpc as rpc
+import effect/net as net
+import effect/http/server as server
 import data/string as string
 import data/nat as nat
 import data/bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/int
 import data/json
 import data/list
@@ -17,97 +20,110 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
-import effect/http/server (HttpHandler, http-handler-func)
-import effect/net
-import text/gob (GobValue)
-import text/http (HttpWireRequest, HttpWireResponse, method-post, status-ok, status-no-content, status-method-not-allowed, req-method, req-body, http-header-empty, http-response-new, http-response-bytes, http-response-error, resp-with-header)
-import text/rpc
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice-bytes)
+import effect/http/server (handler-func)
+import effect/net (
+  NotFound, PermissionDenied, InvalidArgument, IoError, TimedOut, Cancelled, Socket, Listener, connect,
+  read, write, accept)
+import text/gob (Value)
+import text/http (WireRequest, WireResponse, method-post, status-ok, status-no-content, status-method-not-allowed, req-method, req-body, header-empty, response-new, response-bytes, response-error, resp-with-header)
+import text/rpc (
+  RpcIdInt, RpcIdNull, id-eq, CodecKind, CodecJson1, CodecJson2, CodecGob, method-not-found,
+  internal-error, error-code, error-message, FrameIncomplete, frame-error-message,
+  default-max-frame-bytes, request-method, request-params, request-id, request-codec,
+  request-is-notification, Response, response-err, response-id, response-result,
+  jsonrpc-encode-request, jsonrpc-decode-request, jsonrpc-encode-response,
+  jsonrpc-encode-response-with, jsonrpc-decode-response, jsonrpc-encode-batch,
+  jsonrpc-decode-batch-items, jsonrpc-encode-batch-responses, jsonrpc-decode-batch-responses,
+  jsonrpc-is-batch, frame-decode, GobRpcRequest, gobrpc-request-method, gobrpc-request-seq,
+  gobrpc-request-body, GobRpcResponse, gobrpc-response-seq, gobrpc-response-result,
+  gobrpc-encode-request-limit, gobrpc-decode-request-payload, gobrpc-encode-response-limit,
+  gobrpc-decode-response-payload)
 import text/show (int-to-string)
 
-export RpcCallError, RpcRemoteError, RpcProtocolError, RpcNetError, RpcClosed, rpc-call-error-message
-export RpcHandler, RpcJsonHandler, RpcJsonPureHandler, RpcGobHandler, RpcGobPureHandler
-export RpcServer (..), rpc-server-new, rpc-server-with-max-frame
-export rpc-register, rpc-register-pure, rpc-register-gob, rpc-register-gob-pure
-export rpc-has-method, rpc-methods
-export rpc-dispatch-json, rpc-dispatch-json-bytes, rpc-dispatch-gob
-export rpc-serve-jsonrpc-socket, rpc-serve-jsonrpc-listener
-export rpc-serve-gob-socket, rpc-serve-gob-listener
-export rpc-http-handler
-export RpcClient (..), rpc-client-from-socket, rpc-client-with-max-frame, rpc-client-codec, rpc-client-seq
-export rpc-dial, rpc-dial-jsonrpc, rpc-dial-jsonrpc1
-export rpc-call-json, rpc-notify-json, rpc-call-json-batch, rpc-call-gob, rpc-close
+export CallError, RemoteError, ProtocolError, NetError, Closed, call-error-message
+export Handler, JsonHandler, JsonPureHandler, GobHandler, GobPureHandler
+export Server (..), server-new, server-with-max-frame
+export register, register-pure, register-gob, register-gob-pure
+export has-method, methods
+export dispatch-json, dispatch-json-bytes, dispatch-gob
+export serve-jsonrpc-socket, serve-jsonrpc-listener
+export serve-gob-socket, serve-gob-listener
+export http-handler
+export Client (..), client-from-socket, client-with-max-frame, client-codec, client-seq
+export dial, dial-jsonrpc, dial-jsonrpc1
+export call-json, notify-json, call-json-batch, call-gob, close
 
 -- ---------------------------------------------------------------------
 -- Transport and invocation errors.
 -- ---------------------------------------------------------------------
 
 -- | Named errors returned by RPC clients and servers across transport, framing, and remote execution.
-data RpcCallError
+data CallError
   -- | The remote peer returned a structured RPC error response.
-  | RpcRemoteError: RpcError -> RpcCallError
+  | RemoteError: rpc/Error -> CallError
   -- | Framing, serialization, version, or response correlation failed.
-  | RpcProtocolError: String -> RpcCallError
+  | ProtocolError: String -> CallError
   -- | The underlying TCP socket or listener operation failed.
-  | RpcNetError: NetError -> RpcCallError
+  | NetError: net/Error -> CallError
   -- | The RPC connection was closed before the call or response completed.
-  | RpcClosed: RpcCallError
+  | Closed: CallError
 
 -- | Render a NetError into a readable diagnostic string.
-render-net-error: NetError -> String
+render-net-error: net/Error -> String
 render-net-error ne = case ne of
-  NetNotFound -> "rpc: network endpoint not found"
-  NetPermissionDenied -> "rpc: network permission denied"
-  NetInvalidArgument -> "rpc: invalid network argument"
-  NetIoError -> "rpc: network I/O error"
-  NetTimedOut -> "rpc: network deadline expired"
-  NetCancelled -> "rpc: network operation cancelled"
+  NotFound -> "rpc: network endpoint not found"
+  PermissionDenied -> "rpc: network permission denied"
+  InvalidArgument -> "rpc: invalid network argument"
+  IoError -> "rpc: network I/O error"
+  TimedOut -> "rpc: network deadline expired"
+  Cancelled -> "rpc: network operation cancelled"
 
 -- | Render a human-readable diagnostic message for an RpcCallError.
-rpc-call-error-message: RpcCallError -> String
-rpc-call-error-message err = case err of
-  RpcRemoteError re ->
-    concat-all ["rpc remote error (", int-to-string (from-i64 (rpc-error-code re)), "): ", rpc-error-message re]
-  RpcProtocolError detail -> string/concat "rpc protocol error: " detail
-  RpcNetError ne -> render-net-error ne
-  RpcClosed -> "rpc: connection closed"
+call-error-message: CallError -> String
+call-error-message err = case err of
+  RemoteError re ->
+    concat-all ["rpc remote error (", int-to-string (from-i64 (error-code re)), "): ", error-message re]
+  ProtocolError detail -> string/concat "rpc protocol error: " detail
+  NetError ne -> render-net-error ne
+  Closed -> "rpc: connection closed"
 
 -- ---------------------------------------------------------------------
 -- Method handlers and immutable server registry.
 -- ---------------------------------------------------------------------
 
 -- | A registered RPC method implementation operating on Json or GobValue under IO region r.
-data RpcHandler
+data Handler
   -- | Effectful JSON-RPC method handler performing IO in region r.
-  | RpcJsonHandler: (Json -> [IO] Result RpcError Json) -> RpcHandler
+  | JsonHandler: (Json -> [IO] Result rpc/Error Json) -> Handler
   -- | Pure JSON-RPC method handler requiring no IO effects.
-  | RpcJsonPureHandler: (Json -> Result RpcError Json) -> RpcHandler
+  | JsonPureHandler: (Json -> Result rpc/Error Json) -> Handler
   -- | Effectful gob-RPC method handler performing IO in region r.
-  | RpcGobHandler: (GobValue -> [IO] Result RpcError GobValue) -> RpcHandler
+  | GobHandler: (Value -> [IO] Result rpc/Error Value) -> Handler
   -- | Pure gob-RPC method handler requiring no IO effects.
-  | RpcGobPureHandler: (GobValue -> Result RpcError GobValue) -> RpcHandler
+  | GobPureHandler: (Value -> Result rpc/Error Value) -> Handler
 
 -- | Immutable registry of JSON-RPC and gob-RPC method handlers plus frame limit configuration.
-data RpcServer
+data Server
   -- | Registered JSON method table, gob method table, and maximum wire frame size in bytes.
-  | RpcServer: List (String, RpcHandler) -> List (String, RpcHandler) -> Nat -> RpcServer
+  | Server: List (String, Handler) -> List (String, Handler) -> Nat -> Server
 
 -- | Create an empty RpcServer with the default maximum frame size (16 MiB).
-rpc-server-new: RpcServer
-rpc-server-new = RpcServer Nil Nil rpc-default-max-frame-bytes
+server-new: Server
+server-new = Server Nil Nil default-max-frame-bytes
 
 -- | Override the maximum frame or line size in bytes accepted by an RpcServer.
-rpc-server-with-max-frame: Nat -> RpcServer -> RpcServer
-rpc-server-with-max-frame limit srv = case srv of
-  RpcServer json-tbl gob-tbl _ -> RpcServer json-tbl gob-tbl limit
+server-with-max-frame: Nat -> Server -> Server
+server-with-max-frame limit srv = case srv of
+  Server json-tbl gob-tbl _ -> Server json-tbl gob-tbl limit
 
 -- | Read the configured maximum frame size of an RpcServer.
-server-max-frame: RpcServer -> Nat
+server-max-frame: Server -> Nat
 server-max-frame srv = case srv of
-  RpcServer _ _ limit -> limit
+  Server _ _ limit -> limit
 
 -- | Insert or replace a named entry in an association list of RPC handlers.
-upsert-entry: String -> RpcHandler -> List (String, RpcHandler) -> List (String, RpcHandler)
+upsert-entry: String -> Handler -> List (String, Handler) -> List (String, Handler)
 upsert-entry name entry tbl = case tbl of
   Nil -> Cons (name, entry) Nil
   Cons pair rest -> case pair of
@@ -116,40 +132,40 @@ upsert-entry name entry tbl = case tbl of
       else Cons pair (upsert-entry name entry rest)
 
 -- | Look up a named handler in an association list.
-lookup-entry: String -> List (String, RpcHandler) -> Option RpcHandler
+lookup-entry: String -> List (String, Handler) -> Option Handler
 lookup-entry name tbl = case tbl of
   Nil -> None
   Cons pair rest -> case pair of
     (k, v) -> if k == name then Some v else lookup-entry name rest
 
 -- | Register an effectful JSON-RPC method handler on an RpcServer.
-rpc-register: String -> (Json -> [IO] Result RpcError Json) -> RpcServer -> RpcServer
-rpc-register name fn srv = case srv of
-  RpcServer json-tbl gob-tbl limit ->
-    RpcServer (upsert-entry name (RpcJsonHandler fn) json-tbl) gob-tbl limit
+register: String -> (Json -> [IO] Result rpc/Error Json) -> Server -> Server
+register name fn srv = case srv of
+  Server json-tbl gob-tbl limit ->
+    Server (upsert-entry name (JsonHandler fn) json-tbl) gob-tbl limit
 
 -- | Register a pure JSON-RPC method handler on an RpcServer.
-rpc-register-pure: String -> (Json -> Result RpcError Json) -> RpcServer -> RpcServer
-rpc-register-pure name fn srv = case srv of
-  RpcServer json-tbl gob-tbl limit ->
-    RpcServer (upsert-entry name (RpcJsonPureHandler fn) json-tbl) gob-tbl limit
+register-pure: String -> (Json -> Result rpc/Error Json) -> Server -> Server
+register-pure name fn srv = case srv of
+  Server json-tbl gob-tbl limit ->
+    Server (upsert-entry name (JsonPureHandler fn) json-tbl) gob-tbl limit
 
 -- | Register an effectful gob-RPC method handler on an RpcServer.
-rpc-register-gob: String -> (GobValue -> [IO] Result RpcError GobValue) -> RpcServer -> RpcServer
-rpc-register-gob name fn srv = case srv of
-  RpcServer json-tbl gob-tbl limit ->
-    RpcServer json-tbl (upsert-entry name (RpcGobHandler fn) gob-tbl) limit
+register-gob: String -> (Value -> [IO] Result rpc/Error Value) -> Server -> Server
+register-gob name fn srv = case srv of
+  Server json-tbl gob-tbl limit ->
+    Server json-tbl (upsert-entry name (GobHandler fn) gob-tbl) limit
 
 -- | Register a pure gob-RPC method handler on an RpcServer.
-rpc-register-gob-pure: String -> (GobValue -> Result RpcError GobValue) -> RpcServer -> RpcServer
-rpc-register-gob-pure name fn srv = case srv of
-  RpcServer json-tbl gob-tbl limit ->
-    RpcServer json-tbl (upsert-entry name (RpcGobPureHandler fn) gob-tbl) limit
+register-gob-pure: String -> (Value -> Result rpc/Error Value) -> Server -> Server
+register-gob-pure name fn srv = case srv of
+  Server json-tbl gob-tbl limit ->
+    Server json-tbl (upsert-entry name (GobPureHandler fn) gob-tbl) limit
 
 -- | Return True if the given method name is registered for either JSON-RPC or gob-RPC.
-rpc-has-method: RpcServer -> String -> Bool
-rpc-has-method srv name = case srv of
-  RpcServer json-tbl gob-tbl _ ->
+has-method: Server -> String -> Bool
+has-method srv name = case srv of
+  Server json-tbl gob-tbl _ ->
     case lookup-entry name json-tbl of
       Some _ -> True
       None -> case lookup-entry name gob-tbl of
@@ -163,7 +179,7 @@ string-in-list needle xs = case xs of
   Cons x rest -> if x == needle then True else string-in-list needle rest
 
 -- | Collect unique method names from an entry list into an accumulator.
-collect-entry-names: List (String, RpcHandler) -> List String -> List String
+collect-entry-names: List (String, Handler) -> List String -> List String
 collect-entry-names tbl acc = case tbl of
   Nil -> acc
   Cons pair rest -> case pair of
@@ -172,9 +188,9 @@ collect-entry-names tbl acc = case tbl of
       else collect-entry-names rest (Cons k acc)
 
 -- | Return all unique method names registered on an RpcServer.
-rpc-methods: RpcServer -> List String
-rpc-methods srv = case srv of
-  RpcServer json-tbl gob-tbl _ ->
+methods: Server -> List String
+methods srv = case srv of
+  Server json-tbl gob-tbl _ ->
     let names1 = collect-entry-names json-tbl Nil in
     let names2 = collect-entry-names gob-tbl names1 in
     reverse names2
@@ -184,56 +200,56 @@ rpc-methods srv = case srv of
 -- ---------------------------------------------------------------------
 
 -- | Invoke a JSON-compatible RpcHandler on JSON parameters.
-run-json-handler: RpcHandler -> Json -> [IO] Result RpcError Json
+run-json-handler: Handler -> Json -> [IO] Result rpc/Error Json
 run-json-handler hdl params = case hdl of
-  RpcJsonHandler fn -> fn params
-  RpcJsonPureHandler fn -> fn params
-  _ -> Err (rpc-internal-error "registered handler is not a JSON-RPC handler")
+  JsonHandler fn -> fn params
+  JsonPureHandler fn -> fn params
+  _ -> Err (internal-error "registered handler is not a JSON-RPC handler")
 
 -- | Invoke a gob-compatible RpcHandler on a GobValue argument.
-run-gob-handler: RpcHandler -> GobValue -> [IO] Result RpcError GobValue
+run-gob-handler: Handler -> Value -> [IO] Result rpc/Error Value
 run-gob-handler hdl arg = case hdl of
-  RpcGobHandler fn -> fn arg
-  RpcGobPureHandler fn -> fn arg
-  _ -> Err (rpc-internal-error "registered handler is not a gob-RPC handler")
+  GobHandler fn -> fn arg
+  GobPureHandler fn -> fn arg
+  _ -> Err (internal-error "registered handler is not a gob-RPC handler")
 
 -- | Dispatch a single decoded RpcRequest against an RpcServer.
 -- Returns None for notifications (requests with no correlation id), after executing the method.
-rpc-dispatch-json: RpcServer -> RpcRequest -> [IO] Option RpcResponse
-rpc-dispatch-json srv req = case srv of
-  RpcServer json-tbl _ _ ->
-    let method = rpc-request-method req in
-    let params = rpc-request-params req in
-    let opt-id = rpc-request-id req in
+dispatch-json: Server -> rpc/Request -> [IO] Option Response
+dispatch-json srv req = case srv of
+  Server json-tbl _ _ ->
+    let method = request-method req in
+    let params = request-params req in
+    let opt-id = request-id req in
     case lookup-entry method json-tbl of
       None -> case opt-id of
         None -> None
-        Some rid -> Some (rpc-response-err rid (rpc-method-not-found method))
+        Some rid -> Some (response-err rid (method-not-found method))
       Some hdl -> do
         outcome <- run-json-handler hdl params
         case opt-id of
           None ->
             let _ = ignore outcome in
             None
-          Some rid -> Some (RpcResponse rid outcome)
+          Some rid -> Some (Response rid outcome)
 
 -- | Dispatch each item in a decoded JSON-RPC 2.0 batch, collecting non-notification responses in order.
-dispatch-batch-loop: RpcServer -> List (Result RpcError RpcRequest) -> List RpcResponse -> [IO] List RpcResponse
+dispatch-batch-loop: Server -> List (Result rpc/Error rpc/Request) -> List Response -> [IO] List Response
 dispatch-batch-loop srv items acc = case items of
   Nil -> reverse acc
   Cons item rest -> case item of
-    Err err -> dispatch-batch-loop srv rest (Cons (rpc-response-err RpcIdNull err) acc)
-    Ok req -> case rpc-dispatch-json srv req of
+    Err err -> dispatch-batch-loop srv rest (Cons (response-err RpcIdNull err) acc)
+    Ok req -> case dispatch-json srv req of
       None -> dispatch-batch-loop srv rest acc
       Some resp -> dispatch-batch-loop srv rest (Cons resp acc)
 
 -- | Dispatch raw UTF-8 JSON-RPC bytes (single JSON-RPC 1.0/2.0 request OR JSON-RPC 2.0 batch array).
 -- Returns None when the request or entire batch consists solely of notifications.
-rpc-dispatch-json-bytes: RpcServer -> Bytes -> [IO] Option Bytes
-rpc-dispatch-json-bytes srv payload =
+dispatch-json-bytes: Server -> Bytes -> [IO] Option Bytes
+dispatch-json-bytes srv payload =
   if jsonrpc-is-batch payload then
     case jsonrpc-decode-batch-items payload of
-      Err err -> Some (jsonrpc-encode-response (rpc-response-err RpcIdNull err))
+      Err err -> Some (jsonrpc-encode-response (response-err RpcIdNull err))
       Ok items -> do
         resps <- dispatch-batch-loop srv items Nil
         case resps of
@@ -241,20 +257,20 @@ rpc-dispatch-json-bytes srv payload =
           Cons _ _ -> Some (jsonrpc-encode-batch-responses resps)
   else
     case jsonrpc-decode-request payload of
-      Err err -> Some (jsonrpc-encode-response (rpc-response-err RpcIdNull err))
-      Ok req -> case rpc-dispatch-json srv req of
+      Err err -> Some (jsonrpc-encode-response (response-err RpcIdNull err))
+      Ok req -> case dispatch-json srv req of
         None -> None
-        Some resp -> Some (jsonrpc-encode-response-with (rpc-request-codec req) resp)
+        Some resp -> Some (jsonrpc-encode-response-with (request-codec req) resp)
 
 -- | Dispatch a single decoded GobRpcRequest against an RpcServer's gob method table.
-rpc-dispatch-gob: RpcServer -> GobRpcRequest -> [IO] GobRpcResponse
-rpc-dispatch-gob srv req = case srv of
-  RpcServer _ gob-tbl _ ->
+dispatch-gob: Server -> GobRpcRequest -> [IO] GobRpcResponse
+dispatch-gob srv req = case srv of
+  Server _ gob-tbl _ ->
     let method = gobrpc-request-method req in
     let seq = gobrpc-request-seq req in
     let body = gobrpc-request-body req in
     case lookup-entry method gob-tbl of
-      None -> GobRpcResponse seq (Err (rpc-method-not-found method))
+      None -> GobRpcResponse seq (Err (method-not-found method))
       Some hdl -> GobRpcResponse seq (run-gob-handler hdl body)
 
 -- ---------------------------------------------------------------------
@@ -287,14 +303,14 @@ slice-bytes buf start stop =
 
 -- | Write an entire byte buffer to a TCP socket, looping until every byte is transmitted.
 #[diverges]
-write-all-bytes: Socket -> Bytes -> [IO] Result RpcCallError Unit
+write-all-bytes: Socket -> Bytes -> [IO] Result CallError Unit
 write-all-bytes sock bs =
   if len bs == 0 then Ok ()
-  else case net-write sock bs of
-    Err ne -> Err (RpcNetError ne)
+  else case write sock bs of
+    Err ne -> Err (NetError ne)
     Ok n ->
       let written = u64-to-nat n in
-      if written == 0 then Err RpcClosed
+      if written == 0 then Err Closed
       else if written >= len bs then Ok ()
       else write-all-bytes sock (slice-bytes bs written (len bs))
 
@@ -325,50 +341,50 @@ is-blank-bytes buf pos =
 -- | Read one newline-delimited message line from a socket and pending read buffer, enforcing max-size.
 -- Returns Ok (None, empty) on clean EOF with no buffered trailing bytes.
 #[diverges]
-read-json-line: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option Bytes, Bytes)
+read-json-line: Socket -> Bytes -> Nat -> [IO] Result CallError (Option Bytes, Bytes)
 read-json-line sock buf max-size = case find-lf buf 0 of
   Some idx ->
     let line = strip-trailing-cr (slice-bytes buf 0 idx) in
     let rest = slice-bytes buf (idx + 1) (len buf) in
     if max-size > 0 && len line > max-size then
-      Err (RpcProtocolError "JSON-RPC line exceeds maximum frame size")
+      Err (ProtocolError "JSON-RPC line exceeds maximum frame size")
     else Ok (Some line, rest)
   None ->
     if max-size > 0 && len buf > max-size then
-      Err (RpcProtocolError "JSON-RPC line exceeds maximum frame size")
-    else case net-read sock 4096 of
-      Err ne -> Err (RpcNetError ne)
+      Err (ProtocolError "JSON-RPC line exceeds maximum frame size")
+    else case read sock 4096 of
+      Err ne -> Err (NetError ne)
       Ok chunk ->
         if len chunk == 0 then
           if len buf == 0 then Ok (None, new 0)
           else Ok (Some (strip-trailing-cr buf), new 0)
         else
-          let combined = bytes-concat [buf, chunk] in
+          let combined = build/concat [buf, chunk] in
           read-json-line sock combined max-size
 
 -- | Read one 4-byte length-prefixed binary frame from a socket and pending buffer, enforcing max-size.
 -- Returns Ok (None, empty) on clean EOF between frames.
 #[diverges]
-read-binary-frame: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option Bytes, Bytes)
+read-binary-frame: Socket -> Bytes -> Nat -> [IO] Result CallError (Option Bytes, Bytes)
 read-binary-frame sock buf max-size =
   if len buf > 0 then
-    case rpc-frame-decode max-size buf of
+    case frame-decode max-size buf of
       Ok (frame, rest) -> Ok (Some frame, rest)
-      Err RpcFrameIncomplete -> pull-binary-frame sock buf max-size
-      Err fe -> Err (RpcProtocolError (rpc-frame-error-message fe))
+      Err FrameIncomplete -> pull-binary-frame sock buf max-size
+      Err fe -> Err (ProtocolError (frame-error-message fe))
   else pull-binary-frame sock buf max-size
 
 -- | Read the next socket chunk into a binary frame buffer and retry frame decoding.
 #[diverges]
-pull-binary-frame: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option Bytes, Bytes)
-pull-binary-frame sock buf max-size = case net-read sock 4096 of
-  Err ne -> Err (RpcNetError ne)
+pull-binary-frame: Socket -> Bytes -> Nat -> [IO] Result CallError (Option Bytes, Bytes)
+pull-binary-frame sock buf max-size = case read sock 4096 of
+  Err ne -> Err (NetError ne)
   Ok chunk ->
     if len chunk == 0 then
       if len buf == 0 then Ok (None, new 0)
-      else Err (RpcProtocolError "unexpected EOF in length-prefixed RPC frame")
+      else Err (ProtocolError "unexpected EOF in length-prefixed RPC frame")
     else
-      let combined = bytes-concat [buf, chunk] in
+      let combined = build/concat [buf, chunk] in
       read-binary-frame sock combined max-size
 
 -- ---------------------------------------------------------------------
@@ -377,14 +393,14 @@ pull-binary-frame sock buf max-size = case net-read sock 4096 of
 
 -- | Tail-recursive newline-delimited JSON-RPC 1.0/2.0 connection loop.
 #[diverges]
-serve-jsonrpc-loop: RpcServer -> Socket -> Bytes -> Nat -> [IO] Result RpcCallError Nat
+serve-jsonrpc-loop: Server -> Socket -> Bytes -> Nat -> [IO] Result CallError Nat
 serve-jsonrpc-loop srv sock pending served =
   case read-json-line sock pending (server-max-frame srv) of
     Err err -> Err err
     Ok (None, _) -> Ok served
     Ok (Some line, rest) ->
       if is-blank-bytes line 0 then serve-jsonrpc-loop srv sock rest served
-      else case rpc-dispatch-json-bytes srv line of
+      else case dispatch-json-bytes srv line of
         None -> serve-jsonrpc-loop srv sock rest (served + 1)
         Some reply -> case write-all-bytes sock reply of
           Err err -> Err err
@@ -392,19 +408,19 @@ serve-jsonrpc-loop srv sock pending served =
 
 -- | Serve newline-delimited JSON-RPC 1.0 and 2.0 requests (including batches and notifications) over a TCP socket until EOF.
 -- Returns the total number of dispatched request lines.
-rpc-serve-jsonrpc-socket: RpcServer -> Socket -> [IO] Result RpcCallError Nat
-rpc-serve-jsonrpc-socket srv sock = serve-jsonrpc-loop srv sock (new 0) 0
+serve-jsonrpc-socket: Server -> Socket -> [IO] Result CallError Nat
+serve-jsonrpc-socket srv sock = serve-jsonrpc-loop srv sock (new 0) 0
 
 -- | Tail-recursive JSON-RPC listener accept loop bounded by max-conns.
 #[diverges]
-serve-jsonrpc-accept-loop: RpcServer -> Listener -> Nat -> Nat -> Nat -> [IO] Result RpcCallError Nat
+serve-jsonrpc-accept-loop: Server -> Listener -> Nat -> Nat -> Nat -> [IO] Result CallError Nat
 serve-jsonrpc-accept-loop srv listener max-conns conns total =
   if conns >= max-conns then Ok total
-  else case net-accept listener of
-    Err ne -> Err (RpcNetError ne)
+  else case accept listener of
+    Err ne -> Err (NetError ne)
     Ok sock -> do
-      served-res <- rpc-serve-jsonrpc-socket srv sock
-      _ <- ignore (net-close sock)
+      served-res <- serve-jsonrpc-socket srv sock
+      _ <- ignore (net/close sock)
       let next-total = (case served-res of
             Ok n -> total + n
             Err _ -> total)
@@ -412,12 +428,12 @@ serve-jsonrpc-accept-loop srv listener max-conns conns total =
 
 -- | Accept up to max-conns TCP connections on a Listener and serve JSON-RPC 1.0/2.0 on each.
 -- Closes each accepted socket on completion and returns total served request lines.
-rpc-serve-jsonrpc-listener: RpcServer -> Listener -> Nat -> [IO] Result RpcCallError Nat
-rpc-serve-jsonrpc-listener srv listener max-conns = serve-jsonrpc-accept-loop srv listener max-conns 0 0
+serve-jsonrpc-listener: Server -> Listener -> Nat -> [IO] Result CallError Nat
+serve-jsonrpc-listener srv listener max-conns = serve-jsonrpc-accept-loop srv listener max-conns 0 0
 
 -- | Tail-recursive length-prefixed gob-RPC connection loop.
 #[diverges]
-serve-gob-loop: RpcServer -> Socket -> Bytes -> Nat -> [IO] Result RpcCallError Nat
+serve-gob-loop: Server -> Socket -> Bytes -> Nat -> [IO] Result CallError Nat
 serve-gob-loop srv sock pending served =
   let limit = server-max-frame srv in
   case read-binary-frame sock pending limit of
@@ -425,30 +441,30 @@ serve-gob-loop srv sock pending served =
     Ok (None, _) -> Ok served
     Ok (Some frame, rest) ->
       case gobrpc-decode-request-payload frame of
-        Err fe -> Err (RpcProtocolError (rpc-frame-error-message fe))
+        Err fe -> Err (ProtocolError (frame-error-message fe))
         Ok req -> do
-          resp <- rpc-dispatch-gob srv req
+          resp <- dispatch-gob srv req
           case gobrpc-encode-response-limit limit resp of
-            Err fe -> Err (RpcProtocolError (rpc-frame-error-message fe))
+            Err fe -> Err (ProtocolError (frame-error-message fe))
             Ok wire -> case write-all-bytes sock wire of
               Err err -> Err err
               Ok _ -> serve-gob-loop srv sock rest (served + 1)
 
 -- | Serve length-prefixed binary gob-RPC requests over a TCP socket until clean EOF.
 -- Returns the total number of served RPC calls.
-rpc-serve-gob-socket: RpcServer -> Socket -> [IO] Result RpcCallError Nat
-rpc-serve-gob-socket srv sock = serve-gob-loop srv sock (new 0) 0
+serve-gob-socket: Server -> Socket -> [IO] Result CallError Nat
+serve-gob-socket srv sock = serve-gob-loop srv sock (new 0) 0
 
 -- | Tail-recursive gob-RPC listener accept loop bounded by max-conns.
 #[diverges]
-serve-gob-accept-loop: RpcServer -> Listener -> Nat -> Nat -> Nat -> [IO] Result RpcCallError Nat
+serve-gob-accept-loop: Server -> Listener -> Nat -> Nat -> Nat -> [IO] Result CallError Nat
 serve-gob-accept-loop srv listener max-conns conns total =
   if conns >= max-conns then Ok total
-  else case net-accept listener of
-    Err ne -> Err (RpcNetError ne)
+  else case accept listener of
+    Err ne -> Err (NetError ne)
     Ok sock -> do
-      served-res <- rpc-serve-gob-socket srv sock
-      _ <- ignore (net-close sock)
+      served-res <- serve-gob-socket srv sock
+      _ <- ignore (net/close sock)
       let next-total = (case served-res of
             Ok n -> total + n
             Err _ -> total)
@@ -456,22 +472,22 @@ serve-gob-accept-loop srv listener max-conns conns total =
 
 -- | Accept up to max-conns TCP connections on a Listener and serve gob-RPC on each.
 -- Closes each accepted socket on completion and returns total served RPC calls.
-rpc-serve-gob-listener: RpcServer -> Listener -> Nat -> [IO] Result RpcCallError Nat
-rpc-serve-gob-listener srv listener max-conns = serve-gob-accept-loop srv listener max-conns 0 0
+serve-gob-listener: Server -> Listener -> Nat -> [IO] Result CallError Nat
+serve-gob-listener srv listener max-conns = serve-gob-accept-loop srv listener max-conns 0 0
 
 -- | Handle a single HTTP wire request as a JSON-RPC 2.0 POST endpoint.
-handle-http-rpc: RpcServer -> HttpWireRequest -> [IO] HttpWireResponse
+handle-http-rpc: Server -> WireRequest -> [IO] WireResponse
 handle-http-rpc srv req =
   if not (req-method req == method-post) then
-    resp-with-header (http-response-error status-method-not-allowed "405 method not allowed") "Allow" "POST"
-  else case rpc-dispatch-json-bytes srv (req-body req) of
-    None -> http-response-new status-no-content http-header-empty (new 0)
-    Some body -> http-response-bytes status-ok "application/json" body
+    resp-with-header (response-error status-method-not-allowed "405 method not allowed") "Allow" "POST"
+  else case dispatch-json-bytes srv (req-body req) of
+    None -> response-new status-no-content header-empty (new 0)
+    Some body -> response-bytes status-ok "application/json" body
 
 -- | Adapt an RpcServer into an Effect.Http.Server HttpHandler serving HTTP POST JSON-RPC 2.0 requests.
 -- Responds with Content-Type application/json (200 OK) for calls and 204 No Content for notifications.
-rpc-http-handler: RpcServer -> HttpHandler
-rpc-http-handler srv = http-handler-func (\req -> handle-http-rpc srv req)
+http-handler: Server -> server/Handler
+http-handler srv = handler-func (\req -> handle-http-rpc srv req)
 
 -- ---------------------------------------------------------------------
 -- Stateful RPC client over Effect.Net TCP sockets.
@@ -479,48 +495,48 @@ rpc-http-handler srv = http-handler-func (\req -> handle-http-rpc srv req)
 
 -- | An immutable RPC client handle carrying a TCP socket, codec, unread byte buffer,
 -- monotonic request sequence number, maximum frame size, and closed flag.
-data RpcClient
+data Client
   -- | Underlying socket, codec kind, buffered unread bytes, next sequence id, max frame bytes, and closed state.
-  | RpcClient: Socket -> RpcCodecKind -> Bytes -> I64 -> Nat -> Bool -> RpcClient
+  | Client: Socket -> CodecKind -> Bytes -> I64 -> Nat -> Bool -> Client
 
 -- | Wrap an already-connected TCP Socket as an RpcClient using the specified wire codec.
-rpc-client-from-socket: Socket -> RpcCodecKind -> RpcClient
-rpc-client-from-socket sock codec = RpcClient sock codec (new 0) 1 rpc-default-max-frame-bytes False
+client-from-socket: Socket -> CodecKind -> Client
+client-from-socket sock codec = Client sock codec (new 0) 1 default-max-frame-bytes False
 
 -- | Configure the maximum frame or line size in bytes accepted by an RpcClient.
-rpc-client-with-max-frame: Nat -> RpcClient -> RpcClient
-rpc-client-with-max-frame limit client = case client of
-  RpcClient sock codec buf seq _ closed -> RpcClient sock codec buf seq limit closed
+client-with-max-frame: Nat -> Client -> Client
+client-with-max-frame limit client = case client of
+  Client sock codec buf seq _ closed -> Client sock codec buf seq limit closed
 
 -- | Return the wire codec kind configured on an RpcClient.
-rpc-client-codec: RpcClient -> RpcCodecKind
-rpc-client-codec client = case client of RpcClient _ codec _ _ _ _ -> codec
+client-codec: Client -> CodecKind
+client-codec client = case client of Client _ codec _ _ _ _ -> codec
 
 -- | Return the next request sequence number that will be assigned by an RpcClient.
-rpc-client-seq: RpcClient -> I64
-rpc-client-seq client = case client of RpcClient _ _ _ seq _ _ -> seq
+client-seq: Client -> I64
+client-seq client = case client of Client _ _ _ seq _ _ -> seq
 
 -- | Dial a TCP endpoint and wrap the connected socket with the given RPC codec.
-dial-with-codec: RpcCodecKind -> String -> Nat -> [IO] Result RpcCallError RpcClient
-dial-with-codec codec host port = case net-connect host (nat-to-u64-clamped port) of
-  Err ne -> Err (RpcNetError ne)
-  Ok sock -> Ok (rpc-client-from-socket sock codec)
+dial-with-codec: CodecKind -> String -> Nat -> [IO] Result CallError Client
+dial-with-codec codec host port = case connect host (nat-to-u64-clamped port) of
+  Err ne -> Err (NetError ne)
+  Ok sock -> Ok (client-from-socket sock codec)
 
 -- | Connect to a binary gob-RPC server at (host, port) over TCP.
-rpc-dial: String -> Nat -> [IO] Result RpcCallError RpcClient
-rpc-dial host port = dial-with-codec RpcCodecGob host port
+dial: String -> Nat -> [IO] Result CallError Client
+dial host port = dial-with-codec CodecGob host port
 
 -- | Connect to a newline-delimited JSON-RPC 2.0 server at (host, port) over TCP.
-rpc-dial-jsonrpc: String -> Nat -> [IO] Result RpcCallError RpcClient
-rpc-dial-jsonrpc host port = dial-with-codec RpcCodecJson2 host port
+dial-jsonrpc: String -> Nat -> [IO] Result CallError Client
+dial-jsonrpc host port = dial-with-codec CodecJson2 host port
 
 -- | Connect to a newline-delimited JSON-RPC 1.0 server at (host, port) over TCP.
-rpc-dial-jsonrpc1: String -> Nat -> [IO] Result RpcCallError RpcClient
-rpc-dial-jsonrpc1 host port = dial-with-codec RpcCodecJson1 host port
+dial-jsonrpc1: String -> Nat -> [IO] Result CallError Client
+dial-jsonrpc1 host port = dial-with-codec CodecJson1 host port
 
 -- | Read the next non-blank newline-delimited JSON response line from a socket.
 #[diverges]
-read-nonblank-json-line: Socket -> Bytes -> Nat -> [IO] Result RpcCallError (Option Bytes, Bytes)
+read-nonblank-json-line: Socket -> Bytes -> Nat -> [IO] Result CallError (Option Bytes, Bytes)
 read-nonblank-json-line sock buf limit = case read-json-line sock buf limit of
   Err err -> Err err
   Ok (None, rest) -> Ok (None, rest)
@@ -530,69 +546,69 @@ read-nonblank-json-line sock buf limit = case read-json-line sock buf limit of
 
 -- | Invoke a JSON-RPC 1.0 or 2.0 method on an RpcClient and await its correlated response.
 -- Returns the call outcome paired with the updated RpcClient carrying incremented sequence and buffer state.
-rpc-call-json: RpcClient -> String -> Json -> [IO] (Result RpcCallError Json, RpcClient)
-rpc-call-json client method params = case client of
-  RpcClient sock codec buf seq limit closed ->
-    if closed then (Err RpcClosed, client)
+call-json: Client -> String -> Json -> [IO] (Result CallError Json, Client)
+call-json client method params = case client of
+  Client sock codec buf seq limit closed ->
+    if closed then (Err Closed, client)
     else case codec of
-      RpcCodecGob -> (Err (RpcProtocolError "cannot invoke JSON-RPC method on a gob-RPC client"), client)
+      CodecGob -> (Err (ProtocolError "cannot invoke JSON-RPC method on a gob-RPC client"), client)
       _ ->
         let req-id = RpcIdInt seq in
         let next-seq = wrapping-add-i64 seq 1 in
-        let req = RpcRequest method params (Some req-id) codec in
+        let req = rpc/Request method params (Some req-id) codec in
         let wire = jsonrpc-encode-request req in
         case write-all-bytes sock wire of
-          Err err -> (Err err, RpcClient sock codec buf next-seq limit closed)
+          Err err -> (Err err, Client sock codec buf next-seq limit closed)
           Ok _ -> case read-nonblank-json-line sock buf limit of
-            Err err -> (Err err, RpcClient sock codec (new 0) next-seq limit closed)
-            Ok (None, rest) -> (Err RpcClosed, RpcClient sock codec rest next-seq limit True)
+            Err err -> (Err err, Client sock codec (new 0) next-seq limit closed)
+            Ok (None, rest) -> (Err Closed, Client sock codec rest next-seq limit True)
             Ok (Some line, rest) ->
-              let next-client = RpcClient sock codec rest next-seq limit closed in
+              let next-client = Client sock codec rest next-seq limit closed in
               case jsonrpc-decode-response line of
-                Err parse-err -> (Err (RpcProtocolError (rpc-error-message parse-err)), next-client)
+                Err parse-err -> (Err (ProtocolError (error-message parse-err)), next-client)
                 Ok resp ->
-                  let resp-id = rpc-response-id resp in
-                  let outcome = rpc-response-result resp in
-                  if rpc-id-eq resp-id req-id then
+                  let resp-id = response-id resp in
+                  let outcome = response-result resp in
+                  if id-eq resp-id req-id then
                     case outcome of
                       Ok val -> (Ok val, next-client)
-                      Err remote-err -> (Err (RpcRemoteError remote-err), next-client)
-                  else if rpc-id-eq resp-id RpcIdNull then
+                      Err remote-err -> (Err (RemoteError remote-err), next-client)
+                  else if id-eq resp-id RpcIdNull then
                     case outcome of
-                      Err remote-err -> (Err (RpcRemoteError remote-err), next-client)
-                      Ok _ -> (Err (RpcProtocolError "JSON-RPC response id mismatch"), next-client)
-                  else (Err (RpcProtocolError "JSON-RPC response id mismatch"), next-client)
+                      Err remote-err -> (Err (RemoteError remote-err), next-client)
+                      Ok _ -> (Err (ProtocolError "JSON-RPC response id mismatch"), next-client)
+                  else (Err (ProtocolError "JSON-RPC response id mismatch"), next-client)
 
 -- | Send a JSON-RPC notification (no response expected) over an RpcClient.
-rpc-notify-json: RpcClient -> String -> Json -> [IO] (Result RpcCallError Unit, RpcClient)
-rpc-notify-json client method params = case client of
-  RpcClient sock codec buf seq limit closed ->
-    if closed then (Err RpcClosed, client)
+notify-json: Client -> String -> Json -> [IO] (Result CallError Unit, Client)
+notify-json client method params = case client of
+  Client sock codec buf seq limit closed ->
+    if closed then (Err Closed, client)
     else case codec of
-      RpcCodecGob -> (Err (RpcProtocolError "cannot send JSON-RPC notification on a gob-RPC client"), client)
+      CodecGob -> (Err (ProtocolError "cannot send JSON-RPC notification on a gob-RPC client"), client)
       _ ->
-        let req = RpcRequest method params None codec in
+        let req = rpc/Request method params None codec in
         let wire = jsonrpc-encode-request req in
         case write-all-bytes sock wire of
           Err err -> (Err err, client)
           Ok _ -> (Ok (), client)
 
 -- | Check whether any request in a batch expects a response (i.e. is not a notification).
-batch-has-non-notification: List RpcRequest -> Bool
+batch-has-non-notification: List rpc/Request -> Bool
 batch-has-non-notification reqs = case reqs of
   Nil -> False
   Cons req rest ->
-    if not (rpc-request-is-notification req) then True
+    if not (request-is-notification req) then True
     else batch-has-non-notification rest
 
 -- | Send a JSON-RPC 2.0 batch array over an RpcClient and decode the batch response array.
 -- If every request in the batch is a notification, sends the batch and returns Ok Nil without awaiting a reply.
-rpc-call-json-batch: RpcClient -> List RpcRequest -> [IO] (Result RpcCallError (List RpcResponse), RpcClient)
-rpc-call-json-batch client reqs = case client of
-  RpcClient sock codec buf seq limit closed ->
-    if closed then (Err RpcClosed, client)
+call-json-batch: Client -> List rpc/Request -> [IO] (Result CallError (List Response), Client)
+call-json-batch client reqs = case client of
+  Client sock codec buf seq limit closed ->
+    if closed then (Err Closed, client)
     else case codec of
-      RpcCodecGob -> (Err (RpcProtocolError "cannot send JSON-RPC batch on a gob-RPC client"), client)
+      CodecGob -> (Err (ProtocolError "cannot send JSON-RPC batch on a gob-RPC client"), client)
       _ ->
         let wire = jsonrpc-encode-batch reqs in
         case write-all-bytes sock wire of
@@ -600,47 +616,47 @@ rpc-call-json-batch client reqs = case client of
           Ok _ ->
             if not (batch-has-non-notification reqs) then (Ok Nil, client)
             else case read-nonblank-json-line sock buf limit of
-              Err err -> (Err err, RpcClient sock codec (new 0) seq limit closed)
-              Ok (None, rest) -> (Err RpcClosed, RpcClient sock codec rest seq limit True)
+              Err err -> (Err err, Client sock codec (new 0) seq limit closed)
+              Ok (None, rest) -> (Err Closed, Client sock codec rest seq limit True)
               Ok (Some line, rest) ->
-                let next-client = RpcClient sock codec rest seq limit closed in
+                let next-client = Client sock codec rest seq limit closed in
                 case jsonrpc-decode-batch-responses line of
-                  Err parse-err -> (Err (RpcProtocolError (rpc-error-message parse-err)), next-client)
+                  Err parse-err -> (Err (ProtocolError (error-message parse-err)), next-client)
                   Ok resps -> (Ok resps, next-client)
 
 -- | Invoke a binary gob-RPC method on an RpcClient and await its length-prefixed gob response.
-rpc-call-gob: RpcClient -> String -> GobValue -> [IO] (Result RpcCallError GobValue, RpcClient)
-rpc-call-gob client method arg = case client of
-  RpcClient sock codec buf seq limit closed ->
-    if closed then (Err RpcClosed, client)
+call-gob: Client -> String -> Value -> [IO] (Result CallError Value, Client)
+call-gob client method arg = case client of
+  Client sock codec buf seq limit closed ->
+    if closed then (Err Closed, client)
     else case codec of
-      RpcCodecGob ->
+      CodecGob ->
         let next-seq = wrapping-add-i64 seq 1 in
         let req = GobRpcRequest method seq arg in
         case gobrpc-encode-request-limit limit req of
-          Err fe -> (Err (RpcProtocolError (rpc-frame-error-message fe)), client)
+          Err fe -> (Err (ProtocolError (frame-error-message fe)), client)
           Ok wire -> case write-all-bytes sock wire of
-            Err err -> (Err err, RpcClient sock codec buf next-seq limit closed)
+            Err err -> (Err err, Client sock codec buf next-seq limit closed)
             Ok _ -> case read-binary-frame sock buf limit of
-              Err err -> (Err err, RpcClient sock codec (new 0) next-seq limit closed)
-              Ok (None, rest) -> (Err RpcClosed, RpcClient sock codec rest next-seq limit True)
+              Err err -> (Err err, Client sock codec (new 0) next-seq limit closed)
+              Ok (None, rest) -> (Err Closed, Client sock codec rest next-seq limit True)
               Ok (Some frame, rest) ->
-                let next-client = RpcClient sock codec rest next-seq limit closed in
+                let next-client = Client sock codec rest next-seq limit closed in
                 case gobrpc-decode-response-payload frame of
-                  Err fe -> (Err (RpcProtocolError (rpc-frame-error-message fe)), next-client)
+                  Err fe -> (Err (ProtocolError (frame-error-message fe)), next-client)
                   Ok resp ->
                     if not (eq-i64 (gobrpc-response-seq resp) seq) then
-                      (Err (RpcProtocolError "gob-RPC response sequence mismatch"), next-client)
+                      (Err (ProtocolError "gob-RPC response sequence mismatch"), next-client)
                     else case gobrpc-response-result resp of
                       Ok val -> (Ok val, next-client)
-                      Err remote-err -> (Err (RpcRemoteError remote-err), next-client)
-      _ -> (Err (RpcProtocolError "cannot invoke gob-RPC method on a JSON-RPC client"), client)
+                      Err remote-err -> (Err (RemoteError remote-err), next-client)
+      _ -> (Err (ProtocolError "cannot invoke gob-RPC method on a JSON-RPC client"), client)
 
 -- | Close the underlying TCP socket of an RpcClient.
-rpc-close: RpcClient -> [IO] Result RpcCallError Unit
-rpc-close client = case client of
-  RpcClient sock _ _ _ _ closed ->
+close: Client -> [IO] Result CallError Unit
+close client = case client of
+  Client sock _ _ _ _ closed ->
     if closed then Ok ()
-    else case net-close sock of
-      Err ne -> Err (RpcNetError ne)
+    else case net/close sock of
+      Err ne -> Err (NetError ne)
       Ok u -> Ok u

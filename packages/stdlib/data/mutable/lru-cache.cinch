@@ -21,15 +21,16 @@
 -- The trusted core is the private `cinch.runtime.slots*` imports (the
 -- compiler's `slots.rs`); none of them leaves the module.
 
+import data/mutable/hash-table as hash-table
 import data/list as list
 import data/machine
 import data/option
 import data/hash
 import relation/eq
-import data/mutable/hash-table
+import data/mutable/hash-table (HashTable, with-capacity)
 
-export LruCache, lru-new, lru-size, lru-capacity, lru-get, lru-peek, lru-member, lru-put
-export lru-delete, lru-to-list, lru-clear
+export LruCache, new, size, capacity, get, peek, member, put
+export delete, to-list, clear
 
 foreign import ccall "cinch.runtime.slotsNew" slots-new: forall a. U64 -> Array a
 foreign import ccall "cinch.runtime.slotsRead" slots-read: forall a. Array a -> U64 -> a
@@ -90,8 +91,8 @@ touch m links i =
 -- ------------------------------------------------------------------
 
 -- An empty cache holding at most `capacity` entries (at least one).
-lru-new: forall r k v. U64 -> [Mut r] LruCache r k v
-lru-new want =
+new: forall r k v. U64 -> [Mut r] LruCache r k v
+new want =
   let cap = if eq-u64 want 0 then (1: U64) else if gt-u64 want 4611686018427387903 then (4611686018427387903: U64) else want in
   let m = (slots-new 5: Array U64) in
   let a = slots-write m 0 (0: U64) in
@@ -101,7 +102,7 @@ lru-new want =
   let e = slots-write m 4 (0: U64) in
   let links = (slots-new (wrapping-shl-u64 cap 1): Array U64) in
   let chained = chain-free links 0 cap in
-  MkLru m (hash-table-with-capacity cap) (slots-new cap) (slots-new cap) links
+  MkLru m (with-capacity cap) (slots-new cap) (slots-new cap) links
 
 -- Thread nodes i .. cap - 1 onto the free list in order.
 chain-free: Array U64 -> U64 -> U64 -> Unit
@@ -113,12 +114,12 @@ chain-free links i cap =
     chain-free links n cap
   else ()
 
-lru-size: forall r k v. LruCache r k v -> [Mut r] U64
-lru-size c = case c of
+size: forall r k v. LruCache r k v -> [Mut r] U64
+size c = case c of
   MkLru m ht ks vs links -> slots-read m 0
 
-lru-capacity: forall r k v. LruCache r k v -> [Mut r] U64
-lru-capacity c = case c of
+capacity: forall r k v. LruCache r k v -> [Mut r] U64
+capacity c = case c of
   MkLru m ht ks vs links -> slots-read m 1
 
 -- ------------------------------------------------------------------
@@ -126,24 +127,24 @@ lru-capacity c = case c of
 -- ------------------------------------------------------------------
 
 -- The value at `key`, marking it the most recently used.
-lru-get: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Option v
-lru-get c key = case c of
-  MkLru m ht ks vs links -> case hash-table-lookup ht key of
+get: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Option v
+get c key = case c of
+  MkLru m ht ks vs links -> case hash-table/lookup ht key of
     None -> None
     Some i ->
       let moved = touch m links i in
       Some (slots-read vs i)
 
 -- The value at `key`, leaving the recency order alone.
-lru-peek: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Option v
-lru-peek c key = case c of
-  MkLru m ht ks vs links -> case hash-table-lookup ht key of
+peek: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Option v
+peek c key = case c of
+  MkLru m ht ks vs links -> case hash-table/lookup ht key of
     None -> None
     Some i -> Some (slots-read vs i)
 
-lru-member: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Bool
-lru-member c key = case c of
-  MkLru m ht ks vs links -> hash-table-member ht key
+member: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Bool
+member c key = case c of
+  MkLru m ht ks vs links -> hash-table/member ht key
 
 -- ------------------------------------------------------------------
 -- Writes
@@ -151,9 +152,9 @@ lru-member c key = case c of
 
 -- Set `key` to `val` and mark it the most recently used. A full cache
 -- first evicts its least recently used entry, which is returned.
-lru-put: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> v -> [Mut r] Option (k, v)
-lru-put c key val = case c of
-  MkLru m ht ks vs links -> case hash-table-lookup ht key of
+put: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> v -> [Mut r] Option (k, v)
+put c key val = case c of
+  MkLru m ht ks vs links -> case hash-table/lookup ht key of
     Some i ->
       let written = slots-write vs i val in
       let moved = touch m links i in
@@ -165,7 +166,7 @@ lru-put c key val = case c of
       let _ = slots-write ks i key
       let _ = slots-write vs i val
       let _ = push-front m links i
-      hash-table-insert ht key i
+      hash-table/insert ht key i
       let _ = slots-write m 0 (inc (slots-read m 0))
       evicted
 
@@ -175,7 +176,7 @@ evict m ht ks vs links = do
   let t = slots-read m 3
   let k = slots-take ks t
   let v = slots-take vs t
-  _ <- hash-table-delete ht k
+  _ <- hash-table/delete ht k
   let _ = unlink m links t
   let _ = free-node m links t
   Some (k, v)
@@ -187,9 +188,9 @@ free-node m links i =
   slots-write m 0 (dec (slots-read m 0))
 
 -- Remove `key`: its value, or `None` when it was absent.
-lru-delete: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Option v
-lru-delete c key = case c of
-  MkLru m ht ks vs links -> case hash-table-delete ht key of
+delete: forall r k v. (h: Hash k, eq: Eq k) => LruCache r k v -> k -> [Mut r] Option v
+delete c key = case c of
+  MkLru m ht ks vs links -> case hash-table/delete ht key of
     None -> None
     Some i ->
       let k = slots-take ks i in
@@ -199,8 +200,8 @@ lru-delete c key = case c of
       Some v
 
 -- The entries from the most recently used to the least.
-lru-to-list: forall r k v. LruCache r k v -> [Mut r] list/List (k, v)
-lru-to-list c = case c of
+to-list: forall r k v. LruCache r k v -> [Mut r] list/List (k, v)
+to-list c = case c of
   MkLru m ht ks vs links -> list-back ks vs links (slots-read m 3) list/Nil
 
 #[diverges]
@@ -210,13 +211,13 @@ list-back ks vs links i acc =
   else list-back ks vs links (slots-read links (prev-at i)) (list/Cons (slots-read ks i, slots-read vs i) acc)
 
 -- Drop every entry; the capacity stays.
-lru-clear: forall r k v. LruCache r k v -> [Mut r] Unit
-lru-clear c = case c of
+clear: forall r k v. LruCache r k v -> [Mut r] Unit
+clear c = case c of
   MkLru m ht ks vs links -> do
     let cap = slots-read m 1
     let _ = slots-clear ks 0 cap
     let _ = slots-clear vs 0 cap
-    hash-table-clear ht
+    hash-table/clear ht
     let _ = chain-free links 0 cap
     let _ = slots-write m 0 (0: U64)
     let _ = slots-write m 2 none

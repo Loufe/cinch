@@ -62,16 +62,16 @@
 import text/lex/token as token
 import data/bytes as bytes
 import data/string as string
-import text/lex/token (Span, span-start, span-end, line, span-col
+import text/lex/token (Span, span-start, span-end, span-col
   , Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr
   , TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF
   , LToken, mk-ltoken, lt-span, lt-virtual, lt-token
-  , LexErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString, UnterminatedChar
+  , ErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString, UnterminatedChar
   , BadEscape, MalformedUnicodeEscape, NonScalarEscape, MalformedNumber, UnexpectedChar, MalformedTick
   , LayoutTooShallow, MismatchedDelimiter, UnclosedDelimiter, InWithoutLet, InCrossesDelimiter
   , RefusedAttr, RefusedPrim, RefusedTickName, HeaderWhere
-  , LexError, lex-error-span, lex-error-kind, lex-error-message
-  , Lexed, LexedTokens, LexedFail, eq-token, token-kind-name, token-spelling, render-token)
+  , Error, error-span, error-kind, error-message
+  , Lexed, Tokens, Fail, kind-name, spelling, render)
 import data/bool
 import data/bytes hiding (len)
 import data/char
@@ -79,22 +79,22 @@ import data/list
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
 -- The vocabulary is re-exported so a caller imports one module for both
 -- the token kind and the scanner.
-export Span, span-start, span-end, token/line, span-col
+export Span, span-start, span-end, token/span-line, span-col
 export Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr
 export TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF
 export LToken, mk-ltoken, lt-span, lt-virtual, lt-token
-export LexErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString,
+export ErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString,
   UnterminatedChar, BadEscape, MalformedUnicodeEscape, NonScalarEscape, MalformedNumber, UnexpectedChar, MalformedTick,
   LayoutTooShallow, MismatchedDelimiter, UnclosedDelimiter, InWithoutLet,
   InCrossesDelimiter, RefusedAttr, RefusedPrim, RefusedTickName, HeaderWhere
-export LexError, lex-error-span, lex-error-kind, lex-error-message
-export Lexed, LexedTokens, LexedFail
-export eq-token, token-kind-name, render-token, chars-bytes, bytes-slice
-export lex-source, lex-source-slice, lex-tokens, layout-tokens
+export Error, error-span, error-kind, error-message
+export Lexed, Tokens, Fail
+export token/eq, kind-name, render, chars-bytes, bytes-slice
+export source, source-slice, tokens
 
 
 -- ---------------------------------------------------------------------------
@@ -284,11 +284,11 @@ prev-allows-sign s = case scan-prev s of
 
 data ResultScan
   | SROk: Scan -> ResultScan
-  | SRErr: Span -> LexErrorKind -> ResultScan
+  | SRErr: Span -> ErrorKind -> ResultScan
 
 data ResultBlank
   | BROk: Scan -> Option Scan -> ResultBlank
-  | BRErr: Span -> LexErrorKind -> ResultBlank
+  | BRErr: Span -> ErrorKind -> ResultBlank
 
 #[diverges]
 skip-blank: Option Scan -> Scan -> ResultBlank
@@ -360,7 +360,7 @@ data TokenStep
   | Tok1: Scan -> Token -> TokenStep
   | Tok2: Scan -> Token -> Token -> TokenStep
   | Tok1Heredoc: Scan -> Token -> Scan -> TokenStep
-  | ErrAt: Span -> LexErrorKind -> TokenStep
+  | ErrAt: Span -> ErrorKind -> TokenStep
 
 -- Identifiers contain only ASCII, so consumed bytes and columns agree.
 -- Keep the source span until the end instead of consing and re-encoding
@@ -725,7 +725,7 @@ is-bad-exp-underscore s = case peek-char s of
 data FloatTail
   | FTNone: FloatTail
   | FTOk: Scan -> List Char -> FloatTail
-  | FTErr: Span -> LexErrorKind -> FloatTail
+  | FTErr: Span -> ErrorKind -> FloatTail
 
 scan-float-exp: Span -> Scan -> List Char -> FloatTail
 scan-float-exp sp0 s rev =
@@ -766,7 +766,7 @@ scan-float-frac sp0 s rev = case peek-char s of
 -- `\r`, `\t`, `\u{HEX}` with a valid scalar.
 data ResultChar
   | CROk: Scan -> Char -> ResultChar
-  | CRErr: Span -> LexErrorKind -> ResultChar
+  | CRErr: Span -> ErrorKind -> ResultChar
 
 hex-digit-u32: Char -> Option U32
 hex-digit-u32 c = case hex-digit-value c of
@@ -813,11 +813,11 @@ lex-escape-hex s acc = case peek-char s of
 -- and Ruby squiggly heredocs `<<~DELIM` / `<<~'DELIM'`.
 data ResultStr
   | OkS: Scan -> List Char -> ResultStr
-  | ErrS: Span -> LexErrorKind -> ResultStr
+  | ErrS: Span -> ErrorKind -> ResultStr
 
 data ResultUnesc
   | UnescOk: List Char -> ResultUnesc
-  | UnescErr: Span -> LexErrorKind -> ResultUnesc
+  | UnescErr: Span -> ErrorKind -> ResultUnesc
 
 lex-string: Scan -> TokenStep
 lex-string s =
@@ -1317,7 +1317,7 @@ attr-token is-inner t = if is-inner then TInnerAttr t else TAttr t
 
 data FragmentResult
   | FragOk: String -> Span -> Scan -> FragmentResult
-  | FragErr: Span -> LexErrorKind -> FragmentResult
+  | FragErr: Span -> ErrorKind -> FragmentResult
 
 -- Capture a `prim` body's balanced `{ ... }` region verbatim, once a
 -- registered family name has opened it: nesting counted and string
@@ -1542,23 +1542,23 @@ span-end-at: Span -> Scan -> Span
 span-end-at sp s = case sp of
   Span a b l c -> Span a (scan-off s) l c
 
-lex-tokens: Bytes -> Lexed
-lex-tokens b = scan-all (LexCtx None None None False False None) (Scan b 0 1 1 True None) Nil
+tokens: Bytes -> Lexed
+tokens b = scan-all (LexCtx None None None False False None) (Scan b 0 1 1 True None) Nil
 
 #[diverges]
 scan-all: LexCtx -> Scan -> List LToken -> Lexed
 scan-all ctx s acc = case skip-blank (lex-ctx-heredoc ctx) s of
-  BRErr sp k -> LexedFail sp k
+  BRErr sp k -> Fail sp k
   BROk s2 hresume2 ->
     let ctx0 = set-lex-heredoc ctx hresume2 in
     let sp0 = scan-span s2 in
     let at-line-start = scan-leading s2 in
     case peek-char s2 of
-      None -> LexedTokens (reverse (Cons (mk-ltoken sp0 False TEOF) acc))
+      None -> Tokens (reverse (Cons (mk-ltoken sp0 False TEOF) acc))
       Some c ->
         if eq c '{' && at-prim-fragment ctx0 then
           case lex-fragment s2 of
-            FragErr sp k -> LexedFail sp k
+            FragErr sp k -> Fail sp k
             FragOk text close s3 ->
               scan-all (set-lex-last ctx0 None) s3
                 (Cons (mk-ltoken close False (TPunct ("}")))
@@ -1571,7 +1571,7 @@ scan-all ctx s acc = case skip-blank (lex-ctx-heredoc ctx) s of
           scan-all ctx1 s3 (Cons (mk-ltoken sp1 False (TPunct ("(")))
             (Cons (mk-ltoken sp1 False (TPunct ("$"))) acc))
         else case scan-token (lex-ctx-after-qual ctx0) (lex-ctx-last-ident ctx0) hresume2 s2 sp0 of
-          ErrAt sp k -> LexedFail sp k
+          ErrAt sp k -> Fail sp k
           Tok1 s3 t ->
             let ctx1 = note-token at-line-start (span-col sp0) t ctx0 in
             scan-all ctx1 s3 (Cons (mk-ltoken (span-end-at sp0 s3) False t) acc)
@@ -1751,10 +1751,10 @@ signed-token t = case t of
   _ -> t
 
 -- lex-tokens over a source `String`'s bytes.
-lex-source: Bytes -> Lexed
-lex-source b = case lex-tokens b of
-  LexedFail sp k -> LexedFail sp k
-  LexedTokens toks -> layout-tokens toks
+source: Bytes -> Lexed
+source b = case tokens b of
+  Fail sp k -> Fail sp k
+  Tokens toks -> layout/tokens toks
 
 shift-span: U64 -> U64 -> Span -> Span
 shift-span byte-off line-delta sp = case sp of
@@ -1765,17 +1765,17 @@ shift-ltokens byte-off line-delta toks acc = case toks of
   Nil -> reverse acc
   Cons tok rest -> shift-ltokens byte-off line-delta rest (Cons (mk-ltoken (shift-span byte-off line-delta (lt-span tok)) (lt-virtual tok) (lt-token tok)) acc)
 
-lex-source-slice: Bytes -> U64 -> U64 -> U64 -> Lexed
-lex-source-slice b start end start-line =
+source-slice: Bytes -> U64 -> U64 -> U64 -> Lexed
+source-slice b start end start-line =
   if le-u64 end (wrapping-i64-to-u64 (len-i64 b)) then
     let line-delta = saturating-sub-u64 start-line 1 in
-    case lex-source (bytes-slice b start end) of
-      LexedFail sp k -> LexedFail (shift-span start line-delta sp) k
-      LexedTokens toks -> LexedTokens (shift-ltokens start line-delta toks Nil)
-  else LexedTokens Nil
+    case source (bytes-slice b start end) of
+      Fail sp k -> Fail (shift-span start line-delta sp) k
+      Tokens toks -> Tokens (shift-ltokens start line-delta toks Nil)
+  else Tokens Nil
 
 -- ---------------------------------------------------------------------------
 
 -- The layout pass lives in its own module (`text/lex/layout`); its entry
 -- point is re-exported here so a caller keeps importing one module.
-import text/lex/layout (layout-tokens)
+import text/lex/layout as layout

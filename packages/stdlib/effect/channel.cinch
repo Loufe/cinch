@@ -47,12 +47,12 @@ export Select3, Select3First, Select3Second, Select3Third
 export SelectWait, Selected, SelectTimedOut, SelectCancelled
 export SendRecvOutcome, SentOk, SentClosed, Received, SendRecvPending, SendRecvCancelled, SendRecvTimedOut
 export Send2Outcome, Send2FirstOk, Send2FirstClosed, Send2SecondOk, Send2SecondClosed, Send2Pending, Send2Cancelled, Send2TimedOut
-export channel-new, channel-capacity, channel-len, channel-is-empty, channel-is-full
-export channel-close, channel-is-closed
-export channel-send, channel-try-send, channel-send-or-cancel, channel-send-timeout
-export channel-recv, channel-try-recv, channel-recv-or-cancel, channel-recv-timeout
-export channel-drain, channel-recv-all
-export channel-split, channel-pair
+export new, capacity, len, is-empty, is-full
+export close, is-closed
+export send, try-send, send-or-cancel, send-timeout
+export recv, try-recv, recv-or-cancel, recv-timeout
+export drain, recv-all
+export split, pair
 export sender-send, sender-try-send, sender-send-or-cancel, sender-send-timeout
 export sender-close, sender-is-closed, sender-capacity
 export receiver-recv, receiver-try-recv, receiver-recv-or-cancel, receiver-recv-timeout
@@ -161,48 +161,48 @@ u64-to-nat w = case checked-u64-to-i64 w of
 -- ---------------------------------------------------------------------------
 
 -- | Create a bounded channel with the given capacity (`0` creates a synchronous rendezvous channel).
-channel-new: forall a. U64 -> [Channel] Channel a
-channel-new cap = MkChannel cap (rt-channel-new (u64-to-rt-i64 cap))
+new: forall a. U64 -> [Channel] Channel a
+new cap = MkChannel cap (rt-channel-new (u64-to-rt-i64 cap))
 
 -- | Return the channel's configured capacity.
-channel-capacity: forall a. Channel a -> U64
-channel-capacity (MkChannel cap _) = cap
+capacity: forall a. Channel a -> U64
+capacity (MkChannel cap _) = cap
 
 -- | Return an instantaneous snapshot of the number of buffered elements in the channel.
-channel-len: forall a. Channel a -> [Channel] U64
-channel-len (MkChannel _ cell) = case checked-i64-to-u64 (rt-channel-len cell) of
+len: forall a. Channel a -> [Channel] U64
+len (MkChannel _ cell) = case checked-i64-to-u64 (rt-channel-len cell) of
   Some n -> n
   None -> 0
 
 -- | Return an instantaneous snapshot of whether the channel buffer is empty.
-channel-is-empty: forall a. Channel a -> [Channel] Bool
-channel-is-empty ch = channel-len ch == 0
+is-empty: forall a. Channel a -> [Channel] Bool
+is-empty ch = len ch == 0
 
 -- | Return an instantaneous snapshot of whether the channel buffer is at capacity.
-channel-is-full: forall a. Channel a -> [Channel] Bool
-channel-is-full ch = channel-capacity ch <= channel-len ch
+is-full: forall a. Channel a -> [Channel] Bool
+is-full ch = capacity ch <= len ch
 
 -- | Close the channel (idempotent). Buffered items remain receivable; blocked senders receive their unsent values back.
-channel-close: forall a. Channel a -> [Channel] Unit
-channel-close (MkChannel _ cell) = rt-channel-close cell
+close: forall a. Channel a -> [Channel] Unit
+close (MkChannel _ cell) = rt-channel-close cell
 
 -- | Return an instantaneous snapshot of whether the channel is closed.
-channel-is-closed: forall a. Channel a -> [Channel] Bool
-channel-is-closed (MkChannel _ cell) = rt-channel-is-closed cell
+is-closed: forall a. Channel a -> [Channel] Bool
+is-closed (MkChannel _ cell) = rt-channel-is-closed cell
 
 -- ---------------------------------------------------------------------------
 -- Send and receive operations
 -- ---------------------------------------------------------------------------
 
 -- | Send a message, blocking in FIFO order while full. Returns `Err (SendClosed msg)` if closed before commit.
-channel-send: forall a. Channel a -> a %1 -> [Channel] Result (SendError a) Unit
-channel-send (MkChannel _ cell) x = case rt-channel-send cell x of
+send: forall a. Channel a -> a %1 -> [Channel] Result (SendError a) Unit
+send (MkChannel _ cell) x = case rt-channel-send cell x of
   None -> Ok ()
   Some returned -> Err (SendClosed returned)
 
 -- | Attempt an immediate non-blocking send. Returns `Err (SendFull msg)` or `Err (SendClosed msg)` without losing `msg`.
-channel-try-send: forall a. Channel a -> a %1 -> [Channel] Result (SendError a) Unit
-channel-try-send (MkChannel _ cell) x =
+try-send: forall a. Channel a -> a %1 -> [Channel] Result (SendError a) Unit
+try-send (MkChannel _ cell) x =
   case rt-select-new of
     sel -> case rt-select-add-send sel cell x of
       idx -> case rt-select-try-wait sel of
@@ -213,8 +213,8 @@ channel-try-send (MkChannel _ cell) x =
             else Err (SendFull returned)
 
 -- | Send a message with cooperative cancellation. A committed send wins a cancellation race; otherwise `msg` is returned in `SendCancelled` or `SendClosed`.
-channel-send-or-cancel: forall r a. Channel a -> a %1 -> [Channel, Cancel r] Result (SendError a) Unit
-channel-send-or-cancel (MkChannel _ cell) x =
+send-or-cancel: forall r a. Channel a -> a %1 -> [Channel, Cancel r] Result (SendError a) Unit
+send-or-cancel (MkChannel _ cell) x =
   case rt-select-new of
     sel -> case rt-select-add-send sel cell x of
       idx -> case rt-select-wait sel 2 0 of
@@ -225,8 +225,8 @@ channel-send-or-cancel (MkChannel _ cell) x =
             else Err (SendCancelled returned)
 
 -- | Send a message with a millisecond timeout and cooperative cancellation.
-channel-send-timeout: forall r a. U64 -> Channel a -> a %1 -> [Channel, Cancel r] Result (SendError a) Unit
-channel-send-timeout timeout-ms (MkChannel _ cell) x =
+send-timeout: forall r a. U64 -> Channel a -> a %1 -> [Channel, Cancel r] Result (SendError a) Unit
+send-timeout timeout-ms (MkChannel _ cell) x =
   case rt-select-new of
     sel -> case rt-select-add-send sel cell x of
       idx -> case rt-select-wait sel 3 (u64-to-rt-i64 timeout-ms) of
@@ -238,14 +238,14 @@ channel-send-timeout timeout-ms (MkChannel _ cell) x =
             else Err (SendFull returned)
 
 -- | Receive the next message in FIFO order, blocking while empty. Returns `Err RecvClosed` once closed and drained.
-channel-recv: forall a. Channel a -> [Channel] Result RecvError a
-channel-recv (MkChannel _ cell) = case rt-channel-recv cell of
+recv: forall a. Channel a -> [Channel] Result RecvError a
+recv (MkChannel _ cell) = case rt-channel-recv cell of
   Some v -> Ok v
   None -> Err RecvClosed
 
 -- | Attempt an immediate non-blocking receive (`Ok v`, `Err RecvEmpty`, or `Err RecvClosed`).
-channel-try-recv: forall a. Channel a -> [Channel] Result RecvError a
-channel-try-recv (MkChannel _ cell) =
+try-recv: forall a. Channel a -> [Channel] Result RecvError a
+try-recv (MkChannel _ cell) =
   case rt-select-new of
     sel -> case rt-select-add-recv sel cell of
       idx -> case rt-select-try-wait sel of
@@ -257,8 +257,8 @@ channel-try-recv (MkChannel _ cell) =
           else Err RecvEmpty
 
 -- | Receive a message with cooperative cancellation. A committed handoff wins a cancellation race.
-channel-recv-or-cancel: forall r a. Channel a -> [Channel, Cancel r] Result RecvError a
-channel-recv-or-cancel (MkChannel _ cell) =
+recv-or-cancel: forall r a. Channel a -> [Channel, Cancel r] Result RecvError a
+recv-or-cancel (MkChannel _ cell) =
   case rt-select-new of
     sel -> case rt-select-add-recv sel cell of
       idx -> case rt-select-wait sel 2 0 of
@@ -270,8 +270,8 @@ channel-recv-or-cancel (MkChannel _ cell) =
           else Err RecvCancelled
 
 -- | Receive a message with a millisecond timeout and cooperative cancellation.
-channel-recv-timeout: forall r a. U64 -> Channel a -> [Channel, Cancel r] SelectWait (Result RecvError a)
-channel-recv-timeout timeout-ms (MkChannel _ cell) =
+recv-timeout: forall r a. U64 -> Channel a -> [Channel, Cancel r] SelectWait (Result RecvError a)
+recv-timeout timeout-ms (MkChannel _ cell) =
   case rt-select-new of
     sel -> case rt-select-add-recv sel cell of
       idx -> case rt-select-wait sel 3 (u64-to-rt-i64 timeout-ms) of
@@ -286,49 +286,49 @@ channel-recv-timeout timeout-ms (MkChannel _ cell) =
 -- | Non-blocking drain of all currently available items in FIFO order.
 #[diverges]
 channel-drain-go: forall a. Channel a -> List a -> [Channel] List a
-channel-drain-go ch acc = case channel-try-recv ch of
+channel-drain-go ch acc = case try-recv ch of
   Ok v -> channel-drain-go ch (Cons v acc)
   Err _ -> reverse acc
 
 -- | Non-blocking drain of all currently buffered items in FIFO order.
 #[diverges]
-channel-drain: forall a. Channel a -> [Channel] List a
-channel-drain ch = channel-drain-go ch Nil
+drain: forall a. Channel a -> [Channel] List a
+drain ch = channel-drain-go ch Nil
 
 #[diverges]
 channel-recv-all-go: forall a. Channel a -> List a -> [Channel] List a
-channel-recv-all-go ch acc = case channel-recv ch of
+channel-recv-all-go ch acc = case recv ch of
   Ok v -> channel-recv-all-go ch (Cons v acc)
   Err _ -> reverse acc
 
 -- | Receive all items from the channel in FIFO order until it closes and drains.
 #[diverges]
-channel-recv-all: forall a. Channel a -> [Channel] List a
-channel-recv-all ch = channel-recv-all-go ch Nil
+recv-all: forall a. Channel a -> [Channel] List a
+recv-all ch = channel-recv-all-go ch Nil
 
 -- ---------------------------------------------------------------------------
 -- Split Sender / Receiver endpoints
 -- ---------------------------------------------------------------------------
 
 -- | Split a channel handle into directional `(Sender a, Receiver a)` endpoints.
-channel-split: forall a. Channel a -> (Sender a, Receiver a)
-channel-split (MkChannel cap cell) = (MkSender cap cell, MkReceiver cap cell)
+split: forall a. Channel a -> (Sender a, Receiver a)
+split (MkChannel cap cell) = (MkSender cap cell, MkReceiver cap cell)
 
 -- | Create a bounded channel and return its directional `(Sender a, Receiver a)` endpoints.
-channel-pair: forall a. U64 -> [Channel] (Sender a, Receiver a)
-channel-pair cap = channel-split (channel-new cap)
+pair: forall a. U64 -> [Channel] (Sender a, Receiver a)
+pair cap = split (new cap)
 
 sender-send: forall a. Sender a -> a %1 -> [Channel] Result (SendError a) Unit
-sender-send (MkSender cap cell) x = channel-send (MkChannel cap cell) x
+sender-send (MkSender cap cell) x = send (MkChannel cap cell) x
 
 sender-try-send: forall a. Sender a -> a %1 -> [Channel] Result (SendError a) Unit
-sender-try-send (MkSender cap cell) x = channel-try-send (MkChannel cap cell) x
+sender-try-send (MkSender cap cell) x = try-send (MkChannel cap cell) x
 
 sender-send-or-cancel: forall r a. Sender a -> a %1 -> [Channel, Cancel r] Result (SendError a) Unit
-sender-send-or-cancel (MkSender cap cell) x = channel-send-or-cancel (MkChannel cap cell) x
+sender-send-or-cancel (MkSender cap cell) x = send-or-cancel (MkChannel cap cell) x
 
 sender-send-timeout: forall r a. U64 -> Sender a -> a %1 -> [Channel, Cancel r] Result (SendError a) Unit
-sender-send-timeout timeout-ms (MkSender cap cell) x = channel-send-timeout timeout-ms (MkChannel cap cell) x
+sender-send-timeout timeout-ms (MkSender cap cell) x = send-timeout timeout-ms (MkChannel cap cell) x
 
 sender-close: forall a. Sender a -> [Channel] Unit
 sender-close (MkSender _ cell) = rt-channel-close cell
@@ -340,16 +340,16 @@ sender-capacity: forall a. Sender a -> U64
 sender-capacity (MkSender cap _) = cap
 
 receiver-recv: forall a. Receiver a -> [Channel] Result RecvError a
-receiver-recv (MkReceiver cap cell) = channel-recv (MkChannel cap cell)
+receiver-recv (MkReceiver cap cell) = recv (MkChannel cap cell)
 
 receiver-try-recv: forall a. Receiver a -> [Channel] Result RecvError a
-receiver-try-recv (MkReceiver cap cell) = channel-try-recv (MkChannel cap cell)
+receiver-try-recv (MkReceiver cap cell) = try-recv (MkChannel cap cell)
 
 receiver-recv-or-cancel: forall r a. Receiver a -> [Channel, Cancel r] Result RecvError a
-receiver-recv-or-cancel (MkReceiver cap cell) = channel-recv-or-cancel (MkChannel cap cell)
+receiver-recv-or-cancel (MkReceiver cap cell) = recv-or-cancel (MkChannel cap cell)
 
 receiver-recv-timeout: forall r a. U64 -> Receiver a -> [Channel, Cancel r] SelectWait (Result RecvError a)
-receiver-recv-timeout timeout-ms (MkReceiver cap cell) = channel-recv-timeout timeout-ms (MkChannel cap cell)
+receiver-recv-timeout timeout-ms (MkReceiver cap cell) = recv-timeout timeout-ms (MkChannel cap cell)
 
 receiver-is-closed: forall a. Receiver a -> [Channel] Bool
 receiver-is-closed (MkReceiver _ cell) = rt-channel-is-closed cell

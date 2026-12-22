@@ -1,6 +1,8 @@
 -- | cinch/meta/eval: pure meta function, relational `do`-rule, and
 -- template quotation evaluator.
 
+import text/lex as lex
+import data/hash-map as hash-map
 import data/nat as nat
 import data/char as char
 import cinch/soa/index (u64-to-nat-clamped)
@@ -10,14 +12,14 @@ import cinch/nominal (names-definition)
 import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVBuiltin, MVChar, MVClo, MVCon, MVDeclAst, MVExprAst, MVInstanceDeclAst, MVInt, MVLam, MVList, MVModulePath, MVNat, MVOption, MVRecord, MVSpan, MVString, MVSymbol, MVTuple, MVTypeDeclAst, MVTypeExpr, MVUnit, MVValueDeclAst, meta-val-cmp, meta-val-eq, meta-val-render, normalize-table-name, table-insert-row, table-rows)
 import data/bool (not)
 import data/char (code, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper, to-lower-ascii, to-upper-ascii)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/int hiding (neg)
 import data/list (List, Nil, Cons, map, reverse, any, elem, find, lookup)
 import data/nat (from-int, to-int, saturating-sub)
 import data/option (Option, None, Some)
 import data/ordering (Ordering, LT, EQ, GT)
 import data/string (pack, concat-all, length, unpack)
-import text/lex (span-col, line)
+import text/lex (span-col)
 import text/lex/token (Span)
 import text/parse (Parsed)
 import text/scan (string-contains, string-drop, string-index-of, join, string-split-on, string-starts-with, string-strip, string-take)
@@ -47,12 +49,12 @@ safe-int-nat: Int -> Nat
 safe-int-nat i = if i >= 0 then from-int i else 0
 
 span-of-site: Span -> MetaVal
-span-of-site sp = MVSpan (u64-to-nat-clamped (line sp)) (u64-to-nat-clamped (span-col sp))
+span-of-site sp = MVSpan (u64-to-nat-clamped (lex/span-line sp)) (u64-to-nat-clamped (span-col sp))
 
 -- | Collect both `meta fn` equations and ordinary top-level functions/values
 -- so compile-time rules can call helpers defined in their module or imports.
 build-fn-env: Program -> MetaFnEnv
-build-fn-env prog = MetaFnEnv (collect-fn-mods (prog.modules) hash-map-empty)
+build-fn-env prog = MetaFnEnv (collect-fn-mods (prog.modules) empty)
 
 collect-fn-mods: List Module -> HashMap String (String, List (List Pat, Expr)) -> HashMap String (String, List (List Pat, Expr))
 collect-fn-mods ms acc = case ms of
@@ -63,13 +65,13 @@ insert-fn-clauses: String -> String -> List (List Pat, Expr) -> HashMap String (
 insert-fn-clauses mname name clauses acc =
   let qname = mname <> "." <> name in
   let sname = mname <> "/" <> name in
-  let existing = case hash-map-lookup name acc of
+  let existing = case hash-map/lookup name acc of
         Some (prev-m, cs) | prev-m == mname -> cs
         _ -> [] in
-  let acc1 = hash-map-insert name (mname, existing <> clauses) acc in
-  let qexisting = case hash-map-lookup qname acc1 of Some (_, cs) -> cs; None -> [] in
+  let acc1 = hash-map/insert name (mname, existing <> clauses) acc in
+  let qexisting = case hash-map/lookup qname acc1 of Some (_, cs) -> cs; None -> [] in
   let combined = qexisting <> clauses in
-  hash-map-insert sname (mname, combined) (hash-map-insert qname (mname, combined) acc1)
+  hash-map/insert sname (mname, combined) (hash-map/insert qname (mname, combined) acc1)
 
 #[diverges]
 collect-fn-decls: String -> List Decl -> HashMap String (String, List (List Pat, Expr)) -> HashMap String (String, List (List Pat, Expr))
@@ -92,23 +94,23 @@ env-lookup name env = case env of
   (k, v) : rest -> if k == name then Some v else env-lookup name rest
 
 fn-lookup: String -> MetaFnEnv -> Option (String, List (List Pat, Expr))
-fn-lookup raw (MetaFnEnv fns) = case hash-map-lookup raw fns of
+fn-lookup raw (MetaFnEnv fns) = case hash-map/lookup raw fns of
   Some cs -> Some cs
   None ->
     let unqual = last-qual-seg raw in
-    if unqual == raw then None else hash-map-lookup unqual fns
+    if unqual == raw then None else hash-map/lookup unqual fns
 
 fn-lookup-in: String -> String -> MetaFnEnv -> Option (String, List (List Pat, Expr))
 fn-lookup-in site-mod raw env@(MetaFnEnv fns) =
   if has-slash-or-dot raw then fn-lookup raw env
-  else case hash-map-lookup (site-mod <> "." <> raw) fns of
+  else case hash-map/lookup (site-mod <> "." <> raw) fns of
     Some cs -> Some cs
     None -> fn-lookup raw env
 
 -- | Whether a module defines a function itself, so that its own `name` or
 -- `concat` is not taken for the library's.
 fn-defined-in: String -> String -> MetaFnEnv -> Bool
-fn-defined-in mname name (MetaFnEnv fns) = case hash-map-lookup (mname <> "." <> name) fns of
+fn-defined-in mname name (MetaFnEnv fns) = case hash-map/lookup (mname <> "." <> name) fns of
   Some _ -> True
   None -> False
 
@@ -626,22 +628,22 @@ meta-words-ternary =
 -- The library functions the evaluator interprets itself, by their definitions.
 meta-library-unary: List String
 meta-library-unary =
-  [ "data/symbol.intern", "data/symbol.sym-name", "data/reflect.symbol-name", "data/reflect.path", "meta/compiler.path"
-  , "data/reflect.name", "data/reflect.text", "meta/compiler.text", "meta/compiler.kebab-case", "meta/compiler.pascal-case"
+  [ "data/symbol.intern", "data/symbol.sym-name", "data/reflect.symbol-name", "data/reflect.module-path", "meta/compiler.path"
+  , "data/reflect.module-path-name", "data/reflect.type-expr-text", "meta/compiler.text", "meta/compiler.kebab-case", "meta/compiler.pascal-case"
   , "text/show.show", "text/show.int-to-string", "text/show.nat-to-string", "data/string.from-nat", "data/string.from-int"
-  , "data/string.concat-all", "data/string.pack", "data/string.unpack", "data/string.is-empty", "data/list.is-empty"
+  , "data/string.concat-all", "data/string.pack", "data/string.unpack", "data/string.sb-is-empty", "data/list.is-empty"
   , "data/string.length", "data/list.length", "category/foldable.length", "data/char.is-ascii-digit"
   , "data/char.is-ascii-upper", "data/char.is-ascii-lower", "data/char.is-ascii-alpha-numeric", "data/char.to-lower-ascii"
   , "data/char.to-upper-ascii", "data/bool.not", "data/option.is-some", "data/option.is-none", "data/option.to-list"
   , "category/foldable.to-list", "data/result.results", "data/list.length-nat", "data/list.reverse", "data/list.count"
-  , "function/combinators.fst", "function/combinators.snd", "data/array.array-from-list"
+  , "function/combinators.fst", "function/combinators.snd", "data/array.from-list"
   ]
 
 meta-library-binary: List String
 meta-library-binary =
   [ "data/string.concat", "data/string.join", "data/string.has-prefix", "text/scan.string-starts-with"
-  , "text/scan.string-ends-with", "data/char.eq", "data/reflect.has", "data/reflect.has-in", "data/option.map"
-  , "data/result.map", "data/list.map", "category/foldable.map", "data/list.filter", "data/list.find"
+  , "text/scan.string-ends-with", "data/char.eq", "data/reflect.has-attr", "data/reflect.has-attr-in", "data/option.map"
+  , "data/result.map", "data/list.map", "category/foldable.fold-map", "data/list.filter", "data/list.find"
   , "category/foldable.find", "data/list.any", "category/foldable.any", "data/list.all", "category/foldable.all"
   , "data/list.partition", "data/list.drop", "data/list.take", "data/list.nth", "data/list.zip", "data/list.append"
   , "data/list.sort-by"
@@ -650,7 +652,7 @@ meta-library-binary =
 meta-library-ternary: List String
 meta-library-ternary =
   [ "data/list.foldl", "category/foldable.foldl", "data/list.foldr", "category/foldable.foldr", "data/list.zip-with"
-  , "data/reflect.keyed"
+  , "data/reflect.attr-keyed"
   ]
 
 -- | The builtin a source name stands for. Meta code is evaluated as written,
@@ -705,9 +707,9 @@ apply-builtin fuel st name args =
   else if name == "data/string.concat-all" then case args of
     [MVList xs] -> (MVString (concat-all (map meta-val-render xs)), st)
     _ -> (MVString "", st)
-  else if elem name ["data/reflect.path", "meta/compiler.path"] then case args of [MVString s] -> (MVModulePath s, st); _ -> (MVUnit, st)
-  else if name == "data/reflect.name" then case args of [MVModulePath s] -> (MVString s, st); _ -> (MVString "", st)
-  else if elem name ["data/reflect.text", "meta/compiler.text"] then case args of [MVTypeExpr s] -> (MVString s, st); _ -> (MVString "", st)
+  else if elem name ["data/reflect.module-path", "meta/compiler.path"] then case args of [MVString s] -> (MVModulePath s, st); _ -> (MVUnit, st)
+  else if name == "data/reflect.module-path-name" then case args of [MVModulePath s] -> (MVString s, st); _ -> (MVString "", st)
+  else if elem name ["data/reflect.type-expr-text", "meta/compiler.text"] then case args of [MVTypeExpr s] -> (MVString s, st); _ -> (MVString "", st)
   else if name == "quoteInt" then case args of
     [MVInt n] -> (MVExprAst (int-to-string n), st)
     [MVNat n] -> (MVExprAst (nat-to-string n), st)
@@ -743,13 +745,13 @@ apply-builtin fuel st name args =
   else if name == "data/bool.not" then case args of [MVBool b] -> (MVBool (not b), st); _ -> (MVBool False, st)
   else if name == "data/option.is-some" then case args of [MVOption (Some _)] -> (MVBool True, st); _ -> (MVBool False, st)
   else if name == "data/option.is-none" then case args of [MVOption None] -> (MVBool True, st); _ -> (MVBool False, st)
-  else if elem name ["data/string.is-empty", "data/list.is-empty"] then case args of
+  else if elem name ["data/string.sb-is-empty", "data/list.is-empty"] then case args of
     [MVList []] -> (MVBool True, st)
     [MVList (_ : _)] -> (MVBool False, st)
     [MVString s] -> (MVBool (s == ""), st)
     _ -> (MVBool False, st)
   -- `list/map`, `option/map` and `result/map`: the value says which.
-  else if elem name ["data/option.map", "data/result.map", "data/list.map", "category/foldable.map"] then case args of
+  else if elem name ["data/option.map", "data/result.map", "data/list.map", "category/foldable.fold-map"] then case args of
     [fnv, MVOption (Some x)] ->
       let (y, s1) = apply-meta-val fuel st fnv x in
       (MVOption (Some y), s1)
@@ -769,7 +771,7 @@ apply-builtin fuel st name args =
     [MVList xs] -> (MVNat (len-vals xs), st)
     [MVString s] -> (MVNat (length s), st)
     _ -> (MVNat 0, st)
-  else if name == "data/array.array-from-list" then case args of [MVList xs] -> (MVList xs, st); _ -> (MVList [], st)
+  else if name == "data/array.from-list" then case args of [MVList xs] -> (MVList xs, st); _ -> (MVList [], st)
   else if elem name ["data/option.to-list", "category/foldable.to-list"] then case args of
     [MVOption (Some v)] -> (MVList [v], st)
     [MVOption None] -> (MVList [], st)
@@ -869,15 +871,15 @@ apply-builtin fuel st name args =
   else if name == "diag.fix" || name == "diag/fix" then case args of
     [_, _, _, d] -> (d, st)
     _ -> (MVUnit, st)
-  else if name == "data/reflect.has-in" then case args of
+  else if name == "data/reflect.has-attr-in" then case args of
     [MVList attrs, MVString key] -> (MVBool (any-attr-matches attrs key), st)
     _ -> (MVBool False, st)
-  else if name == "data/reflect.has" then case args of
+  else if name == "data/reflect.has-attr" then case args of
     [sym, MVString key] ->
       let tgt = meta-val-render sym in
       (MVBool (has-attr-for-symbol tgt key (table-rows "meta/attrs" (st.eval-tables))), st)
     _ -> (MVBool False, st)
-  else if name == "data/reflect.keyed" then case args of
+  else if name == "data/reflect.attr-keyed" then case args of
     [MVList attrs, MVString aname, MVString key] -> (find-attr-keyed attrs aname key, st)
     _ -> (MVOption None, st)
   else (MVUnit, st)

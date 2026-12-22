@@ -51,16 +51,16 @@ known! {
     /// constructor shares its type's name, so the constructor's
     /// identity is the same string.
     MODULE_PATH = "data/reflect.ModulePath";
-    TYPE_ID = "data/reflect.Id";
-    TYPE_EXPR = "data/reflect.Expr";
+    TYPE_ID = "data/reflect.TypeId";
+    TYPE_EXPR = "data/reflect.TypeExpr";
     SCHEME = "data/reflect.Scheme";
     SPAN = "data/reflect.Span";
     EXP_ID = "data/reflect.ExpId";
-    CORE_EXPR_ID = "data/reflect.ExprId";
-    CORE_VAR_ID = "data/reflect.VarId";
-    CORE_BLOCK_ID = "data/reflect.BlockId";
-    EXPR_PATTERN = "data/reflect.Pattern";
-    EXPR_TEMPLATE = "data/reflect.Template";
+    CORE_EXPR_ID = "data/reflect.CoreExprId";
+    CORE_VAR_ID = "data/reflect.CoreVarId";
+    CORE_BLOCK_ID = "data/reflect.CoreBlockId";
+    EXPR_PATTERN = "data/reflect.ExprPattern";
+    EXPR_TEMPLATE = "data/reflect.ExprTemplate";
     META_DYN = "data/reflect.MetaDyn";
     /// An attribute as relational data: `Attr` is its name and arguments,
     /// and each argument is an `AttrArg` (relational metaprogramming
@@ -89,7 +89,7 @@ known! {
     DIRECT_SEQUENCING = "effect/sequencing.DirectSequencing";
     RESULT_SEQUENCING = "effect/sequencing.ResultSequencing";
     OPTION_SEQUENCING = "effect/sequencing.OptionSequencing";
-    STM_SEQUENCING = "effect/stm.StmSequencing";
+    STM_SEQUENCING = "effect/stm.Sequencing";
 }
 
 known! {
@@ -113,13 +113,13 @@ known! {
     MAP_TIP = "data/map.Tip";
     MAP_BIN = "data/map.Bin";
     /// The constructors of an attribute argument (`data/reflect.AttrArg`).
-    ATTR_FLAG = "data/reflect.Flag";
-    ATTR_KEYED = "data/reflect.Keyed";
+    ATTR_FLAG = "data/reflect.AttrFlag";
+    ATTR_KEYED = "data/reflect.AttrKeyed";
     ATTR_STRING = "data/reflect.AttrString";
     ATTR_INT = "data/reflect.AttrInt";
     ATTR_BOOL = "data/reflect.AttrBool";
-    ATTR_CALL = "data/reflect.Call";
-    ATTR_TEXT = "data/reflect.Text";
+    ATTR_CALL = "data/reflect.AttrCall";
+    ATTR_TEXT = "data/reflect.AttrText";
 }
 
 known! {

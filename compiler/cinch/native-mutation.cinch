@@ -1,5 +1,6 @@
 -- Demand native bodies by admitted defining identity. Private declarations stay
 -- in their module namespace and every retained body is checked normally.
+import data/hash-map as hash-map
 import data/list as list
 import cinch/ast as ast
 import data/bool as bool
@@ -14,7 +15,7 @@ import cinch/export-type (export-global)
 import cinch/mutation-wire (native-source-closure, native-source-bindings, native-source-unsupported, native-declaration-document)
 import cinch/nominal (interface-global, resolved-entry-valid)
 import cinch/report (Diagnostic)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (all, any, concat-map, filter, filter-map, foldr)
 import data/nat (to-int)
 import text/lex/token (Span)
@@ -102,17 +103,17 @@ native-member-names members = filter-map (\member -> case member of DMethod sp l
 declaration-index: list/List Decl -> HashMap String (list/List Decl) -> HashMap String (list/List Decl)
 declaration-index declarations index = case declarations of
   [] -> index
-  declaration : rest -> declaration-index rest (index-names (native-declaration-names declaration) declaration hash-map-empty index)
+  declaration : rest -> declaration-index rest (index-names (native-declaration-names declaration) declaration empty index)
 index-names: list/List String -> Decl -> HashMap String Bool -> HashMap String (list/List Decl) -> HashMap String (list/List Decl)
 index-names names declaration seen index = case names of
   [] -> index
   name : rest -> if present name seen then index-names rest declaration seen index else
-    let previous = case hash-map-lookup name index of Some rows -> rows; None -> [] in
-    index-names rest declaration (hash-map-insert name True seen) (hash-map-insert name (previous <> [declaration]) index)
+    let previous = case hash-map/lookup name index of Some rows -> rows; None -> [] in
+    index-names rest declaration (hash-map/insert name True seen) (hash-map/insert name (previous <> [declaration]) index)
 bool-index: list/List String -> HashMap String Bool -> HashMap String Bool
-bool-index names index = case names of [] -> index; name : rest -> bool-index rest (hash-map-insert name True index)
+bool-index names index = case names of [] -> index; name : rest -> bool-index rest (hash-map/insert name True index)
 present: forall a. String -> HashMap String a -> Bool
-present name index = case hash-map-lookup name index of Some _ -> True; None -> False
+present name index = case hash-map/lookup name index of Some _ -> True; None -> False
 
 data NativePool = {
   declarations: HashMap String (list/List Decl),
@@ -122,7 +123,7 @@ data NativePool = {
   headers: HashMap String Json,
 }
 native-pool: list/List Decl -> Result (list/List Diagnostic) NativePool
-native-pool declarations = native-pool-from declarations hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty
+native-pool declarations = native-pool-from declarations empty empty empty empty empty
 portable-native-declarations: list/List Decl -> list/List Decl
 portable-native-declarations declarations = case declarations of
   [] -> []
@@ -138,8 +139,8 @@ native-pool-from declarations bodies contracts unsupported types headers = case 
       -- exact declaration index required by demand and claim checking.
       let source = portable-native-declarations raw-source
           exports = field "exports" doc
-          values = contract-index (value-identity name) (field "values" exports) hash-map-empty
-          instances = contract-index (field "id") (field "instances" exports) hash-map-empty
+          values = contract-index (value-identity name) (field "values" exports) empty
+          instances = contract-index (field "id") (field "instances" exports) empty
           bound = binding-contracts (native-source-bindings doc) contracts
           primitives = primitive-contracts source values bound
       in native-pool-from rest (declaration-index source bodies)
@@ -150,7 +151,7 @@ native-pool-from declarations bodies contracts unsupported types headers = case 
 binding-contracts: Json -> HashMap String Json -> HashMap String Json
 binding-contracts rows index = case rows of
   JArr row rest -> case field "identity" row of
-    JStr identity -> binding-contracts rest (hash-map-insert (interface-global identity) row index)
+    JStr identity -> binding-contracts rest (hash-map/insert (interface-global identity) row index)
     other -> binding-contracts rest index
   other -> index
 -- Preserve the first matching row, including when a facade re-exports
@@ -159,7 +160,7 @@ contract-index: (Json -> Json) -> Json -> HashMap String Json -> HashMap String 
 contract-index key rows indexed = case rows of
   JArr row rest -> case key row of
     JStr identity -> if present identity indexed then contract-index key rest indexed
-      else contract-index key rest (hash-map-insert identity row indexed)
+      else contract-index key rest (hash-map/insert identity row indexed)
     other -> contract-index key rest indexed
   other -> indexed
 value-identity: String -> Json -> Json
@@ -173,8 +174,8 @@ primitive-contracts: list/List Decl -> HashMap String Json -> HashMap String Jso
 primitive-contracts declarations values contracts = case declarations of
   [] -> contracts
   DPrim sp name syntax specification bodies : rest ->
-    (case hash-map-lookup (canonical name) values of
-      Some declared -> primitive-contracts rest values (hash-map-insert name declared contracts)
+    (case hash-map/lookup (canonical name) values of
+      Some declared -> primitive-contracts rest values (hash-map/insert name declared contracts)
       None -> primitive-contracts rest values contracts)
   other : rest -> primitive-contracts rest values contracts
 -- The complete declaration and nominal contract come from the same
@@ -194,13 +195,13 @@ native-type-authority declarations nominals types = case declarations of
   [] -> types
   (DData sp name params constructors) : rest ->
     case (native-data-document (DData sp name params constructors), nominal-contract (canonical name) nominals) of
-      (Some source, Some nominal) -> native-type-authority rest nominals (hash-map-insert name (JObj "declaration" source (JObj "nominal" nominal JObjEnd)) types)
+      (Some source, Some nominal) -> native-type-authority rest nominals (hash-map/insert name (JObj "declaration" source (JObj "nominal" nominal JObjEnd)) types)
       other -> native-type-authority rest nominals types
   other : rest -> native-type-authority rest nominals types
 native-type-claims: NativePool -> list/List Decl -> list/List Decl
 native-type-claims pool declarations = case declarations of
   [] -> []
-  (DData sp name params constructors) : rest -> case hash-map-lookup name (pool.types) of
+  (DData sp name params constructors) : rest -> case hash-map/lookup name (pool.types) of
     Some admitted -> DSource sp "#mutation-native-type" (JObj "identity" (JStr name) (JObj "contract" admitted JObjEnd)) : native-type-claims pool rest
     None -> native-type-claims pool rest
   other : rest -> native-type-claims pool rest
@@ -216,11 +217,11 @@ native-type-table declarations types = case declarations of
 
 native-materialized-type-contracts: list/List Decl -> Result String (HashMap String Json)
 native-materialized-type-contracts declarations =
-  if bool/not (has-native-type-claims declarations) then Ok hash-map-empty else case native-type-table declarations hash-map-empty of
+  if bool/not (has-native-type-claims declarations) then Ok empty else case native-type-table declarations empty of
     Err message -> Err message
-    Ok types -> case checked-native-type-claims declarations types hash-map-empty [] of
+    Ok types -> case checked-native-type-claims declarations types empty [] of
       Err message -> Err message
-      Ok (claims, names) -> case check-native-data declarations claims hash-map-empty of
+      Ok (claims, names) -> case check-native-data declarations claims empty of
         Err message -> Err message
         Ok seen -> if all-native-types-present names seen then Ok claims else Err "native type contract lost its materialized declaration"
 has-native-type-claims: list/List Decl -> Bool
@@ -229,8 +230,8 @@ checked-native-type-claims: list/List Decl -> HashMap String Json -> HashMap Str
 checked-native-type-claims declarations authority claims names = case declarations of
   [] -> Ok (claims, names)
   DSource sp "#mutation-native-type" metadata : rest -> case field "identity" metadata of
-    JStr name -> case (hash-map-lookup name authority, hash-map-lookup name claims) of
-      (Some expected, None) -> if json-eq expected (field "contract" metadata) then checked-native-type-claims rest authority (hash-map-insert name expected claims) (name : names)
+    JStr name -> case (hash-map/lookup name authority, hash-map/lookup name claims) of
+      (Some expected, None) -> if json-eq expected (field "contract" metadata) then checked-native-type-claims rest authority (hash-map/insert name expected claims) (name : names)
         else Err "native type materialization conflicts with its full admitted declaration and nominal contract"
       (Some expected, Some prior) -> if json-eq expected (field "contract" metadata) && json-eq expected prior then checked-native-type-claims rest authority claims names
         else Err "native type materialization conflicts with its full admitted declaration and nominal contract"
@@ -240,10 +241,10 @@ checked-native-type-claims declarations authority claims names = case declaratio
 check-native-data: list/List Decl -> HashMap String Json -> HashMap String Bool -> Result String (HashMap String Bool)
 check-native-data declarations claims seen = case declarations of
   [] -> Ok seen
-  (DData sp name params constructors) : rest -> case hash-map-lookup name claims of
+  (DData sp name params constructors) : rest -> case hash-map/lookup name claims of
     None -> check-native-data rest claims seen
-    Some admitted -> case (hash-map-lookup name seen, native-data-document (DData sp name params constructors)) of
-      (None, Some source) -> if json-eq source (field "declaration" admitted) then check-native-data rest claims (hash-map-insert name True seen)
+    Some admitted -> case (hash-map/lookup name seen, native-data-document (DData sp name params constructors)) of
+      (None, Some source) -> if json-eq source (field "declaration" admitted) then check-native-data rest claims (hash-map/insert name True seen)
         else Err "materialized native data differs from its admitted declaration"
       (Some True, Some source) -> if json-eq source (field "declaration" admitted) then check-native-data rest claims seen
         else Err "materialized native data differs from its admitted declaration"
@@ -254,8 +255,8 @@ all-native-types-present names seen = all (\name -> present name seen) names
 instance-contracts: list/List Decl -> HashMap String Json -> HashMap String Json -> HashMap String Json
 instance-contracts declarations rows contracts = case declarations of
   [] -> contracts
-  DInstance sp enabled name params class-syntax members : rest -> (case hash-map-lookup (canonical name) rows of
-    Some declared -> instance-contracts rest rows (hash-map-insert name declared contracts)
+  DInstance sp enabled name params class-syntax members : rest -> (case hash-map/lookup (canonical name) rows of
+    Some declared -> instance-contracts rest rows (hash-map/insert name declared contracts)
     None -> instance-contracts rest rows contracts)
   other : rest -> instance-contracts rest rows contracts
 native-value-kind: Decl -> Option (String, String)
@@ -269,16 +270,16 @@ native-header-contracts declarations values instances headers = case declaration
   [] -> headers
   declaration : rest -> case native-value-kind declaration of
     None -> native-header-contracts rest values instances headers
-    Some (name, category) -> case hash-map-lookup (canonical name) (if category == "instance" then instances else values) of
-      Some header -> native-header-contracts rest values instances (hash-map-insert name header headers)
+    Some (name, category) -> case hash-map/lookup (canonical name) (if category == "instance" then instances else values) of
+      Some header -> native-header-contracts rest values instances (hash-map/insert name header headers)
       None -> native-header-contracts rest values instances headers
 native-value-entry: NativePool -> Decl -> Option Json
 native-value-entry pool declaration = case native-value-kind declaration of
   None -> None
-  Some (name, category) -> case (hash-map-lookup name (pool.contracts), native-declaration-document (\symbol -> Some symbol) declaration) of
+  Some (name, category) -> case (hash-map/lookup name (pool.contracts), native-declaration-document (\symbol -> Some symbol) declaration) of
     (Some declared, Some source) -> Some (JObj "category" (JStr category)
       (JObj "declaration" source (JObj "native_contract" declared
-        (JObj "header" (case hash-map-lookup name (pool.headers) of Some header -> header; None -> JNull) JObjEnd))))
+        (JObj "header" (case hash-map/lookup name (pool.headers) of Some header -> header; None -> JNull) JObjEnd))))
     other -> None
 native-value-claims: NativePool -> list/List Decl -> list/List Decl
 native-value-claims pool declarations = case declarations of
@@ -297,13 +298,13 @@ has-native-value-claims: list/List Decl -> Bool
 has-native-value-claims declarations = any (\declaration -> case declaration of DSource sp "#mutation-native-value" metadata -> True; other -> False) declarations
 native-materialized-value-contracts: Option NativePool -> list/List Decl -> Result String (HashMap String Json)
 native-materialized-value-contracts prepared declarations =
-  if bool/not (has-native-value-claims declarations) then Ok hash-map-empty else
+  if bool/not (has-native-value-claims declarations) then Ok empty else
   case (case prepared of Some pool -> Ok pool; None -> native-pool declarations) of
     Err errors -> Err "native materialized value has an invalid defining native module"
     Ok pool -> let source = pool.declarations in
-      case checked-native-value-claims declarations pool source hash-map-empty [] of
+      case checked-native-value-claims declarations pool source empty [] of
         Err message -> Err message
-        Ok (claims, names) -> case checked-native-value-bodies declarations claims hash-map-empty hash-map-empty of
+        Ok (claims, names) -> case checked-native-value-bodies declarations claims empty empty of
           Err message -> Err message
           Ok (bodies, contracts) -> if all-native-types-present names bodies && all-native-types-present names contracts then Ok claims
             else Err "native value transition lost its actual body or complete defining contract"
@@ -311,10 +312,10 @@ checked-native-value-claims: list/List Decl -> NativePool -> HashMap String (lis
 checked-native-value-claims declarations pool source claims names = case declarations of
   [] -> Ok (claims, names)
   DSource sp "#mutation-native-value" metadata : rest -> case field "identity" metadata of
-    JStr name -> case (hash-map-lookup name source, hash-map-lookup name claims) of
+    JStr name -> case (hash-map/lookup name source, hash-map/lookup name claims) of
       (Some definitions, None) -> case native-value-from-declarations pool definitions of
         Some expected -> if json-eq expected (field "contract" metadata) then
-            checked-native-value-claims rest pool source (hash-map-insert name expected claims) (name : names)
+            checked-native-value-claims rest pool source (hash-map/insert name expected claims) (name : names)
           else Err "native value transition conflicts with its full defining source and header contract"
         None -> Err "native value transition has no admitted callable definition and contract"
       other -> Err "duplicate or unauthenticated native value transition"
@@ -323,19 +324,19 @@ checked-native-value-claims declarations pool source claims names = case declara
 checked-native-value-bodies: list/List Decl -> HashMap String Json -> HashMap String Bool -> HashMap String Bool -> Result String (HashMap String Bool, HashMap String Bool)
 checked-native-value-bodies declarations claims bodies contracts = case declarations of
   [] -> Ok (bodies, contracts)
-  DExternal sp name "native-contract" syntax metadata : rest -> case hash-map-lookup name claims of
+  DExternal sp name "native-contract" syntax metadata : rest -> case hash-map/lookup name claims of
     None -> checked-native-value-bodies rest claims bodies contracts
     Some admitted -> if present name contracts || bool/not (json-eq metadata (field "native_contract" admitted)) then
         Err "native value transition changed or duplicated its defining checked contract"
-      else checked-native-value-bodies rest claims bodies (hash-map-insert name True contracts)
+      else checked-native-value-bodies rest claims bodies (hash-map/insert name True contracts)
   declaration : rest -> case native-value-kind declaration of
     None -> checked-native-value-bodies rest claims bodies contracts
-    Some (name, category) -> case hash-map-lookup name claims of
+    Some (name, category) -> case hash-map/lookup name claims of
       None -> checked-native-value-bodies rest claims bodies contracts
       Some admitted -> case native-declaration-document (\symbol -> Some symbol) declaration of
         Some source -> if present name bodies || bool/not (json-eq source (field "declaration" admitted)) then
             Err "native value transition changed or duplicated its actual source body"
-          else checked-native-value-bodies rest claims (hash-map-insert name True bodies) contracts
+          else checked-native-value-bodies rest claims (hash-map/insert name True bodies) contracts
         None -> Err "native value transition has unsupported source syntax"
 
 -- A complete defining refinement template is type/constructor authority,
@@ -513,13 +514,13 @@ contract-declarations pool declarations = case declarations of
   declaration : rest -> case contract-declarations pool rest of
     Err errors -> Err errors
     Ok more -> case declaration of
-      DFun sp name clauses -> (case hash-map-lookup name (pool.contracts) of
+      DFun sp name clauses -> (case hash-map/lookup name (pool.contracts) of
         Some declared -> Ok (DExternal sp name "native-contract" None declared : more)
         None -> Ok more)
-      DPrim sp name syntax specification bodies -> (case hash-map-lookup name (pool.contracts) of
+      DPrim sp name syntax specification bodies -> (case hash-map/lookup name (pool.contracts) of
         Some declared -> Ok (DExternal sp name "native-contract" None declared : more)
         None -> Err [Diagnostic "bootstrap.mutate" sp "native primitive body has no full defining admitted value contract"])
-      DInstance sp enabled name params class-syntax members -> (case hash-map-lookup name (pool.contracts) of
+      DInstance sp enabled name params class-syntax members -> (case hash-map/lookup name (pool.contracts) of
         Some declared -> Ok (DExternal sp name "native-contract" None declared : more)
         None -> Ok more)
       other -> Ok more
@@ -607,12 +608,12 @@ expand-native-roots: (Decl -> list/List String) -> list/List Decl -> list/List D
 expand-native-roots references viewed declarations roots =
     case native-pool viewed of
       Err errors -> Err errors
-      Ok pool -> let source = declaration-index viewed hash-map-empty in
+      Ok pool -> let source = declaration-index viewed empty in
         let portable = pool.declarations in
-        case demand-native references viewed declarations pool source portable roots hash-map-empty [] [] of
+        case demand-native references viewed declarations pool source portable roots empty [] [] of
           Err errors -> Err errors
           Ok (added, dependencies) ->
-            let owned = bool-index (concat-map native-declaration-names added) hash-map-empty in
+            let owned = bool-index (concat-map native-declaration-names added) empty in
             let (retained, retired) = native-retention owned declarations in
             let requested = DSource (Span 0 0 1 1) "#mutation-plugin-roots" (JObj "symbols" (strings-document roots) JObjEnd) in
             case contract-declarations pool added of
@@ -621,7 +622,7 @@ expand-native-roots references viewed declarations roots =
 native-proof-roots-supported: (Decl -> list/List String) -> list/List Decl -> list/List Decl -> NativePool -> HashMap String (list/List Decl) -> HashMap String (list/List Decl) -> list/List String -> list/List String
 native-proof-roots-supported references original retained pool source portable candidates = case candidates of
   [] -> []
-  root : rest -> case demand-native references original retained pool source portable [root] hash-map-empty [] [] of
+  root : rest -> case demand-native references original retained pool source portable [root] empty [] [] of
     Ok (added, dependencies) -> case contract-declarations pool added of
       Ok _ -> root : native-proof-roots-supported references original retained pool source portable rest
       Err _ -> native-proof-roots-supported references original retained pool source portable rest
@@ -632,15 +633,15 @@ native-proof-expansion-partition viewed used references declarations explicit =
     [] -> Ok ([], declarations, [], [], False, None)
     other -> case native-pool viewed of
       Err errors -> Err errors
-      Ok pool -> let source = declaration-index viewed hash-map-empty in
+      Ok pool -> let source = declaration-index viewed empty in
         let portable = pool.declarations
             roots = native-proof-roots-supported references viewed declarations pool source portable explicit
         in case roots of
           [] -> Ok ([], declarations, [], [], False, None)
-          selected -> case demand-native references viewed declarations pool source portable selected hash-map-empty [] [] of
+          selected -> case demand-native references viewed declarations pool source portable selected empty [] [] of
             Err errors -> Err errors
             Ok (added, dependencies) ->
-              let owned = bool-index (concat-map native-declaration-names added) hash-map-empty in
+              let owned = bool-index (concat-map native-declaration-names added) empty in
               let (retained, retired) = native-retention owned declarations in
               let requested = DSource (Span 0 0 1 1) "#native-proof-roots" (JObj "symbols" (strings-document selected) JObjEnd) in
               case contract-declarations pool added of
@@ -661,12 +662,12 @@ demand-native: (Decl -> list/List String) -> list/List Decl -> list/List Decl ->
 demand-native references original retained pool source portable pending seen added dependencies = case pending of
   [] -> Ok (added, dependencies)
   name : rest -> if present name seen then demand-native references original retained pool source portable rest seen added dependencies else
-    let visited = hash-map-insert name True seen
+    let visited = hash-map/insert name True seen
         next = if canonical name == "effect/test/mutate.core-value" then reflection-roots original <> rest else rest
-    in case hash-map-lookup name source of
+    in case hash-map/lookup name source of
       Some declarations -> let reached = concat-map references declarations in
         demand-native references original retained pool source portable (reached <> next) visited added (reached <> dependencies)
-      None -> case hash-map-lookup name portable of
+      None -> case hash-map/lookup name portable of
         Some declarations ->
           let fresh = filter (source-needed original) declarations
               names = concat-map native-declaration-names declarations
@@ -721,13 +722,13 @@ mutation-definition-roots declarations = concat-map (\declaration -> case declar
 native-core-demands: list/List String -> list/List CoreDefinition -> list/List CoreInstance -> list/List String
 native-core-demands roots definitions instances =
   let fields = concat-map (\dictionary -> list/map (\field -> field.field-definition) (dictionary.fields)) instances in
-  core-demand-loop roots (definitions <> fields) instances hash-map-empty []
+  core-demand-loop roots (definitions <> fields) instances empty []
 #[diverges]
 core-demand-loop: list/List String -> list/List CoreDefinition -> list/List CoreInstance -> HashMap String Bool -> list/List String -> list/List String
 core-demand-loop pending definitions instances seen dictionaries = case pending of
   [] -> dictionaries
   name : rest -> if present name seen then core-demand-loop rest definitions instances seen dictionaries else
-    let visited = hash-map-insert name True seen in
+    let visited = hash-map/insert name True seen in
     case find-instance name instances of
       Some selected -> core-demand-loop (list/map (\field -> field.field-definition.name) (selected.fields) <> rest) definitions instances visited (name : dictionaries)
       None -> case checked-definition name definitions of

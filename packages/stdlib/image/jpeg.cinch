@@ -20,52 +20,53 @@
 -- readers do. The forward DCT follows the Independent JPEG Group's integer jfdctint; its row pass, its
 -- column pass with rounding quantization, colour conversion and chroma averaging run in portable SIMD lanes.
 
+import image/raster as raster
 import data/string as string
 import data/bytes as bytes
 import data/bool as bool
 import data/bytes hiding (len)
-import data/bytes/build
+import data/bytes/build as build
 import data/bytes/word
 import data/list hiding (sum)
 import data/machine
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish)
 import data/wide (wrapping-u128-to-u64, wrapping-u128-to-u32, wrapping-shr-u128, u64-to-u128, wrapping-shl-u128, bit-or-u128, bit-and-u128, eq-u128, ne-u128, trailing-zeros-u128, simd-u8x16-splat, simd-u8x16-cmpeq, simd-u8x16-movemask, simd-u16x8-splat, simd-u16x8-add, simd-u16x8-shr, simd-u32x4-splat, simd-u32x4-add, simd-u32x4-sub, simd-u32x4-mul, simd-u32x4-shl, simd-u32x4-shr, simd-i32x4-ashr, simd-i32x4-smin, simd-i32x4-smax, simd-u32x4-cmplt, simd-u32x4-pack)
-import image/raster
+import image/raster (Gray8, Rgb8, Rgba8, Raster, format)
 
-export JpegError, JpegFormatError, JpegUnsupported, JpegTruncated, JpegTooLarge, jpeg-error-message
+export Error, FormatError, Unsupported, Truncated, TooLarge, error-message
 export ChromaRatio, Chroma444, Chroma422, Chroma420, Chroma440, Chroma411, Chroma410, chroma-width, chroma-height
 export YcbcrImage (..), ycbcr-image, ycbcr-from-planes, ycbcr-ratio, ycbcr-width, ycbcr-height, ycbcr-y-stride, ycbcr-c-stride
 export ycbcr-y, ycbcr-cb, ycbcr-cr, ycbcr-y-offset, ycbcr-c-offset, ycbcr-to-raster
 export CmykImage (..), cmyk-image, cmyk-width, cmyk-height, cmyk-pixels, cmyk-to-raster
-export JpegImage, JpegGray, JpegYcbcr, JpegRgb, JpegCmyk, jpeg-to-raster
-export JpegColorModel, JpegGrayModel, JpegYcbcrModel, JpegRgbModel, JpegCmykModel
-export JpegConfig (..), jpeg-config-model, jpeg-config-width, jpeg-config-height
-export jpeg-decode, jpeg-decode-config, jpeg-default-quality, jpeg-encode, jpeg-encode-ycbcr
+export Image, Gray, Ycbcr, Rgb, Cmyk, to-raster
+export ColorModel, GrayModel, YcbcrModel, RgbModel, CmykModel
+export Config (..), config-model, config-width, config-height
+export decode, decode-config, default-quality, encode, encode-ycbcr
 
 -- ---------------------------------------------------------------------
 -- Vocabulary.
 -- ---------------------------------------------------------------------
 
 -- | Why a JPEG could not be decoded or encoded.
-data JpegError
+data Error
   -- | The data breaks a rule of the format; the message names it.
-  | JpegFormatError: String -> JpegError
+  | FormatError: String -> Error
   -- | The data uses a feature this codec does not implement; the message names it.
-  | JpegUnsupported: String -> JpegError
+  | Unsupported: String -> Error
   -- | The data ended before the end-of-image marker.
-  | JpegTruncated: JpegError
+  | Truncated: Error
   -- | An image to encode has a side of 65536 pixels or more.
-  | JpegTooLarge: JpegError
+  | TooLarge: Error
 
 -- | A readable description of an error.
-jpeg-error-message: JpegError -> String
-jpeg-error-message e = case e of
-  JpegFormatError m -> string/concat "invalid JPEG format: " m
-  JpegUnsupported m -> string/concat "unsupported JPEG feature: " m
-  JpegTruncated -> "unexpected end of JPEG data"
-  JpegTooLarge -> "image is too large to encode"
+error-message: Error -> String
+error-message e = case e of
+  FormatError m -> string/concat "invalid JPEG format: " m
+  Unsupported m -> string/concat "unsupported JPEG feature: " m
+  Truncated -> "unexpected end of JPEG data"
+  TooLarge -> "image is too large to encode"
 
 -- | How chroma planes are subsampled against the luma plane (horizontal then vertical factors).
 data ChromaRatio
@@ -176,8 +177,8 @@ ycbcr-c-offset m x y = case m of YcbcrImage r w h ys cs py pb pr -> div0 y (chro
 -- sample covering it; four pixels per kernel step.
 ycbcr-to-raster: YcbcrImage -> Raster
 ycbcr-to-raster m =
-  let out = raster-new Rgb8 (ycbcr-width m) (ycbcr-height m) in
-  let done = ycc-rows m (raster-pixels out) 0 in
+  let out = raster/new Rgb8 (ycbcr-width m) (ycbcr-height m) in
+  let done = ycc-rows m (raster/pixels out) 0 in
   out
 
 -- | Convert rows from y onwards.
@@ -251,8 +252,8 @@ cmyk-pixels m = case m of CmykImage w h px -> px
 -- | Convert to an Rgb8 raster: each channel is (65535 - 257c) * (65535 - 257k) / 65535, high byte.
 cmyk-to-raster: CmykImage -> Raster
 cmyk-to-raster m =
-  let out = raster-new Rgb8 (cmyk-width m) (cmyk-height m) in
-  let done = cmyk-pixels-from (cmyk-pixels m) (raster-pixels out) 0 (cmyk-width m * cmyk-height m) in
+  let out = raster/new Rgb8 (cmyk-width m) (cmyk-height m) in
+  let done = cmyk-pixels-from (cmyk-pixels m) (raster/pixels out) 0 (cmyk-width m * cmyk-height m) in
   out
 
 -- | Convert pixels i onwards.
@@ -266,51 +267,51 @@ cmyk-pixels-from src out i n = if i >= n then ()
     cmyk-pixels-from src out (i + 1) n
 
 -- | A decoded image in its coded colour space.
-data JpegImage
+data Image
   -- | One component, as a Gray8 raster.
-  | JpegGray: Raster -> JpegImage
+  | Gray: Raster -> Image
   -- | Luma and chroma planes.
-  | JpegYcbcr: YcbcrImage -> JpegImage
+  | Ycbcr: YcbcrImage -> Image
   -- | Red, green and blue components, as an Rgb8 raster.
-  | JpegRgb: Raster -> JpegImage
+  | Rgb: Raster -> Image
   -- | Cyan, magenta, yellow and black samples.
-  | JpegCmyk: CmykImage -> JpegImage
+  | Cmyk: CmykImage -> Image
 
 -- | The image as a raster: Gray8 for grayscale, Rgb8 otherwise.
-jpeg-to-raster: JpegImage -> Raster
-jpeg-to-raster m = case m of
-  JpegGray r -> r
-  JpegYcbcr y -> ycbcr-to-raster y
-  JpegRgb r -> r
-  JpegCmyk c -> cmyk-to-raster c
+to-raster: Image -> Raster
+to-raster m = case m of
+  Gray r -> r
+  Ycbcr y -> ycbcr-to-raster y
+  Rgb r -> r
+  Cmyk c -> cmyk-to-raster c
 
 -- | The colour model a JPEG decodes to.
-data JpegColorModel
+data ColorModel
   -- | One gray component.
-  | JpegGrayModel: JpegColorModel
+  | GrayModel: ColorModel
   -- | Luma and chroma.
-  | JpegYcbcrModel: JpegColorModel
+  | YcbcrModel: ColorModel
   -- | Red, green and blue.
-  | JpegRgbModel: JpegColorModel
+  | RgbModel: ColorModel
   -- | Cyan, magenta, yellow and black.
-  | JpegCmykModel: JpegColorModel
+  | CmykModel: ColorModel
 
 -- | Header facts: colour model, width and height.
-data JpegConfig
+data Config
   -- | Fields in the order listed above.
-  | JpegConfig: JpegColorModel -> Nat -> Nat -> JpegConfig
+  | Config: ColorModel -> Nat -> Nat -> Config
 
 -- | The colour model.
-jpeg-config-model: JpegConfig -> JpegColorModel
-jpeg-config-model c = case c of JpegConfig m w h -> m
+config-model: Config -> ColorModel
+config-model c = case c of Config m w h -> m
 
 -- | The width in pixels.
-jpeg-config-width: JpegConfig -> Nat
-jpeg-config-width c = case c of JpegConfig m w h -> w
+config-width: Config -> Nat
+config-width c = case c of Config m w h -> w
 
 -- | The height in pixels.
-jpeg-config-height: JpegConfig -> Nat
-jpeg-config-height c = case c of JpegConfig m w h -> h
+config-height: Config -> Nat
+config-height c = case c of Config m w h -> h
 
 -- ---------------------------------------------------------------------
 -- Small helpers.
@@ -375,25 +376,25 @@ put96 b o w =
   let hi = wrapping-u128-to-u64 (wrapping-shr-u128 w 64) in
   if o + 12 <= bytes/len b then
     let o8 = o + 8 in let p0 = to-i64 o in let p8 = to-i64 o8 in
-    let a = bytes-write-le64 b p0 lo in
-    bytes-write-le32 b p8 (wrapping-u64-to-u32 hi)
+    let a = write-le64 b p0 lo in
+    write-le32 b p8 (wrapping-u64-to-u32 hi)
   else ()
 
 -- | Store eight bytes when they fit.
 put64: Bytes -> Nat -> U64 -> Unit
-put64 b o w = if o + 8 <= bytes/len b then bytes-write-le64 b (to-i64 o) w else ()
+put64 b o w = if o + 8 <= bytes/len b then write-le64 b (to-i64 o) w else ()
 
 -- | A little-endian 32-bit field, zero outside the buffer.
 get32: Bytes -> Nat -> U32
-get32 b o = if o + 4 <= bytes/len b then bytes-read-le32 b (to-i64 o) else 0
+get32 b o = if o + 4 <= bytes/len b then read-le32 b (to-i64 o) else 0
 
 -- | Store a little-endian 32-bit field when it fits.
 set32: Bytes -> Nat -> U32 -> Unit
-set32 b o v = if o + 4 <= bytes/len b then bytes-write-le32 b (to-i64 o) v else ()
+set32 b o v = if o + 4 <= bytes/len b then write-le32 b (to-i64 o) v else ()
 
 -- | Eight bytes as a little-endian word, zero outside the buffer.
 get64: Bytes -> Nat -> U64
-get64 b o = if o + 8 <= bytes/len b then bytes-read-le64 b (to-i64 o) else 0
+get64 b o = if o + 8 <= bytes/len b then read-le64 b (to-i64 o) else 0
 
 -- | 2^n for n below 32.
 pow2: Nat -> Nat
@@ -464,10 +465,10 @@ copy-orders huff order i = if i >= 8 then ()
     copy-orders huff order (i + 1)
 
 -- | Decode a whole image.
-jpeg-decode: Bytes -> Result JpegError JpegImage
-jpeg-decode input =
-  if bytes/len input < 2 then Err JpegTruncated
-  else if bool/not (at input 0 == 255) || bool/not (at input 1 == 216) then Err (JpegFormatError "missing SOI marker")
+decode: Bytes -> Result Error Image
+decode input =
+  if bytes/len input < 2 then Err Truncated
+  else if bool/not (at input 0 == 255) || bool/not (at input 1 == 216) then Err (FormatError "missing SOI marker")
   else case markers input WantImage (fresh ()) 2 of
     Err e -> Err e
     Ok stop -> case stop of
@@ -475,27 +476,27 @@ jpeg-decode input =
       AtConfig d -> finish d
 
 -- | Read the colour model and size: stops at the frame header after a JFIF marker, otherwise at the first scan.
-jpeg-decode-config: Bytes -> Result JpegError JpegConfig
-jpeg-decode-config input =
-  if bytes/len input < 2 then Err JpegTruncated
-  else if bool/not (at input 0 == 255) || bool/not (at input 1 == 216) then Err (JpegFormatError "missing SOI marker")
+decode-config: Bytes -> Result Error Config
+decode-config input =
+  if bytes/len input < 2 then Err Truncated
+  else if bool/not (at input 0 == 255) || bool/not (at input 1 == 216) then Err (FormatError "missing SOI marker")
   else case markers input WantConfig (fresh ()) 2 of
     Err e -> Err e
     Ok stop -> case stop of
-      AtEnd d -> Err (JpegFormatError "missing SOS marker")
+      AtEnd d -> Err (FormatError "missing SOS marker")
       AtConfig d -> config-of d
 
 -- | The configuration from a decoder that has seen a frame header.
-config-of: Decoder -> Result JpegError JpegConfig
+config-of: Decoder -> Result Error Config
 config-of d = case d of
   Decoder frame ri jfif adobe huff quant st store -> case frame of
-    None -> Err (JpegFormatError "missing SOF marker")
+    None -> Err (FormatError "missing SOF marker")
     Some f -> case f of
       Frame process w h comps ->
         let n = length-nat comps in
-        if n == 1 then Ok (JpegConfig JpegGrayModel w h)
-        else if n == 3 then Ok (JpegConfig (if is-rgb d then JpegRgbModel else JpegYcbcrModel) w h)
-        else Ok (JpegConfig JpegCmykModel w h)
+        if n == 1 then Ok (Config GrayModel w h)
+        else if n == 3 then Ok (Config (if is-rgb d then RgbModel else YcbcrModel) w h)
+        else Ok (Config CmykModel w h)
 
 -- | Whether a three-component image holds RGB: never after a JFIF marker; yes with Adobe transform 0 or
 -- components named R, G and B.
@@ -555,43 +556,43 @@ nat-at ns i = case nth i ns of
 
 -- | The marker loop: find the next marker after pos and dispatch on it.
 #[diverges]
-markers: Bytes -> Goal -> Decoder -> Nat -> Result JpegError Stop
+markers: Bytes -> Goal -> Decoder -> Nat -> Result Error Stop
 markers input goal d pos = case find-marker input pos of
   Err e -> Err e
   Ok found -> case found of
     (marker, after) ->
       if marker == 217 then Ok (AtEnd d)
       else if marker >= 208 && marker <= 215 then markers input goal d after
-      else if after + 2 > bytes/len input then Err JpegTruncated
+      else if after + 2 > bytes/len input then Err Truncated
       else
         let size = be16 input after in
-        if size < 2 then Err (JpegFormatError "short segment length")
+        if size < 2 then Err (FormatError "short segment length")
         else segment input goal d marker (after + 2) (minus size 2)
 
 -- | The next marker at or after pos (skipping bytes until a 0xFF, stuffed zeros and fill bytes), and the
 -- position after it.
-find-marker: Bytes -> Nat -> Result JpegError (Nat, Nat)
-find-marker input pos = if pos + 2 > bytes/len input then Err JpegTruncated else seek-ff input (at input pos) (pos + 1)
+find-marker: Bytes -> Nat -> Result Error (Nat, Nat)
+find-marker input pos = if pos + 2 > bytes/len input then Err Truncated else seek-ff input (at input pos) (pos + 1)
 
 -- | Shift bytes through a two-byte window until its first byte is 0xFF; i is the window's second byte.
 #[diverges]
-seek-ff: Bytes -> Nat -> Nat -> Result JpegError (Nat, Nat)
+seek-ff: Bytes -> Nat -> Nat -> Result Error (Nat, Nat)
 seek-ff input a i =
-  if i >= bytes/len input then Err JpegTruncated
+  if i >= bytes/len input then Err Truncated
   else if a == 255 then
     (let m = at input i in
     if m == 0 then find-marker input (i + 1) else skip-fill input m (i + 1))
   else seek-ff input (at input i) (i + 1)
 
 -- | Skip 0xFF fill bytes before a marker code.
-skip-fill: Bytes -> Nat -> Nat -> Result JpegError (Nat, Nat)
+skip-fill: Bytes -> Nat -> Nat -> Result Error (Nat, Nat)
 skip-fill input m i =
   if bool/not (m == 255) then Ok (m, i)
-  else if i >= bytes/len input then Err JpegTruncated
+  else if i >= bytes/len input then Err Truncated
   else skip-fill input (at input i) (i + 1)
 
 -- | Dispatch one marker segment of n payload bytes at pos.
-segment: Bytes -> Goal -> Decoder -> Nat -> Nat -> Nat -> Result JpegError Stop
+segment: Bytes -> Goal -> Decoder -> Nat -> Nat -> Nat -> Result Error Stop
 segment input goal d marker pos n =
   if marker == 192 || marker == 193 || marker == 194 then sof input goal d marker pos n
   else if marker == 196 then (case goal of
@@ -613,52 +614,52 @@ segment input goal d marker pos n =
   else if marker == 224 then app0 input goal d pos n
   else if marker == 238 then app14 input goal d pos n
   else if (marker >= 224 && marker <= 239) || marker == 254 then skip input goal d pos n
-  else if marker < 192 then Err (JpegFormatError "unknown marker")
-  else Err (JpegUnsupported "unknown marker")
+  else if marker < 192 then Err (FormatError "unknown marker")
+  else Err (Unsupported "unknown marker")
 
 -- | Skip a segment's payload.
-skip: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result JpegError Stop
-skip input goal d pos n = if pos + n > bytes/len input then Err JpegTruncated else markers input goal d (pos + n)
+skip: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result Error Stop
+skip input goal d pos n = if pos + n > bytes/len input then Err Truncated else markers input goal d (pos + n)
 
 -- | The restart interval.
-dri: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result JpegError Stop
+dri: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result Error Stop
 dri input goal d pos n =
-  if bool/not (n == 2) then Err (JpegFormatError "DRI has wrong length")
-  else if pos + 2 > bytes/len input then Err JpegTruncated
+  if bool/not (n == 2) then Err (FormatError "DRI has wrong length")
+  else if pos + 2 > bytes/len input then Err Truncated
   else case d of
     Decoder frame ri jfif adobe huff quant st store -> markers input goal (Decoder frame (be16 input pos) jfif adobe huff quant st store) (pos + 2)
 
 -- | APP0: whether it starts with the JFIF identifier.
-app0: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result JpegError Stop
+app0: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result Error Stop
 app0 input goal d pos n =
   if n < 5 then skip input goal d pos n
-  else if pos + n > bytes/len input then Err JpegTruncated
+  else if pos + n > bytes/len input then Err Truncated
   else case d of
     Decoder frame ri jfif adobe huff quant st store ->
       let named = at input pos == 74 && at input (pos + 1) == 70 && at input (pos + 2) == 73 && at input (pos + 3) == 70 && at input (pos + 4) == 0 in
       markers input goal (Decoder frame ri named adobe huff quant st store) (pos + n)
 
 -- | APP14: the Adobe colour transform.
-app14: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result JpegError Stop
+app14: Bytes -> Goal -> Decoder -> Nat -> Nat -> Result Error Stop
 app14 input goal d pos n =
   if n < 12 then skip input goal d pos n
-  else if pos + n > bytes/len input then Err JpegTruncated
+  else if pos + n > bytes/len input then Err Truncated
   else case d of
     Decoder frame ri jfif adobe huff quant st store ->
       let named = at input pos == 65 && at input (pos + 1) == 100 && at input (pos + 2) == 111 && at input (pos + 3) == 98 && at input (pos + 4) == 101 in
       markers input goal (Decoder frame ri jfif (if named then 1 + at input (pos + 11) else adobe) huff quant st store) (pos + n)
 
 -- | A frame header.
-sof: Bytes -> Goal -> Decoder -> Nat -> Nat -> Nat -> Result JpegError Stop
+sof: Bytes -> Goal -> Decoder -> Nat -> Nat -> Nat -> Result Error Stop
 sof input goal d marker pos n = case d of
   Decoder frame ri jfif adobe huff quant st store -> case frame of
-    Some f -> Err (JpegFormatError "multiple SOF markers")
+    Some f -> Err (FormatError "multiple SOF markers")
     None ->
       let count = if n == 9 then (1: Nat) else if n == 15 then (3: Nat) else if n == 18 then (4: Nat) else (0: Nat) in
-      if count == 0 then Err (JpegUnsupported "number of components")
-      else if pos + n > bytes/len input then Err JpegTruncated
-      else if bool/not (at input pos == 8) then Err (JpegUnsupported "precision")
-      else if bool/not (at input (pos + 5) == count) then Err (JpegFormatError "SOF has wrong length")
+      if count == 0 then Err (Unsupported "number of components")
+      else if pos + n > bytes/len input then Err Truncated
+      else if bool/not (at input pos == 8) then Err (Unsupported "precision")
+      else if bool/not (at input (pos + 5) == count) then Err (FormatError "SOF has wrong length")
       else case components input (pos + 6) count 0 Nil of
         Err e -> Err e
         Ok comps ->
@@ -668,7 +669,7 @@ sof input goal d marker pos n = case d of
             WantImage -> markers input goal next (pos + n))
 
 -- | Component specifications i onwards (done holds the earlier ones, latest first).
-components: Bytes -> Nat -> Nat -> Nat -> List Comp -> Result JpegError (List Comp)
+components: Bytes -> Nat -> Nat -> Nat -> List Comp -> Result Error (List Comp)
 components input pos count i done =
   if i >= count then Ok (reverse done)
   else
@@ -678,10 +679,10 @@ components input pos count i done =
     let tq = at input (o + 2) in
     let h = div hv 16 in
     let v = rem hv 16 in
-    if has-id done id then Err (JpegFormatError "repeated component identifier")
-    else if tq > 3 then Err (JpegFormatError "bad Tq value")
-    else if h < 1 || h > 4 || v < 1 || v > 4 then Err (JpegFormatError "luma/chroma subsampling ratio")
-    else if h == 3 || v == 3 then Err (JpegUnsupported "luma/chroma subsampling ratio")
+    if has-id done id then Err (FormatError "repeated component identifier")
+    else if tq > 3 then Err (FormatError "bad Tq value")
+    else if h < 1 || h > 4 || v < 1 || v > 4 then Err (FormatError "luma/chroma subsampling ratio")
+    else if h == 3 || v == 3 then Err (Unsupported "luma/chroma subsampling ratio")
     else case sampling-check (reverse done) count i h v hv of
       Err e -> Err e
       Ok u ->
@@ -696,9 +697,9 @@ has-id cs id = case cs of
 
 -- | The supported sampling layouts: for three components luma below four rows, Cb dividing luma and Cr
 -- matching Cb; for four, luma 1x1 or 2x2, Cb and Cr 1x1 and black matching luma.
-sampling-check: List Comp -> Nat -> Nat -> Nat -> Nat -> Nat -> Result JpegError Unit
+sampling-check: List Comp -> Nat -> Nat -> Nat -> Nat -> Nat -> Result Error Unit
 sampling-check earlier count i h v hv =
-  let bad = Err (JpegUnsupported "luma/chroma subsampling ratio") in
+  let bad = Err (Unsupported "luma/chroma subsampling ratio") in
   let c0 = comp-at earlier 0 in
   let c1 = comp-at earlier 1 in
   if count == 3 then
@@ -712,30 +713,30 @@ sampling-check earlier count i h v hv =
   else Ok ()
 
 -- | Quantization tables, stored in natural order as 32-bit values (table t at 256 t).
-dqt: Bytes -> Decoder -> Nat -> Nat -> Result JpegError Unit
+dqt: Bytes -> Decoder -> Nat -> Nat -> Result Error Unit
 dqt input d pos n =
   if n == 0 then Ok ()
-  else if pos >= bytes/len input then Err JpegTruncated
+  else if pos >= bytes/len input then Err Truncated
   else case d of
     Decoder frame ri jfif adobe huff quant st store ->
       let x = at input pos in
       let tq = rem x 16 in
       let pq = div x 16 in
       let left = minus n 1 in
-      if tq > 3 then Err (JpegFormatError "bad Tq value")
+      if tq > 3 then Err (FormatError "bad Tq value")
       else if pq == 0 then
-        (if left < 64 then (if left == 0 then Ok () else Err (JpegFormatError "DQT has wrong length"))
-        else if pos + 65 > bytes/len input then Err JpegTruncated
+        (if left < 64 then (if left == 0 then Ok () else Err (FormatError "DQT has wrong length"))
+        else if pos + 65 > bytes/len input then Err Truncated
         else
           let stored = quant-entries input quant st (pos + 1) tq 0 in
           dqt input d (pos + 65) (minus left 64))
       else if pq == 1 then
-        (if left < 128 then (if left == 0 then Ok () else Err (JpegFormatError "DQT has wrong length"))
-        else if pos + 129 > bytes/len input then Err JpegTruncated
+        (if left < 128 then (if left == 0 then Ok () else Err (FormatError "DQT has wrong length"))
+        else if pos + 129 > bytes/len input then Err Truncated
         else
           let stored = quant-entries input quant st (pos + 1) (4 + tq) 0 in
           dqt input d (pos + 129) (minus left 128))
-      else Err (JpegFormatError "bad Pq value")
+      else Err (FormatError "bad Pq value")
 
 -- | Store table entries zig onwards at their natural positions; table t below 4 has byte entries, t + 4 names
 -- table t with big-endian 16-bit entries.
@@ -751,22 +752,22 @@ quant-entries input quant st pos t zig = if zig >= 64 then ()
 -- code limits at 768 (zero when a length has none), the sixteen value-index offsets at 832, the code count at
 -- 896 and a copy of the zig-zag order at 960.
 #[diverges]
-dht: Bytes -> Decoder -> Nat -> Nat -> Result JpegError Unit
+dht: Bytes -> Decoder -> Nat -> Nat -> Result Error Unit
 dht input d pos n =
   if n == 0 then Ok ()
-  else if n < 17 then Err (JpegFormatError "DHT has wrong length")
-  else if pos + 17 > bytes/len input then Err JpegTruncated
+  else if n < 17 then Err (FormatError "DHT has wrong length")
+  else if pos + 17 > bytes/len input then Err Truncated
   else case d of
     Decoder frame ri jfif adobe huff quant st store ->
       let tc = div (at input pos) 16 in
       let th = rem (at input pos) 16 in
       let codes = count-codes input (pos + 1) 0 0 in
-      if tc > 1 then Err (JpegFormatError "bad Tc value")
-      else if th > 3 || (is-baseline frame && th > 1) then Err (JpegFormatError "bad Th value")
-      else if codes == 0 then Err (JpegFormatError "Huffman table has zero length")
-      else if codes > 256 then Err (JpegFormatError "Huffman table has excessive length")
-      else if n < codes + 17 then Err (JpegFormatError "DHT has wrong length")
-      else if pos + 17 + codes > bytes/len input then Err JpegTruncated
+      if tc > 1 then Err (FormatError "bad Tc value")
+      else if th > 3 || (is-baseline frame && th > 1) then Err (FormatError "bad Th value")
+      else if codes == 0 then Err (FormatError "Huffman table has zero length")
+      else if codes > 256 then Err (FormatError "Huffman table has excessive length")
+      else if n < codes + 17 then Err (FormatError "DHT has wrong length")
+      else if pos + 17 + codes > bytes/len input then Err Truncated
       else
         let base = 1024 * (4 * tc + th) in
         let built = build-table input huff base (pos + 1) (pos + 17) codes in
@@ -858,23 +859,23 @@ code-ranges huff base input counts ii c =
 
 -- | A start of scan: check the header, make storage on the first scan, decode the entropy-coded data and
 -- continue after it.
-sos: Bytes -> Decoder -> Nat -> Nat -> Result JpegError Stop
+sos: Bytes -> Decoder -> Nat -> Nat -> Result Error Stop
 sos input d pos n = case d of
   Decoder frame ri jfif adobe huff quant st store -> case frame of
-    None -> Err (JpegFormatError "missing SOF marker")
+    None -> Err (FormatError "missing SOF marker")
     Some f -> case f of
       Frame process width height comps ->
         let count = length-nat comps in
-        if n < 6 || 4 + 2 * count < n || bool/not (rem n 2 == 0) then Err (JpegFormatError "SOS has wrong length")
-        else if pos + n > bytes/len input then Err JpegTruncated
+        if n < 6 || 4 + 2 * count < n || bool/not (rem n 2 == 0) then Err (FormatError "SOS has wrong length")
+        else if pos + n > bytes/len input then Err Truncated
         else
           let ns = at input pos in
-          if bool/not (n == 4 + 2 * ns) then Err (JpegFormatError "SOS length inconsistent with number of components")
+          if bool/not (n == 4 + 2 * ns) then Err (FormatError "SOS length inconsistent with number of components")
           else case scan-selectors input pos comps (4 * ns + process) 0 Nil of
             Err e -> Err e
             Ok chosen -> case chosen of
               (sel, total-hv) ->
-                if count > 1 && total-hv > 10 then Err (JpegFormatError "total sampling factors too large")
+                if count > 1 && total-hv > 10 then Err (FormatError "total sampling factors too large")
                 else case band-of input pos ns process of
                   Err e -> Err e
                   Ok band ->
@@ -891,7 +892,7 @@ sos input d pos n = case d of
 -- | Scan component selectors i onwards (np = 4 * count + process, it = 1024 i + the running total of their
 -- sampling-factor products): (component index, DC table, AC table), latest first, and the total.
 #[diverges]
-scan-selectors: Bytes -> Nat -> List Comp -> Nat -> Nat -> List (Nat, Nat, Nat) -> Result JpegError (List (Nat, Nat, Nat), Nat)
+scan-selectors: Bytes -> Nat -> List Comp -> Nat -> Nat -> List (Nat, Nat, Nat) -> Result Error (List (Nat, Nat, Nat), Nat)
 scan-selectors input pos comps np it done =
   let ns = div np 4 in
   let process = rem np 4 in
@@ -904,12 +905,12 @@ scan-selectors input pos comps np it done =
     let td = div tables 16 in
     let ta = rem tables 16 in
     case comp-index comps cs 0 None of
-      None -> Err (JpegFormatError "unknown component selector")
+      None -> Err (FormatError "unknown component selector")
       Some k ->
         let c = comp-at comps k in
-        if selected done k then Err (JpegFormatError "repeated component selector")
-        else if td > 3 || (process == 0 && td > 1) then Err (JpegFormatError "bad Td value")
-        else if ta > 3 || (process == 0 && ta > 1) then Err (JpegFormatError "bad Ta value")
+        if selected done k then Err (FormatError "repeated component selector")
+        else if td > 3 || (process == 0 && td > 1) then Err (FormatError "bad Td value")
+        else if ta > 3 || (process == 0 && ta > 1) then Err (FormatError "bad Ta value")
         else scan-selectors input pos comps np (1024 * (i + 1) + total + comp-h c * comp-v c) (Cons (k, td, ta) done)
 
 -- | The last component index with an identifier.
@@ -925,7 +926,7 @@ selected done k = case done of
   Cons s rest -> (case s of (j, td, ta) -> j == k || selected rest k)
 
 -- | Spectral selection and successive approximation: (start, end, high, low); the whole band for sequential scans.
-band-of: Bytes -> Nat -> Nat -> Nat -> Result JpegError (Nat, Nat, Nat, Nat)
+band-of: Bytes -> Nat -> Nat -> Nat -> Result Error (Nat, Nat, Nat, Nat)
 band-of input pos ns process =
   if bool/not (process == 2) then Ok (0, 63, 0, 0)
   else
@@ -933,9 +934,9 @@ band-of input pos ns process =
     let ze = at input (pos + 2 + 2 * ns) in
     let ah = div (at input (pos + 3 + 2 * ns)) 16 in
     let al = rem (at input (pos + 3 + 2 * ns)) 16 in
-    if (zs == 0 && bool/not (ze == 0)) || zs > ze || ze >= 64 then Err (JpegFormatError "bad spectral selection bounds")
-    else if bool/not (zs == 0) && bool/not (ns == 1) then Err (JpegFormatError "progressive AC coefficients for more than one component")
-    else if bool/not (ah == 0) && bool/not (ah == al + 1) then Err (JpegFormatError "bad successive approximation values")
+    if (zs == 0 && bool/not (ze == 0)) || zs > ze || ze >= 64 then Err (FormatError "bad spectral selection bounds")
+    else if bool/not (zs == 0) && bool/not (ns == 1) then Err (FormatError "progressive AC coefficients for more than one component")
+    else if bool/not (ah == 0) && bool/not (ah == al + 1) then Err (FormatError "bad successive approximation values")
     else Ok (zs, ze, ah, al)
 
 -- | Storage for a frame: one gray plane, or luma, two chroma planes sized by the ratio, and black.
@@ -1100,7 +1101,7 @@ avail: Bytes -> Nat
 avail buf = 8 * minus (bytes/len buf) 8
 
 -- | Decode one scan from pos and return the position where its last segment ended.
-run-scan: Bytes -> Decoder -> Frame -> Store -> List (Nat, Nat, Nat) -> (Nat, Nat, Nat, Nat) -> Nat -> Result JpegError Nat
+run-scan: Bytes -> Decoder -> Frame -> Store -> List (Nat, Nat, Nat) -> (Nat, Nat, Nat, Nat) -> Nat -> Result Error Nat
 run-scan input d f s sel band pos = case d of
   Decoder frame ri jfif adobe huff quant st store -> case f of
     Frame process width height comps -> case s of
@@ -1125,7 +1126,7 @@ make-parts comps planes strides coeffs sel = case sel of
 
 -- | MCUs from mcu onwards at bit position p, handling restart markers.
 #[diverges]
-mcus: Bytes -> Ctx -> List Part -> Seg -> Nat -> Nat -> Result JpegError Nat
+mcus: Bytes -> Ctx -> List Part -> Seg -> Nat -> Nat -> Result Error Nat
 mcus input ctx parts seg mcu p =
   let total = ctx-mxx ctx * ctx-myy ctx in
   if mcu >= total then Ok (seg-end seg)
@@ -1142,20 +1143,20 @@ mcus input ctx parts seg mcu p =
       else mcus input ctx parts seg next r
 
 -- | The error for a failure code.
-failure: Ctx -> Seg -> Nat -> JpegError
+failure: Ctx -> Seg -> Nat -> Error
 failure ctx seg code =
   let kind = rem code 8 in
   let slot = div code 8 in
   let undefined = u32-to-nat (get32 (ctx-huff ctx) (1024 * slot + 896)) == 0 in
-  let short = (case seg of Seg b e marker -> JpegFormatError (if marker then "missing 0xff00 sequence" else "short Huffman data")) in
+  let short = (case seg of Seg b e marker -> FormatError (if marker then "missing 0xff00 sequence" else "short Huffman data")) in
   if kind == 1 then short
-  else if kind == 2 || kind == 6 then (if undefined then JpegFormatError "uninitialized Huffman table" else if kind == 6 then short else JpegFormatError "bad Huffman code")
-  else if kind == 3 then JpegUnsupported "excessive DC component"
-  else if kind == 4 then JpegFormatError "unexpected Huffman code"
-  else JpegFormatError "too many coefficients"
+  else if kind == 2 || kind == 6 then (if undefined then FormatError "uninitialized Huffman table" else if kind == 6 then short else FormatError "bad Huffman code")
+  else if kind == 3 then Unsupported "excessive DC component"
+  else if kind == 4 then FormatError "unexpected Huffman code"
+  else FormatError "too many coefficients"
 
 -- | Find the expected restart marker after a segment, reset the predictors and start the next segment.
-restart: Bytes -> Ctx -> Seg -> Result JpegError Seg
+restart: Bytes -> Ctx -> Seg -> Result Error Seg
 restart input ctx seg =
   let st = ctx-st ctx in
   let expected = at st 20 in
@@ -1167,16 +1168,16 @@ restart input ctx seg =
       Ok (destuff input after)
 
 -- | Look for the expected restart marker from e: stuffed zeros and fill bytes are skipped, another marker is an error.
-find-rst: Bytes -> Nat -> Nat -> Result JpegError Nat
-find-rst input e expected = if e + 2 > bytes/len input then Err JpegTruncated else rst-window input (at input e) (at input (e + 1)) (e + 2) expected
+find-rst: Bytes -> Nat -> Nat -> Result Error Nat
+find-rst input e expected = if e + 2 > bytes/len input then Err Truncated else rst-window input (at input e) (at input (e + 1)) (e + 2) expected
 
 -- | The restart search over a two-byte window; i is the next unread byte.
-rst-window: Bytes -> Nat -> Nat -> Nat -> Nat -> Result JpegError Nat
+rst-window: Bytes -> Nat -> Nat -> Nat -> Nat -> Result Error Nat
 rst-window input t0 t1 i expected =
   if t0 == 255 && t1 == expected then Ok i
-  else if t0 == 255 && bool/not (t1 == 255) && bool/not (t1 == 0) then Err (JpegFormatError "bad RST marker")
-  else if t1 == 255 then (if i >= bytes/len input then Err JpegTruncated else rst-window input 255 (at input i) (i + 1) expected)
-  else if i + 2 > bytes/len input then Err JpegTruncated
+  else if t0 == 255 && bool/not (t1 == 255) && bool/not (t1 == 0) then Err (FormatError "bad RST marker")
+  else if t1 == 255 then (if i >= bytes/len input then Err Truncated else rst-window input 255 (at input i) (i + 1) expected)
+  else if i + 2 > bytes/len input then Err Truncated
   else rst-window input (at input i) (at input (i + 1)) (i + 2) expected
 
 -- | The entropy-coded segment starting at pos, destuffed.
@@ -1318,7 +1319,7 @@ mode-slot mode = i64-to-nat (bit-and-i64 (wrapping-shr-i64 mode (word 12)) 7)
 decode-sym: Bytes -> Bytes -> I64 -> I64 -> Nat -> I64
 decode-sym buf huff tab-off mode p =
   let byte = div p 8 in
-  if byte + 8 <= bytes/len buf then huff-decode huff tab-off (bytes-read-le64 buf (to-i64 byte)) (small-i64 (rem p 8)) mode else 0
+  if byte + 8 <= bytes/len buf then huff-decode huff tab-off (read-le64 buf (to-i64 byte)) (small-i64 (rem p 8)) mode else 0
 
 -- | The failure when no code matches at p: short data when fewer than sixteen bits remain (the code could not
 -- be finished), otherwise a bad code; either is reported as an undefined table when the slot has no codes.
@@ -1425,7 +1426,7 @@ ac-run buf huff tab-off cb base ctl p =
 
 -- | Store a 32-bit little-endian field at a machine offset when it fits.
 store32: Bytes -> I64 -> U32 -> Unit
-store32 b o v = let i = i64-to-nat o in if i + 4 <= bytes/len b then bytes-write-le32 b (to-i64 i) v else ()
+store32 b o v = let i = i64-to-nat o in if i + 4 <= bytes/len b then write-le32 b (to-i64 i) v else ()
 
 -- | A refinement scan of one block: one more bit of the DC coefficient, or the next bit of AC magnitudes with
 -- newly significant coefficients placed among them.
@@ -1568,28 +1569,28 @@ reconstruct cb base quant tq plane stride bx by =
 -- ---------------------------------------------------------------------
 
 -- | After the end-of-image marker: reconstruct progressive coefficients, then present the planes.
-finish: Decoder -> Result JpegError JpegImage
+finish: Decoder -> Result Error Image
 finish d = case d of
   Decoder frame ri jfif adobe huff quant st store -> case store of
-    None -> Err (JpegFormatError "missing SOS marker")
+    None -> Err (FormatError "missing SOS marker")
     Some s -> case frame of
-      None -> Err (JpegFormatError "missing SOF marker")
+      None -> Err (FormatError "missing SOF marker")
       Some f -> case f of
         Frame process w h comps -> case s of
           Store mxx myy planes strides coeffs ->
             let rebuilt = if process == 2 then rebuild-all quant f s 0 else () in
             let count = length-nat comps in
             let y = buffer-at planes 0 in
-            if count == 1 then Ok (JpegGray (gray-raster y (nat-at strides 0) w h))
+            if count == 1 then Ok (Gray (gray-raster y (nat-at strides 0) w h))
             else
               let c0 = comp-at comps 0 in
               let c1 = comp-at comps 1 in
               let ratio = ratio-of (div0 (comp-h c0) (comp-h c1)) (div0 (comp-v c0) (comp-v c1)) in
               let m = YcbcrImage ratio w h (nat-at strides 0) (nat-at strides 1) y (buffer-at planes 1) (buffer-at planes 2) in
-              if count == 3 then (if is-rgb d then Ok (JpegRgb (rgb-raster m)) else Ok (JpegYcbcr m))
-              else if adobe == 0 then Err (JpegUnsupported "unknown color model: 4-component JPEG doesn't have Adobe APP14 metadata")
-              else if bool/not (adobe == 1) then Ok (JpegCmyk (ycck-image m (buffer-at planes 3) (nat-at strides 3)))
-              else Ok (JpegCmyk (cmyk-planes comps planes strides w h))
+              if count == 3 then (if is-rgb d then Ok (Rgb (rgb-raster m)) else Ok (Ycbcr m))
+              else if adobe == 0 then Err (Unsupported "unknown color model: 4-component JPEG doesn't have Adobe APP14 metadata")
+              else if bool/not (adobe == 1) then Ok (Cmyk (ycck-image m (buffer-at planes 3) (nat-at strides 3)))
+              else Ok (Cmyk (cmyk-planes comps planes strides w h))
 
 -- | Reconstruct every block covering the image of components i onwards that have coefficients.
 #[diverges]
@@ -1631,8 +1632,8 @@ rebuild-cols quant part mxx ws by bx =
 -- | The visible rows of a padded gray plane.
 gray-raster: Bytes -> Nat -> Nat -> Nat -> Raster
 gray-raster plane stride w h =
-  let out = raster-new Gray8 w h in
-  let copied = copy-rows (raster-pixels out) plane w stride 0 h in
+  let out = raster/new Gray8 w h in
+  let copied = copy-rows (raster/pixels out) plane w stride 0 h in
   out
 
 -- | Copy rows y onwards of width bytes between strides.
@@ -1646,8 +1647,8 @@ copy-rows out plane w stride y h = if y >= h then ()
 -- samples covering it.
 rgb-raster: YcbcrImage -> Raster
 rgb-raster m =
-  let out = raster-new Rgb8 (ycbcr-width m) (ycbcr-height m) in
-  let done = rgb-pixels m (raster-pixels out) 0 (ycbcr-width m * ycbcr-height m) in
+  let out = raster/new Rgb8 (ycbcr-width m) (ycbcr-height m) in
+  let done = rgb-pixels m (raster/pixels out) 0 (ycbcr-width m * ycbcr-height m) in
   out
 
 -- | Pixels i onwards of an RGB-coded image.
@@ -1664,7 +1665,7 @@ rgb-pixels m out i n = if i >= n then ()
 -- | YCCK: the YCbCr planes converted to RGB stand for cyan, magenta and yellow, and black is inverted.
 ycck-image: YcbcrImage -> Bytes -> Nat -> CmykImage
 ycck-image m k kstride =
-  let rgb = raster-pixels (ycbcr-to-raster m) in
+  let rgb = raster/pixels (ycbcr-to-raster m) in
   let w = ycbcr-width m in
   let n = w * ycbcr-height m in
   let out = new (4 * n) in
@@ -1712,27 +1713,27 @@ cmyk-channel comps planes strides w out ti = if ti >= bytes/len out then ()
 -- ---------------------------------------------------------------------
 
 -- | The quality used when none is chosen.
-jpeg-default-quality: Nat
-jpeg-default-quality = 75
+default-quality: Nat
+default-quality = 75
 
 -- | Encode a raster at a quality (clamped to 1..100): Gray8 as one component, every other format as YCbCr
 -- 4:2:0 after premultiplying alpha.
-jpeg-encode: Nat -> Raster -> Result JpegError Bytes
-jpeg-encode quality r =
-  let w = raster-width r in
-  let h = raster-height r in
-  if w >= 65536 || h >= 65536 then Err JpegTooLarge
-  else case raster-format r of
+encode: Nat -> Raster -> Result Error Bytes
+encode quality r =
+  let w = raster/width r in
+  let h = raster/height r in
+  if w >= 65536 || h >= 65536 then Err TooLarge
+  else case format r of
     Gray8 -> Ok (encode-planes quality w h True (gray-plane r))
     other -> Ok (encode-planes quality w h False (colour-planes r))
 
 -- | Encode YCbCr planes at a quality as YCbCr 4:2:0; each pixel takes the chroma sample covering it, and
 -- each 2x2 neighbourhood is averaged.
-jpeg-encode-ycbcr: Nat -> YcbcrImage -> Result JpegError Bytes
-jpeg-encode-ycbcr quality m =
+encode-ycbcr: Nat -> YcbcrImage -> Result Error Bytes
+encode-ycbcr quality m =
   let w = ycbcr-width m in
   let h = ycbcr-height m in
-  if w >= 65536 || h >= 65536 then Err JpegTooLarge
+  if w >= 65536 || h >= 65536 then Err TooLarge
   else Ok (encode-planes quality w h False (ycbcr-planes m))
 
 -- | Full-resolution planes padded to whole MCUs by edge replication, with their stride: luma alone for
@@ -1748,8 +1749,8 @@ round-up n m = m * div0 (minus (n + m) 1) m
 -- | A Gray8 raster's luma plane padded to whole blocks.
 gray-plane: Raster -> Planes
 gray-plane r =
-  let w = raster-width r in
-  let h = raster-height r in
+  let w = raster/width r in
+  let h = raster/height r in
   let pw = round-up w 8 in
   let ph = round-up h 8 in
   let plane = new (pw * ph) in
@@ -1761,10 +1762,10 @@ gray-plane r =
 gray-rows: Raster -> Bytes -> Nat -> Nat -> Nat -> Unit
 gray-rows r plane pw ph y = if y >= ph then ()
   else
-    let w = raster-width r in
-    let sy = min-nat y (minus (raster-height r) 1) in
-    let src = raster-pixels r in
-    let o = sy * raster-stride r in
+    let w = raster/width r in
+    let sy = min-nat y (minus (raster/height r) 1) in
+    let src = raster/pixels r in
+    let o = sy * raster/stride r in
     let copied = if y * pw + w <= bytes/len plane && o + w <= bytes/len src then copy-range plane src (y * pw) o w else () in
     let edge = repeat-byte plane (y * pw + w) (minus pw w) (at src (o + minus w 1)) in
     gray-rows r plane pw ph (y + 1)
@@ -1783,8 +1784,8 @@ repeat-byte b o n v = if n == 0 then ()
 -- | Luma and chroma planes of a colour raster padded to whole MCUs.
 colour-planes: Raster -> Planes
 colour-planes r =
-  let w = raster-width r in
-  let h = raster-height r in
+  let w = raster/width r in
+  let h = raster/height r in
   let pw = round-up w 16 in
   let ph = round-up h 16 in
   let y = new (pw * ph) in
@@ -1798,9 +1799,9 @@ colour-planes r =
 -- | Converted rows y onwards of the source, each padded to the plane width.
 #[diverges]
 colour-rows: Raster -> Bytes -> Bytes -> Bytes -> Bytes -> Nat -> Unit
-colour-rows r row y cb cr sy = if sy >= raster-height r then ()
+colour-rows r row y cb cr sy = if sy >= raster/height r then ()
   else
-    let w = raster-width r in
+    let w = raster/width r in
     let pw = round-up w 16 in
     let rgba = is-rgba8 r in
     let staged = stage-row r row sy rgba in
@@ -1815,10 +1816,10 @@ colour-rows r row y cb cr sy = if sy >= raster-height r then ()
 -- RGBA for Rgba8 rasters, otherwise premultiplied RGB (Rgb8 rows are copied as they are).
 stage-row: Raster -> Bytes -> Nat -> Bool -> Unit
 stage-row r row sy rgba =
-  let w = raster-width r in
-  let src = raster-pixels r in
-  let o = sy * raster-stride r in
-  case raster-format r of
+  let w = raster/width r in
+  let src = raster/pixels r in
+  let o = sy * raster/stride r in
+  case format r of
     Rgba8 ->
       let copied = if 4 * w <= bytes/len row && o + 4 * w <= bytes/len src then copy-range row src 0 o (4 * w) else () in
       repeat-pixel row (4 * w) 4 4 (minus w 1)
@@ -1839,14 +1840,14 @@ repeat-pixel row o size n last = if n == 0 then ()
 -- | Premultiplied 8-bit RGB of pixels x onwards of a row (the high bytes of sixteen-bit premultiplied colour).
 #[diverges]
 premultiplied-row: Raster -> Bytes -> Nat -> Nat -> Unit
-premultiplied-row r row sy x = if x >= raster-width r then ()
+premultiplied-row r row sy x = if x >= raster/width r then ()
   else
-    let stored = premultiply-pixel row x (raster-pixel r x sy) in
+    let stored = premultiply-pixel row x (raster/pixel r x sy) in
     premultiplied-row r row sy (x + 1)
 
 -- | Whether a raster holds non-premultiplied 8-bit RGBA.
 is-rgba8: Raster -> Bool
-is-rgba8 r = case raster-format r of
+is-rgba8 r = case format r of
   Rgba8 -> True
   other -> False
 
@@ -1950,7 +1951,7 @@ quant-tables: Nat -> Bytes
 quant-tables quality =
   let q = if quality < 1 then (1: Nat) else if quality > 100 then (100: Nat) else quality in
   let s = if q < 50 then div0 5000 q else minus 200 (2 * q) in
-  let base = bytes-concat [luminance-quant (), chrominance-quant ()] in
+  let base = build/concat [luminance-quant (), chrominance-quant ()] in
   let out = new 128 in
   let scaled = scale-quant base out s 0 in
   out
@@ -2030,7 +2031,7 @@ encode-planes quality w h gray planes =
   let specs = huffman-specs () in
   let header = headers quant specs w h gray in
   let scan = entropy quant (code-tables specs) w h gray planes in
-  bytes-concat [header, scan, from-list [255, 217]]
+  build/concat [header, scan, from-list [255, 217]]
 
 -- | Start of image, quantization tables, frame header, Huffman tables and scan header.
 headers: Bytes -> List Bytes -> Nat -> Nat -> Bool -> Bytes
@@ -2043,9 +2044,9 @@ headers quant specs w h gray =
     bytes-of [255, 192, div frame-size 256, rem frame-size 256, 8, rem (div h 256) 256, rem h 256, rem (div w 256) 256, rem w 256, n],
     (if gray then from-list [1, 17, 0] else from-list [1, 34, 0, 2, 17, 1, 3, 17, 1]),
     bytes-of [255, 196, rem (div dht-size 256) 256, rem dht-size 256],
-    bytes-concat (sheet-blocks used 0),
+    build/concat (sheet-blocks used 0),
     (if gray then from-list [255, 218, 0, 8, 1, 1, 0, 0, 63, 0] else from-list [255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0])] in
-  bytes-concat parts
+  build/concat parts
 
 -- | Bytes from computed values (values above 255 are stored as zero).
 bytes-of: List Nat -> Bytes
@@ -2108,7 +2109,7 @@ entropy quant codes w h gray planes =
   case mcu-rows enc planes 0 (state-of 0 0 0) Nil of
     (st, chunks) ->
       let last = emit-packed chunk (state-rewind st) (wrapping-add-i64 (wrapping-shl-i64 127 (word 6)) 7) in
-      bytes-concat (reverse (Cons (part-of chunk 0 (state-pos last)) chunks))
+      build/concat (reverse (Cons (part-of chunk 0 (state-pos last)) chunks))
 
 -- | Divisor lanes for table t = i / 64 and natural position i % 64 onwards.
 fill-divisors: Bytes -> Bytes -> Bytes -> Nat -> Unit

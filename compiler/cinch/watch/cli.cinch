@@ -1,19 +1,20 @@
 -- | cinch/watch/cli: self-hosted `cinch watch check|build|run|serve|query` CLI.
 
+import data/hash-map as hash-map
 import algebra/semigroup ((<>))
 import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
 import cinch/parallel (parse-nat-word)
 import cinch/soa/index (nat-to-u64-clamped)
 import cinch/watch/engine (WatchDelta, WatchFilter, default-watch-filter, diff-snapshots, snapshot-tree)
 import data/bool (not)
-import data/hash-map (HashMap, hash-map-keys)
+import data/hash-map (HashMap)
 import data/list (List, map, reverse)
 import data/machine (wrapping-add-u64, wrapping-mul-u64, le-u64)
 import data/nat (to-int)
 import data/option (Option, None, Some)
-import data/path (path-dirname, path-from-string)
+import data/path (dirname, from-string)
 import data/string (from-bytes, from-u64, length, to-bytes)
-import effect/clock (clock-monotonic-ns)
+import effect/clock (monotonic-ns)
 import text/scan (string-drop, join, string-starts-with)
 import text/show (int-to-string, nat-to-string)
 
@@ -140,12 +141,12 @@ emit-reload-event as-json root cycle code changed =
 #[diverges]
 spin-wait-ms: U64 -> [IO] Unit
 spin-wait-ms target-ns = do
-  now <- clock-monotonic-ns
+  now <- monotonic-ns
   if le-u64 target-ns now then () else spin-wait-ms target-ns
 
 sleep-ms: Nat -> [IO] Unit
 sleep-ms ms = do
-  start <- clock-monotonic-ns
+  start <- monotonic-ns
   spin-wait-ms (wrapping-add-u64 start (wrapping-mul-u64 (nat-to-u64-clamped ms) 1000000))
 
 #[diverges]
@@ -153,7 +154,7 @@ watch-loop: (String -> [IO] Int) -> WatchOpts -> WatchFilter -> String -> String
 watch-loop action opts flt root target cycles = case opts.wo-max-cycles of
   Some limit | cycles >= limit -> 0
   _ -> do
-    start <- clock-monotonic-ns
+    start <- monotonic-ns
     let deadline = case opts.wo-timeout-ms of
           Some ms -> Some (wrapping-add-u64 start (wrapping-mul-u64 (nat-to-u64-clamped ms) 1000000))
           None -> None
@@ -168,7 +169,7 @@ watch-loop action opts flt root target cycles = case opts.wo-max-cycles of
 #[diverges]
 wait-next-change: (String -> [IO] Int) -> WatchOpts -> WatchFilter -> String -> String -> Nat -> HashMap String String -> Option U64 -> [IO] Int
 wait-next-change action opts flt root target cycles prev deadline = do
-  now <- clock-monotonic-ns
+  now <- monotonic-ns
   let expired = case deadline of Some d -> le-u64 d now; None -> False
   case expired of
     True -> 0
@@ -205,9 +206,9 @@ write-line-ok line = do
 
 run-query-cmd: WatchOpts -> WatchFilter -> String -> [IO] Int
 run-query-cmd opts flt root = do
-  now <- clock-monotonic-ns
+  now <- monotonic-ns
   snap <- snapshot-tree flt root
-  emit-query-result opts.wo-json root ("c:" <> from-u64 now) (hash-map-keys snap)
+  emit-query-result opts.wo-json root ("c:" <> from-u64 now) (hash-map/keys snap)
 
 -- | Entry point for `cinch watch <check|build|run|serve|query> ...`.
 run-watch-cli: (String -> String -> [IO] Int) -> List String -> [IO] Int
@@ -236,7 +237,7 @@ run-watch-cli run-action args = case args of
         let flt = filter-of opts
             root = case opts.wo-root of
               Some r -> r
-              None -> if sub == "query" then target else path-dirname (path-from-string target)
+              None -> if sub == "query" then target else dirname (from-string target)
         in case sub of
           "query" -> run-query-cmd opts flt root
           "check" -> watch-loop (run-action "check") opts flt root target 0

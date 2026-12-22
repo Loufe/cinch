@@ -1,35 +1,39 @@
 -- | Broker-backed checkpoint codec and exact store changelog deltas. A checkpoint
 -- is a record IN the output transaction, never a local filesystem commit claim.
+import kafka/protocol/wire as wire
 import data/list as list
 import data/string as string
 import data/bool
 import data/bytes hiding (get-u8, new)
-import data/bytes-builder
-import text/sha256 (sha256-sum)
+import data/bytes-builder (BytesBuilder)
+import text/sha256 as sha256
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish)
 import algebra/semigroup
 import kafka/common
-import kafka/headers
-import kafka/serde
-import kafka/protocol/record-batch
-import kafka/protocol/wire
-import kafka/streams/types
-import kafka/streams/topology
+import kafka/headers as headers
+import kafka/serde as serde
+import kafka/protocol/record-batch (Header)
+import kafka/protocol/wire (
+  Error, InvalidUtf8, InvalidData, put-u8, put-i32-be, put-i64-be, put-raw-bytes, run-put, get-u8,
+  get-i32-be, get-i64-be, get-raw-bytes, run-get)
+import kafka/streams/types (RawStreamRecord, Window, window-eq)
+import kafka/streams/topology (StateStoreSpec, TopologyTask)
 import kafka/streams/state/store
-import kafka/streams/dsl
+import kafka/streams/dsl (
+  RuntimeState, NamedKvStore, NamedWindowStore, runtime-lookup-kv, runtime-put-kv, runtime-put-window)
 
 export StorePosition (..), DurableCheckpoint (..), ChangelogBinding (..)
-export checkpoint-encode, checkpoint-decode, checkpoint-bindings, checkpoint-topic
-export checkpoint-namespace
-export checkpoint-identity, checkpoint-headers, checkpoint-check-identity
-export checkpoint-delta, checkpoint-apply, checkpoint-without-outputs
-export checkpoint-offsets-equal, checkpoint-store-position, checkpoint-set-store-position
+export encode, decode, bindings, topic
+export namespace
+export identity, headers, check-identity
+export delta, apply, without-outputs
+export offsets-equal, store-position, set-store-position
 
 data StorePosition = {
   store-name: String,
@@ -49,8 +53,8 @@ data ChangelogBinding = {
   identity: Bytes,
 
 }
-checkpoint-without-outputs: RuntimeState -> RuntimeState
-checkpoint-without-outputs rt = RuntimeState {
+without-outputs: RuntimeState -> RuntimeState
+without-outputs rt = RuntimeState {
   kv-stores = rt.kv-stores, window-stores = rt.window-stores,
   outputs = list/Nil, wall-clock-ms = rt.wall-clock-ms
 }
@@ -71,25 +75,25 @@ put-stores bb stores = case stores of
   list/Nil -> put-u8 bb 0
   list/Cons store rest -> put-stores (put-i64-be (put-field (put-u8 bb 1) store.store-name) store.next-offset) rest
 
-checkpoint-encode: DurableCheckpoint -> Bytes
-checkpoint-encode checkpoint = run-wire-put (\bb ->
+encode: DurableCheckpoint -> Bytes
+encode checkpoint = run-put (\bb ->
   put-i64-be (put-stores (put-sources (put-u8 bb 1) checkpoint.sources) checkpoint.stores) checkpoint.wall-clock-ms)
 
-get-field: Bytes -> I64 -> I64 -> Result WireError (String, I64)
+get-field: Bytes -> I64 -> I64 -> Result Error (String, I64)
 get-field bytes pos end = case get-i64-be bytes pos end of
   Err e -> Err e
   Ok (length, p1) -> case get-raw-bytes bytes p1 end length of
     Err e -> Err e
     Ok (value, p2) -> case from-bytes value of
-      None -> Err (WireInvalidUtf8 "checkpoint identity")
+      None -> Err (InvalidUtf8 "checkpoint identity")
       Some text -> Ok (text, p2)
 
-get-sources: Bytes -> I64 -> I64 -> Result WireError (list/List (TopicPartition, I64), I64)
+get-sources: Bytes -> I64 -> I64 -> Result Error (list/List (TopicPartition, I64), I64)
 get-sources bytes pos end = case get-u8 bytes pos end of
   Err e -> Err e
   Ok (tag, p1) ->
     if eq-u8 tag 0 then Ok (list/Nil, p1)
-    else if ne-u8 tag 1 then Err (WireInvalidData "checkpoint source tag")
+    else if ne-u8 tag 1 then Err (InvalidData "checkpoint source tag")
     else case get-field bytes p1 end of
       Err e -> Err e
       Ok (topic, p2) -> case get-i32-be bytes p2 end of
@@ -97,32 +101,32 @@ get-sources bytes pos end = case get-u8 bytes pos end of
         Ok (partition, p3) -> case get-i64-be bytes p3 end of
           Err e -> Err e
           Ok (offset, p4) ->
-            if lt-i32 partition 0 || lt-i64 offset 0 then Err (WireInvalidData "negative checkpoint source position")
+            if lt-i32 partition 0 || lt-i64 offset 0 then Err (InvalidData "negative checkpoint source position")
             else case get-sources bytes p4 end of
               Err e -> Err e
               Ok (rest, p5) -> Ok (list/Cons (TopicPartition { topic = topic, partition = partition }, offset) rest, p5)
 
-get-stores: Bytes -> I64 -> I64 -> Result WireError (list/List StorePosition, I64)
+get-stores: Bytes -> I64 -> I64 -> Result Error (list/List StorePosition, I64)
 get-stores bytes pos end = case get-u8 bytes pos end of
   Err e -> Err e
   Ok (tag, p1) ->
     if eq-u8 tag 0 then Ok (list/Nil, p1)
-    else if ne-u8 tag 1 then Err (WireInvalidData "checkpoint store tag")
+    else if ne-u8 tag 1 then Err (InvalidData "checkpoint store tag")
     else case get-field bytes p1 end of
       Err e -> Err e
       Ok (name, p2) -> case get-i64-be bytes p2 end of
         Err e -> Err e
         Ok (offset, p3) ->
-          if lt-i64 offset 0 then Err (WireInvalidData "negative checkpoint store position")
+          if lt-i64 offset 0 then Err (InvalidData "negative checkpoint store position")
           else case get-stores bytes p3 end of
             Err e -> Err e
             Ok (rest, p4) -> Ok (list/Cons (StorePosition { store-name = name, next-offset = offset }) rest, p4)
 
-get-checkpoint: Bytes -> I64 -> I64 -> Result WireError (DurableCheckpoint, I64)
+get-checkpoint: Bytes -> I64 -> I64 -> Result Error (DurableCheckpoint, I64)
 get-checkpoint bytes pos end = case get-u8 bytes pos end of
   Err e -> Err e
   Ok (version, p1) ->
-    if ne-u8 version 1 then Err (WireInvalidData "unsupported Streams checkpoint version")
+    if ne-u8 version 1 then Err (InvalidData "unsupported Streams checkpoint version")
     else case get-sources bytes p1 end of
       Err e -> Err e
       Ok (sources, p2) -> case get-stores bytes p2 end of
@@ -130,27 +134,27 @@ get-checkpoint bytes pos end = case get-u8 bytes pos end of
         Ok (stores, p3) -> case get-i64-be bytes p3 end of
           Err e -> Err e
           Ok (clock, p4) ->
-            if ne-i64 p4 end then Err (WireInvalidData "trailing checkpoint bytes")
+            if ne-i64 p4 end then Err (InvalidData "trailing checkpoint bytes")
             else Ok (DurableCheckpoint { sources = sources, stores = stores, wall-clock-ms = clock }, p4)
 
-checkpoint-decode: Bytes -> Result String DurableCheckpoint
-checkpoint-decode bytes = case run-wire-get get-checkpoint bytes of
-  Err e -> Err (wire-error-message e)
+decode: Bytes -> Result String DurableCheckpoint
+decode bytes = case run-get get-checkpoint bytes of
+  Err e -> Err (wire/error-message e)
   Ok checkpoint -> Ok checkpoint
 
-checkpoint-namespace: String -> Bytes -> Bytes
-checkpoint-namespace cluster topology = sha256-sum (run-wire-put (\bb ->
+namespace: String -> Bytes -> Bytes
+namespace cluster topology = sha256/sum (run-put (\bb ->
   let b1 = put-field (put-u8 bb 2) cluster in
   put-raw-bytes (put-i64-be b1 (len-i64 topology)) topology))
 
-checkpoint-identity: String -> Bytes -> String -> I32 -> String -> Bytes
-checkpoint-identity app topology task partition store = sha256-sum (run-wire-put (\bb ->
+identity: String -> Bytes -> String -> I32 -> String -> Bytes
+identity app topology task partition store = sha256/sum (run-put (\bb ->
   let b1 = put-field (put-u8 bb 1) app in
   let b2 = put-raw-bytes (put-i64-be b1 (len-i64 topology)) topology in
   put-field (put-i32-be (put-field b2 task) partition) store))
 
-checkpoint-topic: String -> TopologyTask -> String
-checkpoint-topic app plan = string/concat app (string/concat "-" (string/concat plan.task-name "-checkpoint"))
+topic: String -> TopologyTask -> String
+topic app plan = string/concat app (string/concat "-" (string/concat plan.task-name "-checkpoint"))
 
 source-topic-in: String -> list/List String -> Bool
 source-topic-in topic topics = case topics of
@@ -167,17 +171,17 @@ binding-list app topology plan partition stores = case stores of
     list/Cons (ChangelogBinding {
       store = store, tp = TopicPartition { topic = topic, partition = partition },
       source-backed = (case store.changelog-topic of None -> False; Some declared -> source-topic-in declared plan.source-topics),
-      identity = checkpoint-identity app topology plan.task-name partition store.store-name
+      identity = identity app topology plan.task-name partition store.store-name
     }) (binding-list app topology plan partition rest)
 
-checkpoint-bindings: String -> Bytes -> TopologyTask -> I32 -> list/List ChangelogBinding
-checkpoint-bindings app topology plan partition = binding-list app topology plan partition plan.task-stores
+bindings: String -> Bytes -> TopologyTask -> I32 -> list/List ChangelogBinding
+bindings app topology plan partition = binding-list app topology plan partition plan.task-stores
 
-checkpoint-headers: Bytes -> list/List RecordHeader
-checkpoint-headers identity = [RecordHeader { key = "cinch.streams.checkpoint.v1", val = Some identity }]
+headers: Bytes -> list/List Header
+headers identity = [Header { key = "cinch.streams.checkpoint.v1", val = Some identity }]
 
-checkpoint-check-identity: Bytes -> list/List RecordHeader -> Bool
-checkpoint-check-identity identity headers = case headers-lookup "cinch.streams.checkpoint.v1" (headers-from-list headers) of
+check-identity: Bytes -> list/List Header -> Bool
+check-identity identity headers = case headers/lookup "cinch.streams.checkpoint.v1" (headers/from-list headers) of
   None -> False
   Some actual -> eq-i64 (compare identity actual) 0
 
@@ -193,20 +197,20 @@ offsets-contained left right = case left of
     None -> False
     Some other -> eq-i64 offset other && offsets-contained rest right
 
-checkpoint-offsets-equal: list/List (TopicPartition, I64) -> list/List (TopicPartition, I64) -> Bool
-checkpoint-offsets-equal a b = length-nat a == length-nat b && offsets-contained a b && offsets-contained b a
+offsets-equal: list/List (TopicPartition, I64) -> list/List (TopicPartition, I64) -> Bool
+offsets-equal a b = length-nat a == length-nat b && offsets-contained a b && offsets-contained b a
 
-checkpoint-store-position: String -> list/List StorePosition -> Option I64
-checkpoint-store-position name stores = case stores of
+store-position: String -> list/List StorePosition -> Option I64
+store-position name stores = case stores of
   list/Nil -> None
-  list/Cons store rest -> if eq-i64 (compare name store.store-name) 0 then Some store.next-offset else checkpoint-store-position name rest
+  list/Cons store rest -> if eq-i64 (compare name store.store-name) 0 then Some store.next-offset else store-position name rest
 
-checkpoint-set-store-position: String -> I64 -> list/List StorePosition -> list/List StorePosition
-checkpoint-set-store-position name offset stores = case stores of
+set-store-position: String -> I64 -> list/List StorePosition -> list/List StorePosition
+set-store-position name offset stores = case stores of
   list/Nil -> [StorePosition { store-name = name, next-offset = offset }]
   list/Cons store rest ->
     if eq-i64 (compare name store.store-name) 0 then list/Cons (StorePosition { store-name = name, next-offset = offset }) rest
-    else list/Cons store (checkpoint-set-store-position name offset rest)
+    else list/Cons store (set-store-position name offset rest)
 
 kv-entries: String -> list/List NamedKvStore -> list/List (Bytes, Bytes)
 kv-entries name stores = case stores of
@@ -224,7 +228,7 @@ same-value old value = case old of None -> False; Some old -> eq-i64 (compare ol
 change-record: ChangelogBinding -> Bytes -> Option Bytes -> RawStreamRecord
 change-record binding key value = RawStreamRecord {
   topic = binding.tp.topic, partition = binding.tp.partition, offset = 0,
-  timestamp = 0, key = Some key, val = value, headers = checkpoint-headers binding.identity
+  timestamp = 0, key = Some key, val = value, headers = headers binding.identity
 }
 
 kv-updates: ChangelogBinding -> RuntimeState -> list/List (Bytes, Bytes) -> list/List RawStreamRecord
@@ -242,7 +246,7 @@ kv-deletes binding after entries = case entries of
     None -> list/Cons (change-record binding key None) (kv-deletes binding after rest)
 
 window-key: WindowEntry -> Bytes
-window-key entry = run-wire-put (\bb -> put-i64-be (put-i64-be (put-raw-bytes bb entry.key) entry.window.start-ms) entry.window.end-ms)
+window-key entry = run-put (\bb -> put-i64-be (put-i64-be (put-raw-bytes bb entry.key) entry.window.start-ms) entry.window.end-ms)
 
 window-value: Bytes -> Window -> list/List WindowEntry -> Option Bytes
 window-value key window entries = case entries of
@@ -265,8 +269,8 @@ window-deletes binding after entries = case entries of
     Some _ -> window-deletes binding after rest
     None -> list/Cons (change-record binding (window-key entry) None) (window-deletes binding after rest)
 
-checkpoint-delta: ChangelogBinding -> RuntimeState -> RuntimeState -> list/List RawStreamRecord
-checkpoint-delta binding before after =
+delta: ChangelogBinding -> RuntimeState -> RuntimeState -> list/List RawStreamRecord
+delta binding before after =
   if binding.source-backed then list/Nil
   else if eq-i64 (compare binding.store.store-kind "kv") 0 then
     (<>) (kv-updates binding before (kv-entries binding.store.store-name after.kv-stores))
@@ -297,11 +301,11 @@ apply-window name key value rt =
   else
     let start = wrapping-sub-i64 end 16 in
     case get-raw-bytes key 0 end start of
-      Err e -> Err (wire-error-message e)
+      Err e -> Err (wire/error-message e)
       Ok (raw-key, p1) -> case get-i64-be key p1 end of
-        Err e -> Err (wire-error-message e)
+        Err e -> Err (wire/error-message e)
         Ok (begin, p2) -> case get-i64-be key p2 end of
-          Err e -> Err (wire-error-message e)
+          Err e -> Err (wire/error-message e)
           Ok (finish, _) ->
             if gt-i64 begin finish then Err "invalid changelog window bounds"
             else
@@ -316,11 +320,11 @@ apply-window name key value rt =
                     outputs = rt.outputs, wall-clock-ms = rt.wall-clock-ms
                   })
 
-checkpoint-apply: ChangelogBinding -> RawStreamRecord -> RuntimeState -> Result String RuntimeState
-checkpoint-apply binding rec rt =
+apply: ChangelogBinding -> RawStreamRecord -> RuntimeState -> Result String RuntimeState
+apply binding rec rt =
   if not (eq-i64 (compare binding.tp.topic rec.topic) 0 && eq-i32 binding.tp.partition rec.partition) then
     Err "changelog topic/task partition identity mismatch"
-  else if not binding.source-backed && not (checkpoint-check-identity binding.identity rec.headers) then
+  else if not binding.source-backed && not (check-identity binding.identity rec.headers) then
     Err "changelog application/topology/store identity mismatch"
   else case rec.key of
     None -> if binding.source-backed then Ok rt else Err "changelog mutation lacks a key"

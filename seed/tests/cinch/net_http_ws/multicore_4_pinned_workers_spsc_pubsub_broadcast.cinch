@@ -1,11 +1,12 @@
 
+import net/http/web-socket/hub as hub
 import data/bool
 import data/machine
 import data/option
-import engine/ring/spsc
+import engine/ring/spsc (core-mesh-new, core-mesh-destroy)
 import engine/types
 import net/http/web-socket/frame
-import net/http/web-socket/hub
+import net/http/web-socket/hub (Hub, new-from-mesh-raw, connect, conn-stats, subscribe, publish, drain-remote)
 import prim/atomic
 
 foreign import ccall "ws_get_worker_closure" getWorkerClo: [IO] I64
@@ -49,29 +50,29 @@ topic-count = 16
 pubs-per-core: U32
 pubs-per-core = 16
 
-register-subs-loop: WsHub -> I64 -> U32 -> U32 -> [MVar] Bool
+register-subs-loop: Hub -> I64 -> U32 -> U32 -> [MVar] Bool
 register-subs-loop hub handles-buf i n =
   if ge-u32 i n then True
   else do
-    c <- ws-hub-connect hub (fd-of (wrapping-u32-to-i32 (wrapping-add-u32 i 100))) (u32-to-u64 i)
+    c <- connect hub (fd-of (wrapping-u32-to-i32 (wrapping-add-u32 i 100))) (u32-to-u64 i)
     case gen-handle-is-null c of
       True -> False
       False -> do
         let topic = bit-and-u32 i 15
-        s <- ws-hub-subscribe hub c topic
+        s <- subscribe hub c topic
         case gen-handle-is-null s of
           True -> False
           False -> do
             _ <- raw-store-u64 (wrapping-add-i64 handles-buf (wrapping-shl-i64 (u32-to-i64 i) 3)) c.gen-handle-raw
             register-subs-loop hub handles-buf (wrapping-add-u32 i 1) n
 
-verify-conns-loop: WsHub -> I64 -> U32 -> U32 -> U64 -> U32 -> U64 -> [MVar] U64
+verify-conns-loop: Hub -> I64 -> U32 -> U32 -> U64 -> U32 -> U64 -> [MVar] U64
 verify-conns-loop hub handles-buf i n expect-frames expect-bytes acc =
   if ge-u32 i n then acc
   else do
     raw-h <- raw-load-u64 (wrapping-add-i64 handles-buf (wrapping-shl-i64 (u32-to-i64 i) 3))
     let h = GenHandle raw-h
-    st <- ws-hub-conn-stats hub h
+    st <- conn-stats hub h
     let ok = eq-u64 st.cs-frames-sent expect-frames && eq-u64 st.cs-bytes-sent (wrapping-mul-u64 expect-frames (u32-to-u64 expect-bytes))
     let acc1 = if ok then wrapping-add-u64 acc 1 else acc
     verify-conns-loop hub handles-buf (wrapping-add-u32 i 1) n expect-frames expect-bytes acc1
@@ -84,19 +85,19 @@ wait-go ctrl = do
       _ <- cpu-pause ()
       wait-go ctrl
 
-publish-all-topics: WsHub -> I64 -> U32 -> U32 -> U64 -> U32 -> U64 -> U64 -> U64 -> [MVar] Unit
+publish-all-topics: Hub -> I64 -> U32 -> U32 -> U64 -> U32 -> U64 -> U64 -> U64 -> [MVar] Unit
 publish-all-topics hub out-slot t total payload-addr payload-len ts-ns acc-loc acc-drop =
   case ge-u32 t total of
     True -> do
       _ <- raw-store-u64 out-slot acc-loc
       raw-store-u64 (wrapping-add-i64 out-slot 64) acc-drop
     False -> do
-      ps <- ws-hub-publish hub t ws-op-text payload-addr payload-len (u32-to-u64 t) ts-ns
+      ps <- publish hub t op-text payload-addr payload-len (u32-to-u64 t) ts-ns
       publish-all-topics hub out-slot (wrapping-add-u32 t 1) total payload-addr payload-len ts-ns
-        (wrapping-add-u64 acc-loc (u32-to-u64 ps.pub-local-delivered))
-        (wrapping-add-u64 acc-drop (u32-to-u64 ps.pub-remote-dropped))
+        (wrapping-add-u64 acc-loc (u32-to-u64 ps.local-delivered))
+        (wrapping-add-u64 acc-drop (u32-to-u64 ps.remote-dropped))
 
-drain-until-target: WsHub -> I64 -> U32 -> U32 -> U64 -> U64 -> U64 -> [IO, MVar] Unit
+drain-until-target: Hub -> I64 -> U32 -> U32 -> U64 -> U64 -> U64 -> [IO, MVar] Unit
 drain-until-target hub out-slot target-envs spins got-envs got-del max-lat =
   case ge-u64 got-envs (u32-to-u64 target-envs) || eq-u32 spins 0 of
     True -> do
@@ -105,7 +106,7 @@ drain-until-target hub out-slot target-envs spins got-envs got-del max-lat =
       raw-store-u64 (wrapping-add-i64 out-slot 32) max-lat
     False -> do
       now <- monoNs ()
-      ds <- ws-hub-drain-remote hub 64 now
+      ds <- drain-remote hub 64 now
       case gt-u32 ds.drain-envelopes 0 of
         True ->
           let mlat = if gt-u64 ds.drain-max-latency-ns max-lat then ds.drain-max-latency-ns else max-lat in
@@ -128,7 +129,7 @@ worker-entry arg-slot = do
   mesh-stride <- raw-load-i64 (wrapping-add-i64 ctrl 16)
   payload-addr <- raw-load-u64 (wrapping-add-i64 ctrl 24)
   payload-len <- raw-load-u32 (wrapping-add-i64 ctrl 32)
-  hub-opt <- ws-hub-new-from-mesh-raw cid 4 mesh-base mesh-cap mesh-stride conns-per-core topic-count conns-per-core
+  hub-opt <- new-from-mesh-raw cid 4 mesh-base mesh-cap mesh-stride conns-per-core topic-count conns-per-core
   case hub-opt of
     None -> do
       _ <- raw-store-i64 (wrapping-add-i64 out-slot 56) (-1)
@@ -138,7 +139,7 @@ worker-entry arg-slot = do
       hbuf-u <- engine-dma-alloc 16384 4096
       case eq-u64 hbuf-u 0 of
         True -> do
-          _ <- ws-hub-destroy hub
+          _ <- hub/destroy hub
           _ <- raw-store-i64 (wrapping-add-i64 out-slot 56) (-2)
           _ <- fetch-add-acqrel-i64 (wrapping-add-i64 ctrl 384) 1
           -2
@@ -161,7 +162,7 @@ worker-entry arg-slot = do
           let err = if not reg-ok then (-3) else if ne-u64 drops 0 then (-4) else if ne-u64 hot-allocs 0 then (-5) else if ne-u64 hot-arcs 0 then (-6) else 0
           _ <- raw-store-i64 (wrapping-add-i64 out-slot 56) err
           _ <- engine-dma-free hbuf-u 16384
-          _ <- ws-hub-destroy hub
+          _ <- hub/destroy hub
           _ <- fetch-add-acqrel-i64 (wrapping-add-i64 ctrl 384) 1
           err
 

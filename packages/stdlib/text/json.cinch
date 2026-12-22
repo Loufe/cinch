@@ -68,48 +68,49 @@
 --   streaming/incremental parsing: the document is parsed whole
 --     (the P30 runner's shape).
 
+import data/hash-map as hash-map
 import data/nat as nat
 import data/list as list
 import data/string as string
 import text/lex (Span, span-start, bytes-slice)
-import text/parse (ErrorItem, ITok, ILabel, IEnd, ParseError, EUnexpected, EFail,
-  error-span, ParseErrorBundle, Bundle, ParseOutcome, Parsed, Failed)
+import text/parse (ErrorItem, ITok, ILabel, IEnd, Error, EUnexpected, EFail,
+  error-span, ErrorBundle, Bundle, Outcome, Parsed, Failed)
 import text/codec
 import text/show
 import data/bool
 import data/bytes
-import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-u8, bb-push-u16-be, bb-push-u32-le,
-  bb-push-bytes, bb-push-bytes-slice, bb-push-i64-dec, bb-finish)
-import data/bytes/word (bytes-read-le32, bytes-read-le64)
+import data/bytes-builder (BytesBuilder, with-capacity, push-u8, push-u16-be, push-u32-le,
+  push-bytes, push-bytes-slice, push-i64-dec, finish)
+import data/bytes/word (read-le32, read-le64)
 import data/char
 import data/int
 import data/json
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap)
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import data/string hiding (Builder, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (Builder, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/ordering
 import data/wide
 import data/list (sort-by)
-import text/builder (Builder, builder-new, builder-add-string, builder-add-bytes, builder-run, builder-bytes)
-import text/sha256 (sha256-sum)
+import text/builder (Builder, add-string, add-bytes, run, bytes)
+import text/sha256 as sha256
 
 -- The P30 combinator shape over the character stream.
 export JState (..), JReply, JOk, JErr, JParser, MkJParser, run-jparser-fn
-export parse-pure, parse-bind, parse-fmap, attempt-p, or-else, choice-p
-export label-p, fail-p, many-p, some-p, sep-by-p, optional-p, between-p
-export look-ahead-p, expect-eof, satisfy-byte
+export parse-pure, parse-bind, parse-fmap, attempt, or-else, choice
+export label, fail, many, some, sep-by, optional, between
+export look-ahead, expect-eof, satisfy-byte
 -- The JSON grammar and the document runner (the toolkit's
 -- `ParseOutcome`, so `render-bundle` renders the failures).
-export json-value, parse-json
+export value, parse-json
 -- Printing, canonicalization, content identity.
-export print-json, ordered-json-bytes, canonical-json, canonical-bytes, canonical-hash, digest-hex
-export json-eq
+export print, ordered-bytes, canonical, canonical-bytes, canonical-hash, digest-hex
+export eq
 -- Offsets over a document's bytes, for a reader that wants a span and
 -- not a value.
-export json-space-end, json-value-end
+export space-end, value-end
 
 
 -- ---------------------------------------------------------------------------
@@ -197,7 +198,7 @@ state-col s = case s of
 -- there).
 data JReply a
   | JOk: Bool -> a -> JState -> list/List ErrorItem -> JReply a
-  | JErr: Bool -> ParseError -> JReply a
+  | JErr: Bool -> Error -> JReply a
 
 -- A parser: a function from cursor to reply (the P30 `Parser`
 -- shape). Recursive parsers wrap in `MkJParser` so their references
@@ -230,8 +231,8 @@ parse-fmap: forall a b. (a -> b) -> JParser a -> JParser b
 parse-fmap f p = parse-bind p (\x -> parse-pure (f x))
 
 -- Backtracking (megaparsec's `try`).
-attempt-p: forall a. JParser a -> JParser a
-attempt-p p = MkJParser (\s0 ->
+attempt: forall a. JParser a -> JParser a
+attempt p = MkJParser (\s0 ->
   case run-jparser-fn p s0 of
     JErr c e -> JErr False e
     ok -> ok)
@@ -247,41 +248,41 @@ or-else p q = MkJParser (\s0 ->
       JErr False e2 -> JErr False (merge-error e e2)
       other -> other)
 
-choice-p: forall a. list/List (JParser a) -> JParser a
-choice-p ps = case ps of
-  list/Nil -> fail-p "no alternative"
+choice: forall a. list/List (JParser a) -> JParser a
+choice ps = case ps of
+  list/Nil -> fail "no alternative"
   list/Cons p rest -> case rest of
     list/Nil -> p
-    _ -> or-else p (choice-p rest)
+    _ -> or-else p (choice rest)
 
 -- Naming a parser's expectation (megaparsec's `label`).
-label-p: forall a. String -> JParser a -> JParser a
-label-p l p = MkJParser (\s0 ->
+label: forall a. String -> JParser a -> JParser a
+label l p = MkJParser (\s0 ->
   case run-jparser-fn p s0 of
     JOk c x s1 e -> if c then JOk c x s1 e else JOk c x s1 (list/Cons (ILabel l) list/Nil)
     JErr False e -> JErr False (relabel e l)
     other -> other)
 
-relabel: ParseError -> String -> ParseError
+relabel: Error -> String -> Error
 relabel e l = case e of
   EFail s m -> e
   EUnexpected s u xs -> EUnexpected s u (list/Cons (ILabel l) list/Nil)
 
 -- The explicit failure (megaparsec's `fail`): a fancy error at the
 -- current position.
-fail-p: forall a. String -> JParser a
-fail-p msg = MkJParser (\s -> JErr False (EFail (pos-span s) msg))
+fail: forall a. String -> JParser a
+fail msg = MkJParser (\s -> JErr False (EFail (pos-span s) msg))
 
 -- Look-ahead: parse without consuming.
-look-ahead-p: forall a. JParser a -> JParser a
-look-ahead-p p = MkJParser (\s0 -> case run-jparser-fn p s0 of
+look-ahead: forall a. JParser a -> JParser a
+look-ahead p = MkJParser (\s0 -> case run-jparser-fn p s0 of
   JErr c e -> JErr False e
   JOk c x s1 e -> JOk False x s0 e)
 
 -- Repetition and separators (`many-p` never fails; both stop at the
 -- first empty failure and propagate consumed failures).
-many-p: forall a. JParser a -> JParser (list/List a)
-many-p p = MkJParser (\s0 -> many-run p s0 list/Nil)
+many: forall a. JParser a -> JParser (list/List a)
+many p = MkJParser (\s0 -> many-run p s0 list/Nil)
 
 #[diverges]
 many-run: forall a. JParser a -> JState -> list/List a -> JReply (list/List a)
@@ -292,21 +293,21 @@ many-run p s0 acc = case run-jparser-fn p s0 of
     if c then many-run p s1 (list/Cons x acc)
     else JOk False (reverse acc) s0 list/Nil
 
-some-p: forall a. JParser a -> JParser (list/List a)
-some-p p = parse-bind p (\x -> parse-fmap (\xs -> list/Cons x xs) (many-p p))
+some: forall a. JParser a -> JParser (list/List a)
+some p = parse-bind p (\x -> parse-fmap (\xs -> list/Cons x xs) (many p))
 
-sep-by-p: forall a s. JParser a -> JParser s -> JParser (list/List a)
-sep-by-p p sep = or-else (sep-by1-p p sep) (parse-pure list/Nil)
+sep-by: forall a s. JParser a -> JParser s -> JParser (list/List a)
+sep-by p sep = or-else (sep-by1 p sep) (parse-pure list/Nil)
 
-sep-by1-p: forall a s. JParser a -> JParser s -> JParser (list/List a)
-sep-by1-p p sep = parse-bind p (\x ->
-  parse-fmap (\xs -> list/Cons x xs) (many-p (parse-bind sep (\_ -> p))))
+sep-by1: forall a s. JParser a -> JParser s -> JParser (list/List a)
+sep-by1 p sep = parse-bind p (\x ->
+  parse-fmap (\xs -> list/Cons x xs) (many (parse-bind sep (\_ -> p))))
 
-optional-p: forall a. JParser a -> JParser (Option a)
-optional-p p = or-else (parse-fmap (\x -> Some x) p) (parse-pure None)
+optional: forall a. JParser a -> JParser (Option a)
+optional p = or-else (parse-fmap (\x -> Some x) p) (parse-pure None)
 
-between-p: forall a open close. JParser open -> JParser close -> JParser a -> JParser a
-between-p open close p = parse-bind open (\_ ->
+between: forall a open close. JParser open -> JParser close -> JParser a -> JParser a
+between open close p = parse-bind open (\_ ->
   parse-bind p (\x -> parse-fmap (\_ -> x) close))
 
 -- The end of input (the runner appends it: whole-input enforcement
@@ -327,7 +328,7 @@ satisfy-byte f expected = MkJParser (\s -> case peek-byte s of
 
 -- Merging two errors at the same position unions their expected sets
 -- (`Text.Parse`'s `merge-error`); the later position wins otherwise.
-merge-error: ParseError -> ParseError -> ParseError
+merge-error: Error -> Error -> Error
 merge-error a b = case a of
   EFail s m -> a
   EUnexpected s1 u1 x1 -> case b of
@@ -435,8 +436,8 @@ value-items = label-items "value"
 -- `json-value` dispatches on the first byte (an empty failure at
 -- anything unexpected, so `or-else` over fragments composes); each
 -- arm consumes its own syntax with consumed-failure errors.
-json-value: JParser Json
-json-value = MkJParser (\s -> case peek-byte s of
+value: JParser Json
+value = MkJParser (\s -> case peek-byte s of
   None -> JErr False (EUnexpected (pos-span s) (Some IEnd) value-items)
   Some b ->
     if nat/cmp b 123 == 0 then run-jparser-fn json-object s
@@ -523,7 +524,7 @@ scan-entry-colon key s2 = case peek-byte s2 of
     else JErr True (EUnexpected (pos-span s2) (Some (byte-item c2)) (label-items ":"))
 
 scan-entry-value: String -> JState -> JReply JEntry
-scan-entry-value key s = case run-jparser-fn json-value s of
+scan-entry-value key s = case run-jparser-fn value s of
   JErr c e -> JErr c e
   JOk c v s1 e -> JOk c (JEntry key v) s1 e
 
@@ -539,7 +540,7 @@ scan-array s0 =
 
 #[diverges]
 scan-array-rest: JState -> list/List Json -> JReply Json
-scan-array-rest s acc = case run-jparser-fn json-value s of
+scan-array-rest s acc = case run-jparser-fn value s of
   JErr c e -> JErr c e
   JOk c v s1 e ->
     let s2 = skip-ws s1 in
@@ -557,7 +558,7 @@ build-object entries = case entries of
   list/Nil -> Ok JObjEnd
   list/Cons (JEntry key value) rest -> case ordered-object rest key (JObj key value JObjEnd) of
     Some object -> Ok object
-    None -> indexed-object entries hash-map-empty JObjEnd (Ok ())
+    None -> indexed-object entries hash-map/empty JObjEnd (Ok ())
 
 ordered-object: list/List JEntry -> String -> Json -> Option Json
 ordered-object rest following object = case rest of
@@ -571,9 +572,9 @@ ordered-object rest following object = case rest of
 indexed-object: list/List JEntry -> HashMap String () -> Json -> Result String Unit -> Result String Json
 indexed-object entries seen object unique = case entries of
   list/Nil -> (case unique of Ok unit -> Ok object; Err key -> Err key)
-  list/Cons (JEntry key value) rest -> case hash-map-lookup key seen of
+  list/Cons (JEntry key value) rest -> case hash-map/lookup key seen of
     Some duplicate -> indexed-object rest seen object (Err key)
-    None -> indexed-object rest (hash-map-insert key () seen) (JObj key value object) unique
+    None -> indexed-object rest (hash-map/insert key () seen) (JObj key value object) unique
 
 build-array: list/List Json -> Json -> Json
 build-array reversed array = case reversed of
@@ -612,7 +613,7 @@ literal-items lit = label-items (case from-bytes lit of
 data JScan
   | JScanPlain: Nat -> JState -> JScan
   | JScanEscaped: JScan
-  | JScanRefused: ParseError -> JScan
+  | JScanRefused: Error -> JScan
 
 -- The string's opening quotation mark has been consumed. A body with no
 -- backslash is the source's own bytes between the marks, so the scan
@@ -897,17 +898,17 @@ digits-fold raw i acc =
 -- `Text.Parse.render-bundle` renders the failure megaparsec-style.
 -- ---------------------------------------------------------------------------
 
-parse-json: String -> Bytes -> ParseOutcome Json
+parse-json: String -> Bytes -> Outcome Json
 parse-json name src =
   case fast-value src (fast-skip-ws src 0) of
     JFastOk v end -> if fast-skip-ws src end == len src then Parsed v list/Nil else parse-json-checked name src
     JFastNo -> parse-json-checked name src
 
 -- The combinator runner: every refusal and its position come from here.
-parse-json-checked: String -> Bytes -> ParseOutcome Json
+parse-json-checked: String -> Bytes -> Outcome Json
 parse-json-checked name src =
   let s0 = skip-ws (JState src 0 1 1) in
-  case run-jparser-fn (parse-bind json-value (\v -> parse-fmap (\_ -> v) expect-eof-trailing)) s0 of
+  case run-jparser-fn (parse-bind value (\v -> parse-fmap (\_ -> v) expect-eof-trailing)) s0 of
     JErr c e -> Failed (Bundle name src (list/Cons e list/Nil))
     JOk c v s1 e -> Parsed v list/Nil
 
@@ -1022,7 +1023,7 @@ fast-reply reply = case reply of
 fast-keyword: Bytes -> Nat -> JFast
 fast-keyword src i =
   if i + 4 <= len src then
-    let word = bytes-read-le32 src (nat/to-i64 i) in
+    let word = read-le32 src (nat/to-i64 i) in
     if eq-u32 word 0x65757274 then JFastOk (JBool True) (i + 4)
     else if eq-u32 word 0x6c6c756e then JFastOk JNull (i + 4)
     else if eq-u32 word 0x736c6166 && i + 5 <= len src && nat/cmp (get src (i + 4)) 101 == 0 then JFastOk (JBool False) (i + 5)
@@ -1130,8 +1131,8 @@ fast-elements src i acc = case fast-value src i of
   JFastOk value next -> fast-element-close src (fast-skip-ws src next) (list/Cons value acc)
 
 -- The offset after the insignificant whitespace at `i`.
-json-space-end: Bytes -> Nat -> Nat
-json-space-end = fast-skip-ws
+space-end: Bytes -> Nat -> Nat
+space-end = fast-skip-ws
 
 -- The offset after the value that starts at `i`, or 0 when no value ends.
 --
@@ -1141,8 +1142,8 @@ json-space-end = fast-skip-ws
 -- reader that will either compare the span with bytes it has already
 -- parsed or hand the span to `parse-json`, which is where a malformed
 -- value is refused. A value is at least one byte, so 0 is never an end.
-json-value-end: Bytes -> Nat -> Nat
-json-value-end src i =
+value-end: Bytes -> Nat -> Nat
+value-end src i =
   if i < len src then
     let b = get src i in
     if nat/cmp b 34 == 0 then skip-string-end src (i + 1)
@@ -1247,32 +1248,32 @@ expect-eof-trailing = MkJParser (\s -> run-jparser-fn expect-eof (skip-ws s))
 -- The total printer: object entries in spine order, no whitespace.
 -- Uses `%1`-linear `BytesBuilder` for single-buffer growth with zero
 -- linked-list node allocation and zero `bytes-slice` copies per run.
-print-json: Json -> String
-print-json v = case from-bytes (ordered-json-bytes v) of
+print: Json -> String
+print v = case from-bytes (ordered-bytes v) of
   Some s -> s
   None -> empty
 
 -- Render in object spine order. This is canonical when the input order is
 -- already checked, so a structured reader need not sort every object again.
-ordered-json-bytes: Json -> Bytes
-ordered-json-bytes value = bb-finish (emit-value False value (bb-with-capacity 256))
+ordered-bytes: Json -> Bytes
+ordered-bytes value = finish (emit-value False value (with-capacity 256))
 
 -- The canonical form (the header's rules): object keys sorted.
-canonical-json: Json -> String
-canonical-json v = case from-bytes (canonical-bytes v) of
+canonical: Json -> String
+canonical v = case from-bytes (canonical-bytes v) of
   Some s -> s
   None -> empty
 
 canonical-bytes: Json -> Bytes
-canonical-bytes v = bb-finish (emit-value True v (bb-with-capacity 256))
+canonical-bytes v = finish (emit-value True v (with-capacity 256))
 
 -- The content identity of a value: SHA-256 over its canonical bytes
 -- (the hex digest).
 canonical-hash: Json -> String
-canonical-hash v = digest-hex (sha256-sum (canonical-bytes v))
+canonical-hash v = digest-hex (sha256/sum (canonical-bytes v))
 
 bb-push-str-raw: BytesBuilder %1 -> String -> BytesBuilder
-bb-push-str-raw bb s = bb-push-bytes bb (to-bytes s)
+bb-push-str-raw bb s = push-bytes bb (to-bytes s)
 
 json-nat-to-i64: Nat -> I64
 json-nat-to-i64 n = if n <= 9223372036854775807 then nat/to-i64 n else 0
@@ -1281,25 +1282,25 @@ json-nat-to-i64 n = if n <= 9223372036854775807 then nat/to-i64 n else 0
 #[diverges]
 emit-value: Bool -> Json -> BytesBuilder %1 -> BytesBuilder
 emit-value sorted v b = case v of
-  JNull -> bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 b 110) 117) 108) 108
-  JBool x -> if x then bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 b 116) 114) 117) 101
-    else bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 b 102) 97) 108) 115) 101
+  JNull -> push-u8 (push-u8 (push-u8 (push-u8 b 110) 117) 108) 108
+  JBool x -> if x then push-u8 (push-u8 (push-u8 (push-u8 b 116) 114) 117) 101
+    else push-u8 (push-u8 (push-u8 (push-u8 (push-u8 b 102) 97) 108) 115) 101
   JNum n ->
-    if n >= (0 - 9223372036854775807) && n <= 9223372036854775807 then bb-push-i64-dec b (to-i64 n)
+    if n >= (0 - 9223372036854775807) && n <= 9223372036854775807 then push-i64-dec b (to-i64 n)
     else bb-push-str-raw b (int-to-string n)
   JFloat f ->
-    if is-nf64 f || is-infinite-f64 f then bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 b 110) 117) 108) 108
-    else bb-push-bytes b (f64-to-decimal f)
+    if is-na-nf64 f || is-infinite-f64 f then push-u8 (push-u8 (push-u8 (push-u8 b 110) 117) 108) 108
+    else push-bytes b (f64-to-decimal f)
   JStr s -> emit-string s b
-  JArr h t -> emit-array-rest sorted t (emit-value sorted h (bb-push-u8 b 91))
-  JObj k x t -> if sorted then emit-entries True (sort-by compare-keys (entries-of v)) (bb-push-u8 b 123)
-    else emit-spine v (bb-push-u8 b 123)
-  JArrEnd -> bb-push-u8 (bb-push-u8 b 91) 93
-  JObjEnd -> bb-push-u8 (bb-push-u8 b 123) 125
+  JArr h t -> emit-array-rest sorted t (emit-value sorted h (push-u8 b 91))
+  JObj k x t -> if sorted then emit-entries True (sort-by compare-keys (entries-of v)) (push-u8 b 123)
+    else emit-spine v (push-u8 b 123)
+  JArrEnd -> push-u8 (push-u8 b 91) 93
+  JObjEnd -> push-u8 (push-u8 b 123) 125
 
 write-float: F64 -> String
 write-float f =
-  if is-nf64 f || is-infinite-f64 f then "null"
+  if is-na-nf64 f || is-infinite-f64 f then "null"
   else case from-bytes (f64-to-decimal f) of
     Some s -> s
     None -> empty
@@ -1309,18 +1310,18 @@ write-float f =
 #[diverges]
 emit-array-rest: Bool -> Json -> BytesBuilder %1 -> BytesBuilder
 emit-array-rest sorted t b = case t of
-  JArr h t2 -> emit-array-rest sorted t2 (emit-value sorted h (bb-push-u8 b 44))
-  JArrEnd -> bb-push-u8 b 93
-  other -> bb-push-u8 (emit-value sorted other (bb-push-u8 b 44)) 93
+  JArr h t2 -> emit-array-rest sorted t2 (emit-value sorted h (push-u8 b 44))
+  JArrEnd -> push-u8 b 93
+  other -> push-u8 (emit-value sorted other (push-u8 b 44)) 93
 
 -- The object body after its `{`: the entries, comma separated,
 -- closed by `}`.
 emit-entries: Bool -> list/List JEntry -> BytesBuilder %1 -> BytesBuilder
 emit-entries sorted es b = case es of
-  list/Nil -> bb-push-u8 b 125
+  list/Nil -> push-u8 b 125
   list/Cons e rest -> case rest of
-    list/Nil -> bb-push-u8 (emit-entry sorted e b) 125
-    _ -> emit-entries sorted rest (bb-push-u8 (emit-entry sorted e b) 44)
+    list/Nil -> push-u8 (emit-entry sorted e b) 125
+    _ -> emit-entries sorted rest (push-u8 (emit-entry sorted e b) 44)
 
 entries-of: Json -> list/List JEntry
 entries-of t = case t of
@@ -1331,17 +1332,17 @@ entries-of t = case t of
 #[diverges]
 emit-entry: Bool -> JEntry -> BytesBuilder %1 -> BytesBuilder
 emit-entry sorted e b = case e of
-  JEntry k v -> emit-value sorted v (bb-push-u8 (emit-string k b) 58)
+  JEntry k v -> emit-value sorted v (push-u8 (emit-string k b) 58)
 
 emit-spine: Json -> BytesBuilder %1 -> BytesBuilder
 emit-spine v b = case v of
   JObj key value tail ->
-    let field = emit-value False value (bb-push-u8 (emit-string key b) 58) in
+    let field = emit-value False value (push-u8 (emit-string key b) 58) in
     (case tail of
-      JObjEnd -> bb-push-u8 field 125
-      other -> emit-spine tail (bb-push-u8 field 44))
-  JObjEnd -> bb-push-u8 b 125
-  other -> bb-push-u8 (emit-value False other (bb-push-u8 (bb-push-u8 (bb-push-u8 b 34) 34) 58)) 125
+      JObjEnd -> push-u8 field 125
+      other -> emit-spine tail (push-u8 field 44))
+  JObjEnd -> push-u8 b 125
+  other -> push-u8 (emit-value False other (push-u8 (push-u8 (push-u8 b 34) 34) 58)) 125
 
 compare-keys: JEntry -> JEntry -> Ordering
 compare-keys e f = case e of
@@ -1359,7 +1360,7 @@ emit-string: String -> BytesBuilder %1 -> BytesBuilder
 emit-string s b =
   let raw = to-bytes s in
   let n = len raw in
-  bb-push-u8 (emit-string-from raw 0 0 n (bb-push-u8 b 34)) 34
+  push-u8 (emit-string-from raw 0 0 n (push-u8 b 34)) 34
 
 -- Classify complete blocks as in Daniel Lemire's JSON escape scan:
 -- https://lemire.me/blog/2024/05/31/quickly-checking-whether-a-string-needs-escaping/
@@ -1417,7 +1418,7 @@ emit-string-tail raw start i n b =
 flush-run: (i <= len raw) => (raw: Bytes) -> Nat -> (i: Nat) -> BytesBuilder %1 -> BytesBuilder
 flush-run raw start i b =
   if nat/cmp start i == 0 then b
-  else if start <= i then bb-push-bytes-slice b raw (json-nat-to-i64 start) (json-nat-to-i64 (i - start))
+  else if start <= i then push-bytes-slice b raw (json-nat-to-i64 start) (json-nat-to-i64 (i - start))
   else b
 
 -- The same classification on the scalar tail, in one call per byte.
@@ -1439,18 +1440,18 @@ emit-escape-byte: U8 -> BytesBuilder %1 -> BytesBuilder
 emit-escape-byte x b =
   -- The short forms are a backslash followed by the escape character.
   case x of
-    34 -> bb-push-u16-be b 0x5c22
-    92 -> bb-push-u16-be b 0x5c5c
-    8 -> bb-push-u16-be b 0x5c62
-    12 -> bb-push-u16-be b 0x5c66
-    10 -> bb-push-u16-be b 0x5c6e
-    13 -> bb-push-u16-be b 0x5c72
-    9 -> bb-push-u16-be b 0x5c74
+    34 -> push-u16-be b 0x5c22
+    92 -> push-u16-be b 0x5c5c
+    8 -> push-u16-be b 0x5c62
+    12 -> push-u16-be b 0x5c66
+    10 -> push-u16-be b 0x5c6e
+    13 -> push-u16-be b 0x5c72
+    9 -> push-u16-be b 0x5c74
     _ ->
       let high = escape-hex-digit (wrapping-shr-u8 x 4) in
       let low = escape-hex-digit (bit-and-u8 x 15) in
       -- Little-endian "\u00", then the two ASCII hex digits in order.
-      bb-push-u16-be (bb-push-u32-le b 0x3030755c) (bit-or-u16 (wrapping-shl-u16 high 8) low)
+      push-u16-be (push-u32-le b 0x3030755c) (bit-or-u16 (wrapping-shl-u16 high 8) low)
 
 
 -- ---------------------------------------------------------------------------
@@ -1458,8 +1459,8 @@ emit-escape-byte x b =
 -- here, the canonical form is the order-free identity).
 -- ---------------------------------------------------------------------------
 
-json-eq: Json -> Json -> Bool
-json-eq a b = case a of
+eq: Json -> Json -> Bool
+eq a b = case a of
   JNull -> case b of
     JNull -> True
     _ -> False
@@ -1476,11 +1477,11 @@ json-eq a b = case a of
     JStr y -> string/compare x y == 0
     _ -> False
   JArr x xs -> case b of
-    JArr y ys -> if json-eq x y then json-eq xs ys else False
+    JArr y ys -> if eq x y then eq xs ys else False
     _ -> False
   JObj k x xs -> case b of
     JObj l y ys ->
-      if string/compare k l == 0 then (if json-eq x y then json-eq xs ys else False)
+      if string/compare k l == 0 then (if eq x y then eq xs ys else False)
       else False
     _ -> False
   JArrEnd -> case b of

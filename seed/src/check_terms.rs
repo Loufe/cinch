@@ -1173,7 +1173,7 @@ impl Checker {
                 // `map f xs` = `array-to-list (parMapArray f (array-from-list xs))`,
                 // so the runtime never builds list cells (section 4.2).
                 let array_in = Ty::Adt("Array".to_string().into(), vec![elem.clone()]);
-                let from_value = self.prelude_value("data/array.array-from-list")?;
+                let from_value = self.prelude_value("data/array.from-list")?;
                 let from = self.value_use(&from_value, span, env)?;
                 let (arr, _) = self.apply_known(from, xs, &xs_ty, &array_in, args[1].span())?;
                 let classes = [self.class_of_ty(&out), crate::repr::Class::Raw];
@@ -1182,7 +1182,7 @@ impl Checker {
                     vec![f, arr],
                 );
                 let array_out = Ty::Adt("Array".to_string().into(), vec![out.clone()]);
-                let to_value = self.prelude_value("data/array.array-to-list")?;
+                let to_value = self.prelude_value("data/array.to-list")?;
                 let to = self.value_use(&to_value, span, env)?;
                 let list_out = Ty::Adt(crate::known::LIST.into(), vec![out.clone()]);
                 self.apply_known(to, mapped, &array_out, &list_out, span)
@@ -2377,7 +2377,7 @@ impl Checker {
                 "typed holes are not supported in the bootstrap slice",
             )),
             ast::Term::Var(p) if p.name.text == "$take-trace" => {
-                let ty = self.prelude_value("effect/throw.empty")?.scheme.ty.clone();
+                let ty = self.prelude_value("effect/throw.empty-trace")?.scheme.ty.clone();
                 let op = PrimOp::Ev { op: crate::core::EvOp::TakeTrace, class: Class::Obj };
                 Ok((ECore::App(Box::new(ECore::Prim(op)), vec![ECore::Int(0)]), ty))
             }
@@ -2411,7 +2411,7 @@ impl Checker {
                     let [trace, error] = args.as_slice() else {
                         return Err(Error::at(*span, "malformed partial catch dispatch"));
                     };
-                    let trace_type = self.prelude_value("effect/throw.empty")?;
+                    let trace_type = self.prelude_value("effect/throw.empty-trace")?;
                     let trace = self.check(env, trace, &trace_type.scheme.ty)?;
                     let (error, error_ty) = self.infer(env, error)?;
                     let op = PrimOp::Ev { op: crate::core::EvOp::RestoreTrace, class: Class::Raw };
@@ -8029,10 +8029,10 @@ impl Checker {
             return None;
         }
         const CONDITIONS: &[(&str, usize, &str)] = &[
-            ("data/machine.is-f64", 1, "is-finite"),
-            ("data/machine.is-f32", 1, "is-finite"),
-            ("data/machine.is-nf64", 1, "is-nan"),
-            ("data/machine.is-nf32", 1, "is-nan"),
+            ("data/machine.is-finite-f64", 1, "is-finite"),
+            ("data/machine.is-finite-f32", 1, "is-finite"),
+            ("data/machine.is-na-nf64", 1, "is-nan"),
+            ("data/machine.is-na-nf32", 1, "is-nan"),
             ("data/float.is-nan-f64", 1, "is-nan"),
             ("data/machine.feq-f64", 2, "feq"),
             ("data/machine.feq-f32", 2, "feq"),
@@ -25277,7 +25277,7 @@ impl Checker {
         let name = ast::Name::new("$meta-value", span);
         let mut inner = env.clone();
         self.bind_syntax_local(&mut inner, &name, local, Scheme::mono(ty), None, span)?;
-        let pack = self.resolved_prelude_value("effect/throw.metadata", span)?;
+        let pack = self.resolved_prelude_value("effect/throw.metadata-segment", span)?;
         let call = ast::Term::App(Box::new(ast::Term::Var(pack)), vec![ast::Term::Var(ast::VarPath {
             quals: Vec::new(), name,
         })], span);
@@ -25301,7 +25301,7 @@ impl Checker {
         if name == "$trace-prompt" {
             return Ok((ECore::Let(marker, Box::new(ev(EvOp::TracePrompt, ECore::Int(0))), Box::new(body)), ty));
         }
-        let cause = self.resolved_prelude_value("effect/throw.cause", span)?;
+        let cause = self.resolved_prelude_value("effect/throw.caught-cause", span)?;
         let term = ast::Term::App(Box::new(ast::Term::Var(cause)), args[..2].to_vec(), span);
         let (segment, _) = self.infer(env, &term)?;
         let result = self.fresh_local();

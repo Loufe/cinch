@@ -1,3 +1,4 @@
+import data/hash-map as hash-map
 import data/list as list
 import data/string as string
 import cinch/soa/index (nat-to-u64-clamped)
@@ -19,7 +20,7 @@ import cinch/body-contract
 import cinch/guarded
 import cinch/export-type (export-global)
 import cinch/document
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, to-list)
 import data/list (filter-map, map)
 import data/nat (to-int)
 import data/string (compare, byte-length, slice, utf8-first, to-bytes)
@@ -1266,7 +1267,7 @@ prove-omega-erased-goal gamma facts predicate = case core-predicate gamma predic
 
 simp-unfold: list/List PromotedFn -> ProofScope -> String -> list/List STerm -> Option STerm
 simp-unfold proms gamma name arguments = case (gamma.core-sources, body-key-binding name (scope-bodies gamma)) of
-  (Some sources, Some binding) -> case hash-map-lookup (binding-name binding) (sources.primitives) of
+  (Some sources, Some binding) -> case hash-map/lookup (binding-name binding) (sources.primitives) of
     Some (views, implementation) -> if core-primitive-view (scheme-body (binding-scheme binding)) views
       && core-strict-functional-primitive gamma (scheme-body (binding-scheme binding)) implementation then simp-unfold-body binding arguments else None
     None -> None
@@ -2479,7 +2480,7 @@ core-strict-functional-head fuel gamma visiting function name role = case gamma.
         Some arguments -> length-nat arguments == binding.arity && (case guarded-reading binding arguments of Some reading -> True; None -> False)
         None -> False)
       None -> False)
-    else if role == "intrinsic" || role == "foreign" then (case hash-map-lookup name (sources.primitives) of
+    else if role == "intrinsic" || role == "foreign" then (case hash-map/lookup name (sources.primitives) of
       Some (views, implementation) -> core-primitive-view function views && core-primitive-source-matches name role (mono function) implementation && core-strict-functional-primitive gamma function implementation
       None -> False)
     else role == "constructor" && bool-type function && core-bv-constructor-authorized sources name function []
@@ -3086,20 +3087,20 @@ core-source-proof-pending gamma sources pending seen assumed selected = case pen
   [] -> if assumed then Some True else
     if core-proof-definitions-total gamma selected then Some False else None
   (definition, closing) : rest ->
-    if closing then core-source-proof-pending gamma sources rest (hash-map-insert (definition.name) True seen) assumed (definition : selected)
-    else (case hash-map-lookup (definition.name) seen of
+    if closing then core-source-proof-pending gamma sources rest (hash-map/insert (definition.name) True seen) assumed (definition : selected)
+    else (case hash-map/lookup (definition.name) seen of
       Some True -> core-source-proof-pending gamma sources rest seen assumed selected
       Some False -> None
       None -> if not (declaration-scheme-closed (definition.scheme) && valid-clauses (definition.clauses)) then None else
         (case definition.clauses of
           [] -> None
           other -> (case core-source-proof-clauses sources (definition.clauses) ((definition, True) : rest) of
-            Some more -> core-source-proof-pending gamma sources more (hash-map-insert (definition.name) False seen)
+            Some more -> core-source-proof-pending gamma sources more (hash-map/insert (definition.name) False seen)
               (assumed || core-definition-has-proof-todo definition) selected
             None -> None)))
 core-source-proof-status: ProofScope -> CoreDefinition -> Option Bool
 core-source-proof-status gamma definition = case gamma.core-sources of
-  Some sources -> core-source-proof-pending gamma sources [(definition, False)] hash-map-empty False []
+  Some sources -> core-source-proof-pending gamma sources [(definition, False)] hash-map/empty False []
   None -> None
 core-reduction-definition: ProofScope -> String -> Option CoreDefinition
 core-reduction-definition gamma name = case gamma.core-sources of
@@ -3367,7 +3368,7 @@ core-primitive-call: ProofScope -> list/List Proposition -> CoreTerm -> Option (
 core-primitive-call gamma facts term = if not (contract-equal (core-effects term) (URow UEnd) && core-application-chain gamma facts term && proof-term gamma facts term) then None else
   case (gamma.core-sources, structural-core-spine (structural-core-undischarged term) []) of
     (Some sources, (CUse sp function (GlobalSymbol name) role [], arguments)) -> if role /= "intrinsic" && role /= "foreign" then None else
-      case hash-map-lookup name (sources.primitives) of
+      case hash-map/lookup name (sources.primitives) of
         Some (views, implementation) -> if core-primitive-view function views && core-primitive-source-matches name role (mono function) implementation && kind-equal (type-kind (core-type term)) KType
           && not (case arrow-shape (core-type term) of UFun a b -> True; UFunEff a row b -> True; UPi id display a row b -> True; other -> False)
           then Some (implementation, arguments) else None
@@ -3603,7 +3604,7 @@ core-bytes-index fuel gamma facts value world = if fuel == 0 || not (valid-type 
   UIndexCall function arguments -> case (gamma.core-sources, body-function function (scope-bodies gamma), core-type-spine-values arguments) of
     (Some sources, Some binding, Some inputs) -> case core-reduction-native sources (binding-native binding) of
       Some definition -> if body-schemes-equal (binding-scheme binding) (definition.scheme) then core-bytes-index-definition (fuel - 1) gamma facts definition inputs world else None
-      None -> case core-bv-native-primitive (binding-native binding) (hash-map-to-list (sources.primitives)) of
+      None -> case core-bv-native-primitive (binding-native binding) (to-list (sources.primitives)) of
         Some (name, views, implementation) -> if core-primitive-view (scheme-body (binding-scheme binding)) views then core-bytes-index-primitive (fuel - 1) gamma facts views implementation inputs world else None
         None -> None
     other -> None
@@ -3626,7 +3627,7 @@ core-bytes-index-call fuel gamma facts value world = case (gamma.core-sources, u
   (Some sources, (UCon name kind, arguments)) -> if not (is-promoted-fn-name name && core-indices-scoped-exact gamma arguments) then None else
     case core-reduction-native sources (strip-promoted-fn-name name) of
       Some definition -> core-bytes-index-definition fuel gamma facts definition arguments world
-      None -> case core-bv-native-primitive (strip-promoted-fn-name name) (hash-map-to-list (sources.primitives)) of
+      None -> case core-bv-native-primitive (strip-promoted-fn-name name) (to-list (sources.primitives)) of
         Some (resolved, views, implementation) -> core-bytes-index-primitive fuel gamma facts views implementation arguments world
         None -> None
   other -> None
@@ -3749,7 +3750,7 @@ core-bv-scalar-term fuel gamma visiting term = if fuel == 0 || not (core-bv-scal
   (case term of
     CUse sp function (GlobalSymbol name) role [] -> if role == "constructor" then (name == "True" || name == "False") && bool-type function else case gamma.core-sources of
       Some sources -> if role == "value" then (case core-reduction-definition gamma name of Some definition -> body-schemes-equal (mono function) (definition.scheme) && core-bv-scalar-definition (fuel - 1) gamma visiting definition; None -> False)
-        else if role == "intrinsic" || role == "foreign" then (case hash-map-lookup name (sources.primitives) of
+        else if role == "intrinsic" || role == "foreign" then (case hash-map/lookup name (sources.primitives) of
           Some (views, implementation) -> core-primitive-view function views && core-bv-scalar-primitive gamma function implementation
           None -> False) else False
       None -> False
@@ -3892,7 +3893,7 @@ core-bytes-reference-arity gamma head = case (gamma.core-sources, head) of
   (Some sources, CUse sp function (GlobalSymbol name) role actuals) ->
     if role == "constructor" then (if core-bv-constructor-authorized sources name function actuals then Some (core-bytes-arity function) else None)
     else if role == "intrinsic" || role == "foreign" then (case actuals of
-      [] -> case hash-map-lookup name (sources.primitives) of
+      [] -> case hash-map/lookup name (sources.primitives) of
         Some (views, implementation) -> if core-primitive-view function views && core-bytes-primitive-reference gamma implementation then Some (core-bytes-arity function) else None
         None -> None
       other -> None)
@@ -3930,7 +3931,7 @@ core-bytes-call: Nat -> ProofScope -> list/List Proposition -> CoreTerm -> UType
 core-bytes-call fuel gamma facts head result arguments world = if fuel == 0 then None else case (gamma.core-sources, head) of
   (Some sources, CUse sp function (GlobalSymbol name) role actuals) -> if not (core-bv-call-types function arguments result) then None else
     if role == "constructor" then (if core-bv-constructor-authorized sources name function actuals then Some (CBConstruct result name arguments, world) else None)
-    else if role == "intrinsic" || role == "foreign" then (case hash-map-lookup name (sources.primitives) of
+    else if role == "intrinsic" || role == "foreign" then (case hash-map/lookup name (sources.primitives) of
       Some (views, implementation) -> if core-primitive-view function views then core-bytes-primitive gamma facts result implementation arguments world else None
       None -> None)
     else if role /= "value" && role /= "external" then None else case core-reduction-definition gamma name of

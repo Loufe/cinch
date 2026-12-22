@@ -1,24 +1,31 @@
 -- Binary stdin/stdout server for native Kafka tests. Only this process owns
 -- broker state; the Rust bridge transports opaque frames across TCP and pipes.
 
+import kafka/errors as errors
+import kafka/protocol/wire as wire
+import kafka/client/mock/cluster as cluster
 import data/list as list
 import data/string as string
 import data/bool
 import data/bytes hiding (get-u8)
-import data/bytes/build
+import data/bytes/build as build
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import kafka/errors
-import kafka/client/mock/cluster
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import kafka/errors (NetworkError, mk-kafka-error)
+import kafka/client/mock/cluster (
+  TopicState, Fault, ClusterState, Cluster, cluster-state-new, add-topic, inject-fault, clear-faults,
+  cluster-new, read-state, modify-state, drop-produce-acks, drop-end-txn-acks, set-topic-config,
+  relocate-broker)
 import kafka/network/frame-parser
 import kafka/protocol/message
 import kafka/protocol/primitives
-import kafka/protocol/wire
+import kafka/protocol/wire (
+  InvalidLength, error-message, put-i16-be, put-i32-be, run-put, get-i16-be, get-i32-be, get-raw-bytes)
 import kafka/protocol/wire/primitives
 import kafka/protocol/generated/request-header as ReqHdr
 import kafka/protocol/generated/response-header as RespHdr
@@ -49,82 +56,82 @@ valid-host-bytes raw pos =
   else let byte = get raw pos in
     byte > 32 && not (byte == 127) && valid-host-bytes raw (pos + 1)
 
-topic-exists: String -> list/List MockTopicState -> Bool
+topic-exists: String -> list/List TopicState -> Bool
 topic-exists name topics = case topics of
   list/Nil -> False
   list/Cons topic rest -> if eq-i64 (string/compare topic.name name) 0 then True else topic-exists name rest
 
-rejected: I16 -> String -> Result KafkaError MockClusterState
-rejected code message = Err (kafka-error-from-code code message)
+rejected: I16 -> String -> Result errors/Error ClusterState
+rejected code message = Err (errors/from-code code message)
 
 -- Argument validation precedes the first mutation. A rejected control keeps
 -- the complete old state, including pending transactions and fault counters.
-apply-control: MockClusterState -> MockControlRequest -> Result KafkaError MockClusterState
+apply-control: ClusterState -> MockControlRequest -> Result errors/Error ClusterState
 apply-control state request = case request of
   MockReset cluster host port ->
     if not (valid-host host) || le-i32 port 0 || gt-i32 port 65535 then rejected 42 "invalid broker endpoint"
-    else Ok (mock-cluster-relocate-broker host port (mock-cluster-state-new cluster))
+    else Ok (relocate-broker host port (cluster-state-new cluster))
   MockAddTopic topic count ->
     if le-i32 count 0 then rejected 42 "partition count must be positive"
     else if topic-exists topic state.topics then rejected 36 "topic already exists"
-    else Ok (mock-cluster-add-topic topic count state)
+    else Ok (add-topic topic count state)
   MockInjectFault api code count ->
     if lt-i32 count 0 then rejected 42 "negative fault count"
-    else Ok (mock-cluster-inject-fault api code count state)
+    else Ok (inject-fault api code count state)
   MockDropEndTxnAcks count ->
     if lt-i32 count 0 then rejected 42 "negative EndTxn ACK count"
-    else Ok (mock-cluster-drop-end-txn-acks count state)
+    else Ok (drop-end-txn-acks count state)
   MockSetTopicConfig topic key value ->
     if not (topic-exists topic state.topics) then rejected 3 "topic does not exist"
-    else Ok (mock-cluster-set-topic-config topic key value state)
+    else Ok (set-topic-config topic key value state)
   MockDropProduceAcks count ->
     if lt-i32 count 0 then rejected 42 "negative Produce ACK count"
-    else Ok (mock-cluster-drop-produce-acks count state)
-  MockClearFaults -> Ok (mock-cluster-clear-faults state)
+    else Ok (drop-produce-acks count state)
+  MockClearFaults -> Ok (clear-faults state)
   MockRelocate host port ->
     if not (valid-host host) || le-i32 port 0 || gt-i32 port 65535 then rejected 42 "invalid broker endpoint"
-    else Ok (mock-cluster-relocate-broker host port state)
+    else Ok (relocate-broker host port state)
 
-wrap-response: I16 -> I32 -> Bytes -> Result KafkaError Bytes
+wrap-response: I16 -> I32 -> Bytes -> Result errors/Error Bytes
 wrap-response header-version correlation body =
-  case RespHdr/encode-response-header header-version (RespHdr/ResponseHeader { correlation-id = correlation }) of
-    Err error -> Err (mk-kafka-error NetworkError (wire-error-message error))
-    Ok header -> Ok (encode-frame (bytes-concat [header, body]))
+  case RespHdr/encode header-version (RespHdr/ResponseHeader { correlation-id = correlation }) of
+    Err error -> Err (mk-kafka-error NetworkError (error-message error))
+    Ok header -> Ok (encode-frame (build/concat [header, body]))
 
-decode-control-frame: Bytes -> Result WireError (ReqHdr/RequestHeader, Bytes)
+decode-control-frame: Bytes -> Result wire/Error (ReqHdr/RequestHeader, Bytes)
 decode-control-frame payload =
   case get-i16-be payload 8 (len-i64 payload) of
     Err error -> Err error
     Ok (client-length, _) ->
-      if lt-i16 client-length -1 then Err (WireInvalidLength "invalid nullable client-id")
+      if lt-i16 client-length -1 then Err (InvalidLength "invalid nullable client-id")
       else decode-request-frame 1 payload
 
-control-response: I32 -> I16 -> String -> Result KafkaError Bytes
+control-response: I32 -> I16 -> String -> Result errors/Error Bytes
 control-response correlation code message =
-  wrap-response 0 correlation (run-wire-put (\bb -> put-kafka-string (put-i16-be bb code) (mk-kafka-string message)))
+  wrap-response 0 correlation (run-put (\bb -> put-kafka-string (put-i16-be bb code) (mk-kafka-string message)))
 
-handle-control: MockClusterState -> Bytes -> (MockClusterState, Result KafkaError Bytes)
+handle-control: ClusterState -> Bytes -> (ClusterState, Result errors/Error Bytes)
 handle-control state frame =
   let end = len-i64 frame in
   case get-i32-be frame 8 end of
-    Err error -> (state, Err (mk-kafka-error NetworkError (wire-error-message error)))
+    Err error -> (state, Err (mk-kafka-error NetworkError (error-message error)))
     Ok (correlation, _) -> case get-raw-bytes frame 4 end (wrapping-sub-i64 end 4) of
-      Err error -> (state, control-response correlation 42 (wire-error-message error))
+      Err error -> (state, control-response correlation 42 (error-message error))
       Ok (payload, _) -> case decode-control-frame payload of
-        Err error -> (state, control-response correlation 42 (wire-error-message error))
+        Err error -> (state, control-response correlation 42 (error-message error))
         Ok (header, body) ->
           if ne-i16 header.request-api-version 0 then (state, control-response correlation 35 "unsupported native Mock control version")
           else case decode-mock-control body of
-            Err error -> (state, control-response correlation 42 (wire-error-message error))
+            Err error -> (state, control-response correlation 42 (error-message error))
             Ok request -> case apply-control state request of
               Err error -> (state, control-response correlation error.error-code error.message)
               Ok next -> (next, control-response correlation 0 "")
 
-same-fault: MockFault -> MockFault -> Bool
+same-fault: Fault -> Fault -> Bool
 same-fault a b =
   eq-i16 a.api-key b.api-key && eq-i16 a.error-code b.error-code && eq-i32 a.remaining b.remaining
 
-same-faults: list/List MockFault -> list/List MockFault -> Bool
+same-faults: list/List Fault -> list/List Fault -> Bool
 same-faults before after = case before of
   list/Nil -> case after of list/Nil -> True; list/Cons _ _ -> False
   list/Cons old rest -> case after of
@@ -135,7 +142,7 @@ same-faults before after = case before of
 -- exactly one use, with every other entry unchanged. Never consume a fault
 -- here. In particular -1 means commit-before-ACK-loss, even though its
 -- resulting KafkaError can have the same code 7 as a protocol timeout.
-consumed-protocol-fault: I16 -> list/List MockFault -> list/List MockFault -> Option I16
+consumed-protocol-fault: I16 -> list/List Fault -> list/List Fault -> Option I16
 consumed-protocol-fault api before after = case before of
   list/Nil -> None
   list/Cons fault rest ->
@@ -155,7 +162,7 @@ consumed-protocol-fault api before after = case before of
       list/Cons current more ->
         if same-fault fault current then consumed-protocol-fault api rest more else None
 
-fault-api-meta: I16 -> Option MessageMeta
+fault-api-meta: I16 -> Option Meta
 fault-api-meta api =
   if eq-i16 api 0 then Some PReq/produce-request-meta
   else if eq-i16 api 11 then Some JgReq/join-group-request-meta
@@ -173,7 +180,7 @@ fault-produce-parts code parts = case parts of
     index = part.index, error-code = code, base-offset = -1,
     log-append-time-ms = -1, log-start-offset = -1,
     record-errors = empty-kafka-array, error-message = null-kafka-string,
-    current-leader = PResp/default-produce-response-leader-id-and-epoch
+    current-leader = PResp/default-leader-id-and-epoch
   }) (fault-produce-parts code rest)
 
 fault-produce-topics: I16 -> list/List PReq/TopicProduceData -> list/List PResp/TopicProduceResponse
@@ -181,7 +188,7 @@ fault-produce-topics code topics = case topics of
   list/Nil -> list/Nil
   list/Cons topic rest -> list/Cons (PResp/TopicProduceResponse {
     name = topic.name, topic-id = topic.topic-id,
-    partition-responses = mk-kafka-array (fault-produce-parts code (kafka-array-items topic.partition-data))
+    partition-responses = mk-kafka-array (fault-produce-parts code (array-items topic.partition-data))
   }) (fault-produce-topics code rest)
 
 fault-add-partitions: I16 -> list/List I32 -> list/List AptResp/AddPartitionsToTxnPartitionResult
@@ -196,7 +203,7 @@ fault-add-topics code topics = case topics of
   list/Nil -> list/Nil
   list/Cons topic rest -> list/Cons (AptResp/AddPartitionsToTxnTopicResult {
     name = topic.name,
-    results-by-partition = mk-kafka-array (fault-add-partitions code (kafka-array-items topic.partitions))
+    results-by-partition = mk-kafka-array (fault-add-partitions code (array-items topic.partitions))
   }) (fault-add-topics code rest)
 
 fault-add-transactions: I16 -> list/List AptReq/AddPartitionsToTxnTransaction -> list/List AptResp/AddPartitionsToTxnResult
@@ -204,7 +211,7 @@ fault-add-transactions code transactions = case transactions of
   list/Nil -> list/Nil
   list/Cons txn rest -> list/Cons (AptResp/AddPartitionsToTxnResult {
     transactional-id = txn.transactional-id,
-    topic-results = mk-kafka-array (fault-add-topics code (kafka-array-items txn.topics))
+    topic-results = mk-kafka-array (fault-add-topics code (array-items txn.topics))
   }) (fault-add-transactions code rest)
 
 fault-offset-parts: I16 -> list/List TocReq/TxnOffsetCommitRequestPartition -> list/List TocResp/TxnOffsetCommitResponsePartition
@@ -219,63 +226,63 @@ fault-offset-topics code topics = case topics of
   list/Nil -> list/Nil
   list/Cons topic rest -> list/Cons (TocResp/TxnOffsetCommitResponseTopic {
     name = topic.name,
-    partitions = mk-kafka-array (fault-offset-parts code (kafka-array-items topic.partitions))
+    partitions = mk-kafka-array (fault-offset-parts code (array-items topic.partitions))
   }) (fault-offset-topics code rest)
 
 -- Decode the actual versioned request before building its typed response.
 -- This preserves every requested topic/partition (and v13+ Produce UUID),
 -- while malformed bodies and unsupported versions remain transport errors.
-fault-response-body: I16 -> I16 -> Bytes -> I16 -> Result WireError Bytes
+fault-response-body: I16 -> I16 -> Bytes -> I16 -> Result wire/Error Bytes
 fault-response-body api version body code =
-  if eq-i16 api 0 then case PReq/decode-produce-request version body of
+  if eq-i16 api 0 then case PReq/decode version body of
     Err error -> Err error
-    Ok request -> PResp/encode-produce-response version (PResp/ProduceResponse {
-      responses = mk-kafka-array (fault-produce-topics code (kafka-array-items request.topic-data)),
+    Ok request -> PResp/encode version (PResp/ProduceResponse {
+      responses = mk-kafka-array (fault-produce-topics code (array-items request.topic-data)),
       throttle-time-ms = 0, node-endpoints = empty-kafka-array
     })
-  else if eq-i16 api 11 then case JgReq/decode-join-group-request version body of
+  else if eq-i16 api 11 then case JgReq/decode version body of
     Err error -> Err error
-    Ok _ -> JgResp/encode-join-group-response version (JgResp/JoinGroupResponse {
+    Ok _ -> JgResp/encode version (JgResp/JoinGroupResponse {
       throttle-time-ms = 0, error-code = code, generation-id = -1,
       protocol-type = null-kafka-string, protocol-name = null-kafka-string,
       leader = mk-kafka-string "", skip-assignment = False,
       member-id = mk-kafka-string "", members = empty-kafka-array
     })
-  else if eq-i16 api 12 then case HbReq/decode-heartbeat-request version body of
+  else if eq-i16 api 12 then case HbReq/decode version body of
     Err error -> Err error
-    Ok _ -> HbResp/encode-heartbeat-response version (HbResp/HeartbeatResponse {
+    Ok _ -> HbResp/encode version (HbResp/HeartbeatResponse {
       throttle-time-ms = 0, error-code = code
     })
-  else if eq-i16 api 24 then case AptReq/decode-add-partitions-to-txn-request version body of
+  else if eq-i16 api 24 then case AptReq/decode version body of
     Err error -> Err error
     Ok request ->
-      let legacy = if le-i16 version 3 then fault-add-topics code (kafka-array-items request.v3-and-below-topics) else list/Nil in
-      let modern = if ge-i16 version 4 then fault-add-transactions code (kafka-array-items request.transactions) else list/Nil in
-      AptResp/encode-add-partitions-to-txn-response version (AptResp/AddPartitionsToTxnResponse {
+      let legacy = if le-i16 version 3 then fault-add-topics code (array-items request.v3-and-below-topics) else list/Nil in
+      let modern = if ge-i16 version 4 then fault-add-transactions code (array-items request.transactions) else list/Nil in
+      AptResp/encode version (AptResp/AddPartitionsToTxnResponse {
         throttle-time-ms = 0, error-code = code,
         results-by-transaction = mk-kafka-array modern,
         results-by-topic-v3-and-below = mk-kafka-array legacy
       })
-  else if eq-i16 api 25 then case AotReq/decode-add-offsets-to-txn-request version body of
+  else if eq-i16 api 25 then case AotReq/decode version body of
     Err error -> Err error
-    Ok _ -> AotResp/encode-add-offsets-to-txn-response version (AotResp/AddOffsetsToTxnResponse {
+    Ok _ -> AotResp/encode version (AotResp/AddOffsetsToTxnResponse {
       throttle-time-ms = 0, error-code = code
     })
-  else if eq-i16 api 26 then case EtReq/decode-end-txn-request version body of
+  else if eq-i16 api 26 then case EtReq/decode version body of
     Err error -> Err error
-    Ok request -> EtResp/encode-end-txn-response version (EtResp/EndTxnResponse {
+    Ok request -> EtResp/encode version (EtResp/EndTxnResponse {
       throttle-time-ms = 0, error-code = code,
       producer-id = request.producer-id, producer-epoch = request.producer-epoch
     })
-  else if eq-i16 api 28 then case TocReq/decode-txn-offset-commit-request version body of
+  else if eq-i16 api 28 then case TocReq/decode version body of
     Err error -> Err error
-    Ok request -> TocResp/encode-txn-offset-commit-response version (TocResp/TxnOffsetCommitResponse {
+    Ok request -> TocResp/encode version (TocResp/TxnOffsetCommitResponse {
       throttle-time-ms = 0,
-      topics = mk-kafka-array (fault-offset-topics code (kafka-array-items request.topics))
+      topics = mk-kafka-array (fault-offset-topics code (array-items request.topics))
     })
-  else Err (WireInvalidLength "unsupported native protocol fault API")
+  else Err (InvalidLength "unsupported native protocol fault API")
 
-protocol-error-response: I16 -> Bytes -> KafkaError -> Result KafkaError Bytes
+protocol-error-response: I16 -> Bytes -> errors/Error -> Result errors/Error Bytes
 protocol-error-response api frame error = case fault-api-meta api of
   None -> Err error
   Some msg-meta ->
@@ -287,15 +294,15 @@ protocol-error-response api frame error = case fault-api-meta api of
         Ok (payload, _) -> case decode-request-frame (request-header-version msg-meta version) payload of
           Err _ -> Err error
           Ok (header, body) -> case fault-response-body api version body error.error-code of
-            Err wire-error -> Err (mk-kafka-error NetworkError (wire-error-message wire-error))
+            Err wire-error -> Err (mk-kafka-error NetworkError (error-message wire-error))
             Ok encoded -> wrap-response (response-header-version msg-meta version) header.correlation-id encoded
 
-handle-frame: MockClusterState -> Bytes -> (MockClusterState, Result KafkaError Bytes)
+handle-frame: ClusterState -> Bytes -> (ClusterState, Result errors/Error Bytes)
 handle-frame state frame = case get-i16-be frame 4 (len-i64 frame) of
-  Err error -> (state, Err (mk-kafka-error NetworkError (wire-error-message error)))
+  Err error -> (state, Err (mk-kafka-error NetworkError (error-message error)))
   Ok (api, _) ->
     if eq-i16 api 32767 then handle-control state frame
-    else let (next, result) = mock-handle-frame state frame in
+    else let (next, result) = cluster/handle-frame state frame in
       case result of
         Ok response -> (next, Ok response)
         Err error -> case consumed-protocol-fault api state.faults next.faults of
@@ -324,10 +331,10 @@ read-fill buffer filled =
       else Err ()
 
 dropped-ack-frame: Unit -> Bytes
-dropped-ack-frame _ = run-wire-put (\bb -> put-i32-be bb -1)
+dropped-ack-frame _ = run-put (\bb -> put-i32-be bb -1)
 
 #[diverges]
-broker-loop: forall (r: Region). MockCluster r -> [IO, Mut r] Int
+broker-loop: forall (r: Region). Cluster r -> [IO, Mut r] Int
 broker-loop cluster = case read-exact 4 of
   Err _ -> 1
   Ok None -> 0
@@ -340,13 +347,13 @@ broker-loop cluster = case read-exact 4 of
         Err _ -> 1
         Ok None -> 1
         Ok (Some payload) -> do
-          let frame = bytes-concat [prefix, payload]
-          st <- mock-cluster-read-state cluster
+          let frame = build/concat [prefix, payload]
+          st <- read-state cluster
           case handle-frame st frame of
             (next, response) -> do
               -- Commit the returned state even on Err: the handler may already
               -- have appended Produce data or committed EndTxn before ACK loss.
-              _ <- mock-cluster-modify-state cluster (\_ -> next)
+              _ <- modify-state cluster (\_ -> next)
               _ <- case response of
                 Ok bytes -> ioWrite bytes
                 Err _ -> ioWrite (dropped-ack-frame ())
@@ -354,4 +361,4 @@ broker-loop cluster = case read-exact 4 of
 
 main: forall (r: Region). [IO, Mut r] Int
 main =
-  broker-loop (mock-cluster-new (mock-cluster-state-new "native-wire-fixture"))
+  broker-loop (cluster-new (cluster-state-new "native-wire-fixture"))

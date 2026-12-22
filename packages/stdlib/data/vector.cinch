@@ -58,7 +58,7 @@ import data/nat hiding (rem, sub)
 import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/ordering
 import data/list (List, Nil, Cons)
-import data/array
+import data/array as array
 import data/from-list
 import data/vector/kernel
 import relation/eq
@@ -67,19 +67,19 @@ import algebra/arithmetic
 import algebra/semigroup
 import algebra/monoid
 import category/functor
-import category/foldable hiding (map)
+import category/foldable hiding (fold-map, fold-right1, fold-left1)
 
 export Vector
-export vector-empty, vector-singleton, vector-replicate, vector-tabulate
-export vector-from-list, vector-to-list, vector-from-array, vector-to-array
-export vector-length, vector-is-empty
-export vector-get, vector-first, vector-last
-export vector-set, vector-update-at
-export vector-push, vector-pop, vector-prepend, vector-push-front, vector-pop-front, vector-uncons
-export vector-append, vector-concat
-export vector-take, vector-drop, vector-slice, vector-tail, vector-init, vector-split-at
-export vector-foldl, vector-foldr, vector-map, vector-map-in-place, vector-filter
-export vector-reverse, vector-zip-with
+export empty, singleton, replicate, tabulate
+export from-list, to-list, from-array, to-array
+export length, is-empty
+export get, first, last
+export set, update-at
+export push, pop, prepend, push-front, pop-front, uncons
+export append, concat
+export take, drop, slice, tail, init, split-at
+export foldl, foldr, map, map-in-place, filter
+export reverse, zip-with
 
 -- ------------------------------------------------------------------
 -- Trusted private slot primitives (never exported)
@@ -281,17 +281,17 @@ copy-children-into dst at ch i count =
 -- Construction & conversion
 -- ------------------------------------------------------------------
 
-vector-empty: forall a. Vector a
-vector-empty = Empty
+empty: forall a. Vector a
+empty = Empty
 
-vector-singleton: forall a. a -> Vector a
-vector-singleton x =
+singleton: forall a. a -> Vector a
+singleton x =
   let s = slots-new 4 in
   let u = slots-write s 0 x in
   SmallLeaf s 1
 
-vector-replicate: forall a. U64 -> a -> Vector a
-vector-replicate count x =
+replicate: forall a. U64 -> a -> Vector a
+replicate count x =
   if eq-u64 count 0 then Empty
   else if le-u64 count vec-branch then
     let s = slots-new count in
@@ -310,11 +310,11 @@ fill-leaf-rep s i n x =
 #[diverges]
 push-rep-loop: forall a. Vector a -> U64 -> U64 -> a -> Vector a
 push-rep-loop acc i n x =
-  if lt-u64 i n then push-rep-loop (vector-push acc x) (inc i) n x
+  if lt-u64 i n then push-rep-loop (push acc x) (inc i) n x
   else acc
 
-vector-tabulate: forall a. U64 -> (U64 -> a) -> Vector a
-vector-tabulate count f =
+tabulate: forall a. U64 -> (U64 -> a) -> Vector a
+tabulate count f =
   if eq-u64 count 0 then Empty
   else if le-u64 count vec-branch then
     let s = slots-new count in
@@ -333,36 +333,36 @@ fill-leaf-tab s i n f =
 #[diverges]
 push-tab-loop: forall a. Vector a -> U64 -> U64 -> (U64 -> a) -> Vector a
 push-tab-loop acc i n f =
-  if lt-u64 i n then push-tab-loop (vector-push acc (f i)) (inc i) n f
+  if lt-u64 i n then push-tab-loop (push acc (f i)) (inc i) n f
   else acc
 
-vector-from-list: forall a. List a -> Vector a
-vector-from-list xs = push-list-loop Empty xs
+from-list: forall a. List a -> Vector a
+from-list xs = push-list-loop Empty xs
 
 push-list-loop: forall a. Vector a -> List a -> Vector a
 push-list-loop acc xs = case xs of
   Nil -> acc
-  Cons x rest -> push-list-loop (vector-push acc x) rest
+  Cons x rest -> push-list-loop (push acc x) rest
 
-vector-to-list: forall a. Vector a -> List a
-vector-to-list v = vector-foldr (\x acc -> Cons x acc) Nil v
+to-list: forall a. Vector a -> List a
+to-list v = foldr (\x acc -> Cons x acc) Nil v
 
-vector-from-array: forall a. Array a -> Vector a
-vector-from-array a =
-  let count = (case checked-to-i64 (array-length a) of Some n -> wrapping-i64-to-u64 n; None -> 0) in
+from-array: forall a. Array a -> Vector a
+from-array a =
+  let count = (case checked-to-i64 (array/length a) of Some n -> wrapping-i64-to-u64 n; None -> 0) in
   push-array-loop Empty a 0 count
 
 #[diverges]
 push-array-loop: forall a. Vector a -> Array a -> U64 -> U64 -> Vector a
 push-array-loop acc a i n =
   if lt-u64 i n then
-    case array-get a (to-nat i) of
+    case array/get a (to-nat i) of
       None -> acc
-      Some x -> push-array-loop (vector-push acc x) a (inc i) n
+      Some x -> push-array-loop (push acc x) a (inc i) n
   else acc
 
-vector-to-array: forall a. Vector a -> Array a
-vector-to-array v = case v of
+to-array: forall a. Vector a -> Array a
+to-array v = case v of
   Empty -> slots-new 0
   SmallLeaf elems len ->
     let out = slots-new len in
@@ -385,19 +385,19 @@ vector-to-array v = case v of
 -- Queries (O(1) on Empty/SmallLeaf/end buffers, O(log_32 N) on Tree)
 -- ------------------------------------------------------------------
 
-vector-length: forall a. Vector a -> U64
-vector-length v = case v of
+length: forall a. Vector a -> U64
+length v = case v of
   Empty -> 0
   SmallLeaf _ len -> len
   Tree len _ _ _ _ _ _ -> len
 
-vector-is-empty: forall a. Vector a -> Bool
-vector-is-empty v = case v of
+is-empty: forall a. Vector a -> Bool
+is-empty v = case v of
   Empty -> True
   _ -> False
 
-vector-get: forall a. Vector a -> U64 -> Option a
-vector-get v i =
+get: forall a. Vector a -> U64 -> Option a
+get v i =
   case v of
     Empty -> None
     SmallLeaf elems len ->
@@ -432,16 +432,16 @@ node-get node shift idx = case node of
     let sub = vec-relaxed-sub-index idx prev in
     node-get (slots-read children slot) (wrapping-sub-u64 shift vec-bits) sub
 
-vector-first: forall a. Vector a -> Option a
-vector-first v = case v of
+first: forall a. Vector a -> Option a
+first v = case v of
   Empty -> None
   SmallLeaf elems _ -> Some (slots-read elems 0)
   Tree _ shift head hlen root _ _ -> case head of
     HasBuf h -> Some (slots-read h (vec-head-first-slot hlen))
     NoBuf -> node-get root shift 0
 
-vector-last: forall a. Vector a -> Option a
-vector-last v = case v of
+last: forall a. Vector a -> Option a
+last v = case v of
   Empty -> None
   SmallLeaf elems len -> Some (slots-read elems (dec len))
   Tree len shift _ hlen root tail tlen -> case tail of
@@ -452,8 +452,8 @@ vector-last v = case v of
 -- Copy-on-write point update (`vector-set` & nested `vector-update-at`)
 -- ------------------------------------------------------------------
 
-vector-set: forall a. Vector a -> U64 -> a -> Option (Vector a)
-vector-set v i val =
+set: forall a. Vector a -> U64 -> a -> Option (Vector a)
+set v i val =
   case v of
     Empty -> None
     SmallLeaf elems len ->
@@ -512,8 +512,8 @@ node-set node shift idx val = case node of
 -- | Update element `idx` in place when the root-to-leaf spine is unique.
 -- Moves the element out of its leaf slot via a counted hole so nested
 -- `Vector (Vector a)` or `Vector (ArrayList a)` keeps `rc == 1` inside `f`.
-vector-update-at: forall a. Vector a -> U64 -> (a -> a) -> Option (Vector a)
-vector-update-at v i f =
+update-at: forall a. Vector a -> U64 -> (a -> a) -> Option (Vector a)
+update-at v i f =
   case v of
     Empty -> None
     SmallLeaf elems len ->
@@ -756,9 +756,9 @@ flush-leaf-front-to-root root shift leaf = case push-leaf-front-into root shift 
 
 -- | Amortized O(1) push onto the back end. Leaves `head` untouched (`NoBuf` = NULL
 -- if unused).
-vector-push: forall a. Vector a -> a -> Vector a
-vector-push v val = case v of
-  Empty -> vector-singleton val
+push: forall a. Vector a -> a -> Vector a
+push v val = case v of
+  Empty -> singleton val
   SmallLeaf elems len ->
     if lt-u64 len vec-branch then
       let cap = slots-len elems in
@@ -794,9 +794,9 @@ vector-push v val = case v of
 
 -- | Amortized O(1) push onto the front end. Leaves `tail` untouched (`NoBuf` = NULL
 -- if unused).
-vector-prepend: forall a. a -> Vector a -> Vector a
-vector-prepend val v = case v of
-  Empty -> vector-singleton val
+prepend: forall a. a -> Vector a -> Vector a
+prepend val v = case v of
+  Empty -> singleton val
   SmallLeaf elems len ->
     if lt-u64 len vec-branch then
       let cap = slots-len elems in
@@ -833,8 +833,8 @@ vector-prepend val v = case v of
               Tree (inc len) next-shift (HasBuf new-head) 1 next-root tail tlen
 
 -- | Symmetric alias for `vector-prepend` with container-first argument order.
-vector-push-front: forall a. Vector a -> a -> Vector a
-vector-push-front v val = vector-prepend val v
+push-front: forall a. Vector a -> a -> Vector a
+push-front v val = prepend val v
 
 -- Pop the rightmost leaf from `node` at `shift`.
 #[diverges]
@@ -952,8 +952,8 @@ pop-left-leaf node shift =
 
 -- | Amortized O(1) pop from the back end. Frees the tail buffer (`NoBuf` = NULL)
 -- as soon as it drains to 0 elements.
-vector-pop: forall a. Vector a -> Option (Vector a, a)
-vector-pop v = case v of
+pop: forall a. Vector a -> Option (Vector a, a)
+pop v = case v of
   Empty -> None
   SmallLeaf elems len ->
     if eq-u64 len 1 then
@@ -999,8 +999,8 @@ vector-pop v = case v of
 
 -- | Amortized O(1) pop from the front end. Frees the head buffer (`NoBuf` = NULL)
 -- as soon as it drains to 0 elements.
-vector-pop-front: forall a. Vector a -> Option (a, Vector a)
-vector-pop-front v = case v of
+pop-front: forall a. Vector a -> Option (a, Vector a)
+pop-front v = case v of
   Empty -> None
   SmallLeaf elems len ->
     if eq-u64 len 1 then
@@ -1049,8 +1049,8 @@ vector-pop-front v = case v of
               Some (x, collapse-tree next-len shift (HasBuf s) rem next-root tail tlen)
 
 -- | Alias for `vector-pop-front`.
-vector-uncons: forall a. Vector a -> Option (a, Vector a)
-vector-uncons v = vector-pop-front v
+uncons: forall a. Vector a -> Option (a, Vector a)
+uncons v = pop-front v
 
 -- ------------------------------------------------------------------
 -- O(log_32 N) RRB concatenation
@@ -1176,7 +1176,7 @@ split-temp-children tmp total shift =
 #[diverges]
 push-small-leaf: forall a. Vector a -> Array a -> U64 -> U64 -> Vector a
 push-small-leaf acc elems i n =
-  if lt-u64 i n then push-small-leaf (vector-push acc (slots-read elems i)) elems (inc i) n
+  if lt-u64 i n then push-small-leaf (push acc (slots-read elems i)) elems (inc i) n
   else acc
 
 #[diverges]
@@ -1185,10 +1185,10 @@ prepend-small-leaf elems n acc =
   if eq-u64 n 0 then acc
   else
     let i = dec n in
-    prepend-small-leaf elems i (vector-prepend (slots-read elems i) acc)
+    prepend-small-leaf elems i (prepend (slots-read elems i) acc)
 
-vector-append: forall a. Vector a -> Vector a -> Vector a
-vector-append a b = case (a, b) of
+append: forall a. Vector a -> Vector a -> Vector a
+append a b = case (a, b) of
   (Empty, other) -> other
   (other, Empty) -> other
   (SmallLeaf ea la, SmallLeaf eb lb) ->
@@ -1235,13 +1235,13 @@ vector-append a b = case (a, b) of
         let u2 = slots-write ch 1 n2 in
         Tree total next-shift ha hla (make-relaxed ch 2 next-shift) tb tlb
 
-vector-concat: forall a. List (Vector a) -> Vector a
-vector-concat vs = concat-list-loop Empty vs
+concat: forall a. List (Vector a) -> Vector a
+concat vs = concat-list-loop Empty vs
 
 concat-list-loop: forall a. Vector a -> List (Vector a) -> Vector a
 concat-list-loop acc vs = case vs of
   Nil -> acc
-  Cons v rest -> concat-list-loop (vector-append acc v) rest
+  Cons v rest -> concat-list-loop (append acc v) rest
 
 -- ------------------------------------------------------------------
 -- O(log_32 N) RRB slicing (`take`, `drop`, `slice`, `split-at`, `tail`, `init`)
@@ -1312,8 +1312,8 @@ node-drop node shift n = case node of
     let u2 = if lt-u64 1 rem-count then slots-copy ch 1 children (inc slot) (dec rem-count) else () in
     make-relaxed ch rem-count shift
 
-vector-take: forall a. U64 -> Vector a -> Vector a
-vector-take n v =
+take: forall a. U64 -> Vector a -> Vector a
+take n v =
   if eq-u64 n 0 then Empty
   else case v of
     Empty -> Empty
@@ -1349,8 +1349,8 @@ vector-take n v =
           let trimmed = node-take root shift (vec-tree-index hlen n) in
           collapse-tree n shift head hlen trimmed NoBuf 0
 
-vector-drop: forall a. U64 -> Vector a -> Vector a
-vector-drop n v =
+drop: forall a. U64 -> Vector a -> Vector a
+drop n v =
   if eq-u64 n 0 then v
   else case v of
     Empty -> Empty
@@ -1388,32 +1388,32 @@ vector-drop n v =
             let next-root = node-drop root shift (vec-tree-index hlen n) in
             collapse-tree rem shift NoBuf 0 next-root tail tlen
 
-vector-slice: forall a. Vector a -> U64 -> U64 -> Option (Vector a)
-vector-slice v start count =
-  let len = vector-length v in
+slice: forall a. Vector a -> U64 -> U64 -> Option (Vector a)
+slice v start count =
+  let len = length v in
   if le-u64 start len && le-u64 count (wrapping-sub-u64 len start) then
-    Some (vector-take count (vector-drop start v))
+    Some (take count (drop start v))
   else None
 
-vector-tail: forall a. Vector a -> Option (Vector a)
-vector-tail v = case vector-pop-front v of
+tail: forall a. Vector a -> Option (Vector a)
+tail v = case pop-front v of
   None -> None
   Some (_, rest) -> Some rest
 
-vector-init: forall a. Vector a -> Option (Vector a)
-vector-init v = case vector-pop v of
+init: forall a. Vector a -> Option (Vector a)
+init v = case pop v of
   None -> None
   Some (rest, _) -> Some rest
 
-vector-split-at: forall a. U64 -> Vector a -> (Vector a, Vector a)
-vector-split-at n v = (vector-take n v, vector-drop n v)
+split-at: forall a. U64 -> Vector a -> (Vector a, Vector a)
+split-at n v = (take n v, drop n v)
 
 -- ------------------------------------------------------------------
 -- Chunked leaf-at-a-time traversals & transforms
 -- ------------------------------------------------------------------
 
-vector-foldl: forall a b. (b -> a -> b) -> b -> Vector a -> b
-vector-foldl f acc v = case v of
+foldl: forall a b. (b -> a -> b) -> b -> Vector a -> b
+foldl f acc v = case v of
   Empty -> acc
   SmallLeaf elems len -> leaf-foldl f acc elems 0 len
   Tree _ _ head hlen root tail tlen ->
@@ -1442,8 +1442,8 @@ children-foldl f acc ch i count =
   if lt-u64 i count then children-foldl f (node-foldl f acc (slots-read ch i)) ch (inc i) count
   else acc
 
-vector-foldr: forall a b. (a -> b -> b) -> b -> Vector a -> b
-vector-foldr f acc v = case v of
+foldr: forall a b. (a -> b -> b) -> b -> Vector a -> b
+foldr f acc v = case v of
   Empty -> acc
   SmallLeaf elems len -> leaf-foldr f acc elems 0 len
   Tree _ _ head hlen root tail tlen ->
@@ -1476,8 +1476,8 @@ children-foldr f acc ch n =
     let i = dec n in
     children-foldr f (node-foldr f acc (slots-read ch i)) ch i
 
-vector-map: forall a b. (a -> b) -> Vector a -> Vector b
-vector-map f v = case v of
+map: forall a b. (a -> b) -> Vector a -> Vector b
+map f v = case v of
   Empty -> Empty
   SmallLeaf elems len ->
     let cap = slots-len elems in
@@ -1532,8 +1532,8 @@ map-children f src dst i count =
 -- | Same-type map: when the tree is uniquely owned, mutates every leaf slot
 -- in place via `slots-ensure-unique` + `slots-take`/`slots-write` with zero
 -- allocations across the entire trie (keeping unused end buffers NULL).
-vector-map-in-place: forall a. (a -> a) -> Vector a -> Vector a
-vector-map-in-place f v = case v of
+map-in-place: forall a. (a -> a) -> Vector a -> Vector a
+map-in-place f v = case v of
   Empty -> Empty
   SmallLeaf elems len ->
     let s = slots-ensure-unique elems 0 len (slots-len elems) in
@@ -1586,12 +1586,12 @@ map-children-inplace f ch i count =
     map-children-inplace f ch (inc i) count
   else ()
 
-vector-filter: forall a. (a -> Bool) -> Vector a -> Vector a
-vector-filter pred v =
-  vector-foldl (\acc x -> if pred x then vector-push acc x else acc) Empty v
+filter: forall a. (a -> Bool) -> Vector a -> Vector a
+filter pred v =
+  foldl (\acc x -> if pred x then push acc x else acc) Empty v
 
-vector-reverse: forall a. Vector a -> Vector a
-vector-reverse v = case v of
+reverse: forall a. Vector a -> Vector a
+reverse v = case v of
   Empty -> Empty
   SmallLeaf elems len ->
     if lt-u64 len 2 then SmallLeaf elems len
@@ -1600,7 +1600,7 @@ vector-reverse v = case v of
       let u = rev-small-slots s 0 (dec len) in
       SmallLeaf s len
   other ->
-    vector-foldr (\x acc -> vector-push acc x) Empty other
+    foldr (\x acc -> push acc x) Empty other
 
 rev-small-slots: forall a. Array a -> U64 -> U64 -> Unit
 rev-small-slots s lo hi =
@@ -1612,10 +1612,10 @@ rev-small-slots s lo hi =
     rev-small-slots s (inc lo) (dec hi)
   else ()
 
-vector-zip-with: forall a b c. (a -> b -> c) -> Vector a -> Vector b -> Vector c
-vector-zip-with f xs ys =
-  let lx = vector-length xs in
-  let ly = vector-length ys in
+zip-with: forall a b c. (a -> b -> c) -> Vector a -> Vector b -> Vector c
+zip-with f xs ys =
+  let lx = length xs in
+  let ly = length ys in
   let n = if lt-u64 lx ly then lx else ly in
   zip-vec-loop f xs ys Empty 0 n
 
@@ -1623,8 +1623,8 @@ vector-zip-with f xs ys =
 zip-vec-loop: forall a b c. (a -> b -> c) -> Vector a -> Vector b -> Vector c -> U64 -> U64 -> Vector c
 zip-vec-loop f xs ys acc i n =
   if lt-u64 i n then
-    case (vector-get xs i, vector-get ys i) of
-      (Some a, Some b) -> zip-vec-loop f xs ys (vector-push acc (f a b)) (inc i) n
+    case (get xs i, get ys i) of
+      (Some a, Some b) -> zip-vec-loop f xs ys (push acc (f a b)) (inc i) n
       _ -> acc
   else acc
 
@@ -1636,7 +1636,7 @@ zip-vec-loop f xs ys acc i n =
 vec-eq-at: forall a. (e: Eq a) => Vector a -> Vector a -> U64 -> U64 -> Bool
 vec-eq-at xs ys i n =
   if lt-u64 i n then
-    case (vector-get xs i, vector-get ys i) of
+    case (get xs i, get ys i) of
       (Some a, Some b) -> if a == b then vec-eq-at xs ys (inc i) n else False
       _ -> False
   else True
@@ -1645,7 +1645,7 @@ vec-eq-at xs ys i n =
 vec-cmp-at: forall a. (o: Ord a) => Vector a -> Vector a -> U64 -> U64 -> U64 -> Ordering
 vec-cmp-at xs ys i lx ly =
   if lt-u64 i lx && lt-u64 i ly then
-    case (vector-get xs i, vector-get ys i) of
+    case (get xs i, get ys i) of
       (Some a, Some b) ->
         if a < b then LT
         else if a > b then GT
@@ -1656,15 +1656,15 @@ vec-cmp-at xs ys i lx ly =
   else EQ
 
 vec-compare: forall a. (o: Ord a) => Vector a -> Vector a -> Ordering
-vec-compare xs ys = vec-cmp-at xs ys 0 (vector-length xs) (vector-length ys)
+vec-compare xs ys = vec-cmp-at xs ys 0 (length xs) (length ys)
 
 instance FromList_Vector a: FromList (Vector a) a
-  from-list xs = vector-from-list xs
+  from-list xs = from-list xs
 
 instance Eq_Vector a: (e: Eq a) => Eq (Vector a)
   (==) xs ys =
-    let lx = vector-length xs in
-    let ly = vector-length ys in
+    let lx = length xs in
+    let ly = length ys in
     if eq-u64 lx ly then vec-eq-at xs ys 0 lx else False
   (/=) xs ys = bool/not (xs == ys)
 
@@ -1675,20 +1675,20 @@ instance Ord_Vector a: (o: Ord a) => Ord (Vector a)
   (>=) xs ys = case vec-compare xs ys of LT -> False; _ -> True
 
 instance Semigroup_Vector a: Semigroup (Vector a)
-  (<>) xs ys = vector-append xs ys
+  (<>) xs ys = append xs ys
 
 vector-mconcat: forall a. List (Vector a) -> Vector a -> Vector a
 vector-mconcat xs acc = case xs of
   Nil -> acc
-  Cons first rest -> vector-mconcat rest (vector-append acc first)
+  Cons first rest -> vector-mconcat rest (append acc first)
 
 instance Monoid_Vector a: Monoid (Vector a)
   mempty = Empty
   mconcat xs = vector-mconcat xs Empty
 
 instance Functor_Vector: Functor Vector
-  map f xs = vector-map f xs
-  (<$>) f xs = vector-map f xs
+  map f xs = map f xs
+  (<$>) f xs = map f xs
 
 -- Keep the stop bit until the outermost boundary. A completed leaf
 -- and a halted leaf have different obligations to the next sibling.
@@ -1716,7 +1716,7 @@ children-until f acc ch i count =
 vector-until: forall a b ef. (b -> a -> [..ef] FoldStep b) -> b -> Vector a -> [..ef] b
 vector-until f acc v = case v of
   Empty -> acc
-  SmallLeaf elems len -> finish (leaf-until f acc elems 0 len)
+  SmallLeaf elems len -> finish-fold (leaf-until f acc elems 0 len)
   Tree _ _ head hlen root tail tlen ->
     case (case head of
           NoBuf -> More acc
@@ -1726,12 +1726,12 @@ vector-until f acc v = case v of
         Halt result -> result
         More last -> case tail of
           NoBuf -> last
-          HasBuf t -> finish (leaf-until f last t 0 tlen)
+          HasBuf t -> finish-fold (leaf-until f last t 0 tlen)
 
 instance Foldable_Vector: Foldable Vector
-  foldr f z xs = vector-foldr f z xs
-  foldl f z xs = vector-foldl f z xs
-  to-list xs = vector-to-list xs
-  null xs = vector-is-empty xs
-  length xs = to-int (to-nat (vector-length xs))
-  until f acc v = vector-until f acc v
+  foldr f z xs = foldr f z xs
+  foldl f z xs = foldl f z xs
+  to-list xs = to-list xs
+  null xs = is-empty xs
+  length xs = to-int (to-nat (length xs))
+  fold-until f acc v = vector-until f acc v

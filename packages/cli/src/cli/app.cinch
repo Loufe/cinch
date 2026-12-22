@@ -23,16 +23,16 @@ import data/nat (cmp, saturating-sub)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
 import data/string (join, length, repeat, to-bytes, unpack, pack)
-import effect/process (process-args)
+import effect/process as process
 import relation/eq ((==), (/=))
 import cli/options (
-  Spec, Switch, Required, Optional, Many, Parser, CliError, HelpRequested,
-  CliOptions, options, parse, specs-of, option-specs, render-error
+  Spec, Switch, Required, Optional, Many, Parser, Error, HelpRequested,
+  Options, options, parse, specs-of, option-specs, render-error
 )
 import text/option-parser (option-help)
 
 export Command (..), command, App (..), app, Route, Dispatch, Print
-export route, run, main-with, app-help, command-help, usage-line
+export route, run, main-with, help, command-help, usage-line
 
 
 -- | One command: the words that name it (`"db migrate"`), a line saying
@@ -47,7 +47,7 @@ data Command (r: Region) = {
 
 -- | The command `name` that reads its options with `CliOptions` and runs
 -- `act` on them. Its exit status is `act`'s.
-command: forall o r. CliOptions o => String -> String -> (o -> [IO] Int) -> Command r
+command: forall o r. Options o => String -> String -> (o -> [IO] Int) -> Command r
 command name summary act = Command {
   name = name,
   summary = summary,
@@ -64,7 +64,7 @@ invoke-with p summary act usage words = case parse p words of
   Err e -> say-then (error-text usage e) 2
 
 -- | The options parser a handler takes.
-parser-of: forall o. CliOptions o => (o -> [IO] Int) -> Parser o
+parser-of: forall o. Options o => (o -> [IO] Int) -> Parser o
 parser-of _ = options
 
 data App (r: Region) = {
@@ -84,9 +84,9 @@ data Route (r: Region)
 
 route: forall r. App r -> List String -> Route r
 route a words = case words of
-  Nil -> Print (app-help a) 2
+  Nil -> Print (help a) 2
   Cons w more ->
-    if w == "--help" || w == "-h" then Print (app-help a) 0
+    if w == "--help" || w == "-h" then Print (help a) 0
     else if w == "help" then help-route a more
     else case longest-match a.commands words of
       Some (c, rest) -> Dispatch c rest
@@ -95,7 +95,7 @@ route a words = case words of
 -- | `help` and `help <command>`.
 help-route: forall r. App r -> List String -> Route r
 help-route a topic = case topic of
-  Nil -> Print (app-help a) 0
+  Nil -> Print (help a) 0
   _ -> case longest-match a.commands topic of
     Some (c, Nil) -> Print (command-help (a.name <> " " <> c.name) c.summary c.specs) 0
     _ -> unmatched a topic
@@ -104,7 +104,7 @@ help-route a topic = case topic of
 -- group's commands, anything else is an error naming the nearest command.
 unmatched: forall r. App r -> List String -> Route r
 unmatched a words = case words of
-  Nil -> Print (app-help a) 2
+  Nil -> Print (help a) 2
   Cons w _ -> case in-group a.commands w of
     Nil -> Print (unknown-text a w) 2
     group -> Print (group-help a w group) 2
@@ -158,8 +158,8 @@ words-in ws = case ws of
 
 
 -- | The program's help: what it is, and its commands.
-app-help: forall r. App r -> String
-app-help a = lines [
+help: forall r. App r -> String
+help a = lines [
   header a,
   "",
   "Usage: " <> a.name <> " <command> [options]",
@@ -234,7 +234,7 @@ described sp =
   in sp.arg.help <> extra
 
 -- | What went wrong, the usage line, and where to look.
-error-text: String -> CliError -> String
+error-text: String -> Error -> String
 error-text usage e = lines [
   "error: " <> render-error e,
   "",
@@ -350,7 +350,7 @@ run a words = case route a words of
 -- | `run` on the words this process was started with.
 main-with: forall r. App r -> [IO] Int
 main-with a = do
-  args <- process-args
+  args <- process/args
   case args of
     Ok words -> run a words
     Err _ -> say-then "error: an argument is not valid UTF-8" 2

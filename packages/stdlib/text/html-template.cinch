@@ -14,12 +14,13 @@
 -- its declared type. All lexing, parsing, contextual analysis, escaping, and
 -- evaluation are implemented in pure portable code with zero inline LLVM.
 
+import text/template as template
 import data/string as string
 import data/bool as bool
 import data/nat as nat
 import data/bytes as bytes
 import data/bytes hiding (from-list, set)
-import data/bytes/build
+import data/bytes/build as build
 import data/int
 import data/json
 import data/list
@@ -27,19 +28,19 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
-import data/unicode/kernel
-import text/html (html-unescape-bytes)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import data/unicode/kernel as kernel
+import text/html (unescape-bytes)
 import text/show (nat-to-string, int-to-string)
-import text/template (TemplateValue, TvNil, TvBool, TvInt, TvFloat, TvString, TvList, TvListEnd, TvMap, TvMapEnd, template-from-json, template-is-true, MissingKey, MissingKeyDefault, MissingKeyZero, MissingKeyError, template-html-escape, template-js-escape, template-url-query-escape, template-sprintf)
+import text/template (TvNil, TvBool, TvInt, TvFloat, TvString, TvList, TvListEnd, TvMap, TvMapEnd, from-json, MissingKey, MissingKeyDefault, MissingKeyZero, MissingKeyError, html-escape, js-escape, url-query-escape, sprintf)
 
-export HtmlValue, HvTemplate, HvSafeHtml, HvSafeHtmlAttr, HvSafeCss, HvSafeJs, HvSafeJsStr, HvSafeUrl, HvSafeSrcset, HvList, HvListEnd, HvMap, HvMapEnd
-export html-from-template, html-to-template, html-list, html-map, html-is-true, html-value-from-json
+export Value, HvTemplate, HvSafeHtml, HvSafeHtmlAttr, HvSafeCss, HvSafeJs, HvSafeJsStr, HvSafeUrl, HvSafeSrcset, HvList, HvListEnd, HvMap, HvMapEnd
+export from-template, to-template, list, map, is-true, value-from-json
 export safe-html, safe-html-attr, safe-css, safe-js, safe-js-str, safe-url, safe-srcset
-export HtmlTemplateError, HtmlTemplateParseError, HtmlTemplateEscapeError, HtmlTemplateExecError, html-template-error-message
-export HtmlTemplateFunction (..), HtmlTemplate (..)
-export html-template-new, html-template-delims, html-template-missing-key, html-template-funcs
-export html-template-parse, html-template-execute, html-template-execute-named, html-template-names, html-template-name
+export Error, ParseError, EscapeError, ExecError, error-message
+export Function (..), HtmlTemplate (..)
+export new, delims, missing-key, funcs
+export parse, execute, execute-named, names, name
 export html-escape-string, js-escape-string, url-query-escape-string
 
 -- ---------------------------------------------------------------------
@@ -48,39 +49,39 @@ export html-escape-string, js-escape-string, url-query-escape-string
 
 -- | A dynamic value for HTML templates: plain `TemplateValue` payloads,
 -- typed safe strings, and lists or sorted string-keyed maps of `HtmlValue`.
-data HtmlValue
+data Value
   -- | Any untrusted dynamic value from `Text.Template`.
-  | HvTemplate: TemplateValue -> HtmlValue
+  | HvTemplate: template/Value -> Value
   -- | A known-safe HTML document fragment.
-  | HvSafeHtml: String -> HtmlValue
+  | HvSafeHtml: String -> Value
   -- | A known-safe HTML attribute (for example `dir="ltr"`).
-  | HvSafeHtmlAttr: String -> HtmlValue
+  | HvSafeHtmlAttr: String -> Value
   -- | Known-safe CSS content (value, declaration, rule, or stylesheet).
-  | HvSafeCss: String -> HtmlValue
+  | HvSafeCss: String -> Value
   -- | A known-safe JavaScript expression.
-  | HvSafeJs: String -> HtmlValue
+  | HvSafeJs: String -> Value
   -- | Known-safe characters for inclusion inside a JavaScript string literal.
-  | HvSafeJsStr: String -> HtmlValue
+  | HvSafeJsStr: String -> Value
   -- | A known-safe URL or URL substring.
-  | HvSafeUrl: String -> HtmlValue
+  | HvSafeUrl: String -> Value
   -- | A known-safe HTML `srcset` attribute value.
-  | HvSafeSrcset: String -> HtmlValue
+  | HvSafeSrcset: String -> Value
   -- | A list element followed by the rest of the list.
-  | HvList: HtmlValue -> HtmlValue -> HtmlValue
+  | HvList: Value -> Value -> Value
   -- | The end of a list (alone, the empty list).
-  | HvListEnd: HtmlValue
+  | HvListEnd: Value
   -- | A map entry (key and value) followed by entries with greater keys.
-  | HvMap: String -> HtmlValue -> HtmlValue -> HtmlValue
+  | HvMap: String -> Value -> Value -> Value
   -- | The end of a map (alone, the empty map).
-  | HvMapEnd: HtmlValue
+  | HvMapEnd: Value
 
 -- | Wrap a `TemplateValue` as an untrusted `HtmlValue`.
-html-from-template: TemplateValue -> HtmlValue
-html-from-template v = HvTemplate v
+from-template: template/Value -> Value
+from-template v = HvTemplate v
 
 -- | Strip safe content wrappers and convert an `HtmlValue` down to a plain `TemplateValue`.
-html-to-template: HtmlValue -> TemplateValue
-html-to-template v = case v of
+to-template: Value -> template/Value
+to-template v = case v of
   HvTemplate tv -> tv
   HvSafeHtml s -> TvString s
   HvSafeHtmlAttr s -> TvString s
@@ -89,57 +90,57 @@ html-to-template v = case v of
   HvSafeJsStr s -> TvString s
   HvSafeUrl s -> TvString s
   HvSafeSrcset s -> TvString s
-  HvList x rest -> TvList (html-to-template x) (html-to-template rest)
+  HvList x rest -> TvList (to-template x) (to-template rest)
   HvListEnd -> TvListEnd
-  HvMap k x rest -> TvMap k (html-to-template x) (html-to-template rest)
+  HvMap k x rest -> TvMap k (to-template x) (to-template rest)
   HvMapEnd -> TvMapEnd
 
 -- | Construct a known-safe HTML fragment value.
-safe-html: String -> HtmlValue
+safe-html: String -> Value
 safe-html s = HvSafeHtml s
 
 -- | Construct a known-safe HTML attribute value.
-safe-html-attr: String -> HtmlValue
+safe-html-attr: String -> Value
 safe-html-attr s = HvSafeHtmlAttr s
 
 -- | Construct a known-safe CSS value.
-safe-css: String -> HtmlValue
+safe-css: String -> Value
 safe-css s = HvSafeCss s
 
 -- | Construct a known-safe JavaScript expression value.
-safe-js: String -> HtmlValue
+safe-js: String -> Value
 safe-js s = HvSafeJs s
 
 -- | Construct a known-safe JavaScript string payload value.
-safe-js-str: String -> HtmlValue
+safe-js-str: String -> Value
 safe-js-str s = HvSafeJsStr s
 
 -- | Construct a known-safe URL value.
-safe-url: String -> HtmlValue
+safe-url: String -> Value
 safe-url s = HvSafeUrl s
 
 -- | Construct a known-safe `srcset` attribute value.
-safe-srcset: String -> HtmlValue
+safe-srcset: String -> Value
 safe-srcset s = HvSafeSrcset s
 
 -- | Build an `HtmlValue` list spine from elements in order.
-html-list: List HtmlValue -> HtmlValue
-html-list items = case items of
+list: List Value -> Value
+list items = case items of
   Nil -> HvListEnd
-  Cons x rest -> HvList x (html-list rest)
+  Cons x rest -> HvList x (list rest)
 
 -- | Build an `HtmlValue` map spine with keys kept in ascending byte order; repeated keys keep their last value.
-html-map: List (String, HtmlValue) -> HtmlValue
-html-map entries = build-hmap entries HvMapEnd
+map: List (String, Value) -> Value
+map entries = build-hmap entries HvMapEnd
 
 -- | Insert map entries into an accumulator spine.
-build-hmap: List (String, HtmlValue) -> HtmlValue -> HtmlValue
+build-hmap: List (String, Value) -> Value -> Value
 build-hmap entries acc = case entries of
   Nil -> acc
   Cons e rest -> case e of (k, v) -> build-hmap rest (hmap-insert acc k v)
 
 -- | Insert or replace one key in a sorted `HtmlValue` map spine.
-hmap-insert: HtmlValue -> String -> HtmlValue -> HtmlValue
+hmap-insert: Value -> String -> Value -> Value
 hmap-insert m k v = case m of
   HvMap key value rest ->
     if eq-i64 (string/compare k key) 0 then HvMap k v rest
@@ -148,13 +149,13 @@ hmap-insert m k v = case m of
   other -> HvMap k v HvMapEnd
 
 -- | Convert a `Json` value into an untrusted `HtmlValue`.
-html-value-from-json: Json -> HtmlValue
-html-value-from-json j = HvTemplate (template-from-json j)
+value-from-json: Json -> Value
+value-from-json j = HvTemplate (from-json j)
 
 -- | Truthiness: false for nil, false, zero, empty strings, and empty lists or maps.
-html-is-true: HtmlValue -> Bool
-html-is-true v = case v of
-  HvTemplate tv -> template-is-true tv
+is-true: Value -> Bool
+is-true v = case v of
+  HvTemplate tv -> template/is-true tv
   HvSafeHtml s -> byte-length s > 0
   HvSafeHtmlAttr s -> byte-length s > 0
   HvSafeCss s -> byte-length s > 0
@@ -172,49 +173,49 @@ html-is-true v = case v of
 -- ---------------------------------------------------------------------
 
 -- | A template failure: syntax parsing, contextual escaping analysis, or runtime execution.
-data HtmlTemplateError
+data Error
   -- | The template source failed syntax lexing or parsing.
-  | HtmlTemplateParseError: String -> HtmlTemplateError
+  | ParseError: String -> Error
   -- | Contextual auto-escaping rejected an unsafe, ambiguous, or malformed HTML/JS/CSS construct.
-  | HtmlTemplateEscapeError: String -> HtmlTemplateError
+  | EscapeError: String -> Error
   -- | Template execution failed at runtime.
-  | HtmlTemplateExecError: String -> HtmlTemplateError
+  | ExecError: String -> Error
 
 -- | Extract the diagnostic message from an `HtmlTemplateError`.
-html-template-error-message: HtmlTemplateError -> String
-html-template-error-message e = case e of
-  HtmlTemplateParseError m -> m
-  HtmlTemplateEscapeError m -> m
-  HtmlTemplateExecError m -> m
+error-message: Error -> String
+error-message e = case e of
+  ParseError m -> m
+  EscapeError m -> m
+  ExecError m -> m
 
 -- | A user-supplied template function mapping evaluated arguments to a result value or error message.
-data HtmlTemplateFunction
+data Function
   -- | Function implementation over `HtmlValue` arguments.
-  | HtmlTemplateFunction: (List HtmlValue -> Result String HtmlValue) -> HtmlTemplateFunction
+  | Function: (List Value -> Result String Value) -> Function
 
 -- | An immutable HTML template set: name, left/right delimiters, missing-key mode, custom functions, and parsed bodies.
 data HtmlTemplate
   -- | Fields in the order listed above.
-  | HtmlTemplate: String -> Bytes -> Bytes -> MissingKey -> List (String, HtmlTemplateFunction) -> List (String, Node) -> HtmlTemplate
+  | HtmlTemplate: String -> Bytes -> Bytes -> MissingKey -> List (String, Function) -> List (String, Node) -> HtmlTemplate
 
 -- | Create an empty HTML template set with default `{{` and `}}` delimiters.
-html-template-new: String -> HtmlTemplate
-html-template-new name = HtmlTemplate name (to-bytes "{{") (to-bytes "}}") MissingKeyDefault Nil Nil
+new: String -> HtmlTemplate
+new name = HtmlTemplate name (to-bytes "{{") (to-bytes "}}") MissingKeyDefault Nil Nil
 
 -- | Configure action delimiters for subsequent parses; empty strings restore `{{` and `}}`.
-html-template-delims: HtmlTemplate -> String -> String -> HtmlTemplate
-html-template-delims t left right = case t of
+delims: HtmlTemplate -> String -> String -> HtmlTemplate
+delims t left right = case t of
   HtmlTemplate name l r mk fs ts ->
     HtmlTemplate name (if left == "" then to-bytes "{{" else to-bytes left) (if right == "" then to-bytes "}}" else to-bytes right) mk fs ts
 
 -- | Set the missing-key mode for map field lookups.
-html-template-missing-key: HtmlTemplate -> MissingKey -> HtmlTemplate
-html-template-missing-key t mode = case t of
+missing-key: HtmlTemplate -> MissingKey -> HtmlTemplate
+missing-key t mode = case t of
   HtmlTemplate name l r mk fs ts -> HtmlTemplate name l r mode fs ts
 
 -- | Register custom functions (later entries shadow earlier ones of the same name).
-html-template-funcs: HtmlTemplate -> List (String, HtmlTemplateFunction) -> HtmlTemplate
-html-template-funcs t more = case t of
+funcs: HtmlTemplate -> List (String, Function) -> HtmlTemplate
+funcs t more = case t of
   HtmlTemplate name l r mk fs ts -> HtmlTemplate name l r mk (append-pairs more fs) ts
 
 -- | Prepend pairs onto an association list so newer entries shadow older ones.
@@ -222,12 +223,12 @@ append-pairs: forall a. List (String, a) -> List (String, a) -> List (String, a)
 append-pairs xs ys = case xs of Nil -> ys; Cons x rest -> Cons x (append-pairs rest ys)
 
 -- | The main template name of the set.
-html-template-name: HtmlTemplate -> String
-html-template-name t = case t of HtmlTemplate name l r mk fs ts -> name
+name: HtmlTemplate -> String
+name t = case t of HtmlTemplate name l r mk fs ts -> name
 
 -- | The names of all templates currently defined in the set.
-html-template-names: HtmlTemplate -> List String
-html-template-names t = case t of HtmlTemplate name l r mk fs ts -> map fst-node ts
+names: HtmlTemplate -> List String
+names t = case t of HtmlTemplate name l r mk fs ts -> list/map fst-node ts
 
 -- | Extract the template name from a name-body pair.
 fst-node: (String, Node) -> String
@@ -235,23 +236,23 @@ fst-node p = case p of (n, x) -> n
 
 -- | Escape plain text for HTML text nodes (`"`, `'`, `&`, `<`, `>`, and NUL to U+FFFD).
 html-escape-string: String -> String
-html-escape-string s = text-of (template-html-escape (to-bytes s))
+html-escape-string s = text-of (html-escape (to-bytes s))
 
 -- | Escape plain text for JavaScript string literals.
 js-escape-string: String -> String
-js-escape-string s = text-of (template-js-escape (to-bytes s))
+js-escape-string s = text-of (js-escape (to-bytes s))
 
 -- | Escape plain text for URL query components.
 url-query-escape-string: String -> String
-url-query-escape-string s = text-of (template-url-query-escape (to-bytes s))
+url-query-escape-string s = text-of (url-query-escape (to-bytes s))
 
 -- | Parse template source into the set's main template and any `define`/`block` templates it declares.
-html-template-parse: HtmlTemplate -> String -> Result HtmlTemplateError HtmlTemplate
-html-template-parse t text = case t of
+parse: HtmlTemplate -> String -> Result Error HtmlTemplate
+parse t text = case t of
   HtmlTemplate name l r mk fs ts -> case lex-template (to-bytes text) l r of
-    Err message -> Err (HtmlTemplateParseError (concat-all ["template: ", name, ":", message]))
+    Err message -> Err (ParseError (concat-all ["template: ", name, ":", message]))
     Ok tokens -> case parse-top name (func-names fs) tokens of
-      Err message -> Err (HtmlTemplateParseError (concat-all ["template: ", name, ":", message]))
+      Err message -> Err (ParseError (concat-all ["template: ", name, ":", message]))
       Ok (root, defs) -> Ok (HtmlTemplate name l r mk fs (associate (Cons (name, root) defs) ts))
 
 -- | Merge newly parsed templates into a set, preserving a non-empty body over a whitespace-only body.
@@ -287,7 +288,7 @@ all-space: Bytes -> Nat -> Bool
 all-space b i = if i >= len b then True else if is-space (at b i) then all-space b (i + 1) else False
 
 -- | Collect all function names visible during parsing.
-func-names: List (String, HtmlTemplateFunction) -> List String
+func-names: List (String, Function) -> List String
 func-names fs = case fs of Nil -> builtin-names; Cons f rest -> case f of (n, g) -> Cons n (func-names rest)
 
 -- | The standard builtin function names available in template actions.
@@ -295,21 +296,21 @@ builtin-names: List String
 builtin-names = ["and", "or", "not", "len", "index", "slice", "print", "printf", "println", "eq", "ne", "lt", "le", "gt", "ge", "html", "js", "urlquery", "call"]
 
 -- | Contextually escape and execute the main template with `data-value`.
-html-template-execute: HtmlTemplate -> HtmlValue -> Result HtmlTemplateError Bytes
-html-template-execute t data-value = html-template-execute-named t (html-template-name t) data-value
+execute: HtmlTemplate -> Value -> Result Error Bytes
+execute t data-value = execute-named t (name t) data-value
 
 -- | Contextually escape and execute a named template from the set with `data-value`.
-html-template-execute-named: HtmlTemplate -> String -> HtmlValue -> Result HtmlTemplateError Bytes
-html-template-execute-named t name data-value = case t of
+execute-named: HtmlTemplate -> String -> Value -> Result Error Bytes
+execute-named t name data-value = case t of
   HtmlTemplate main l r mk fs ts -> case lookup-node ts name of
-    None -> Err (HtmlTemplateExecError (concat-all ["html/template: \"", name, "\" is undefined"]))
+    None -> Err (ExecError (concat-all ["html/template: \"", name, "\" is undefined"]))
     Some root -> case escape-template-root ts name root of
-      Err esc-msg -> Err (HtmlTemplateEscapeError (concat-all ["html/template:", name, ": ", esc-msg]))
+      Err esc-msg -> Err (EscapeError (concat-all ["html/template:", name, ": ", esc-msg]))
       Ok (escaped-root, derived-ts) ->
         let all-ts = append-pairs (Cons (name, escaped-root) derived-ts) ts in
         case exec-nodes (ExecCtx all-ts fs mk name 0) escaped-root data-value Nil (Cons ("$", data-value) Nil) of
-          Err message -> Err (HtmlTemplateExecError (concat-all ["template: ", name, ": ", message]))
-          Ok run -> case run of Run out vars flow -> Ok (bytes-concat (reverse out))
+          Err message -> Err (ExecError (concat-all ["template: ", name, ": ", message]))
+          Ok run -> case run of Run out vars flow -> Ok (build/concat (reverse out))
 
 -- ---------------------------------------------------------------------
 -- Lexing (pure portable scanning).
@@ -520,7 +521,7 @@ unquote s i q pieces =
   if i >= len s || at s i == 10 then Err "unterminated quoted string"
   else
     let c = at s i in
-    if c == q then Ok (bytes-concat (reverse pieces), i + 1)
+    if c == q then Ok (build/concat (reverse pieces), i + 1)
     else if c == 92 then escape-seq s (i + 1) q pieces
     else unquote s (i + 1) q (Cons (slice s i (i + 1)) pieces)
 
@@ -596,7 +597,7 @@ data Expr
   -- | The `nil` literal.
   | ExNil: Expr
   -- | A constant literal value.
-  | ExConst: HtmlValue -> Expr
+  | ExConst: Value -> Expr
   -- | Field lookup chain on the cursor (`.a.b`).
   | ExField: List String -> Expr
   -- | Variable and optional field lookup chain (`$x.a`).
@@ -1011,7 +1012,7 @@ has-string: List String -> String -> Bool
 has-string xs s = case xs of Nil -> False; Cons x rest -> x == s || has-string rest s
 
 -- | Parse an integer or floating-point literal spelling into a `TemplateValue`.
-number-value: String -> Option TemplateValue
+number-value: String -> Option template/Value
 number-value text =
   let raw = strip-underscores (to-bytes text) in
   let negative = at raw 0 == 45 in
@@ -1024,7 +1025,7 @@ number-value text =
   else based body 10 negative
 
 -- | Convert base-`base` digits into a signed integer value.
-based: Bytes -> Nat -> Bool -> Option TemplateValue
+based: Bytes -> Nat -> Bool -> Option template/Value
 based digits base negative =
   if len digits == 0 || bool/not (all-digits digits 0 base) then None
   else let n = to-int (digits-in digits 0 base 0) in Some (TvInt (if negative then neg n else n))
@@ -1986,7 +1987,7 @@ t-css-str-loop c s end-esc k = case c of
 decode-css: Bytes -> Bytes
 decode-css s = case find-byte s 92 0 of
   None -> s
-  Some k -> bytes-concat (reverse (decode-css-from s 0 Nil))
+  Some k -> build/concat (reverse (decode-css-from s 0 Nil))
 
 -- | Decode CSS3 escapes from offset `i`, collecting pieces in reverse.
 #[diverges]
@@ -2048,7 +2049,7 @@ context-after-text c s = case c of
         other2 -> False) in
       if bad-unquoted then (err-ctx "bad character in unquoted attr", len s)
       else if end-pos == len s then
-        let unescaped = html-unescape-bytes s in
+        let unescaped = unescape-bytes s in
         (run-attr-transitions c unescaped 0, len s)
       else
         let el2 = if state-id st == 7 && elem-id el == 1 && attr-id ak == 2 && bool/not (is-js-type (slice s 0 end-pos)) then ElNone else el in
@@ -2080,7 +2081,7 @@ escape-text-loop c s i written acc =
     if written == 0 || state-id (ctx-state c) == 27 then (c, s)
     else
       let final-acc = if bool/not (is-comment-state (ctx-state c)) || bool/not (delim-id (ctx-delim c) == 0) then Cons (slice s written (len s)) acc else acc in
-      (c, bytes-concat (reverse final-acc))
+      (c, build/concat (reverse final-acc))
   else
     case context-after-text c (slice s i (len s)) of
       (c1, nread) ->
@@ -2168,7 +2169,7 @@ is-special-script-at s k =
 
 -- | Replace `<` in `<script`, `</script`, and `<!--` inside JS literals with `\x3C`.
 escape-special-script-tags: Bytes -> Bytes
-escape-special-script-tags s = bytes-concat (reverse (escape-special-script-from s 0 0 Nil))
+escape-special-script-tags s = build/concat (reverse (escape-special-script-from s 0 0 Nil))
 
 -- | Scan and replace special script tags from `i`.
 #[diverges]
@@ -2559,7 +2560,7 @@ filter-failsafe: String
 filter-failsafe = "ZgotmplZ"
 
 -- | Convert escaper arguments to text and their declared `ContentType`, skipping untyped nil.
-stringify-args: List HtmlValue -> (String, ContentType)
+stringify-args: List Value -> (String, ContentType)
 stringify-args args = case args of
   Cons x rest -> (case rest of
     Nil -> case x of
@@ -2577,7 +2578,7 @@ stringify-args args = case args of
   Nil -> ("", CtPlain)
 
 -- | Drop untyped nil values from an argument list for contextual stringification.
-drop-nils: List HtmlValue -> List HtmlValue
+drop-nils: List Value -> List Value
 drop-nils xs = case xs of
   Nil -> Nil
   Cons x rest -> case x of
@@ -2598,24 +2599,24 @@ ct-id t = case t of
   CtUnsafe -> 8
 
 -- | Escape for HTML text nodes (`_html_template_htmlescaper`).
-esc-html: List HtmlValue -> String
+esc-html: List Value -> String
 esc-html args = case stringify-args args of
   (s, ct) -> if ct-id ct == 2 then s else html-replacer s False False True
 
 -- | Escape for RCDATA element bodies (`_html_template_rcdataescaper`).
-esc-rcdata: List HtmlValue -> String
+esc-rcdata: List Value -> String
 esc-rcdata args = case stringify-args args of
   (s, ct) -> html-replacer s (ct-id ct == 2) False True
 
 -- | Escape for quoted HTML attribute values (`_html_template_attrescaper`).
-esc-attr: List HtmlValue -> String
+esc-attr: List Value -> String
 esc-attr args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 2 then html-replacer (strip-tags s) True False True
     else html-replacer s False False True
 
 -- | Escape for unquoted HTML attribute values (`_html_template_nospaceescaper`).
-esc-nospace: List HtmlValue -> String
+esc-nospace: List Value -> String
 esc-nospace args = case stringify-args args of
   (s, ct) ->
     if s == "" then filter-failsafe
@@ -2626,7 +2627,7 @@ esc-nospace args = case stringify-args args of
 html-replacer: String -> Bool -> Bool -> Bool -> String
 html-replacer s norm nospace allow-bad =
   let b = to-bytes s in
-  text-of (bytes-concat (reverse (html-replace-from b 0 norm nospace allow-bad Nil)))
+  text-of (build/concat (reverse (html-replace-from b 0 norm nospace allow-bad Nil)))
 
 -- | Scan UTF-8 scalars in `b` and emit HTML replacements.
 #[diverges]
@@ -2661,7 +2662,7 @@ html-rune-repl r norm nospace allow-bad =
   else if nospace && r == 61 then Some (to-bytes "&#61;")
   else if nospace && r == 96 then Some (to-bytes "&#96;")
   else if bool/not allow-bad && ((r >= 64976 && r <= 65007) || (r >= 65520 && r <= 65535)) then
-    Some (bytes-concat [to-bytes "&#x", digits-of r 16 False, to-bytes ";"])
+    Some (build/concat [to-bytes "&#x", digits-of r 16 False, to-bytes ";"])
   else None
 
 -- | Strip HTML tags, comments, and raw `<script>`/`<style>` bodies from an HTML snippet, preserving text and RCDATA.
@@ -2676,7 +2677,7 @@ strip-tags-loop: String -> Bytes -> EscCtx -> Nat -> Bool -> List Bytes -> Strin
 strip-tags-loop orig s c i all-text acc =
   if i >= len s then
     if all-text then orig
-    else text-of (bytes-concat (reverse acc))
+    else text-of (build/concat (reverse acc))
   else case c of
     EscCtx st dl up jc br ak el err -> case dl of
       DlNone ->
@@ -2691,17 +2692,17 @@ strip-tags-loop orig s c i all-text acc =
                 if j > i then Cons (slice s i j) acc else acc
               else acc) in
             let next-all = all-text && is-text in
-            if nread == 0 && state-id (ctx-state d) == state-id st then text-of (bytes-concat (reverse next-acc))
+            if nread == 0 && state-id (ctx-state d) == state-id st then text-of (build/concat (reverse next-acc))
             else strip-tags-loop orig s d i1 next-all next-acc
       other ->
         case find-any-byte s (delim-end-bytes dl) i of
-          None -> if all-text then orig else text-of (bytes-concat (reverse acc))
+          None -> if all-text then orig else text-of (build/concat (reverse acc))
           Some end-pos ->
             let next-i = case dl of DlSpaceOrTagEnd -> end-pos; other2 -> end-pos + 1 in
             strip-tags-loop orig s (EscCtx StTag DlNone UpNone JsRegexp Nil AtNone el None) next-i False acc
 
 -- | Filter HTML attribute names (`_html_template_htmlnamefilter`).
-esc-html-name: List HtmlValue -> String
+esc-html-name: List Value -> String
 esc-html-name args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 3 then s
@@ -2722,11 +2723,11 @@ all-lower-alnum b i =
     else False
 
 -- | Drop interpolated content inside comments (`_html_template_commentescaper`).
-esc-comment: List HtmlValue -> String
+esc-comment: List Value -> String
 esc-comment args = ""
 
 -- | Filter URL schemes (`_html_template_urlfilter`), allowing `http:`, `https:`, `mailto:`, and relative URLs.
-esc-url-filter: List HtmlValue -> String
+esc-url-filter: List Value -> String
 esc-url-filter args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 6 then s
@@ -2745,21 +2746,21 @@ is-safe-url b = case find-byte b 58 0 of
       low == "http" || low == "https" || low == "mailto"
 
 -- | Normalize a URL substring (`_html_template_urlnormalizer`).
-esc-url-normalizer: List HtmlValue -> String
+esc-url-normalizer: List Value -> String
 esc-url-normalizer args = url-processor True args
 
 -- | Escape a URL query or fragment value (`_html_template_urlescaper`).
-esc-url-escaper: List HtmlValue -> String
+esc-url-escaper: List Value -> String
 esc-url-escaper args = url-processor False args
 
 -- | Normalize or percent-encode URL bytes, switching to normalization for trusted `HvSafeUrl`.
-url-processor: Bool -> List HtmlValue -> String
+url-processor: Bool -> List Value -> String
 url-processor norm args = case stringify-args args of
   (s, ct) -> text-of (process-url-bytes (to-bytes s) (norm || ct-id ct == 6))
 
 -- | Percent-encode URL bytes with lowercase `%xx`.
 process-url-bytes: Bytes -> Bool -> Bytes
-process-url-bytes b norm = bytes-concat (reverse (process-url-from b 0 norm Nil))
+process-url-bytes b norm = build/concat (reverse (process-url-from b 0 norm Nil))
 
 -- | Scan URL bytes from `i`, preserving unreserved (and reserved when `norm` is true) characters.
 #[diverges]
@@ -2774,7 +2775,7 @@ process-url-from b i norm acc =
         || (norm && is-url-norm-char c)
         || (norm && c == 37 && i + 2 < len b && is-hex (at b (i + 1)) && is-hex (at b (i + 2)))) in
     if keep then process-url-from b (i + 1) norm (Cons (slice b i (i + 1)) acc)
-    else process-url-from b (i + 1) norm (Cons (bytes-concat [to-bytes "%", pad-left-zeros (digits-of c 16 False) 2]) acc)
+    else process-url-from b (i + 1) norm (Cons (build/concat [to-bytes "%", pad-left-zeros (digits-of c 16 False) 2]) acc)
 
 -- | Report whether a byte is a reserved URL character preserved during URL normalization.
 is-url-norm-char: Nat -> Bool
@@ -2783,12 +2784,12 @@ is-url-norm-char c =
     || c == 58 || c == 59 || c == 61 || c == 63 || c == 64 || c == 91 || c == 93
 
 -- | Filter and escape a `srcset` attribute value (`_html_template_srcsetescaper`).
-esc-srcset: List HtmlValue -> String
+esc-srcset: List Value -> String
 esc-srcset args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 7 then s
     else if ct-id ct == 6 then text-of (replace-byte (process-url-bytes (to-bytes s) True) 44 (to-bytes "%2c"))
-    else text-of (bytes-concat (reverse (filter-srcset-from (to-bytes s) 0 Nil)))
+    else text-of (build/concat (reverse (filter-srcset-from (to-bytes s) 0 Nil)))
 
 -- | Split `srcset` bytes on `,` and filter each candidate entry.
 #[diverges]
@@ -2804,7 +2805,7 @@ filter-srcset-element b left right =
   let end = find-html-ws-bounded b start right in
   let url = slice b start end in
   if is-safe-url url && all-html-ws-or-alnum b end right then
-    bytes-concat [slice b left start, process-url-bytes url True, slice b end right]
+    build/concat [slice b left start, process-url-bytes url True, slice b end right]
   else to-bytes (string/concat "#" filter-failsafe)
 
 -- | Advance past HTML whitespace within `[i, right)`.
@@ -2824,7 +2825,7 @@ all-html-ws-or-alnum b i right =
 
 -- | Replace every occurrence of byte `needle` with `repl`.
 replace-byte: Bytes -> Nat -> Bytes -> Bytes
-replace-byte b needle repl = bytes-concat (reverse (replace-byte-from b 0 needle repl Nil))
+replace-byte b needle repl = build/concat (reverse (replace-byte-from b 0 needle repl Nil))
 
 -- | Loop replacing `needle` bytes from offset `i`.
 #[diverges]
@@ -2834,7 +2835,7 @@ replace-byte-from b i needle repl acc = case find-byte b needle i of
   Some k -> replace-byte-from b (k + 1) needle repl (Cons repl (Cons (slice b i k) acc))
 
 -- | Escape a value as a safe JavaScript expression (`_html_template_jsvalescaper`).
-esc-js-val: List HtmlValue -> String
+esc-js-val: List Value -> String
 esc-js-val args = case args of
   Cons x rest -> (case rest of
     Nil -> case x of
@@ -2845,14 +2846,14 @@ esc-js-val args = case args of
   Nil -> " \"\" "
 
 -- | Marshal an `HtmlValue` to JS-safe JSON, adding space padding when first or last byte is a JS identifier part.
-encode-js-json: HtmlValue -> String
+encode-js-json: Value -> String
 encode-js-json v = case json-encode-value v of
   Err msg -> concat-all [" /* ", sanitize-js-comment-err msg, " */null "]
   Ok raw ->
     if len raw == 0 then " null "
     else
       let pad = is-js-ident-part (at raw 0) || is-js-ident-part (at raw (minus (len raw) 1)) in
-      if pad then text-of (bytes-concat [to-bytes " ", raw, to-bytes " "])
+      if pad then text-of (build/concat [to-bytes " ", raw, to-bytes " "])
       else text-of raw
 
 -- | Neutralize `*/`, `<!--`, `<script`, and `</script` inside a JSON error comment.
@@ -2862,7 +2863,7 @@ sanitize-js-comment-err s =
 
 -- | Replace all occurrences of `needle` with `repl`.
 replace-bytes-seq: Bytes -> Bytes -> Bytes -> Bytes
-replace-bytes-seq s needle repl = bytes-concat (reverse (replace-seq-from s 0 needle repl Nil))
+replace-bytes-seq s needle repl = build/concat (reverse (replace-seq-from s 0 needle repl Nil))
 
 -- | Loop replacing `needle` from offset `i`.
 #[diverges]
@@ -2872,7 +2873,7 @@ replace-seq-from s i needle repl acc = case find-bytes s needle i of
   Some k -> replace-seq-from s (k + len needle) needle repl (Cons repl (Cons (slice s i k) acc))
 
 -- | Encode an `HtmlValue` as HTML-safe JSON bytes (`<`, `>`, `&`, U+2028, U+2029 escaped).
-json-encode-value: HtmlValue -> Result String Bytes
+json-encode-value: Value -> Result String Bytes
 json-encode-value v = case v of
   HvTemplate tv -> json-encode-tv tv
   HvSafeHtml s -> Ok (json-encode-str (to-bytes s))
@@ -2888,13 +2889,13 @@ json-encode-value v = case v of
   HvMapEnd -> Ok (to-bytes "{}")
 
 -- | Encode a `TemplateValue` as HTML-safe JSON bytes.
-json-encode-tv: TemplateValue -> Result String Bytes
+json-encode-tv: template/Value -> Result String Bytes
 json-encode-tv tv = case tv of
   TvNil -> Ok (to-bytes "null")
   TvBool b -> Ok (to-bytes (if b then "true" else "false"))
   TvInt n -> Ok (to-bytes (int-to-string n))
   TvFloat f ->
-    let txt = template-sprintf "%v" [TvFloat f] in
+    let txt = sprintf "%v" [TvFloat f] in
     let s = text-of txt in
     if s == "NaN" || s == "+Inf" || s == "-Inf" then Err (string/concat "json: unsupported value: " s)
     else Ok txt
@@ -2905,40 +2906,40 @@ json-encode-tv tv = case tv of
   TvMapEnd -> Ok (to-bytes "{}")
 
 -- | Encode an `HvList` spine as a JSON array.
-json-encode-hlist: HtmlValue -> List Bytes -> Result String Bytes
+json-encode-hlist: Value -> List Bytes -> Result String Bytes
 json-encode-hlist v acc = case v of
   HvList x rest -> case json-encode-value x of
     Err e -> Err e
     Ok item -> json-encode-hlist rest (Cons item acc)
-  other -> Ok (bytes-concat [to-bytes "[", bytes-join (reverse acc) (to-bytes ","), to-bytes "]"])
+  other -> Ok (build/concat [to-bytes "[", build/join (reverse acc) (to-bytes ","), to-bytes "]"])
 
 -- | Encode a `TvList` spine as a JSON array.
-json-encode-tvlist: TemplateValue -> List Bytes -> Result String Bytes
+json-encode-tvlist: template/Value -> List Bytes -> Result String Bytes
 json-encode-tvlist v acc = case v of
   TvList x rest -> case json-encode-tv x of
     Err e -> Err e
     Ok item -> json-encode-tvlist rest (Cons item acc)
-  other -> Ok (bytes-concat [to-bytes "[", bytes-join (reverse acc) (to-bytes ","), to-bytes "]"])
+  other -> Ok (build/concat [to-bytes "[", build/join (reverse acc) (to-bytes ","), to-bytes "]"])
 
 -- | Encode a sorted `HvMap` spine as a JSON object.
-json-encode-hmap: HtmlValue -> List Bytes -> Result String Bytes
+json-encode-hmap: Value -> List Bytes -> Result String Bytes
 json-encode-hmap v acc = case v of
   HvMap k x rest -> case json-encode-value x of
     Err e -> Err e
-    Ok val -> json-encode-hmap rest (Cons (bytes-concat [json-encode-str (to-bytes k), to-bytes ":", val]) acc)
-  other -> Ok (bytes-concat [to-bytes "{", bytes-join (reverse acc) (to-bytes ","), to-bytes "}"])
+    Ok val -> json-encode-hmap rest (Cons (build/concat [json-encode-str (to-bytes k), to-bytes ":", val]) acc)
+  other -> Ok (build/concat [to-bytes "{", build/join (reverse acc) (to-bytes ","), to-bytes "}"])
 
 -- | Encode a sorted `TvMap` spine as a JSON object.
-json-encode-tvmap: TemplateValue -> List Bytes -> Result String Bytes
+json-encode-tvmap: template/Value -> List Bytes -> Result String Bytes
 json-encode-tvmap v acc = case v of
   TvMap k x rest -> case json-encode-tv x of
     Err e -> Err e
-    Ok val -> json-encode-tvmap rest (Cons (bytes-concat [json-encode-str (to-bytes k), to-bytes ":", val]) acc)
-  other -> Ok (bytes-concat [to-bytes "{", bytes-join (reverse acc) (to-bytes ","), to-bytes "}"])
+    Ok val -> json-encode-tvmap rest (Cons (build/concat [json-encode-str (to-bytes k), to-bytes ":", val]) acc)
+  other -> Ok (build/concat [to-bytes "{", build/join (reverse acc) (to-bytes ","), to-bytes "}"])
 
 -- | Encode UTF-8 bytes as a double-quoted JSON string with `<`, `>`, `&`, U+2028, and U+2029 escaped.
 json-encode-str: Bytes -> Bytes
-json-encode-str b = bytes-concat [to-bytes "\"", bytes-concat (reverse (json-str-from b 0 Nil)), to-bytes "\""]
+json-encode-str b = build/concat [to-bytes "\"", build/concat (reverse (json-str-from b 0 Nil)), to-bytes "\""]
 
 -- | Scan UTF-8 scalars for JSON string encoding.
 #[diverges]
@@ -2961,22 +2962,22 @@ json-str-from b i acc =
         else if r == 38 then to-bytes "\\u0026"
         else if r == 8232 then to-bytes "\\u2028"
         else if r == 8233 then to-bytes "\\u2029"
-        else if r < 32 then bytes-concat [to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
+        else if r < 32 then build/concat [to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
         else slice b i (i + rlen)) in
       json-str-from b (i + rlen) (Cons piece acc)
 
 -- | Escape for JavaScript quoted string literals (`_html_template_jsstrescaper`).
-esc-js-str: List HtmlValue -> String
+esc-js-str: List Value -> String
 esc-js-str args = case stringify-args args of
   (s, ct) -> js-replace-str s (if ct-id ct == 5 then (1: Nat) else 0)
 
 -- | Escape for JavaScript template literals (`_html_template_jstmpllitescaper`).
-esc-js-tmpl: List HtmlValue -> String
+esc-js-tmpl: List Value -> String
 esc-js-tmpl args = case stringify-args args of
   (s, ct) -> js-replace-str s 2
 
 -- | Escape for JavaScript regular expression literals (`_html_template_jsregexpescaper`).
-esc-js-regexp: List HtmlValue -> String
+esc-js-regexp: List Value -> String
 esc-js-regexp args = case stringify-args args of
   (s, ct) ->
     let out = js-replace-str s 3 in
@@ -2984,7 +2985,7 @@ esc-js-regexp args = case stringify-args args of
 
 -- | Apply JavaScript string/template/regexp replacement table (mode: 0=str, 1=normStr, 2=tmplLit, 3=regexp).
 js-replace-str: String -> Nat -> String
-js-replace-str s mode = text-of (bytes-concat (reverse (js-replace-from (to-bytes s) 0 mode Nil)))
+js-replace-str s mode = text-of (build/concat (reverse (js-replace-from (to-bytes s) 0 mode Nil)))
 
 -- | Scan UTF-8 scalars in `b` and emit JS string/regexp escapes.
 #[diverges]
@@ -3028,12 +3029,12 @@ js-low-unicode r =
   else if r == 10 then to-bytes "\\n"
   else if r == 12 then to-bytes "\\f"
   else if r == 13 then to-bytes "\\r"
-  else bytes-concat [to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
+  else build/concat [to-bytes "\\u00", pad-left-zeros (digits-of r 16 False) 2]
 
 -- | Escape HTML and CSS special characters using `\hex` escapes (`_html_template_cssescaper`).
-esc-css-str: List HtmlValue -> String
+esc-css-str: List Value -> String
 esc-css-str args = case stringify-args args of
-  (s, ct) -> text-of (bytes-concat (reverse (css-esc-from (to-bytes s) 0 Nil)))
+  (s, ct) -> text-of (build/concat (reverse (css-esc-from (to-bytes s) 0 Nil)))
 
 -- | Scan UTF-8 scalars for CSS string escaping, appending a space after hex escapes when required.
 #[diverges]
@@ -3049,7 +3050,7 @@ css-esc-from b i acc =
       Some repl ->
         let next-i = i + step in
         let need-space = bool/not (r == 92) && (next-i >= len b || is-hex (at b next-i) || is-html-ws (at b next-i)) in
-        let piece = if need-space then bytes-concat [repl, to-bytes " "] else repl in
+        let piece = if need-space then build/concat [repl, to-bytes " "] else repl in
         css-esc-from b next-i (Cons piece acc)
 
 -- | CSS hex escape sequence for special characters.
@@ -3077,7 +3078,7 @@ css-rune-repl r =
   else None
 
 -- | Filter CSS property values (`_html_template_cssvaluefilter`), allowing safe values and rejecting injection vectors.
-esc-css-value: List HtmlValue -> String
+esc-css-value: List Value -> String
 esc-css-value args = case stringify-args args of
   (s, ct) ->
     if ct-id ct == 1 then s
@@ -3104,7 +3105,7 @@ check-css-value b i id-acc =
     else check-css-value b (i + 1) id-acc
 
 -- | Format arguments for rewritten predefined escaper calls (`_eval_args_`).
-esc-eval-args: List HtmlValue -> String
+esc-eval-args: List Value -> String
 esc-eval-args args = case args of
   Cons (HvTemplate (TvString s)) Nil -> s
   other -> text-of (sprint-html args)
@@ -3116,7 +3117,7 @@ esc-eval-args args = case args of
 -- | Runtime execution context: escaped templates, custom functions, missing-key mode, current name, and recursion depth.
 data ExecCtx
   -- | Fields in the order listed above.
-  | ExecCtx: List (String, Node) -> List (String, HtmlTemplateFunction) -> MissingKey -> String -> Nat -> ExecCtx
+  | ExecCtx: List (String, Node) -> List (String, Function) -> MissingKey -> String -> Nat -> ExecCtx
 
 -- | Control flow outcome after executing a node list.
 data Flow
@@ -3130,7 +3131,7 @@ data Flow
 -- | Execution result: reversed output chunks, active variable bindings, and control flow.
 data Run
   -- | Output chunks (reversed), variable bindings (innermost first), and flow state.
-  | Run: List Bytes -> List (String, HtmlValue) -> Flow -> Run
+  | Run: List Bytes -> List (String, Value) -> Flow -> Run
 
 -- | Report whether control flow continues sequentially.
 is-flow-next: Flow -> Bool
@@ -3138,7 +3139,7 @@ is-flow-next f = case f of FlowNext -> True; other -> False
 
 -- | Execute an escaped node spine with cursor `dot`, output accumulator, and variable stack.
 #[diverges]
-exec-nodes: ExecCtx -> Node -> HtmlValue -> List Bytes -> List (String, HtmlValue) -> Result String Run
+exec-nodes: ExecCtx -> Node -> Value -> List Bytes -> List (String, Value) -> Result String Run
 exec-nodes ctx node dot out vars = case node of
   NdEnd -> Ok (Run out vars FlowNext)
   NdText b next -> exec-nodes ctx next dot (Cons b out) vars
@@ -3147,10 +3148,10 @@ exec-nodes ctx node dot out vars = case node of
     Ok (v, vars2) -> exec-nodes ctx next dot (if declares p then out else Cons (print-html-value v) out) vars2)
   NdIf p body alt next -> (case eval-pipe ctx p dot vars of
     Err e -> Err e
-    Ok (v, vars2) -> scoped ctx next dot vars (exec-nodes ctx (if html-is-true v then body else alt) dot out vars2))
+    Ok (v, vars2) -> scoped ctx next dot vars (exec-nodes ctx (if is-true v then body else alt) dot out vars2))
   NdWith p body alt next -> (case eval-pipe ctx p dot vars of
     Err e -> Err e
-    Ok (v, vars2) -> scoped ctx next dot vars (if html-is-true v then exec-nodes ctx body v out vars2 else exec-nodes ctx alt dot out vars2))
+    Ok (v, vars2) -> scoped ctx next dot vars (if is-true v then exec-nodes ctx body v out vars2 else exec-nodes ctx alt dot out vars2))
   NdRange p body alt next -> (case eval-pipe-value ctx p dot vars of
     Err e -> Err e
     Ok v -> scoped ctx next dot vars (range-over ctx p body alt dot v out vars))
@@ -3161,7 +3162,7 @@ exec-nodes ctx node dot out vars = case node of
   NdContinue next -> Ok (Run out vars FlowContinue)
 
 -- | Restore variable scope after a nested block while preserving outer assignments and loop flow.
-scoped: ExecCtx -> Node -> HtmlValue -> List (String, HtmlValue) -> Result String Run -> Result String Run
+scoped: ExecCtx -> Node -> Value -> List (String, Value) -> Result String Run -> Result String Run
 scoped ctx next dot vars result = case result of
   Err e -> Err e
   Ok run -> case run of
@@ -3170,7 +3171,7 @@ scoped ctx next dot vars result = case result of
       if is-flow-next flow then exec-nodes ctx next dot out2 kept else Ok (Run out2 kept flow)
 
 -- | Pop inner variable bindings down to `n` entries.
-pop-to: List (String, HtmlValue) -> Nat -> List (String, HtmlValue)
+pop-to: List (String, Value) -> Nat -> List (String, Value)
 pop-to vars n = if length-nat vars <= n then vars else case vars of Nil -> Nil; Cons v rest -> pop-to rest n
 
 -- | Append reversed inner output chunks onto the outer reversed accumulator.
@@ -3186,7 +3187,7 @@ declares: Expr -> Bool
 declares p = case p of ExPipe decls assign cmds -> length-nat decls > 0; other -> False
 
 -- | Execute an associated (possibly context-mangled) template.
-call-template: ExecCtx -> String -> Expr -> HtmlValue -> List (String, HtmlValue) -> Result String (List Bytes)
+call-template: ExecCtx -> String -> Expr -> Value -> List (String, Value) -> Result String (List Bytes)
 call-template ctx name p dot vars = case ctx of
   ExecCtx ts fs mk current depth -> case lookup-node ts name of
     None -> Err (concat-all ["no such template \"", name, "\""])
@@ -3201,7 +3202,7 @@ call-template ctx name p dot vars = case ctx of
             Ok run -> case run of Run inner vars2 flow -> Ok inner
 
 -- | Iterate over lists, maps (in sorted key order), or positive integers in `range`.
-range-over: ExecCtx -> Expr -> Node -> Node -> HtmlValue -> HtmlValue -> List Bytes -> List (String, HtmlValue) -> Result String Run
+range-over: ExecCtx -> Expr -> Node -> Node -> Value -> Value -> List Bytes -> List (String, Value) -> Result String Run
 range-over ctx p body alt dot v out vars = case v of
   HvList x rest -> iterate-range ctx p body (h-items v 0 Nil) out vars
   HvMap k x rest -> iterate-range ctx p body (h-items v 0 Nil) out vars
@@ -3221,21 +3222,21 @@ range-over ctx p body alt dot v out vars = case v of
   other -> Err (string/concat "range can't iterate over " (sprint-one-html v))
 
 -- | Extract `(index/key, element)` pairs from an `HvList` or `HvMap`.
-h-items: HtmlValue -> Nat -> List (HtmlValue, HtmlValue) -> List (HtmlValue, HtmlValue)
+h-items: Value -> Nat -> List (Value, Value) -> List (Value, Value)
 h-items v i acc = case v of
   HvList x rest -> h-items rest (i + 1) (Cons (HvTemplate (TvInt (to-int i)), x) acc)
   HvMap k x rest -> h-items rest (i + 1) (Cons (HvTemplate (TvString k), x) acc)
   other -> reverse acc
 
 -- | Extract `(index/key, element)` pairs from a `TvList` or `TvMap`.
-tv-items: TemplateValue -> Nat -> List (HtmlValue, HtmlValue) -> List (HtmlValue, HtmlValue)
+tv-items: template/Value -> Nat -> List (Value, Value) -> List (Value, Value)
 tv-items v i acc = case v of
   TvList x rest -> tv-items rest (i + 1) (Cons (HvTemplate (TvInt (to-int i)), HvTemplate x) acc)
   TvMap k x rest -> tv-items rest (i + 1) (Cons (HvTemplate (TvString k), HvTemplate x) acc)
   other -> reverse acc
 
 -- | Build `(i, i)` integer pairs for `0 <= i < n`.
-counting: Int -> Int -> List (HtmlValue, HtmlValue) -> List (HtmlValue, HtmlValue)
+counting: Int -> Int -> List (Value, Value) -> List (Value, Value)
 counting i n acc = if i >= n then reverse acc else counting (add i 1) n (Cons (HvTemplate (TvInt i), HvTemplate (TvInt i)) acc)
 
 -- | Extract declared variable names from a pipeline.
@@ -3247,7 +3248,7 @@ is-assign: Expr -> Bool
 is-assign p = case p of ExPipe decls assign cmds -> assign; other -> False
 
 -- | Execute a `range` loop body across `(index, element)` pairs.
-iterate-range: ExecCtx -> Expr -> Node -> List (HtmlValue, HtmlValue) -> List Bytes -> List (String, HtmlValue) -> Result String Run
+iterate-range: ExecCtx -> Expr -> Node -> List (Value, Value) -> List Bytes -> List (String, Value) -> Result String Run
 iterate-range ctx p body pairs out vars = case pairs of
   Nil -> Ok (Run out vars FlowNext)
   Cons pair rest -> case pair of
@@ -3263,7 +3264,7 @@ iterate-range ctx p body pairs out vars = case pairs of
               other -> iterate-range ctx p body rest out2 kept
 
 -- | Bind one or two `range` iteration variables.
-bind-range: Expr -> HtmlValue -> HtmlValue -> List (String, HtmlValue) -> Result String (List (String, HtmlValue))
+bind-range: Expr -> Value -> Value -> List (String, Value) -> Result String (List (String, Value))
 bind-range p index elem vars = case decl-names p of
   Nil -> Ok vars
   Cons first rest -> case rest of
@@ -3271,20 +3272,20 @@ bind-range p index elem vars = case decl-names p of
     Cons second more -> if is-assign p then (case set-var vars first index of Err e -> Err e; Ok v2 -> set-var v2 second elem) else Ok (Cons (second, elem) (Cons (first, index) vars))
 
 -- | Update an existing variable binding in scope.
-set-var: List (String, HtmlValue) -> String -> HtmlValue -> Result String (List (String, HtmlValue))
+set-var: List (String, Value) -> String -> Value -> Result String (List (String, Value))
 set-var vars name value = case vars of
   Nil -> Err (string/concat "undefined variable: " name)
   Cons v rest -> case v of
     (n, old) -> if n == name then Ok (Cons (n, value) rest) else (case set-var rest name value of Err e -> Err e; Ok r -> Ok (Cons v r))
 
 -- | Look up a variable binding in scope.
-get-var: List (String, HtmlValue) -> String -> Result String HtmlValue
+get-var: List (String, Value) -> String -> Result String Value
 get-var vars name = case vars of
   Nil -> Err (string/concat "undefined variable: " name)
   Cons v rest -> case v of (n, value) -> if n == name then Ok value else get-var rest name
 
 -- | Evaluate a pipeline and apply its variable declarations or assignments.
-eval-pipe: ExecCtx -> Expr -> HtmlValue -> List (String, HtmlValue) -> Result String (HtmlValue, List (String, HtmlValue))
+eval-pipe: ExecCtx -> Expr -> Value -> List (String, Value) -> Result String (Value, List (String, Value))
 eval-pipe ctx p dot vars = case eval-pipe-value ctx p dot vars of
   Err e -> Err e
   Ok v -> case p of
@@ -3292,19 +3293,19 @@ eval-pipe ctx p dot vars = case eval-pipe-value ctx p dot vars of
     other -> Ok (v, vars)
 
 -- | Bind each variable in `decls` to `v`.
-bind-all: List String -> Bool -> HtmlValue -> List (String, HtmlValue) -> Result String (List (String, HtmlValue))
+bind-all: List String -> Bool -> Value -> List (String, Value) -> Result String (List (String, Value))
 bind-all decls assign v vars = case decls of
   Nil -> Ok vars
   Cons d rest -> if assign then (case set-var vars d v of Err e -> Err e; Ok vars2 -> bind-all rest assign v vars2) else bind-all rest assign v (Cons (d, v) vars)
 
 -- | Evaluate a pipeline's commands left-to-right, threading each output as the next stage's last argument.
-eval-pipe-value: ExecCtx -> Expr -> HtmlValue -> List (String, HtmlValue) -> Result String HtmlValue
+eval-pipe-value: ExecCtx -> Expr -> Value -> List (String, Value) -> Result String Value
 eval-pipe-value ctx p dot vars = case p of
   ExPipe decls assign cmds -> eval-cmds ctx cmds dot vars None
   other -> eval-arg ctx p dot vars
 
 -- | Fold command evaluation across a command spine.
-eval-cmds: ExecCtx -> Expr -> HtmlValue -> List (String, HtmlValue) -> Option HtmlValue -> Result String HtmlValue
+eval-cmds: ExecCtx -> Expr -> Value -> List (String, Value) -> Option Value -> Result String Value
 eval-cmds ctx cmds dot vars final = case cmds of
   ExCmd cmd rest -> (case eval-command ctx cmd dot vars final of Err e -> Err e; Ok v -> eval-cmds ctx rest dot vars (Some v))
   other -> case final of Some v -> Ok v; None -> Ok (HvTemplate TvNil)
@@ -3315,7 +3316,7 @@ operands e = case e of ExArg x rest -> Cons x (operands rest); other -> Nil
 
 -- | Evaluate one pipeline command.
 #[diverges]
-eval-command: ExecCtx -> Expr -> HtmlValue -> List (String, HtmlValue) -> Option HtmlValue -> Result String HtmlValue
+eval-command: ExecCtx -> Expr -> Value -> List (String, Value) -> Option Value -> Result String Value
 eval-command ctx cmd dot vars final = case operands cmd of
   Nil -> Err "empty command"
   Cons head args -> case head of
@@ -3326,7 +3327,7 @@ eval-command ctx cmd dot vars final = case operands cmd of
       else eval-arg ctx head dot vars
 
 -- | Report whether an `Option HtmlValue` holds a value.
-is-some-hv: Option HtmlValue -> Bool
+is-some-hv: Option Value -> Bool
 is-some-hv o = case o of Some v -> True; None -> False
 
 -- | Render an operand description for error messages.
@@ -3343,7 +3344,7 @@ join-names: List String -> String
 join-names fs = case fs of Nil -> ""; Cons f rest -> case rest of Nil -> f; Cons g more -> concat-all [f, ".", join-names rest]
 
 -- | Evaluate a single operand expression.
-eval-arg: ExecCtx -> Expr -> HtmlValue -> List (String, HtmlValue) -> Result String HtmlValue
+eval-arg: ExecCtx -> Expr -> Value -> List (String, Value) -> Result String Value
 eval-arg ctx e dot vars = case e of
   ExDot -> Ok dot
   ExNil -> Ok (HvTemplate TvNil)
@@ -3356,13 +3357,13 @@ eval-arg ctx e dot vars = case e of
   other -> Err "unexpected operand"
 
 -- | Follow a chain of `.field` lookups.
-eval-fields: ExecCtx -> HtmlValue -> List String -> Result String HtmlValue
+eval-fields: ExecCtx -> Value -> List String -> Result String Value
 eval-fields ctx v fs = case fs of
   Nil -> Ok v
   Cons f rest -> case eval-field ctx v f of Err e -> Err e; Ok next -> eval-fields ctx next rest
 
 -- | Look up a single map field according to the active `MissingKey` mode.
-eval-field: ExecCtx -> HtmlValue -> String -> Result String HtmlValue
+eval-field: ExecCtx -> Value -> String -> Result String Value
 eval-field ctx v name = case ctx of
   ExecCtx ts fs mk current depth -> case v of
     HvMap k x rest -> (case hmap-get v name of
@@ -3379,21 +3380,21 @@ eval-field ctx v name = case ctx of
     other -> Err (concat-all ["can't evaluate field ", name, " in type ", html-type-name v])
 
 -- | Handle a missing map entry or nil data lookup according to `MissingKey`.
-missing-key-result: MissingKey -> String -> Bool -> Result String HtmlValue
+missing-key-result: MissingKey -> String -> Bool -> Result String Value
 missing-key-result mk name is-nil = case mk of
   MissingKeyError -> Err (concat-all [if is-nil then "nil data; no entry for key \"" else "map has no entry for key \"", name, "\""])
   other -> Ok (HvTemplate TvNil)
 
 -- | Look up a key in an `HvMap` spine.
-hmap-get: HtmlValue -> String -> Option HtmlValue
+hmap-get: Value -> String -> Option Value
 hmap-get m k = case m of HvMap key value rest -> if key == k then Some value else hmap-get rest k; other -> None
 
 -- | Look up a key in a `TvMap` spine.
-tvmap-get: TemplateValue -> String -> Option TemplateValue
+tvmap-get: template/Value -> String -> Option template/Value
 tvmap-get m k = case m of TvMap key value rest -> if key == k then Some value else tvmap-get rest k; other -> None
 
 -- | Human-readable dynamic type name of an `HtmlValue`.
-html-type-name: HtmlValue -> String
+html-type-name: Value -> String
 html-type-name v = case v of
   HvSafeHtml s -> "template.HTML"
   HvSafeHtmlAttr s -> "template.HTMLAttr"
@@ -3419,7 +3420,7 @@ html-type-name v = case v of
 
 -- | Dispatch a function call: internal contextual escapers, user functions, lazy `and`/`or`, or builtins.
 #[diverges]
-call-func: ExecCtx -> String -> List Expr -> Option HtmlValue -> HtmlValue -> List (String, HtmlValue) -> Result String HtmlValue
+call-func: ExecCtx -> String -> List Expr -> Option Value -> Value -> List (String, Value) -> Result String Value
 call-func ctx name args final dot vars = case ctx of
   ExecCtx ts fs mk current depth ->
     if is-internal-escaper name then
@@ -3430,7 +3431,7 @@ call-func ctx name args final dot vars = case ctx of
       Some f -> (case eval-args ctx args dot vars Nil of
         Err e -> Err e
         Ok values -> case f of
-          HtmlTemplateFunction g -> case g (with-final values final) of
+          Function g -> case g (with-final values final) of
             Ok v -> Ok v
             Err message -> Err (concat-all ["error calling ", name, ": ", message]))
       None ->
@@ -3463,7 +3464,7 @@ is-internal-escaper name =
     || name == "_eval_args_"
 
 -- | Execute an internal contextual escaper function on evaluated arguments.
-run-internal-escaper: String -> List HtmlValue -> String
+run-internal-escaper: String -> List Value -> String
 run-internal-escaper name args =
   if name == "_html_template_htmlescaper" then esc-html args
   else if name == "_html_template_attrescaper" then esc-attr args
@@ -3484,31 +3485,31 @@ run-internal-escaper name args =
   else esc-eval-args args
 
 -- | Look up a user-registered function by name.
-lookup-func: List (String, HtmlTemplateFunction) -> String -> Option HtmlTemplateFunction
+lookup-func: List (String, Function) -> String -> Option Function
 lookup-func fs name = case fs of Nil -> None; Cons f rest -> case f of (n, g) -> if n == name then Some g else lookup-func rest name
 
 -- | Append an optional piped value as the final argument.
-with-final: List HtmlValue -> Option HtmlValue -> List HtmlValue
+with-final: List Value -> Option Value -> List Value
 with-final values final = case final of Some v -> append-hvals values (Cons v Nil); None -> values
 
 -- | Concatenate two lists of `HtmlValue`.
-append-hvals: List HtmlValue -> List HtmlValue -> List HtmlValue
+append-hvals: List Value -> List Value -> List Value
 append-hvals xs ys = case xs of Nil -> ys; Cons x rest -> Cons x (append-hvals rest ys)
 
 -- | Evaluate argument operands left-to-right.
 #[diverges]
-eval-args: ExecCtx -> List Expr -> HtmlValue -> List (String, HtmlValue) -> List HtmlValue -> Result String (List HtmlValue)
+eval-args: ExecCtx -> List Expr -> Value -> List (String, Value) -> List Value -> Result String (List Value)
 eval-args ctx args dot vars acc = case args of
   Nil -> Ok (reverse acc)
   Cons a rest -> case eval-arg ctx a dot vars of Err e -> Err e; Ok v -> eval-args ctx rest dot vars (Cons v acc)
 
 -- | Short-circuit evaluation for `and` and `or`.
 #[diverges]
-eval-lazy: ExecCtx -> Bool -> List Expr -> Option HtmlValue -> HtmlValue -> List (String, HtmlValue) -> HtmlValue -> Bool -> Result String HtmlValue
+eval-lazy: ExecCtx -> Bool -> List Expr -> Option Value -> Value -> List (String, Value) -> Value -> Bool -> Result String Value
 eval-lazy ctx conj args final dot vars last seen = case args of
   Cons a rest -> (case eval-arg ctx a dot vars of
     Err e -> Err e
-    Ok v -> if html-is-true v == bool/not conj then Ok v else eval-lazy ctx conj rest final dot vars v True)
+    Ok v -> if is-true v == bool/not conj then Ok v else eval-lazy ctx conj rest final dot vars v True)
   Nil -> case final of
     Some v -> Ok v
     None -> if seen then Ok last else Err (concat-all ["wrong number of args for ", if conj then "and" else "or", ": want at least 1 got 0"])
@@ -3518,9 +3519,9 @@ eval-lazy ctx conj args final dot vars last seen = case args of
 -- ---------------------------------------------------------------------
 
 -- | Evaluate a standard builtin function over `HtmlValue` arguments.
-eval-builtin: String -> List HtmlValue -> Result String HtmlValue
+eval-builtin: String -> List Value -> Result String Value
 eval-builtin name args =
-  if name == "not" then (case args of Cons x Nil -> Ok (HvTemplate (TvBool (bool/not (html-is-true x)))); other -> arity-err name 1 args)
+  if name == "not" then (case args of Cons x Nil -> Ok (HvTemplate (TvBool (bool/not (is-true x)))); other -> arity-err name 1 args)
   else if name == "len" then (case args of Cons x Nil -> length-of x; other -> arity-err name 1 args)
   else if name == "index" then (case args of Cons x rest -> index-all x rest; Nil -> Err "wrong number of args for index: want at least 1 got 0")
   else if name == "slice" then (case args of Cons x rest -> slice-hval x rest; Nil -> Err "wrong number of args for slice: want at least 1 got 0")
@@ -3528,19 +3529,19 @@ eval-builtin name args =
   else if name == "println" then Ok (HvTemplate (TvString (text-of (sprintln-html args))))
   else if name == "printf" then (case args of
     Cons f rest -> case unwrap-string f of
-      Some format -> Ok (HvTemplate (TvString (text-of (template-sprintf format (map html-to-template rest)))))
+      Some format -> Ok (HvTemplate (TvString (text-of (sprintf format (list/map to-template rest)))))
       None -> Err (string/concat "wrong type for value; expected string; got " (html-type-name f))
     Nil -> Err "wrong number of args for printf: want at least 1 got 0")
   else if name == "eq" then (case args of Cons x rest -> (case equal-any x rest of Err e -> Err e; Ok b -> Ok (HvTemplate (TvBool b))); Nil -> Err "missing argument for comparison")
   else if name == "ne" || name == "lt" || name == "le" || name == "gt" || name == "ge" then binary-cmp name args
-  else if name == "html" then Ok (HvTemplate (TvString (text-of (template-html-escape (to-bytes (escape-builtin-args args))))))
-  else if name == "js" then Ok (HvTemplate (TvString (text-of (template-js-escape (to-bytes (escape-builtin-args args))))))
-  else if name == "urlquery" then Ok (HvTemplate (TvString (text-of (template-url-query-escape (to-bytes (escape-builtin-args args))))))
+  else if name == "html" then Ok (HvTemplate (TvString (text-of (html-escape (to-bytes (escape-builtin-args args))))))
+  else if name == "js" then Ok (HvTemplate (TvString (text-of (js-escape (to-bytes (escape-builtin-args args))))))
+  else if name == "urlquery" then Ok (HvTemplate (TvString (text-of (url-query-escape (to-bytes (escape-builtin-args args))))))
   else if name == "call" then Err "call of nil"
   else Err (concat-all ["\"", name, "\" is not a defined function"])
 
 -- | Extract the string payload of a string or safe-string `HtmlValue`.
-unwrap-string: HtmlValue -> Option String
+unwrap-string: Value -> Option String
 unwrap-string v = case v of
   HvTemplate (TvString s) -> Some s
   HvSafeHtml s -> Some s
@@ -3553,17 +3554,17 @@ unwrap-string v = case v of
   other -> None
 
 -- | Format an arity mismatch error message.
-arity-err: String -> Nat -> List HtmlValue -> Result String HtmlValue
+arity-err: String -> Nat -> List Value -> Result String Value
 arity-err name want args = Err (concat-all ["wrong number of args for ", name, ": want ", nat-to-string want, " got ", nat-to-string (length-nat args)])
 
 -- | Evaluate a two-argument relational builtin (`ne`, `lt`, `le`, `gt`, `ge`).
-binary-cmp: String -> List HtmlValue -> Result String HtmlValue
+binary-cmp: String -> List Value -> Result String Value
 binary-cmp name args = case args of
   Cons x (Cons y Nil) -> case relation-cmp name x y of Err e -> Err e; Ok b -> Ok (HvTemplate (TvBool b))
   other -> arity-err name 2 args
 
 -- | Evaluate a relational comparison on two values.
-relation-cmp: String -> HtmlValue -> HtmlValue -> Result String Bool
+relation-cmp: String -> Value -> Value -> Result String Bool
 relation-cmp name x y =
   if name == "ne" then (case equal-hv x y of Err e -> Err e; Ok b -> Ok (bool/not b))
   else case less-hv x y of
@@ -3576,13 +3577,13 @@ relation-cmp name x y =
         Ok q -> if name == "le" then Ok (b || q) else Ok (bool/not (b || q))
 
 -- | Prepare input text for the `html`, `js`, and `urlquery` builtins.
-escape-builtin-args: List HtmlValue -> String
+escape-builtin-args: List Value -> String
 escape-builtin-args args = case args of
   Cons x Nil -> (case unwrap-string x of Some s -> s; None -> text-of (sprint-html args))
   other -> text-of (sprint-html args)
 
 -- | Compute `len` of a string (in bytes), list, or map.
-length-of: HtmlValue -> Result String HtmlValue
+length-of: Value -> Result String Value
 length-of v = case unwrap-string v of
   Some s -> Ok (HvTemplate (TvInt (to-int (byte-length s))))
   None -> case v of
@@ -3599,21 +3600,21 @@ length-of v = case unwrap-string v of
     other -> Err (string/concat "len of type " (html-type-name v))
 
 -- | Count elements in an `HvList` or `HvMap`.
-count-hv: HtmlValue -> Nat -> Nat
+count-hv: Value -> Nat -> Nat
 count-hv v n = case v of HvList x rest -> count-hv rest (n + 1); HvMap k x rest -> count-hv rest (n + 1); other -> n
 
 -- | Count elements in a `TvList` or `TvMap`.
-count-tv: TemplateValue -> Nat -> Nat
+count-tv: template/Value -> Nat -> Nat
 count-tv v n = case v of TvList x rest -> count-tv rest (n + 1); TvMap k x rest -> count-tv rest (n + 1); other -> n
 
 -- | Apply successive `index` lookups.
-index-all: HtmlValue -> List HtmlValue -> Result String HtmlValue
+index-all: Value -> List Value -> Result String Value
 index-all x idx = case idx of
   Nil -> Ok x
   Cons i rest -> case index-one x i of Err e -> Err e; Ok v -> index-all v rest
 
 -- | Perform one `index` lookup on a map or list.
-index-one: HtmlValue -> HtmlValue -> Result String HtmlValue
+index-one: Value -> Value -> Result String Value
 index-one x i = case x of
   HvMap k v rest -> case unwrap-string i of
     Some key -> (case hmap-get x key of Some found -> Ok found; None -> Ok (HvTemplate TvNil))
@@ -3637,27 +3638,27 @@ index-one x i = case x of
   other -> Err (string/concat "can't index item of type " (html-type-name x))
 
 -- | Bounds-checked list indexing on `HvList`.
-hlist-index: HtmlValue -> HtmlValue -> Result String HtmlValue
+hlist-index: Value -> Value -> Result String Value
 hlist-index x i = case i of
   HvTemplate (TvInt n) -> if n < 0 || n >= to-int (count-hv x 0) then Err (string/concat "index out of range: " (int-to-string n)) else Ok (nth-hv x (int-nat n))
   other -> Err (string/concat "cannot index slice/array with type " (html-type-name i))
 
 -- | Bounds-checked list indexing on `TvList`.
-tvlist-index: TemplateValue -> HtmlValue -> Result String HtmlValue
+tvlist-index: template/Value -> Value -> Result String Value
 tvlist-index x i = case i of
   HvTemplate (TvInt n) -> if n < 0 || n >= to-int (count-tv x 0) then Err (string/concat "index out of range: " (int-to-string n)) else Ok (HvTemplate (nth-tv x (int-nat n)))
   other -> Err (string/concat "cannot index slice/array with type " (html-type-name i))
 
 -- | Retrieve the `n`-th element of an `HvList`.
-nth-hv: HtmlValue -> Nat -> HtmlValue
+nth-hv: Value -> Nat -> Value
 nth-hv x n = case x of HvList v rest -> if n == 0 then v else nth-hv rest (n - 1); other -> HvTemplate TvNil
 
 -- | Retrieve the `n`-th element of a `TvList`.
-nth-tv: TemplateValue -> Nat -> TemplateValue
+nth-tv: template/Value -> Nat -> template/Value
 nth-tv x n = case x of TvList v rest -> if n == 0 then v else nth-tv rest (n - 1); other -> TvNil
 
 -- | Slice a string (by byte index) or list.
-slice-hval: HtmlValue -> List HtmlValue -> Result String HtmlValue
+slice-hval: Value -> List Value -> Result String Value
 slice-hval x idx =
   let size = (case unwrap-string x of
     Some s -> byte-length s
@@ -3673,17 +3674,17 @@ slice-hval x idx =
         if length-nat bounds > 2 then Err "cannot 3-index slice a string"
         else Ok (HvTemplate (TvString (text-of (slice (to-bytes s) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))))
       None -> case x of
-        HvList v rest -> Ok (html-list (take-range (hlist-values x) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))
+        HvList v rest -> Ok (list (take-range (hlist-values x) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))
         HvListEnd -> Ok HvListEnd
         HvTemplate tv -> case tv of
-          TvList v rest -> Ok (html-list (take-range (tvlist-values tv) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))
+          TvList v rest -> Ok (list (take-range (tvlist-values tv) (nth-nat bounds 0 0) (nth-nat bounds 1 size)))
           TvListEnd -> Ok HvListEnd
           TvNil -> Err "slice of untyped nil"
           other -> Err (string/concat "can't slice item of type " (html-type-name x))
         other -> Err (string/concat "can't slice item of type " (html-type-name x))
 
 -- | Validate non-decreasing slice bounds in `[0, size]`.
-slice-indices: List HtmlValue -> Nat -> List Nat -> Result String (List Nat)
+slice-indices: List Value -> Nat -> List Nat -> Result String (List Nat)
 slice-indices idx size acc = case idx of
   Nil -> if ordered-nats (reverse acc) then Ok (reverse acc) else Err "invalid slice index"
   Cons i rest -> case i of
@@ -3699,43 +3700,43 @@ nth-nat: List Nat -> Nat -> Nat -> Nat
 nth-nat xs n d = case xs of Nil -> d; Cons x rest -> if n == 0 then x else nth-nat rest (n - 1) d
 
 -- | Convert an `HvList` spine to a `List HtmlValue`.
-hlist-values: HtmlValue -> List HtmlValue
+hlist-values: Value -> List Value
 hlist-values v = case v of HvList x rest -> Cons x (hlist-values rest); other -> Nil
 
 -- | Convert a `TvList` spine to a `List HtmlValue`.
-tvlist-values: TemplateValue -> List HtmlValue
+tvlist-values: template/Value -> List Value
 tvlist-values v = case v of TvList x rest -> Cons (HvTemplate x) (tvlist-values rest); other -> Nil
 
 -- | Extract list elements in index range `[i, j)`.
-take-range: List HtmlValue -> Nat -> Nat -> List HtmlValue
+take-range: List Value -> Nat -> Nat -> List Value
 take-range xs i j = case xs of Nil -> Nil; Cons x rest -> if i > 0 then take-range rest (i - 1) (minus j 1) else if j == 0 then Nil else Cons x (take-range rest 0 (j - 1))
 
 -- | Check whether `x` equals any value in `ys`.
-equal-any: HtmlValue -> List HtmlValue -> Result String Bool
+equal-any: Value -> List Value -> Result String Bool
 equal-any x ys = case ys of
   Nil -> Ok False
   Cons y rest -> case equal-hv x y of Err e -> Err e; Ok b -> if b then Ok True else equal-any x rest
 
 -- | Equality comparison for basic `HtmlValue` operands.
-equal-hv: HtmlValue -> HtmlValue -> Result String Bool
-equal-hv x y = case html-to-template x of
-  TvNil -> (case html-to-template y of TvNil -> Ok True; other -> Ok False)
-  TvBool a -> (case html-to-template y of TvBool b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
-  TvInt a -> (case html-to-template y of TvInt b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
-  TvFloat a -> (case html-to-template y of TvFloat b -> Ok (feq-f64 a b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
-  TvString a -> (case html-to-template y of TvString b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
-  other -> (case html-to-template y of TvNil -> Ok False; other2 -> Err (string/concat "non-comparable type " (html-type-name x)))
+equal-hv: Value -> Value -> Result String Bool
+equal-hv x y = case to-template x of
+  TvNil -> (case to-template y of TvNil -> Ok True; other -> Ok False)
+  TvBool a -> (case to-template y of TvBool b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
+  TvInt a -> (case to-template y of TvInt b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
+  TvFloat a -> (case to-template y of TvFloat b -> Ok (feq-f64 a b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
+  TvString a -> (case to-template y of TvString b -> Ok (a == b); TvNil -> Ok False; other -> Err "incompatible types for comparison")
+  other -> (case to-template y of TvNil -> Ok False; other2 -> Err (string/concat "non-comparable type " (html-type-name x)))
 
 -- | Strict ordering comparison (`<`) for integers, floats, or strings.
-less-hv: HtmlValue -> HtmlValue -> Result String Bool
-less-hv x y = case html-to-template x of
-  TvInt a -> (case html-to-template y of TvInt b -> Ok (a < b); other -> bad-compare (html-to-template y))
-  TvFloat a -> (case html-to-template y of TvFloat b -> Ok (flt-f64 a b); other -> bad-compare (html-to-template y))
-  TvString a -> (case html-to-template y of TvString b -> Ok (lt-i64 (string/compare a b) 0); other -> bad-compare (html-to-template y))
+less-hv: Value -> Value -> Result String Bool
+less-hv x y = case to-template x of
+  TvInt a -> (case to-template y of TvInt b -> Ok (a < b); other -> bad-compare (to-template y))
+  TvFloat a -> (case to-template y of TvFloat b -> Ok (flt-f64 a b); other -> bad-compare (to-template y))
+  TvString a -> (case to-template y of TvString b -> Ok (lt-i64 (string/compare a b) 0); other -> bad-compare (to-template y))
   other -> Err "invalid type for comparison"
 
 -- | Produce a comparison type error.
-bad-compare: TemplateValue -> Result String Bool
+bad-compare: template/Value -> Result String Bool
 bad-compare y = case y of TvBool b -> Err "invalid type for comparison"; other -> Err "incompatible types for comparison"
 
 -- ---------------------------------------------------------------------
@@ -3743,23 +3744,23 @@ bad-compare y = case y of TvBool b -> Err "invalid type for comparison"; other -
 -- ---------------------------------------------------------------------
 
 -- | Render a final action result (`TvNil` prints `<no value>`, though escaped actions normally return `TvString`).
-print-html-value: HtmlValue -> Bytes
+print-html-value: Value -> Bytes
 print-html-value v = case v of
   HvTemplate TvNil -> to-bytes "<no value>"
   other -> to-bytes (sprint-one-html v)
 
 -- | Default textual representation of a single `HtmlValue`.
-sprint-one-html: HtmlValue -> String
+sprint-one-html: Value -> String
 sprint-one-html v = case unwrap-string v of
   Some s -> s
-  None -> text-of (template-sprintf "%v" [html-to-template v])
+  None -> text-of (sprintf "%v" [to-template v])
 
 -- | Print values with a space inserted between adjacent non-string operands.
-sprint-html: List HtmlValue -> Bytes
-sprint-html args = bytes-concat (sprint-html-from args False True Nil)
+sprint-html: List Value -> Bytes
+sprint-html args = build/concat (sprint-html-from args False True Nil)
 
 -- | Accumulate printed pieces for `sprint-html`.
-sprint-html-from: List HtmlValue -> Bool -> Bool -> List Bytes -> List Bytes
+sprint-html-from: List Value -> Bool -> Bool -> List Bytes -> List Bytes
 sprint-html-from args previous first acc = case args of
   Nil -> reverse acc
   Cons x rest ->
@@ -3768,15 +3769,15 @@ sprint-html-from args previous first acc = case args of
     sprint-html-from rest current False (Cons (to-bytes (sprint-one-html x)) spaced)
 
 -- | Report whether an `HtmlValue` is a plain or safe string.
-is-string-hv: HtmlValue -> Bool
+is-string-hv: Value -> Bool
 is-string-hv v = case unwrap-string v of Some s -> True; None -> False
 
 -- | Print values separated by spaces followed by a newline.
-sprintln-html: List HtmlValue -> Bytes
-sprintln-html args = bytes-concat [bytes-join (map default-html-bytes args) (to-bytes " "), to-bytes "\n"]
+sprintln-html: List Value -> Bytes
+sprintln-html args = build/concat [build/join (list/map default-html-bytes args) (to-bytes " "), to-bytes "\n"]
 
 -- | Default formatted bytes of an `HtmlValue`.
-default-html-bytes: HtmlValue -> Bytes
+default-html-bytes: Value -> Bytes
 default-html-bytes v = to-bytes (sprint-one-html v)
 
 -- ---------------------------------------------------------------------
@@ -3789,7 +3790,7 @@ int-nat n = case checked-to-i64 n of Some k -> if 0 <= k then nat/from-i64 k els
 
 -- | Allocate an empty `Bytes` buffer.
 no-bytes: Unit -> Bytes
-no-bytes unit = new 0
+no-bytes unit = bytes/new 0
 
 -- | Checked byte read returning 0 when out of bounds.
 at: Bytes -> Nat -> Nat
@@ -3803,12 +3804,12 @@ minus a b = if b <= a then a - b else 0
 slice: Bytes -> Nat -> Nat -> Bytes
 slice s a b =
   let n = minus b a in
-  let out = new n in
+  let out = bytes/new n in
   if a + n <= len s then let copied = copy-range out s 0 a n in out else out
 
 -- | Construct a `Bytes` buffer from a list of byte values.
 from-list: List Nat -> Bytes
-from-list values = let out = new (length-nat values) in let filled = fill-bytes out 0 values in out
+from-list values = let out = bytes/new (length-nat values) in let filled = fill-bytes out 0 values in out
 
 -- | Populate a `Bytes` buffer from offset `i`.
 fill-bytes: Bytes -> Nat -> List Nat -> Unit
@@ -3824,7 +3825,7 @@ text-of b = case from-bytes b of Some t -> t; None -> text-of (repair-utf8 b 0 N
 -- | Replace invalid UTF-8 sequences with U+FFFD.
 repair-utf8: Bytes -> Nat -> List Bytes -> Bytes
 repair-utf8 b i acc =
-  if i >= len b then bytes-concat (reverse acc)
+  if i >= len b then build/concat (reverse acc)
   else let n = rune-size b i in if n == 0 then repair-utf8 b (i + 1) (Cons (encode-rune 65533) acc) else repair-utf8 b (i + n) (Cons (slice b i (i + n)) acc)
 
 -- | Report whether a byte is ASCII template whitespace (` `, `\t`, `\r`, `\n`).
@@ -3934,7 +3935,7 @@ digit-list n base upper acc =
 
 -- | Left-pad byte buffer `b` with ASCII `'0'` to width `n`.
 pad-left-zeros: Bytes -> Nat -> Bytes
-pad-left-zeros b n = if len b >= n then b else bytes-concat [bytes-repeat (case nat/checked-to-i64 (minus n (len b)) of Some k -> if 0 <= k then wrapping-i64-to-u64 k else 0; None -> 0) (to-bytes "0"), b]
+pad-left-zeros b n = if len b >= n then b else build/concat [build/repeat (case nat/checked-to-i64 (minus n (len b)) of Some k -> if 0 <= k then wrapping-i64-to-u64 k else 0; None -> 0) (to-bytes "0"), b]
 
 -- | Length in bytes of the valid UTF-8 sequence starting at `i` (1 to 4), or 0 if invalid.
 rune-size: Bytes -> Nat -> Nat

@@ -556,7 +556,7 @@ fn reflection_reads_see_only_another_packages_exports() {
         "'Lib/Abs True",
         "'Lib/Pub True",
         "'Lib/Rec True",
-        "'crypto/des/DesCipher True",
+        "'crypto/des/Cipher True",
     ];
     let expected: Vec<String> =
         ["package", "world"].iter().flat_map(|scope| exported_types.iter().map(move |row| format!("\"{scope}\" {row}"))).collect();

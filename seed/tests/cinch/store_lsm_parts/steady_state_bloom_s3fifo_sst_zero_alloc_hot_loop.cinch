@@ -4,7 +4,10 @@ import data/machine
 import engine/types
 import prim/atomic
 import store/lsm/bloom
-import store/lsm/buffer-pool
+import store/lsm/buffer-pool (
+  status-hit, S3FifoPool, s3fifo-pool-is-valid, s3fifo-pool-new, s3fifo-pool-destroy, pin-hit, pin,
+  unpin, sst-status-found, SstBlockBuilder, sst-block-builder-is-valid, sst-block-builder-new,
+  sst-block-builder-destroy, sst-block-builder-add-raw, sst-block-builder-finish, sst-block-get-raw)
 
 #[no-alloc]
 write-sst-key: I64 -> U32 -> [MVar] Unit
@@ -29,7 +32,7 @@ setup-bloom bf key-buf i n =
   if ge-u32 i n then ()
   else do
     _w <- write-sst-key key-buf i
-    _a <- bloom-add-raw bf key-buf 24
+    _a <- add-raw bf key-buf 24
     setup-bloom bf key-buf (wrapping-add-u32 i 1) n
 
 #[no-alloc]
@@ -37,8 +40,8 @@ setup-pool: S3FifoPool -> U32 -> U32 -> [MVar] Unit
 setup-pool pool i n =
   if ge-u32 i n then ()
   else do
-    r <- pool-pin pool 1 i
-    _u <- pool-unpin pool r.pin-frame-idx (eq-u32 0 1)
+    r <- pin pool 1 i
+    _u <- unpin pool r.pin-frame-idx (eq-u32 0 1)
     setup-pool pool (wrapping-add-u32 i 1) n
 
 #[no-alloc]
@@ -59,7 +62,7 @@ hot-bloom100k bf key-buf i limit hits =
   else do
     let k = rem-u32 i 200
     _w <- write-sst-key key-buf k
-    ok <- bloom-may-contain-raw bf key-buf 24
+    ok <- may-contain-raw bf key-buf 24
     let next-hits = if ok then wrapping-add-u32 hits 1 else hits
     hot-bloom100k bf key-buf (wrapping-add-u32 i 1) limit next-hits
 
@@ -70,9 +73,9 @@ hot-s3fifo50k pool i limit hits =
   if ge-u32 i limit then hits
   else do
     let pid = bit-and-u32 i 63
-    r <- pool-pin-hit pool 1 pid
-    if eq-u32 r.pin-status pool-status-hit then do
-        _u <- pool-unpin pool r.pin-frame-idx (eq-u32 0 1)
+    r <- pin-hit pool 1 pid
+    if eq-u32 r.pin-status status-hit then do
+        _u <- unpin pool r.pin-frame-idx (eq-u32 0 1)
         hot-s3fifo50k pool (wrapping-add-u32 i 1) limit (wrapping-add-u32 hits 1)
       else
         hot-s3fifo50k pool (wrapping-add-u32 i 1) limit hits
@@ -93,10 +96,10 @@ hot-sst25k blk key-buf i limit found =
 
 main: [IO, MVar] Int
 main = do
-  bf <- bloom-create 2000 10
+  bf <- create 2000 10
   pool <- s3fifo-pool-new 64
   dma <- engine-dma-alloc 8192 4096
-  if not (bloom-is-valid bf) || not (s3fifo-pool-is-valid pool) || eq-u64 dma 0 then 99
+  if not (is-valid bf) || not (s3fifo-pool-is-valid pool) || eq-u64 dma 0 then 99
     else do
       let blk = wrapping-u64-to-i64 dma
       let key-buf = wrapping-add-i64 blk 4096
@@ -104,7 +107,7 @@ main = do
       bld <- sst-block-builder-new blk
       case sst-block-builder-is-valid bld of
         False -> do
-          _0 <- bloom-destroy bf
+          _0 <- destroy bf
           _1 <- s3fifo-pool-destroy pool
           _2 <- engine-dma-free dma 8192
           98
@@ -127,7 +130,7 @@ main = do
           allocs <- engine-thread-alloc-count ()
           atomic-rcs <- engine-thread-atomic-rc-count ()
 
-          _d0 <- bloom-destroy bf
+          _d0 <- destroy bf
           _d1 <- s3fifo-pool-destroy pool
           _d2 <- engine-dma-free dma 8192
           if ne-u32 n-bloom 100000 then 10

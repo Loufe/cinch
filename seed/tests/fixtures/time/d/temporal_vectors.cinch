@@ -8,6 +8,8 @@
 -- total and compare with a plain relativeTo, and round on the three
 -- value types. (Temporal's `x.since(y, options)` is `x-since-with
 -- options x y`.)
+import data/time/span as span
+import data/time/arithmetic as arithmetic
 import data/machine
 import data/wide
 import data/option
@@ -15,11 +17,22 @@ import data/result hiding (from, map)
 import data/ordering
 import relation/eq
 import relation/ord
-import data/time/unit
-import data/time/duration
-import data/time/timestamp
-import data/time/span
-import data/time/arithmetic
+import data/time/unit (
+  TimeUnit, Year, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond,
+  RoundMode, Ceil, Floor, Expand, Trunc, HalfCeil, HalfFloor, HalfExpand, HalfTrunc, HalfEven,
+  with-largest, with-smallest, with-increment, with-mode)
+import data/time/duration as duration
+import data/time/timestamp (Timestamp, epoch, from-unix-seconds-and-nanos)
+import data/time/span (
+  Span, Class, Clock, Calendar, Error, SignConflict, UnitLimit, NeedsAnchor, BadUnits, BadIncrement,
+  OutOfRange, from-units, clock-from-units, years, months, weeks, days, hours, minutes, seconds,
+  milliseconds, microseconds, nanoseconds, to-calendar, balance-relative, span-round-relative, total,
+  total-relative, compare-relative)
+import data/time/arithmetic (
+  date-add-span, date-sub-span, datetime-add-span, datetime-sub-span, add-span-wrapping, Difference,
+  difference-default, date-until-with, date-since-with, datetime-until-with, datetime-since-with,
+  until-with, since-with, timestamp-until-span-with, timestamp-since-span-with, Round, round-default,
+  datetime-round, timestamp-round)
 import data/time/date (Date)
 import data/time/date as D
 import data/time/time-of-day (TimeOfDay)
@@ -31,11 +44,11 @@ import data/time/date-time as DT
 -- below expects.
 ymd: I64 -> I64 -> I64 -> Date
 ymd y m d = case D/date y m d of
-  None -> D/min-date
+  None -> D/min
   Some x -> x
 
 tod: I64 -> I64 -> I64 -> I64 -> TimeOfDay
-tod h m s ns = case T/time-of-day-checked h m s ns of
+tod h m s ns = case T/checked h m s ns of
   None -> T/midnight
   Some t -> t
 
@@ -43,68 +56,68 @@ at: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> DateTime
 at y mo d h mi s ns = DT/datetime (ymd y mo d) (tod h mi s ns)
 
 ts: I64 -> I64 -> Timestamp
-ts secs nanos = case timestamp-from-unix-seconds-and-nanos secs nanos of
-  None -> timestamp-epoch
+ts secs nanos = case from-unix-seconds-and-nanos secs nanos of
+  None -> epoch
   Some t -> t
 
 -- A span from its ten signed units (years down to nanoseconds), and
 -- a clock span from its six.
 sp: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Calendar
-sp y mo w d h mi s ms us ns = case span-from-units y mo w d h mi s ms us ns of
-  Err _ -> span-to-calendar span-zero
+sp y mo w d h mi s ms us ns = case from-units y mo w d h mi s ms us ns of
+  Err _ -> to-calendar span/zero
   Ok x -> x
 
 ck: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Span Clock
-ck h mi s ms us ns = case span-clock-from-units h mi s ms us ns of
-  Err _ -> span-zero
+ck h mi s ms us ns = case clock-from-units h mi s ms us ns of
+  Err _ -> span/zero
   Ok x -> x
 
-fields: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+fields: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 fields x y mo w d h mi s ms us ns =
-  span-years x == y && span-months x == mo && span-weeks x == w && span-days x == d
-  && span-hours x == h && span-minutes x == mi && span-seconds x == s
-  && span-milliseconds x == ms && span-microseconds x == us && span-nanoseconds x == ns
+  years x == y && months x == mo && weeks x == w && days x == d
+  && hours x == h && minutes x == mi && seconds x == s
+  && milliseconds x == ms && microseconds x == us && nanoseconds x == ns
 
 -- The six clock fields, the calendar fields being zero.
-clock: forall (c: SpanClass). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+clock: forall (c: Class). Span c -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 clock x h mi s ms us ns = fields x 0 0 0 0 h mi s ms us ns
 
-sp-is: forall (c: SpanClass). Result SpanError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+sp-is: forall (c: Class). Result Error (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 sp-is r y mo w d h mi s ms us ns = case r of
   Err _ -> False
   Ok x -> fields x y mo w d h mi s ms us ns
 
-ck-is: forall (c: SpanClass). Result SpanError (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+ck-is: forall (c: Class). Result Error (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 ck-is r h mi s ms us ns = sp-is r 0 0 0 0 h mi s ms us ns
 
-some-is: forall (c: SpanClass). Option (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+some-is: forall (c: Class). Option (Span c) -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 some-is o y mo w d h mi s ms us ns = case o of
   None -> False
   Some x -> fields x y mo w d h mi s ms us ns
 
-no-span: forall (c: SpanClass). Option (Span c) -> Bool
+no-span: forall (c: Class). Option (Span c) -> Bool
 no-span o = case o of
   None -> True
   Some _ -> False
 
 -- The refusals by number: 1 sign conflict, 2 unit limit, 3 needs
 -- anchor, 4 bad units, 5 bad increment, 6 out of range.
-code: SpanError -> I64
+code: Error -> I64
 code e = case e of
-  SpanSignConflict -> 1
-  SpanUnitLimit -> 2
-  SpanNeedsAnchor -> 3
-  SpanBadUnits -> 4
-  SpanBadIncrement -> 5
-  SpanOutOfRange -> 6
+  SignConflict -> 1
+  UnitLimit -> 2
+  NeedsAnchor -> 3
+  BadUnits -> 4
+  BadIncrement -> 5
+  OutOfRange -> 6
 
-err-is: forall a. Result SpanError a -> I64 -> Bool
+err-is: forall a. Result Error a -> I64 -> Bool
 err-is r want = case r of
   Err e -> code e == want
   Ok _ -> False
 
 -- Refused, whatever the reason.
-sp-err: forall (c: SpanClass). Result SpanError (Span c) -> Bool
+sp-err: forall (c: Class). Result Error (Span c) -> Bool
 sp-err r = case r of
   Err _ -> True
   Ok _ -> False
@@ -129,30 +142,30 @@ no-datetime o = case o of
   None -> True
   Some _ -> False
 
-dtr-is: Result SpanError DateTime -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
+dtr-is: Result Error DateTime -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool
 dtr-is o y mo d h mi s ns = case o of
   Err _ -> False
   Ok x -> x == at y mo d h mi s ns
 
-tr-is: Result SpanError TimeOfDay -> I64 -> I64 -> I64 -> I64 -> Bool
+tr-is: Result Error TimeOfDay -> I64 -> I64 -> I64 -> I64 -> Bool
 tr-is o h mi s ns = case o of
   Err _ -> False
   Ok x -> x == tod h mi s ns
 
-tsr-is: Result SpanError Timestamp -> I64 -> I64 -> Bool
+tsr-is: Result Error Timestamp -> I64 -> I64 -> Bool
 tsr-is o secs nanos = case o of
   Err _ -> False
   Ok x -> x == ts secs nanos
 
 -- An exact total: the reduced numerator and denominator.
-ratio-is: Result SpanError (I128, I128) -> I64 -> I64 -> Bool
+ratio-is: Result Error (I128, I128) -> I64 -> I64 -> Bool
 ratio-is r n d = case r of
   Err _ -> False
   Ok pair -> case pair of
     (a, b) -> eq-i128 a (i64-to-i128 n) && eq-i128 b (i64-to-i128 d)
 
 -- A total within one millionth of the reference's float.
-tot-is: Result SpanError (I128, I128) -> I64 -> Bool
+tot-is: Result Error (I128, I128) -> I64 -> Bool
 tot-is r want = case r of
   Err _ -> False
   Ok pair -> case pair of
@@ -162,7 +175,7 @@ tot-is r want = case r of
         let diff = wrapping-sub-i128 q (i64-to-i128 want) in
         le-i128 diff 1 && ge-i128 diff (-1)
 
-ord-is: Result SpanError Ordering -> I64 -> Bool
+ord-is: Result Error Ordering -> I64 -> Bool
 ord-is r want = case r of
   Err _ -> False
   Ok o -> order-is o want
@@ -176,8 +189,8 @@ order-is o want = case o of
 df: TimeUnit -> TimeUnit -> I64 -> RoundMode -> Difference
 df l s i m = with-largest l (with-smallest s (with-increment i (with-mode m difference-default)))
 
-sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> SpanRound
-sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span-round-default)))
+sr: TimeUnit -> TimeUnit -> I64 -> RoundMode -> span/Round
+sr l s i m = with-largest l (with-smallest s (with-increment i (with-mode m span/round-default)))
 
 rd: TimeUnit -> I64 -> RoundMode -> Round
 rd s i m = with-smallest s (with-increment i (with-mode m round-default))
@@ -205,10 +218,10 @@ check-add =
      && dt-is (datetime-add-span (sp 0 0 0 14 76 0 0 0 0 0) (at 2011 1 30 19 21 51 227914850)) 2011 2 16 23 21 51 227914850
      && dt-is (datetime-add-span (sp (-1) 0 0 (-67) 0 0 0 (-1382) (-1705) (-645)) (at 2024 7 2 0 0 0 0)) 2023 4 25 23 59 58 616294355
      && dt-is (datetime-add-span (sp 3 0 2 0 0 0 0 0 0 0) (at 1999 4 29 0 0 0 0)) 2002 5 13 0 0 0 0
-     && time-add-span-wrapping (sp 0 0 0 0 0 0 36 0 0 1847) (tod 18 23 55 278841178) == tod 18 24 31 278843025
-     && time-add-span-wrapping (sp 0 0 0 0 0 185 0 0 1605 0) (tod 5 21 3 726934962) == tod 8 26 3 728539962
-     && time-add-span-wrapping (sp 0 0 0 0 0 0 0 0 0 1117) (tod 23 24 14 343427244) == tod 23 24 14 343428361
-     && time-add-span-wrapping (sp 0 0 4 0 0 0 0 1988 1713 1179) (tod 0 0 0 0) == tod 0 0 1 989714179
+     && add-span-wrapping (sp 0 0 0 0 0 0 36 0 0 1847) (tod 18 23 55 278841178) == tod 18 24 31 278843025
+     && add-span-wrapping (sp 0 0 0 0 0 185 0 0 1605 0) (tod 5 21 3 726934962) == tod 8 26 3 728539962
+     && add-span-wrapping (sp 0 0 0 0 0 0 0 0 0 1117) (tod 23 24 14 343427244) == tod 23 24 14 343428361
+     && add-span-wrapping (sp 0 0 4 0 0 0 0 1988 1713 1179) (tod 0 0 0 0) == tod 0 0 1 989714179
   then 0 else 1
 
 -- 2: date differences with options, until and since.
@@ -268,17 +281,17 @@ check-datetime-difference =
 -- 8: time-of-day and timestamp differences with options.
 check-clock-difference: Int
 check-clock-difference =
-  if sp-is (time-since-with (df Millisecond Millisecond 1 HalfFloor) (tod 1 54 26 332776772) (tod 0 0 0 0)) 0 0 0 0 0 0 0 6866333 0 0
-     && sp-is (time-until-with (df Microsecond Microsecond 2 Expand) (tod 0 0 0 0) (tod 12 37 49 704897554)) 0 0 0 0 0 0 0 0 45469704898 0
-     && sp-is (time-since-with (df Hour Nanosecond 2 Floor) (tod 7 26 45 630260297) (tod 0 0 0 0)) 0 0 0 0 7 26 45 630 260 296
-     && sp-is (time-since-with (df Millisecond Millisecond 1 Ceil) (tod 23 27 4 947144299) (tod 0 0 0 0)) 0 0 0 0 0 0 0 84424948 0 0
-     && sp-is (time-until-with (df Minute Nanosecond 250 HalfEven) (tod 0 0 0 0) (tod 12 39 40 104537917)) 0 0 0 0 0 759 40 104 538 0
-     && sp-is (time-since-with (df Minute Minute 15 HalfCeil) (tod 0 0 0 0) (tod 13 26 16 991196217)) 0 0 0 0 0 (-810) 0 0 0 0
-     && sp-is (time-until-with (df Millisecond Microsecond 1 HalfCeil) (tod 0 0 0 0) (tod 1 42 11 311997993)) 0 0 0 0 0 0 0 6131311 998 0
-     && sp-is (time-since-with (df Second Second 1 HalfTrunc) (tod 4 59 48 634368363) (tod 7 15 29 528509023)) 0 0 0 0 0 0 (-8141) 0 0 0
-     && sp-is (time-until-with (df Hour Minute 5 Floor) (tod 23 1 15 696026010) (tod 0 0 0 0)) 0 0 0 0 (-23) (-5) 0 0 0 0
-     && sp-is (time-since-with (df Hour Nanosecond 500 HalfFloor) (tod 0 0 0 0) (tod 10 2 25 624722220)) 0 0 0 0 (-10) (-2) (-25) (-624) (-722) 0
-     && sp-is (time-since-with (df Hour Nanosecond 100 HalfCeil) (tod 15 15 21 150971978) (tod 0 0 0 0)) 0 0 0 0 15 15 21 150 972 0
+  if sp-is (since-with (df Millisecond Millisecond 1 HalfFloor) (tod 1 54 26 332776772) (tod 0 0 0 0)) 0 0 0 0 0 0 0 6866333 0 0
+     && sp-is (until-with (df Microsecond Microsecond 2 Expand) (tod 0 0 0 0) (tod 12 37 49 704897554)) 0 0 0 0 0 0 0 0 45469704898 0
+     && sp-is (since-with (df Hour Nanosecond 2 Floor) (tod 7 26 45 630260297) (tod 0 0 0 0)) 0 0 0 0 7 26 45 630 260 296
+     && sp-is (since-with (df Millisecond Millisecond 1 Ceil) (tod 23 27 4 947144299) (tod 0 0 0 0)) 0 0 0 0 0 0 0 84424948 0 0
+     && sp-is (until-with (df Minute Nanosecond 250 HalfEven) (tod 0 0 0 0) (tod 12 39 40 104537917)) 0 0 0 0 0 759 40 104 538 0
+     && sp-is (since-with (df Minute Minute 15 HalfCeil) (tod 0 0 0 0) (tod 13 26 16 991196217)) 0 0 0 0 0 (-810) 0 0 0 0
+     && sp-is (until-with (df Millisecond Microsecond 1 HalfCeil) (tod 0 0 0 0) (tod 1 42 11 311997993)) 0 0 0 0 0 0 0 6131311 998 0
+     && sp-is (since-with (df Second Second 1 HalfTrunc) (tod 4 59 48 634368363) (tod 7 15 29 528509023)) 0 0 0 0 0 0 (-8141) 0 0 0
+     && sp-is (until-with (df Hour Minute 5 Floor) (tod 23 1 15 696026010) (tod 0 0 0 0)) 0 0 0 0 (-23) (-5) 0 0 0 0
+     && sp-is (since-with (df Hour Nanosecond 500 HalfFloor) (tod 0 0 0 0) (tod 10 2 25 624722220)) 0 0 0 0 (-10) (-2) (-25) (-624) (-722) 0
+     && sp-is (since-with (df Hour Nanosecond 100 HalfCeil) (tod 15 15 21 150971978) (tod 0 0 0 0)) 0 0 0 0 15 15 21 150 972 0
      && sp-is (timestamp-since-span-with (df Hour Hour 2 Trunc) (ts 193139077 257064104) (ts 1179093363 258107423)) 0 0 0 0 (-273876) 0 0 0 0 0
      && sp-is (timestamp-until-span-with (df Second Second 15 HalfEven) (ts (-263033866) 986019373) (ts 1618824961 755930185)) 0 0 0 0 0 0 1881858825 0 0 0
      && sp-is (timestamp-until-span-with (df Microsecond Nanosecond 5 Trunc) (ts 602616311 775670290) (ts (-1595328331) 992030412)) 0 0 0 0 0 0 0 0 (-2197944641783639) (-875)
@@ -295,95 +308,95 @@ check-clock-difference =
 -- 16: spans rounded against an anchor date.
 check-round-relative: Int
 check-round-relative =
-  if sp-is (span-round-relative (sr Week Millisecond 500 Ceil) (RelativeDate (ymd 2029 12 30)) (sp 0 0 (-1) 0 0 0 0 0 (-1322) (-687))) 0 0 (-1) 0 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Nanosecond Nanosecond 5 Floor) (RelativeDate (ymd 2005 2 4)) (sp 0 0 0 0 70 0 0 0 0 0)) 0 0 0 0 0 0 0 0 0 252000000000000
-     && sp-is (span-round-relative (sr Hour Hour 3 Trunc) (RelativeDate (ymd 1997 2 28)) (sp 0 0 0 0 0 0 110 0 0 0)) 0 0 0 0 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Hour Nanosecond 1 Floor) (RelativeDate (ymd 2013 10 28)) (sp 0 0 (-9) 0 0 0 0 (-916) 0 (-404))) 0 0 0 0 (-1512) 0 0 (-916) 0 (-404)
-     && sp-is (span-round-relative (sr Day Day 3 Expand) (RelativeDate (ymd 2000 2 9)) (sp 0 0 8 0 0 0 0 0 1271 484)) 0 0 0 57 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Minute Second 30 HalfTrunc) (RelativeDate (ymd 2024 1 28)) (sp 3 0 0 12 0 0 0 0 0 0)) 0 0 0 0 0 1595520 0 0 0 0
-     && sp-err (span-round-relative (sr Week Day 7 Ceil) (RelativeDate (ymd 2028 6 30)) (sp (-1) 0 (-7) 0 (-75) 0 0 0 0 (-1241)))
-     && sp-is (span-round-relative (sr Year Year 2 Ceil) (RelativeDate (ymd 2007 3 30)) (sp 3 0 7 0 0 0 0 667 809 66)) 4 0 0 0 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Day Millisecond 1 HalfCeil) (RelativeDate (ymd 2011 11 13)) (sp 0 0 0 43 0 199 115 1517 0 1477)) 0 0 0 43 3 20 56 517 0 0
-     && sp-is (span-round-relative (sr Hour Second 1 Floor) (RelativeDate (ymd 2014 5 31)) (sp 0 0 8 0 97 0 0 0 0 0)) 0 0 0 0 1441 0 0 0 0 0
-     && sp-is (span-round-relative (sr Day Day 3 HalfTrunc) (RelativeDate (ymd 2007 10 28)) (sp 0 (-25) 0 0 0 0 (-188) 0 0 0)) 0 0 0 (-759) 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Year Day 1 HalfEven) (RelativeDate (ymd 2024 1 28)) (sp 2 0 0 0 0 0 143 0 0 0)) 2 0 0 0 0 0 0 0 0 0
-     && sp-err (span-round-relative (sr Year Day 3 HalfFloor) (RelativeDate (ymd 2018 8 21)) (sp (-4) 0 0 (-48) 0 (-64) 0 (-1942) 0 (-580)))
-     && sp-is (span-round-relative (sr Day Day 1 Floor) (RelativeDate (ymd 2002 11 1)) (sp 0 (-13) (-5) (-59) 0 (-89) 0 0 0 0)) 0 0 0 (-491) 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Hour Hour 12 HalfFloor) (RelativeDate (ymd 2021 2 20)) (sp 0 0 0 0 61 0 0 0 0 1414)) 0 0 0 0 60 0 0 0 0 0
-     && sp-err (span-round-relative (sr Year Week 2 HalfFloor) (RelativeDate (ymd 2030 8 15)) (sp 0 0 0 0 17 0 0 0 913 0))
-     && sp-is (span-round-relative (sr Week Hour 6 HalfExpand) (RelativeDate (ymd 1997 2 28)) (sp 2 2 5 0 79 194 0 1999 0 0)) 0 0 118 1 12 0 0 0 0 0
-     && sp-err (span-round-relative (sr Year Week 2 HalfEven) (RelativeDate (ymd 1997 5 31)) (sp 1 29 3 0 3 0 0 0 224 1266))
-     && sp-is (span-round-relative (sr Year Second 10 HalfTrunc) (RelativeDate (ymd 2011 6 11)) (sp 3 14 0 0 0 0 0 0 0 508)) 4 2 0 0 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Week Week 2 HalfCeil) (RelativeDate (ymd 2015 11 20)) (sp 0 0 0 66 0 196 0 1397 0 0)) 0 0 10 0 0 0 0 0 0 0
-     && sp-is (span-round-relative (sr Microsecond Nanosecond 1 HalfCeil) (RelativeDate (ymd 2026 2 28)) (sp 0 0 0 0 0 (-28) 0 0 0 0)) 0 0 0 0 0 0 0 0 (-1680000000) 0
-     && sp-is (span-round-relative (sr Day Hour 4 HalfEven) (RelativeDate (ymd 2019 2 28)) (sp 0 0 6 0 0 0 0 0 0 1576)) 0 0 0 42 0 0 0 0 0 0
+  if sp-is (span-round-relative (sr Week Millisecond 500 Ceil) (span/Date (ymd 2029 12 30)) (sp 0 0 (-1) 0 0 0 0 0 (-1322) (-687))) 0 0 (-1) 0 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Nanosecond Nanosecond 5 Floor) (span/Date (ymd 2005 2 4)) (sp 0 0 0 0 70 0 0 0 0 0)) 0 0 0 0 0 0 0 0 0 252000000000000
+     && sp-is (span-round-relative (sr Hour Hour 3 Trunc) (span/Date (ymd 1997 2 28)) (sp 0 0 0 0 0 0 110 0 0 0)) 0 0 0 0 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Hour Nanosecond 1 Floor) (span/Date (ymd 2013 10 28)) (sp 0 0 (-9) 0 0 0 0 (-916) 0 (-404))) 0 0 0 0 (-1512) 0 0 (-916) 0 (-404)
+     && sp-is (span-round-relative (sr Day Day 3 Expand) (span/Date (ymd 2000 2 9)) (sp 0 0 8 0 0 0 0 0 1271 484)) 0 0 0 57 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Minute Second 30 HalfTrunc) (span/Date (ymd 2024 1 28)) (sp 3 0 0 12 0 0 0 0 0 0)) 0 0 0 0 0 1595520 0 0 0 0
+     && sp-err (span-round-relative (sr Week Day 7 Ceil) (span/Date (ymd 2028 6 30)) (sp (-1) 0 (-7) 0 (-75) 0 0 0 0 (-1241)))
+     && sp-is (span-round-relative (sr Year Year 2 Ceil) (span/Date (ymd 2007 3 30)) (sp 3 0 7 0 0 0 0 667 809 66)) 4 0 0 0 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Day Millisecond 1 HalfCeil) (span/Date (ymd 2011 11 13)) (sp 0 0 0 43 0 199 115 1517 0 1477)) 0 0 0 43 3 20 56 517 0 0
+     && sp-is (span-round-relative (sr Hour Second 1 Floor) (span/Date (ymd 2014 5 31)) (sp 0 0 8 0 97 0 0 0 0 0)) 0 0 0 0 1441 0 0 0 0 0
+     && sp-is (span-round-relative (sr Day Day 3 HalfTrunc) (span/Date (ymd 2007 10 28)) (sp 0 (-25) 0 0 0 0 (-188) 0 0 0)) 0 0 0 (-759) 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Year Day 1 HalfEven) (span/Date (ymd 2024 1 28)) (sp 2 0 0 0 0 0 143 0 0 0)) 2 0 0 0 0 0 0 0 0 0
+     && sp-err (span-round-relative (sr Year Day 3 HalfFloor) (span/Date (ymd 2018 8 21)) (sp (-4) 0 0 (-48) 0 (-64) 0 (-1942) 0 (-580)))
+     && sp-is (span-round-relative (sr Day Day 1 Floor) (span/Date (ymd 2002 11 1)) (sp 0 (-13) (-5) (-59) 0 (-89) 0 0 0 0)) 0 0 0 (-491) 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Hour Hour 12 HalfFloor) (span/Date (ymd 2021 2 20)) (sp 0 0 0 0 61 0 0 0 0 1414)) 0 0 0 0 60 0 0 0 0 0
+     && sp-err (span-round-relative (sr Year Week 2 HalfFloor) (span/Date (ymd 2030 8 15)) (sp 0 0 0 0 17 0 0 0 913 0))
+     && sp-is (span-round-relative (sr Week Hour 6 HalfExpand) (span/Date (ymd 1997 2 28)) (sp 2 2 5 0 79 194 0 1999 0 0)) 0 0 118 1 12 0 0 0 0 0
+     && sp-err (span-round-relative (sr Year Week 2 HalfEven) (span/Date (ymd 1997 5 31)) (sp 1 29 3 0 3 0 0 0 224 1266))
+     && sp-is (span-round-relative (sr Year Second 10 HalfTrunc) (span/Date (ymd 2011 6 11)) (sp 3 14 0 0 0 0 0 0 0 508)) 4 2 0 0 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Week Week 2 HalfCeil) (span/Date (ymd 2015 11 20)) (sp 0 0 0 66 0 196 0 1397 0 0)) 0 0 10 0 0 0 0 0 0 0
+     && sp-is (span-round-relative (sr Microsecond Nanosecond 1 HalfCeil) (span/Date (ymd 2026 2 28)) (sp 0 0 0 0 0 (-28) 0 0 0 0)) 0 0 0 0 0 0 0 0 (-1680000000) 0
+     && sp-is (span-round-relative (sr Day Hour 4 HalfEven) (span/Date (ymd 2019 2 28)) (sp 0 0 6 0 0 0 0 0 0 1576)) 0 0 0 42 0 0 0 0 0 0
   then 0 else 16
 
 -- 32: spans balanced and totalled against an anchor date (totals to a millionth).
 check-balance-total: Int
 check-balance-total =
-  if sp-is (span-balance-relative Year (RelativeDate (ymd 2012 2 29)) (sp (-2) 0 (-4) 0 (-18) 0 0 (-509) (-1246) (-536))) (-2) 0 0 (-28) (-18) 0 0 (-510) (-246) (-536)
-     && sp-is (span-balance-relative Year (RelativeDate (ymd 2004 8 30)) (sp 0 (-19) 0 0 0 0 (-24) (-1060) 0 (-103))) (-1) (-7) 0 0 0 0 (-25) (-60) 0 (-103)
-     && sp-is (span-balance-relative Microsecond (RelativeDate (ymd 2026 12 20)) (sp 0 17 0 0 0 0 0 866 0 697)) 0 0 0 0 0 0 0 0 44668800866000 697
-     && sp-is (span-balance-relative Week (RelativeDate (ymd 2007 2 14)) (sp 0 0 0 75 47 0 0 0 0 0)) 0 0 10 6 23 0 0 0 0 0
-     && sp-is (span-balance-relative Year (RelativeDate (ymd 2024 4 28)) (sp 0 0 0 0 0 0 (-172) 0 (-24) (-306))) 0 0 0 0 0 (-2) (-52) 0 (-24) (-306)
-     && sp-is (span-balance-relative Microsecond (RelativeDate (ymd 2012 3 28)) (sp 0 5 0 0 92 0 0 0 1839 0)) 0 0 0 0 0 0 0 0 13550400001839 0
-     && sp-is (span-balance-relative Month (RelativeDate (ymd 2023 2 4)) (sp 0 0 0 90 0 0 115 0 0 0)) 0 3 0 1 0 1 55 0 0 0
-     && sp-is (span-balance-relative Microsecond (RelativeDate (ymd 2004 1 24)) (sp 0 (-3) 0 (-42) 0 0 0 0 0 0)) 0 0 0 0 0 0 0 0 (-11577600000000) 0
-     && sp-is (span-balance-relative Microsecond (RelativeDate (ymd 1999 4 13)) (sp (-1) 0 0 0 (-17) (-129) (-90) (-1054) (-1996) 0)) 0 0 0 0 0 0 0 0 (-31605031055996) 0
-     && sp-is (span-balance-relative Hour (RelativeDate (ymd 2004 12 31)) (sp (-2) (-10) (-7) 0 0 0 0 0 0 0)) 0 0 0 0 (-26064) 0 0 0 0 0
-     && sp-is (span-balance-relative Second (RelativeDate (ymd 2024 2 28)) (sp 4 0 9 41 71 0 0 0 554 0)) 0 0 0 0 0 0 135471600 0 554 0
-     && tot-is (span-total-relative Week (RelativeDate (ymd 2015 6 14)) (sp (-4) 0 (-8) 0 (-86) 0 0 0 0 0)) (-217226190)
-     && tot-is (span-total-relative Month (RelativeDate (ymd 2027 4 21)) (sp 0 0 0 87 19 0 0 0 0 1069)) 2893055
-     && tot-is (span-total-relative Hour (RelativeDate (ymd 2020 8 31)) (sp 0 12 7 0 42 0 154 0 0 0)) 9978042777
-     && tot-is (span-total-relative Year (RelativeDate (ymd 2002 3 29)) (sp 0 19 0 22 43 0 0 1525 0 1748)) 1649704
-     && tot-is (span-total-relative Minute (RelativeDate (ymd 2028 4 13)) (sp 0 0 0 0 0 0 0 0 0 0)) 0
-     && tot-is (span-total-relative Second (RelativeDate (ymd 2006 3 28)) (sp 0 0 0 0 (-17) (-163) (-84) 0 0 0)) (-71064000000)
-     && tot-is (span-total-relative Month (RelativeDate (ymd 1997 3 20)) (sp 0 12 0 0 0 0 0 0 0 0)) 12000000
-     && tot-is (span-total-relative Second (RelativeDate (ymd 1997 7 7)) (sp (-4) 0 0 0 0 0 0 0 (-411) 0)) (-126230400000411)
-     && tot-is (span-total-relative Minute (RelativeDate (ymd 2018 1 30)) (sp 0 0 0 0 (-51) 0 (-171) 0 (-629) 0)) (-3062850010)
-     && tot-is (span-total-relative Hour (RelativeDate (ymd 2008 3 30)) (sp 0 27 7 0 19 0 24 0 0 0)) 20923006666
-     && tot-is (span-total-relative Week (RelativeDate (ymd 2023 2 17)) (sp 3 0 0 0 0 0 0 0 1081 0)) 156571428
+  if sp-is (balance-relative Year (span/Date (ymd 2012 2 29)) (sp (-2) 0 (-4) 0 (-18) 0 0 (-509) (-1246) (-536))) (-2) 0 0 (-28) (-18) 0 0 (-510) (-246) (-536)
+     && sp-is (balance-relative Year (span/Date (ymd 2004 8 30)) (sp 0 (-19) 0 0 0 0 (-24) (-1060) 0 (-103))) (-1) (-7) 0 0 0 0 (-25) (-60) 0 (-103)
+     && sp-is (balance-relative Microsecond (span/Date (ymd 2026 12 20)) (sp 0 17 0 0 0 0 0 866 0 697)) 0 0 0 0 0 0 0 0 44668800866000 697
+     && sp-is (balance-relative Week (span/Date (ymd 2007 2 14)) (sp 0 0 0 75 47 0 0 0 0 0)) 0 0 10 6 23 0 0 0 0 0
+     && sp-is (balance-relative Year (span/Date (ymd 2024 4 28)) (sp 0 0 0 0 0 0 (-172) 0 (-24) (-306))) 0 0 0 0 0 (-2) (-52) 0 (-24) (-306)
+     && sp-is (balance-relative Microsecond (span/Date (ymd 2012 3 28)) (sp 0 5 0 0 92 0 0 0 1839 0)) 0 0 0 0 0 0 0 0 13550400001839 0
+     && sp-is (balance-relative Month (span/Date (ymd 2023 2 4)) (sp 0 0 0 90 0 0 115 0 0 0)) 0 3 0 1 0 1 55 0 0 0
+     && sp-is (balance-relative Microsecond (span/Date (ymd 2004 1 24)) (sp 0 (-3) 0 (-42) 0 0 0 0 0 0)) 0 0 0 0 0 0 0 0 (-11577600000000) 0
+     && sp-is (balance-relative Microsecond (span/Date (ymd 1999 4 13)) (sp (-1) 0 0 0 (-17) (-129) (-90) (-1054) (-1996) 0)) 0 0 0 0 0 0 0 0 (-31605031055996) 0
+     && sp-is (balance-relative Hour (span/Date (ymd 2004 12 31)) (sp (-2) (-10) (-7) 0 0 0 0 0 0 0)) 0 0 0 0 (-26064) 0 0 0 0 0
+     && sp-is (balance-relative Second (span/Date (ymd 2024 2 28)) (sp 4 0 9 41 71 0 0 0 554 0)) 0 0 0 0 0 0 135471600 0 554 0
+     && tot-is (total-relative Week (span/Date (ymd 2015 6 14)) (sp (-4) 0 (-8) 0 (-86) 0 0 0 0 0)) (-217226190)
+     && tot-is (total-relative Month (span/Date (ymd 2027 4 21)) (sp 0 0 0 87 19 0 0 0 0 1069)) 2893055
+     && tot-is (total-relative Hour (span/Date (ymd 2020 8 31)) (sp 0 12 7 0 42 0 154 0 0 0)) 9978042777
+     && tot-is (total-relative Year (span/Date (ymd 2002 3 29)) (sp 0 19 0 22 43 0 0 1525 0 1748)) 1649704
+     && tot-is (total-relative Minute (span/Date (ymd 2028 4 13)) (sp 0 0 0 0 0 0 0 0 0 0)) 0
+     && tot-is (total-relative Second (span/Date (ymd 2006 3 28)) (sp 0 0 0 0 (-17) (-163) (-84) 0 0 0)) (-71064000000)
+     && tot-is (total-relative Month (span/Date (ymd 1997 3 20)) (sp 0 12 0 0 0 0 0 0 0 0)) 12000000
+     && tot-is (total-relative Second (span/Date (ymd 1997 7 7)) (sp (-4) 0 0 0 0 0 0 0 (-411) 0)) (-126230400000411)
+     && tot-is (total-relative Minute (span/Date (ymd 2018 1 30)) (sp 0 0 0 0 (-51) 0 (-171) 0 (-629) 0)) (-3062850010)
+     && tot-is (total-relative Hour (span/Date (ymd 2008 3 30)) (sp 0 27 7 0 19 0 24 0 0 0)) 20923006666
+     && tot-is (total-relative Week (span/Date (ymd 2023 2 17)) (sp 3 0 0 0 0 0 0 0 1081 0)) 156571428
   then 0 else 32
 
 -- 64: spans compared against an anchor date; clock spans rounded, summed and totalled.
 check-compare-clock: Int
 check-compare-clock =
-  if ord-is (span-compare-relative (RelativeDate (ymd 1998 2 21)) (sp 0 0 5 0 0 0 0 0 0 0) (sp 0 27 4 0 40 0 0 0 738 1930)) (-1)
-     && ord-is (span-compare-relative (RelativeDate (ymd 2008 11 23)) (sp 0 5 0 0 28 194 0 0 222 0) (sp 0 19 3 0 49 71 21 0 0 0)) (-1)
-     && ord-is (span-compare-relative (RelativeDate (ymd 2014 1 18)) (sp 0 0 0 0 0 0 0 0 0 577) (sp 0 0 0 0 0 0 0 0 0 577)) 0
-     && ord-is (span-compare-relative (RelativeDate (ymd 2000 1 28)) (sp 0 12 0 15 28 91 0 837 0 1703) (sp 0 0 0 0 0 0 0 0 33024660837001 703)) 0
-     && ord-is (span-compare-relative (RelativeDate (ymd 1999 1 23)) (sp 0 4 2 89 0 153 89 0 0 1024) (sp 0 0 3 10 24 128 9 1332 0 0)) 1
-     && ord-is (span-compare-relative (RelativeDate (ymd 2006 1 30)) (sp 0 1 0 0 0 118 0 0 1954 218) (sp 0 0 0 87 0 151 0 0 0 0)) (-1)
-     && ord-is (span-compare-relative (RelativeDate (ymd 2020 6 16)) (sp 0 0 0 81 20 124 0 0 671 0) (sp 0 0 0 0 0 0 7077840 0 671 0)) 0
-     && ord-is (span-compare-relative (RelativeDate (ymd 2003 3 4)) (sp 0 (-2) (-1) (-73) 0 0 0 0 0 (-1915)) (sp 0 0 (-19) (-6) 0 0 0 0 (-1) (-915))) 0
-     && sp-is (span-round (sr Microsecond Microsecond 1 HalfEven) (ck 63 0 0 0 0 0)) 0 0 0 0 0 0 0 0 226800000000 0
-     && sp-is (span-round (sr Hour Nanosecond 5 Ceil) (ck 53 0 0 0 0 0)) 0 0 0 0 53 0 0 0 0 0
-     && sp-is (span-round (sr Minute Minute 30 Expand) (ck 0 0 0 0 0 0)) 0 0 0 0 0 0 0 0 0 0
-     && sp-is (span-round (sr Millisecond Microsecond 2 HalfExpand) (ck 0 196 0 0 522 1111)) 0 0 0 0 0 0 0 11760000 524 0
-     && sp-is (span-round (sr Minute Minute 5 HalfTrunc) (ck 0 82 0 0 0 0)) 0 0 0 0 0 80 0 0 0 0
-     && sp-is (span-round (sr Minute Second 5 HalfExpand) (ck 0 0 (-25) 0 0 0)) 0 0 0 0 0 0 (-25) 0 0 0
-     && sp-is (from-option SpanUnitLimit (span-checked-sub (ck 0 (-49) 0 0 (-50) (-1039)) (ck 0 0 0 0 0 0))) 0 0 0 0 0 (-49) 0 0 (-51) (-39)
-     && sp-is (from-option SpanUnitLimit (span-checked-add (ck 72 0 0 0 0 0) (ck 0 0 0 0 0 0))) 0 0 0 0 72 0 0 0 0 0
-     && sp-is (from-option SpanUnitLimit (span-checked-sub (ck 0 0 0 390 0 843) (ck 0 0 0 0 (-719) (-106)))) 0 0 0 0 0 0 0 390 719 949
-     && sp-is (from-option SpanUnitLimit (span-checked-sub (ck 0 0 32 909 957 1791) (ck 0 0 0 0 1968 0))) 0 0 0 0 0 0 32 907 990 791
-     && sp-is (from-option SpanUnitLimit (span-checked-sub (ck 0 154 48 0 0 961) (ck 0 98 0 0 0 0))) 0 0 0 0 0 56 48 0 0 961
-     && tot-is (span-total Minute (ck 0 0 (-76) (-439) 0 (-1201))) (-1273983)
-     && tot-is (span-total Hour (ck 0 0 0 0 0 1135)) 0
-     && tot-is (span-total Second (ck 0 0 0 1751 0 0)) 1751000
-     && tot-is (span-total Microsecond (ck 0 0 0 0 0 0)) 0
+  if ord-is (compare-relative (span/Date (ymd 1998 2 21)) (sp 0 0 5 0 0 0 0 0 0 0) (sp 0 27 4 0 40 0 0 0 738 1930)) (-1)
+     && ord-is (compare-relative (span/Date (ymd 2008 11 23)) (sp 0 5 0 0 28 194 0 0 222 0) (sp 0 19 3 0 49 71 21 0 0 0)) (-1)
+     && ord-is (compare-relative (span/Date (ymd 2014 1 18)) (sp 0 0 0 0 0 0 0 0 0 577) (sp 0 0 0 0 0 0 0 0 0 577)) 0
+     && ord-is (compare-relative (span/Date (ymd 2000 1 28)) (sp 0 12 0 15 28 91 0 837 0 1703) (sp 0 0 0 0 0 0 0 0 33024660837001 703)) 0
+     && ord-is (compare-relative (span/Date (ymd 1999 1 23)) (sp 0 4 2 89 0 153 89 0 0 1024) (sp 0 0 3 10 24 128 9 1332 0 0)) 1
+     && ord-is (compare-relative (span/Date (ymd 2006 1 30)) (sp 0 1 0 0 0 118 0 0 1954 218) (sp 0 0 0 87 0 151 0 0 0 0)) (-1)
+     && ord-is (compare-relative (span/Date (ymd 2020 6 16)) (sp 0 0 0 81 20 124 0 0 671 0) (sp 0 0 0 0 0 0 7077840 0 671 0)) 0
+     && ord-is (compare-relative (span/Date (ymd 2003 3 4)) (sp 0 (-2) (-1) (-73) 0 0 0 0 0 (-1915)) (sp 0 0 (-19) (-6) 0 0 0 0 (-1) (-915))) 0
+     && sp-is (span/round (sr Microsecond Microsecond 1 HalfEven) (ck 63 0 0 0 0 0)) 0 0 0 0 0 0 0 0 226800000000 0
+     && sp-is (span/round (sr Hour Nanosecond 5 Ceil) (ck 53 0 0 0 0 0)) 0 0 0 0 53 0 0 0 0 0
+     && sp-is (span/round (sr Minute Minute 30 Expand) (ck 0 0 0 0 0 0)) 0 0 0 0 0 0 0 0 0 0
+     && sp-is (span/round (sr Millisecond Microsecond 2 HalfExpand) (ck 0 196 0 0 522 1111)) 0 0 0 0 0 0 0 11760000 524 0
+     && sp-is (span/round (sr Minute Minute 5 HalfTrunc) (ck 0 82 0 0 0 0)) 0 0 0 0 0 80 0 0 0 0
+     && sp-is (span/round (sr Minute Second 5 HalfExpand) (ck 0 0 (-25) 0 0 0)) 0 0 0 0 0 0 (-25) 0 0 0
+     && sp-is (from-option UnitLimit (span/checked-sub (ck 0 (-49) 0 0 (-50) (-1039)) (ck 0 0 0 0 0 0))) 0 0 0 0 0 (-49) 0 0 (-51) (-39)
+     && sp-is (from-option UnitLimit (span/checked-add (ck 72 0 0 0 0 0) (ck 0 0 0 0 0 0))) 0 0 0 0 72 0 0 0 0 0
+     && sp-is (from-option UnitLimit (span/checked-sub (ck 0 0 0 390 0 843) (ck 0 0 0 0 (-719) (-106)))) 0 0 0 0 0 0 0 390 719 949
+     && sp-is (from-option UnitLimit (span/checked-sub (ck 0 0 32 909 957 1791) (ck 0 0 0 0 1968 0))) 0 0 0 0 0 0 32 907 990 791
+     && sp-is (from-option UnitLimit (span/checked-sub (ck 0 154 48 0 0 961) (ck 0 98 0 0 0 0))) 0 0 0 0 0 56 48 0 0 961
+     && tot-is (total Minute (ck 0 0 (-76) (-439) 0 (-1201))) (-1273983)
+     && tot-is (total Hour (ck 0 0 0 0 0 1135)) 0
+     && tot-is (total Second (ck 0 0 0 1751 0 0)) 1751000
+     && tot-is (total Microsecond (ck 0 0 0 0 0 0)) 0
   then 0 else 64
 
 -- 128: times of day, date-times and timestamps rounded.
 check-round-values: Int
 check-round-values =
-  if tr-is (time-round (rd Minute 1 Expand) (tod 10 21 48 62604134)) 10 22 0 0
-     && tr-is (time-round (rd Millisecond 100 Expand) (tod 5 55 41 310822304)) 5 55 41 400000000
-     && tr-is (time-round (rd Hour 4 Trunc) (tod 3 55 49 585754513)) 0 0 0 0
-     && tr-is (time-round (rd Hour 12 HalfEven) (tod 3 58 55 70396152)) 0 0 0 0
-     && tr-is (time-round (rd Microsecond 10 HalfCeil) (tod 9 34 26 279348953)) 9 34 26 279350000
-     && tr-is (time-round (rd Minute 5 HalfEven) (tod 21 19 42 824339884)) 21 20 0 0
-     && tr-is (time-round (rd Nanosecond 500 Floor) (tod 7 28 48 478431700)) 7 28 48 478431500
+  if tr-is (arithmetic/round (rd Minute 1 Expand) (tod 10 21 48 62604134)) 10 22 0 0
+     && tr-is (arithmetic/round (rd Millisecond 100 Expand) (tod 5 55 41 310822304)) 5 55 41 400000000
+     && tr-is (arithmetic/round (rd Hour 4 Trunc) (tod 3 55 49 585754513)) 0 0 0 0
+     && tr-is (arithmetic/round (rd Hour 12 HalfEven) (tod 3 58 55 70396152)) 0 0 0 0
+     && tr-is (arithmetic/round (rd Microsecond 10 HalfCeil) (tod 9 34 26 279348953)) 9 34 26 279350000
+     && tr-is (arithmetic/round (rd Minute 5 HalfEven) (tod 21 19 42 824339884)) 21 20 0 0
+     && tr-is (arithmetic/round (rd Nanosecond 500 Floor) (tod 7 28 48 478431700)) 7 28 48 478431500
      && dtr-is (datetime-round (rd Nanosecond 2 Ceil) (at 2014 3 28 0 0 0 0)) 2014 3 28 0 0 0 0
      && dtr-is (datetime-round (rd Second 1 Expand) (at 2024 4 30 16 37 53 509262371)) 2024 4 30 16 37 54 0
      && dtr-is (datetime-round (rd Second 30 HalfExpand) (at 2020 2 19 0 0 0 0)) 2020 2 19 0 0 0 0

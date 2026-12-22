@@ -32,17 +32,17 @@ make-tagged-pkt tag =
   let _ = set-u8 b 3 0x44 in
   b
 
-send-n-udp: forall r. SimWorld r -> Fd -> SimUdpAddr -> U8 -> U8 -> [Mut r] Unit
+send-n-udp: forall r. World r -> Fd -> UdpAddr -> U8 -> U8 -> [Mut r] Unit
 send-n-udp w fd dst i limit =
   if lt-u8 i limit then do
-    _ <- sim-udp-send w fd dst (make-tagged-pkt i)
+    _ <- udp-send w fd dst (make-tagged-pkt i)
     send-n-udp w fd dst (wrapping-add-u8 i 1) limit
   else ()
 
 #[diverges]
-count-udp-and-reorders: forall r. SimWorld r -> I32 -> U8 -> U32 -> U32 -> [Mut r] (U32, U32)
+count-udp-and-reorders: forall r. World r -> I32 -> U8 -> U32 -> U32 -> [Mut r] (U32, U32)
 count-udp-and-reorders w fd-raw prev-tag seen reorders =
-  case sim-udp-recv w (fd-of fd-raw) of
+  case udp-recv w (fd-of fd-raw) of
     Err _ -> (seen, reorders)
     Ok dgram ->
       let pl = dgram.dgram-payload in
@@ -52,9 +52,9 @@ count-udp-and-reorders w fd-raw prev-tag seen reorders =
 
 -- | Reassemble partial TCP reads into `out` and verify `partial-count > 0`.
 #[diverges]
-read-all-tcp: forall r. SimWorld r -> I32 -> Bytes -> Nat -> U32 -> [Mut r] (Nat, U32)
+read-all-tcp: forall r. World r -> I32 -> Bytes -> Nat -> U32 -> [Mut r] (Nat, U32)
 read-all-tcp w fd-raw out pos reads =
-  case sim-tcp-recv w (fd-of fd-raw) 64 of
+  case tcp-recv w (fd-of fd-raw) 64 of
     Ok chunk ->
       let k = len chunk in
       let _ = (if pos + k <= len out && k <= len chunk then copy-range out chunk pos 0 k else ()) in
@@ -63,14 +63,14 @@ read-all-tcp w fd-raw out pos reads =
 
 -- | Send a full payload over TCP looping through forced partial writes.
 #[diverges]
-write-all-tcp: forall r. SimWorld r -> Fd -> Bytes -> Nat -> U32 -> [Mut r] U32
+write-all-tcp: forall r. World r -> Fd -> Bytes -> Nat -> U32 -> [Mut r] U32
 write-all-tcp w fd src pos writes =
   if pos >= len src then writes
   else
     let rem = len src - pos in
     let slice = new rem in
     let _ = (if rem <= len slice && pos + rem <= len src then copy-range slice src 0 pos rem else ()) in
-    case sim-tcp-send w fd slice of
+    case tcp-send w fd slice of
       Ok n -> write-all-tcp w fd src (pos + u32-to-nat n) (wrapping-add-u32 writes 1)
       Err _ -> writes
 
@@ -80,7 +80,7 @@ write-all-tcp w fd src pos writes =
 -- OpFsync / OpReadDirect, OpTimeout + OpCancel, ClockOps, and EntropyOps.
 capability-protocol: forall (r: Region).
      (rx: ReactorOps r, clk: ClockOps r, rng: EntropyOps r)
-  => Fd -> Fd -> Fd -> Fd -> SimUdpAddr -> Fd -> [IO r, Mut r] U64
+  => Fd -> Fd -> Fd -> Fd -> UdpAddr -> Fd -> [IO r, Mut r] U64
 capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
   t0 <- engine-clock-mono-ns
   w0 <- engine-clock-wall-ns
@@ -105,7 +105,7 @@ capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
   let tok-us = io-token-pack op-code-send-msg 2 1
   let tok-ur = io-token-pack op-code-recv-msg 2 2
   _ <- engine-reactor-submit (IoSqe op-code-recv-msg 0 0 udp-b.fd-raw (wrapping-i64-to-u64 (bytes-data u-rx)) 16 0 0 tok-ur.io-token-raw)
-  _ <- engine-reactor-submit (IoSqe op-code-send-msg 0 0 udp-a.fd-raw (wrapping-i64-to-u64 (bytes-data u-tx)) 4 (sim-udp-addr-pack udp-b-addr) 0 tok-us.io-token-raw)
+  _ <- engine-reactor-submit (IoSqe op-code-send-msg 0 0 udp-a.fd-raw (wrapping-i64-to-u64 (bytes-data u-tx)) 4 (udp-addr-pack udp-b-addr) 0 tok-us.io-token-raw)
   _ <- engine-reactor-flush
   _ <- engine-reactor-wait (time-ns-of 50000000)
   cu1 <- engine-reactor-pop-cqe
@@ -149,12 +149,12 @@ capability-protocol tcp-a tcp-b udp-a udp-b udp-b-addr disk-fd = do
   let _ = len d-tx
   let _ = len d-rx
   if tcp-ok && udp-ok && disk-ok && cancel-ok && clk-ok then
-    sim-mix-u64 (bit-xor-u64 e64 (wrapping-add-u64 (u32-to-u64 e32) (time-ns-value t1)))
+    mix-u64 (bit-xor-u64 e64 (wrapping-add-u64 (u32-to-u64 e32) (time-ns-value t1)))
     else 0
 
 run-cap-harness: forall (r: Region). U64 -> [IO r, Mut r] (U64, U64)
 run-cap-harness seed = do
-  let cfg = SimFaultConfig {
+  let cfg = FaultConfig {
     udp-drop-ppm = 0,
     udp-dup-ppm = 0,
     udp-reorder-ppm = 0,
@@ -168,135 +168,135 @@ run-cap-harness seed = do
     disk-bitflip-ppm = 0,
     partition-mask = 0
   }
-  w <- sim-world-new seed cfg
-  (tcp-a, tcp-b) <- sim-tcp-pair w 0 1
-  udp-a <- case sim-udp-bind w 0 7000 of Ok f -> f; Err _ -> fd-invalid ()
-  udp-b <- case sim-udp-bind w 1 8000 of Ok f -> f; Err _ -> fd-invalid ()
-  disk <- sim-disk-open w 512 8
-  out <- with-engine-ops (sim-reactor-ops w) (sim-clock-ops w) (sim-entropy-ops w)
-    (capability-protocol tcp-a tcp-b udp-a udp-b (sim-udp-addr-make 1 8000) disk)
-  th <- sim-world-trace-hash w
+  w <- world-new seed cfg
+  (tcp-a, tcp-b) <- tcp-pair w 0 1
+  udp-a <- case udp-bind w 0 7000 of Ok f -> f; Err _ -> fd-invalid ()
+  udp-b <- case udp-bind w 1 8000 of Ok f -> f; Err _ -> fd-invalid ()
+  disk <- disk-open w 512 8
+  out <- with-engine-ops (reactor-ops w) (clock-ops w) (entropy-ops w)
+    (capability-protocol tcp-a tcp-b udp-a udp-b (udp-addr-make 1 8000) disk)
+  th <- world-trace-hash w
   (out, th)
 
 main: forall (r: Region). [IO r, Mut r] Int
 main = do
   -- A. UDP drop / duplicate / reorder / corrupt / NAT rebind
-  let drop-cfg = SimFaultConfig {
+  let drop-cfg = FaultConfig {
     udp-drop-ppm = 1000000, udp-dup-ppm = 0, udp-reorder-ppm = 0, udp-corrupt-ppm = 0,
     udp-min-delay-ns = 1000, udp-max-delay-ns = 1000,
     tcp-partial-io-ppm = 0, tcp-rst-ppm = 0,
     disk-write-delay-ns = 0, disk-torn-sector-ppm = 0, disk-bitflip-ppm = 0, partition-mask = 0
   }
-  wd <- sim-world-new 1 drop-cfg
-  da <- case sim-udp-bind wd 0 1000 of Ok f -> f; Err _ -> fd-invalid ()
-  db <- case sim-udp-bind wd 1 2000 of Ok f -> f; Err _ -> fd-invalid ()
-  _ <- send-n-udp wd da (sim-udp-addr-make 1 2000) 0 20
-  _ <- sim-world-run-until-idle wd
-  if ne-u32 (sim-udp-pending-count wd db) 0 then 1
+  wd <- world-new 1 drop-cfg
+  da <- case udp-bind wd 0 1000 of Ok f -> f; Err _ -> fd-invalid ()
+  db <- case udp-bind wd 1 2000 of Ok f -> f; Err _ -> fd-invalid ()
+  _ <- send-n-udp wd da (udp-addr-make 1 2000) 0 20
+  _ <- world-run-until-idle wd
+  if ne-u32 (udp-pending-count wd db) 0 then 1
     else do
       -- Duplicate + reorder
-      let dup-reord-cfg = SimFaultConfig {
+      let dup-reord-cfg = FaultConfig {
         udp-drop-ppm = 0, udp-dup-ppm = 1000000, udp-reorder-ppm = 1000000, udp-corrupt-ppm = 0,
         udp-min-delay-ns = 100000, udp-max-delay-ns = 5000000,
         tcp-partial-io-ppm = 0, tcp-rst-ppm = 0,
         disk-write-delay-ns = 0, disk-torn-sector-ppm = 0, disk-bitflip-ppm = 0, partition-mask = 0
       }
-      wr <- sim-world-new 2 dup-reord-cfg
-      ra <- case sim-udp-bind wr 0 1000 of Ok f -> f; Err _ -> fd-invalid ()
-      rb <- case sim-udp-bind wr 1 2000 of Ok f -> f; Err _ -> fd-invalid ()
-      _ <- send-n-udp wr ra (sim-udp-addr-make 1 2000) 0 30
-      _ <- sim-world-run-until-idle wr
+      wr <- world-new 2 dup-reord-cfg
+      ra <- case udp-bind wr 0 1000 of Ok f -> f; Err _ -> fd-invalid ()
+      rb <- case udp-bind wr 1 2000 of Ok f -> f; Err _ -> fd-invalid ()
+      _ <- send-n-udp wr ra (udp-addr-make 1 2000) 0 30
+      _ <- world-run-until-idle wr
       case count-udp-and-reorders wr rb.fd-raw 0 0 0 of
         (seen, reorders) ->
           if ne-u32 seen 60 || eq-u32 reorders 0 then 2
           else do
             -- NAT rebind (QUIC connection migration)
-            wn <- sim-world-new 3 faults-clean
-            client <- case sim-udp-bind wn 0 5000 of Ok f -> f; Err _ -> fd-invalid ()
-            server <- case sim-udp-bind wn 1 443 of Ok f -> f; Err _ -> fd-invalid ()
-            rebind-ok <- case sim-udp-nat-rebind wn client 6123 of
+            wn <- world-new 3 clean
+            client <- case udp-bind wn 0 5000 of Ok f -> f; Err _ -> fd-invalid ()
+            server <- case udp-bind wn 1 443 of Ok f -> f; Err _ -> fd-invalid ()
+            rebind-ok <- case udp-nat-rebind wn client 6123 of
               Ok addr -> eq-u16 addr.udp-port 6123
               Err _ -> False
-            _ <- sim-udp-send wn client (sim-udp-addr-make 1 443) (make-tagged-pkt 9)
-            _ <- sim-world-run-until-idle wn
-            migrated-src-ok <- case sim-udp-recv wn server of
+            _ <- udp-send wn client (udp-addr-make 1 443) (make-tagged-pkt 9)
+            _ <- world-run-until-idle wn
+            migrated-src-ok <- case udp-recv wn server of
               Ok dg -> eq-u16 dg.dgram-src.udp-port 6123
               Err _ -> False
             -- Reply to stale port 5000 must drop; reply to migrated port 6123 must arrive
-            _ <- sim-udp-send wn server (sim-udp-addr-make 0 5000) (make-tagged-pkt 1)
-            _ <- sim-udp-send wn server (sim-udp-addr-make 0 6123) (make-tagged-pkt 2)
-            _ <- sim-world-run-until-idle wn
-            reply-ok <- case sim-udp-recv wn client of
+            _ <- udp-send wn server (udp-addr-make 0 5000) (make-tagged-pkt 1)
+            _ <- udp-send wn server (udp-addr-make 0 6123) (make-tagged-pkt 2)
+            _ <- world-run-until-idle wn
+            reply-ok <- case udp-recv wn client of
               Ok dg -> do
                 let pl = dg.dgram-payload
-                pend <- sim-udp-pending-count wn client
+                pend <- udp-pending-count wn client
                 (if 0 < len pl then eq-u8 (get-u8 pl 0) 2 else False) && eq-u32 pend 0
               Err _ -> False
             if bool/not (rebind-ok && migrated-src-ok && reply-ok) then 3
               else do
                 -- B. TCP partial write/read splitting + EOF + RST
-                let part-cfg = SimFaultConfig {
+                let part-cfg = FaultConfig {
                   udp-drop-ppm = 0, udp-dup-ppm = 0, udp-reorder-ppm = 0, udp-corrupt-ppm = 0,
                   udp-min-delay-ns = 1000, udp-max-delay-ns = 2000,
                   tcp-partial-io-ppm = 1000000, tcp-rst-ppm = 0,
                   disk-write-delay-ns = 0, disk-torn-sector-ppm = 0, disk-bitflip-ppm = 0, partition-mask = 0
                 }
-                wt <- sim-world-new 4 part-cfg
-                (ta, tb) <- sim-tcp-pair wt 0 1
+                wt <- world-new 4 part-cfg
+                (ta, tb) <- tcp-pair wt 0 1
                 let full-msg = make-seq-bytes 64
                 writes <- write-all-tcp wt ta full-msg 0 0
-                _ <- sim-tcp-shutdown-write wt ta
-                _ <- sim-world-run-until-idle wt
+                _ <- tcp-shutdown-write wt ta
+                _ <- world-run-until-idle wt
                 let recv-buf = new 64
                 (got-n, reads) <- read-all-tcp wt tb.fd-raw recv-buf 0 0
-                eof-ok <- case sim-tcp-recv wt tb 16 of Err IoEof -> True; _ -> False
+                eof-ok <- case tcp-recv wt tb 16 of Err IoEof -> True; _ -> False
                 if le-u32 writes 1 || le-u32 reads 1 || got-n /= 64 || bool/not (recv-buf == full-msg) || bool/not eof-ok then 4
                   else do
                     -- TCP RST injection
-                    _ <- sim-tcp-inject-rst wt ta
-                    _ <- sim-world-run-until-idle wt
-                    rst-ok <- case sim-tcp-recv wt tb 16 of Err IoConnReset -> True; _ -> False
+                    _ <- tcp-inject-rst wt ta
+                    _ <- world-run-until-idle wt
+                    rst-ok <- case tcp-recv wt tb 16 of Err IoConnReset -> True; _ -> False
                     if bool/not rst-ok then 5
                       else do
                         -- C. Asymmetric partition isolation + heal
-                        wp <- sim-world-new 5 faults-clean
-                        pa <- case sim-udp-bind wp 0 9000 of Ok f -> f; Err _ -> fd-invalid ()
-                        pb <- case sim-udp-bind wp 1 9001 of Ok f -> f; Err _ -> fd-invalid ()
-                        _ <- sim-world-block-link wp 0 1
-                        _ <- sim-udp-send wp pa (sim-udp-addr-make 1 9001) (make-tagged-pkt 10)
-                        _ <- sim-udp-send wp pb (sim-udp-addr-make 0 9000) (make-tagged-pkt 20)
-                        _ <- sim-world-run-until-idle wp
+                        wp <- world-new 5 clean
+                        pa <- case udp-bind wp 0 9000 of Ok f -> f; Err _ -> fd-invalid ()
+                        pb <- case udp-bind wp 1 9001 of Ok f -> f; Err _ -> fd-invalid ()
+                        _ <- world-block-link wp 0 1
+                        _ <- udp-send wp pa (udp-addr-make 1 9001) (make-tagged-pkt 10)
+                        _ <- udp-send wp pb (udp-addr-make 0 9000) (make-tagged-pkt 20)
+                        _ <- world-run-until-idle wp
                         -- 0->1 dropped, 1->0 delivered!
-                        if ne-u32 (sim-udp-pending-count wp pb) 0 || ne-u32 (sim-udp-pending-count wp pa) 1 then 6
+                        if ne-u32 (udp-pending-count wp pb) 0 || ne-u32 (udp-pending-count wp pa) 1 then 6
                           else do
-                            _ <- sim-world-heal-link wp 0 1
-                            _ <- sim-udp-send wp pa (sim-udp-addr-make 1 9001) (make-tagged-pkt 30)
-                            _ <- sim-world-run-until-idle wp
-                            if ne-u32 (sim-udp-pending-count wp pb) 1 then 7
+                            _ <- world-heal-link wp 0 1
+                            _ <- udp-send wp pa (udp-addr-make 1 9001) (make-tagged-pkt 30)
+                            _ <- world-run-until-idle wp
+                            if ne-u32 (udp-pending-count wp pb) 1 then 7
                               else
                                 -- Split-brain preset check: 0->4 blocked, 0->3 open, 4->7 open
-                                if bool/not (partition-is-blocked faults-split-brain.partition-mask 0 4)
-                                  || partition-is-blocked faults-split-brain.partition-mask 0 3
-                                  || partition-is-blocked faults-split-brain.partition-mask 4 7 then 8
+                                if bool/not (partition-is-blocked split-brain.partition-mask 0 4)
+                                  || partition-is-blocked split-brain.partition-mask 0 3
+                                  || partition-is-blocked split-brain.partition-mask 4 7 then 8
                                 else do
                                   -- D. UDP byte corruption (`udp-corrupt-ppm = 1_000_000`) & ChaCha8 PRNG determinism
-                                  let cor-cfg = SimFaultConfig {
+                                  let cor-cfg = FaultConfig {
                                     udp-drop-ppm = 0, udp-dup-ppm = 0, udp-reorder-ppm = 0, udp-corrupt-ppm = 1000000,
                                     udp-min-delay-ns = 1000, udp-max-delay-ns = 1000,
                                     tcp-partial-io-ppm = 0, tcp-rst-ppm = 0,
                                     disk-write-delay-ns = 0, disk-torn-sector-ppm = 0, disk-bitflip-ppm = 0, partition-mask = 0
                                   }
-                                  wc <- sim-world-new 6 cor-cfg
-                                  ca <- case sim-udp-bind wc 0 3000 of Ok f -> f; Err _ -> fd-invalid ()
-                                  cb <- case sim-udp-bind wc 1 3001 of Ok f -> f; Err _ -> fd-invalid ()
+                                  wc <- world-new 6 cor-cfg
+                                  ca <- case udp-bind wc 0 3000 of Ok f -> f; Err _ -> fd-invalid ()
+                                  cb <- case udp-bind wc 1 3001 of Ok f -> f; Err _ -> fd-invalid ()
                                   let orig = make-tagged-pkt 0x55
-                                  _ <- sim-udp-send wc ca (sim-udp-addr-make 1 3001) orig
-                                  _ <- sim-world-run-until-idle wc
-                                  corrupt-ok <- case sim-udp-recv wc cb of
+                                  _ <- udp-send wc ca (udp-addr-make 1 3001) orig
+                                  _ <- world-run-until-idle wc
+                                  corrupt-ok <- case udp-recv wc cb of
                                     Ok dg -> bool/not (dg.dgram-payload == orig)
                                     Err _ -> False
-                                  let cc1 = sim-rng-u64 (sim-rng-chacha8 12345)
-                                  let cc2 = sim-rng-u64 (sim-rng-chacha8 12345)
+                                  let cc1 = rng-u64 (rng-chacha8 12345)
+                                  let cc2 = rng-u64 (rng-chacha8 12345)
                                   let chacha-ok = (case (cc1, cc2) of ((v1, _), (v2, _)) -> eq-u64 v1 v2 && ne-u64 v1 0)
                                   if bool/not (corrupt-ok && chacha-ok) then 10
                                     else

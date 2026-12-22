@@ -1,6 +1,12 @@
 -- | Native EOS v2 runtime. All outputs, store deltas, durable task checkpoints and
 -- consumed offsets share one Kafka transaction per instance commit interval.
 -- Local memory is disposable; restoration reconciles committed broker records.
+import kafka/streams/types as types
+import kafka/client/consumer as consumer
+import kafka/streams/checkpoint as checkpoint
+import kafka/streams/dsl as dsl
+import data/mutable/var as var
+import kafka/streams/topology as topology
 import data/list as list
 import data/string as string
 import data/bool
@@ -8,38 +14,51 @@ import data/bytes
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
-import data/mutable/var
+import data/mutable/var (Var, read, write)
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
 import algebra/semigroup
 import effect/clock
 import kafka/common
-import kafka/errors
+import kafka/errors (
+  ConfigurationError, TimeoutError, SerializationError, ProducerFencedError, CancelledError,
+  ResolutionRequired, Error, mk-kafka-error, is-retriable, is-fenced)
 import kafka/protocol/record-batch
 import kafka/network/cluster
-import kafka/network/connection
-import kafka/client/config
-import kafka/client/consumer
+import kafka/network/connection as connection
+import kafka/client/config (
+  ConsumerConfig, default-consumer, GroupConfig, Manual, LogAndRaise, TransactionConfig,
+  default-transaction)
+import kafka/client/consumer (
+  Consumer, assign, assignment, seek, seek-to-beginning, seek-to-end, pause, consumer-resume, poll,
+  close, from-pool, group-id, set-isolation, with-deadline)
 import kafka/client/metadata
-import kafka/client/group
+import kafka/client/group (
+  Membership, leave-member, txn-metadata, Service, ServiceEvent, RejoinPending, MembershipLost, Failed,
+  ReprepareRequired, with-group-service-timeout, service-close-deadline, service-set-membership,
+  service-suspend-membership, service-leave-now, service-event, service-guard-generation,
+  service-guard-rejoin-generation, join-with-assigner, rejoin-with-assigner, service-await-event,
+  service-await-heartbeat)
 import kafka/streams/assignor
 import kafka/client/transaction
-import kafka/streams/types
-import kafka/streams/topology
-import kafka/streams/dsl
-import kafka/streams/driver
+import kafka/streams/types (RawStreamRecord, AtLeastOnce, ExactlyOnceV2)
+import kafka/streams/topology (TopologyTask, task-plans)
+import kafka/streams/dsl (RuntimeState, TopicBuffer, StreamGraph, builder-graph)
+import kafka/streams/driver (execute-stream-record)
 import kafka/streams/kernel
-import kafka/streams/checkpoint
+import kafka/streams/checkpoint (
+  StorePosition, DurableCheckpoint, ChangelogBinding, encode, decode, namespace, headers,
+  check-identity, delta, without-outputs, offsets-equal, store-position, set-store-position)
 import kafka/streams/provision
 
-export KafkaStreams, EosTask (..), with-streams-eos, with-streams-eos-configured, run-streams-eos
-export streams-eos-before-rejoin, streams-eos-revoke, streams-eos-lost
-export streams-eos-join
-export streams-eos-cycle, streams-eos-commit, streams-eos-restore, streams-eos-recover
-export streams-eos-close, streams-eos-control, streams-eos-tasks, streams-eos-membership
-export streams-eos-await-heartbeat, streams-eos-await-event, streams-eos-state-identity
+export Streams, EosTask (..), with-streams-eos, with-streams-eos-configured, run-streams-eos
+export eos-before-rejoin, eos-revoke, eos-lost
+export eos-join
+export eos-cycle, eos-commit, eos-restore, eos-recover
+export eos-close, eos-control, eos-tasks, eos-membership
+export eos-await-heartbeat, eos-await-event, eos-state-identity
 
 -- Processing callbacks are pure graph functions, but their failures remain
 -- terminal even if a later infrastructure cleanup requires new routes.
@@ -74,7 +93,7 @@ data EosTask = {
 
 }
 data EosSession (r: Region) = {
-  config: StreamsConfig,
+  config: types/Config,
   graph: StreamGraph,
   plans: list/List TopologyTask,
   state-identity: Bytes,
@@ -82,10 +101,10 @@ data EosSession (r: Region) = {
   consumer: Consumer r,
   reader: Consumer r,
   producer: TransactionalProducer r,
-  service: GroupService,
-  pending-rejoin: Var r (Option GroupServiceEvent),
-  membership: Var r (Option GroupMembership),
-  last-membership: Var r (Option GroupMembership),
+  service: Service,
+  pending-rejoin: Var r (Option ServiceEvent),
+  membership: Var r (Option Membership),
+  last-membership: Var r (Option Membership),
   tasks: Var r (list/List EosTask),
   control: Var r EosControl,
   last-commit-ns: Var r U64,
@@ -93,50 +112,50 @@ data EosSession (r: Region) = {
   closing: Var r Bool,
 
 }
-data KafkaStreams (r: Region)
-  | MkKafkaStreams: EosSession r -> KafkaStreams r
+data Streams (r: Region)
+  | MkKafkaStreams: EosSession r -> Streams r
 
-session: forall (r: Region). KafkaStreams r -> EosSession r
+session: forall (r: Region). Streams r -> EosSession r
 session runtime = case runtime of MkKafkaStreams state -> state
 
-streams-error: String -> KafkaError
+streams-error: String -> Error
 streams-error message = mk-kafka-error SerializationError message
 
-streams-eos-control: forall (r: Region). KafkaStreams r -> [Mut r] EosControl
-streams-eos-control runtime = var-read (session runtime).control
+eos-control: forall (r: Region). Streams r -> [Mut r] EosControl
+eos-control runtime = read (session runtime).control
 
-streams-eos-tasks: forall (r: Region). KafkaStreams r -> [Mut r] list/List EosTask
-streams-eos-tasks runtime = var-read (session runtime).tasks
+eos-tasks: forall (r: Region). Streams r -> [Mut r] list/List EosTask
+eos-tasks runtime = read (session runtime).tasks
 
-streams-eos-state-identity: forall (r: Region). KafkaStreams r -> Bytes
-streams-eos-state-identity runtime = (session runtime).state-identity
+eos-state-identity: forall (r: Region). Streams r -> Bytes
+eos-state-identity runtime = (session runtime).state-identity
 
-streams-eos-membership: forall (r: Region). KafkaStreams r -> [Mut r] Option GroupMembership
-streams-eos-membership runtime = var-read (session runtime).membership
+eos-membership: forall (r: Region). Streams r -> [Mut r] Option Membership
+eos-membership runtime = read (session runtime).membership
 
-streams-eos-await-heartbeat: forall (r: Region). KafkaStreams r -> [Mut r, MVar, Cancel r] Option GroupMembership
-streams-eos-await-heartbeat runtime =
-  if eq-u8 (var-read (session runtime).control).phase eos-closed then None
+eos-await-heartbeat: forall (r: Region). Streams r -> [Mut r, MVar, Cancel r] Option Membership
+eos-await-heartbeat runtime =
+  if eq-u8 (read (session runtime).control).phase eos-closed then None
   else service-await-heartbeat (session runtime).service
 
-streams-eos-await-event: forall (r: Region). KafkaStreams r -> [Mut r, MVar, Cancel r] Option GroupServiceEvent
-streams-eos-await-event runtime =
-  if eq-u8 (var-read (session runtime).control).phase eos-closed then None
+eos-await-event: forall (r: Region). Streams r -> [Mut r, MVar, Cancel r] Option ServiceEvent
+eos-await-event runtime =
+  if eq-u8 (read (session runtime).control).phase eos-closed then None
   else service-await-event (session runtime).service
 
-pending-event: forall (r: Region). EosSession r -> [Mut r, MVar] Option GroupServiceEvent
-pending-event s = case var-read s.pending-rejoin of Some event -> Some event; None -> service-event s.service
+pending-event: forall (r: Region). EosSession r -> [Mut r, MVar] Option ServiceEvent
+pending-event s = case read s.pending-rejoin of Some event -> Some event; None -> service-event s.service
 
-guard-membership: forall (r: Region). EosSession r -> GroupMembership -> Bool -> [MVar] Result KafkaError Unit
+guard-membership: forall (r: Region). EosSession r -> Membership -> Bool -> [MVar] Result Error Unit
 guard-membership s membership rejoining =
   if rejoining then service-guard-rejoin-generation s.service membership
   else service-guard-generation s.service membership
 
-apply-control: forall (r: Region). EosSession r -> U8 -> Bool -> [Mut r] Result KafkaError Unit
-apply-control s event restored = case eos-step (var-read s.control) event restored of
+apply-control: forall (r: Region). EosSession r -> U8 -> Bool -> [Mut r] Result Error Unit
+apply-control s event restored = case eos-step (read s.control) event restored of
   None -> Err (streams-error "Streams EOS lifecycle transition refused")
   Some next -> do
-    _ <- var-write s.control next
+    _ <- write s.control next
     Ok ()
 
 same-string: String -> String -> Bool
@@ -172,7 +191,7 @@ valid-assignment plans parts seen = case parts of
     ge-i32 tp.partition 0 && known-source tp.topic plans && not (has-partition tp seen) &&
       valid-assignment plans rest (list/Cons tp seen)
 
-advances-membership: Option GroupMembership -> GroupMembership -> Bool
+advances-membership: Option Membership -> Membership -> Bool
 advances-membership previous next = case previous of
   None -> True
   Some old ->
@@ -210,19 +229,19 @@ any-committed parts positions = case positions of
 
 -- Stable OffsetFetch is queried after the transaction-resolution barrier. In
 -- particular, an EndTxn ACK loss must not rewind to an obsolete local offset.
-stable-positions: forall (r: Region). Consumer r -> list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (list/List SourcePosition)
+stable-positions: forall (r: Region). Consumer r -> list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (list/List SourcePosition)
 stable-positions consumer parts = case parts of
   list/Nil -> Ok list/Nil
-  list/Cons tp rest -> case consumer-committed consumer tp of
+  list/Cons tp rest -> case consumer/committed consumer tp of
     Err e -> Err e
     Ok committed -> do
       positioned <- case committed of
         Some offset -> do
-          _ <- consumer-seek consumer tp offset
+          _ <- seek consumer tp offset
           Ok offset
-        None -> case consumer-seek-to-beginning consumer [tp] of
+        None -> case seek-to-beginning consumer [tp] of
           Err e -> Err e
-          Ok _ -> case consumer-position consumer tp of
+          Ok _ -> case consumer/position consumer tp of
             None -> Err (streams-error "source log start is missing")
             Some offset -> Ok offset
       case positioned of
@@ -233,7 +252,7 @@ stable-positions consumer parts = case parts of
             tp = tp, next-offset = offset, has-commit = (case committed of None -> False; Some _ -> True)
           }) more)
 
-fold-range: forall a. TopicPartition -> I64 -> (ConsumerRecord -> a -> Result KafkaError a) -> list/List ConsumerRecord -> a -> Result KafkaError a
+fold-range: forall a. TopicPartition -> I64 -> (ConsumerRecord -> a -> Result Error a) -> list/List ConsumerRecord -> a -> Result Error a
 fold-range tp end apply records acc = case records of
   list/Nil -> Ok acc
   list/Cons rec rest ->
@@ -244,16 +263,16 @@ fold-range tp end apply records acc = case records of
       Ok next -> fold-range tp end apply rest next
 
 #[diverges]
-fetch-range: forall (r: Region) a. Consumer r -> TopicPartition -> I64 -> I32 -> (ConsumerRecord -> a -> Result KafkaError a) -> a -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
-fetch-range reader tp end timeout-ms apply acc = case consumer-position reader tp of
+fetch-range: forall (r: Region) a. Consumer r -> TopicPartition -> I64 -> I32 -> (ConsumerRecord -> a -> Result Error a) -> a -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a
+fetch-range reader tp end timeout-ms apply acc = case consumer/position reader tp of
   None -> Err (streams-error "restore reader lost its position")
   Some position ->
     if ge-i64 position end then Ok acc
-    else case consumer-poll reader timeout-ms of
+    else case poll reader timeout-ms of
       Err e -> Err e
       Ok records -> case fold-range tp end apply records acc of
         Err e -> Err e
-        Ok next -> case consumer-position reader tp of
+        Ok next -> case consumer/position reader tp of
           None -> Err (streams-error "restore reader lost its position")
           Some advanced ->
             if le-i64 advanced position then Err (mk-kafka-error TimeoutError "committed changelog has not reached its checkpoint; source remains paused")
@@ -262,31 +281,31 @@ fetch-range reader tp end timeout-ms apply acc = case consumer-position reader t
 marker-key: Bytes
 marker-key = to-bytes "cinch.streams.checkpoint.v1"
 
-marker-apply: Bytes -> ConsumerRecord -> Option DurableCheckpoint -> Result KafkaError (Option DurableCheckpoint)
+marker-apply: Bytes -> ConsumerRecord -> Option DurableCheckpoint -> Result Error (Option DurableCheckpoint)
 marker-apply identity rec previous =
-  if not (checkpoint-check-identity identity rec.headers) then Err (streams-error "checkpoint application/topology/task identity mismatch")
+  if not (check-identity identity rec.headers) then Err (streams-error "checkpoint application/topology/task identity mismatch")
   else case rec.key of
     None -> Err (streams-error "checkpoint marker lacks its key")
     Some key ->
       if ne-i64 (compare key marker-key) 0 then Err (streams-error "unknown checkpoint marker key")
       else case rec.val of
         None -> Err (streams-error "checkpoint marker was deleted without resetting the source group")
-        Some bytes -> case checkpoint-decode bytes of
+        Some bytes -> case decode bytes of
           Err e -> Err (streams-error e)
           Ok checkpoint -> Ok (Some checkpoint)
 
-read-marker: forall (r: Region). EosSession r -> TopicPartition -> Bytes -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (Option DurableCheckpoint)
-read-marker s tp identity timeout-ms = case consumer-assign s.reader [tp] of
+read-marker: forall (r: Region). EosSession r -> TopicPartition -> Bytes -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (Option DurableCheckpoint)
+read-marker s tp identity timeout-ms = case assign s.reader [tp] of
   Err e -> Err e
-  Ok _ -> case consumer-seek-to-end s.reader [tp] of
+  Ok _ -> case seek-to-end s.reader [tp] of
     Err e -> Err e
-    Ok _ -> case consumer-position s.reader tp of
+    Ok _ -> case consumer/position s.reader tp of
       None -> Err (streams-error "checkpoint log has no stable end")
-      Some end -> case consumer-seek-to-beginning s.reader [tp] of
+      Some end -> case seek-to-beginning s.reader [tp] of
         Err e -> Err e
         Ok _ -> fetch-range s.reader tp end timeout-ms (marker-apply identity) None
 
-initial-store-positions: list/List ChangelogBinding -> list/List (TopicPartition, I64) -> Result KafkaError (list/List StorePosition)
+initial-store-positions: list/List ChangelogBinding -> list/List (TopicPartition, I64) -> Result Error (list/List StorePosition)
 initial-store-positions bindings sources = case bindings of
   list/Nil -> Ok list/Nil
   list/Cons binding rest ->
@@ -300,7 +319,7 @@ initial-store-positions bindings sources = case bindings of
 valid-store-positions: list/List ChangelogBinding -> DurableCheckpoint -> Bool
 valid-store-positions bindings checkpoint = case bindings of
   list/Nil -> True
-  list/Cons binding rest -> case checkpoint-store-position binding.store.store-name checkpoint.stores of
+  list/Cons binding rest -> case store-position binding.store.store-name checkpoint.stores of
     None -> False
     Some offset ->
       let source-ok = if binding.source-backed then (case offset-for binding.tp checkpoint.sources of
@@ -314,21 +333,21 @@ consumer-to-raw rec = RawStreamRecord {
   key = rec.key, val = rec.val, headers = rec.headers
 }
 
-restore-apply: ChangelogBinding -> ConsumerRecord -> RuntimeState -> Result KafkaError RuntimeState
-restore-apply binding rec rt = case checkpoint-apply binding (consumer-to-raw rec) rt of
+restore-apply: ChangelogBinding -> ConsumerRecord -> RuntimeState -> Result Error RuntimeState
+restore-apply binding rec rt = case checkpoint/apply binding (consumer-to-raw rec) rt of
   Err e -> Err (streams-error e)
   Ok next -> Ok next
 
-restore-stores: forall (r: Region). Consumer r -> list/List ChangelogBinding -> DurableCheckpoint -> I32 -> RuntimeState -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError RuntimeState
+restore-stores: forall (r: Region). Consumer r -> list/List ChangelogBinding -> DurableCheckpoint -> I32 -> RuntimeState -> [Async r, IO, Mut r, Cancel r, MVar] Result Error RuntimeState
 restore-stores reader bindings checkpoint timeout-ms rt = case bindings of
   list/Nil -> Ok rt
-  list/Cons binding rest -> case checkpoint-store-position binding.store.store-name checkpoint.stores of
+  list/Cons binding rest -> case store-position binding.store.store-name checkpoint.stores of
     None -> Err (streams-error "checkpoint lacks a store replay boundary")
-    Some end -> case consumer-assign reader [binding.tp] of
+    Some end -> case assign reader [binding.tp] of
       Err e -> Err e
-      Ok _ -> case consumer-seek-to-beginning reader [binding.tp] of
+      Ok _ -> case seek-to-beginning reader [binding.tp] of
         Err e -> Err e
-        Ok _ -> case consumer-position reader binding.tp of
+        Ok _ -> case consumer/position reader binding.tp of
           None -> Err (streams-error "changelog log start is missing")
           Some start ->
             if gt-i64 start end then Err (streams-error "changelog retention passed the committed checkpoint")
@@ -336,13 +355,13 @@ restore-stores reader bindings checkpoint timeout-ms rt = case bindings of
               Err e -> Err e
               Ok next -> restore-stores reader rest checkpoint timeout-ms next
 
-restore-task: forall (r: Region). EosSession r -> TopologyTask -> I32 -> list/List SourcePosition -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError EosTask
+restore-task: forall (r: Region). EosSession r -> TopologyTask -> I32 -> list/List SourcePosition -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error EosTask
 restore-task s plan partition positions timeout-ms =
   let parts = source-parts plan partition in
   let sources = positions-for parts positions in
-  let bindings = checkpoint-bindings s.config.application-id s.state-identity plan partition in
-  let checkpoint-tp = TopicPartition { topic = checkpoint-topic s.config.application-id plan, partition = partition } in
-  let checkpoint-id = checkpoint-identity s.config.application-id s.state-identity plan.task-name partition "checkpoint" in
+  let bindings = checkpoint/bindings s.config.application-id s.state-identity plan partition in
+  let checkpoint-tp = TopicPartition { topic = checkpoint/topic s.config.application-id plan, partition = partition } in
+  let checkpoint-id = checkpoint/identity s.config.application-id s.state-identity plan.task-name partition "checkpoint" in
   case read-marker s checkpoint-tp checkpoint-id timeout-ms of
     Err e -> Err e
     Ok marker ->
@@ -353,7 +372,7 @@ restore-task s plan partition positions timeout-ms =
             Err e -> Err e
             Ok stores -> Ok (DurableCheckpoint { sources = sources, stores = stores, wall-clock-ms = 0 })
         Some checkpoint ->
-          if not (checkpoint-offsets-equal sources checkpoint.sources) then Err (mk-kafka-error TimeoutError "source offsets and checkpoint are not the same committed transaction")
+          if not (offsets-equal sources checkpoint.sources) then Err (mk-kafka-error TimeoutError "source offsets and checkpoint are not the same committed transaction")
           else if length-nat checkpoint.stores /= length-nat bindings || not (valid-store-positions bindings checkpoint) then Err (streams-error "checkpoint store identity/offset set mismatch")
           else Ok checkpoint) in
       case checkpoint of
@@ -374,7 +393,7 @@ task-exists name partition tasks = case tasks of
   list/Nil -> False
   list/Cons task rest -> (same-string task.plan.task-name name && eq-i32 task.partition partition) || task-exists name partition rest
 
-restore-plan: forall (r: Region). EosSession r -> TopologyTask -> list/List TopicPartition -> list/List TopicPartition -> list/List SourcePosition -> I32 -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (list/List EosTask)
+restore-plan: forall (r: Region). EosSession r -> TopologyTask -> list/List TopicPartition -> list/List TopicPartition -> list/List SourcePosition -> I32 -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (list/List EosTask)
 restore-plan s plan todo assigned positions timeout-ms tasks = case todo of
   list/Nil -> Ok tasks
   list/Cons tp rest ->
@@ -384,31 +403,31 @@ restore-plan s plan todo assigned positions timeout-ms tasks = case todo of
       Err e -> Err e
       Ok task -> restore-plan s plan rest assigned positions timeout-ms (list/Cons task tasks)
 
-restore-plans: forall (r: Region). EosSession r -> list/List TopologyTask -> list/List TopicPartition -> list/List SourcePosition -> I32 -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (list/List EosTask)
+restore-plans: forall (r: Region). EosSession r -> list/List TopologyTask -> list/List TopicPartition -> list/List SourcePosition -> I32 -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (list/List EosTask)
 restore-plans s plans assigned positions timeout-ms tasks = case plans of
   list/Nil -> Ok tasks
   list/Cons plan rest -> case restore-plan s plan assigned assigned positions timeout-ms tasks of
     Err e -> Err e
     Ok next -> restore-plans s rest assigned positions timeout-ms next
 
-streams-eos-restore: forall (r: Region). KafkaStreams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-restore runtime timeout-ms = do
+eos-restore: forall (r: Region). Streams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-restore runtime timeout-ms = do
   let s = session runtime
-  control <- var-read s.control
+  control <- read s.control
   begin <- if eq-u8 control.phase eos-restoring then Ok () else apply-control s eos-restore-start False
   case begin of
     Err e -> Err e
-    Ok _ -> case var-read s.membership of
+    Ok _ -> case read s.membership of
       None -> Err (streams-error "Streams restoration needs a current group assignment")
       Some membership -> do
-        _ <- consumer-pause s.consumer membership.assigned-partitions
-        _ <- var-write s.tasks list/Nil
+        _ <- pause s.consumer membership.assigned-partitions
+        _ <- write s.tasks list/Nil
         case stable-positions s.consumer membership.assigned-partitions of
           Err e -> Err e
           Ok positions -> case restore-plans s s.plans membership.assigned-partitions positions timeout-ms list/Nil of
             Err e -> Err e
             Ok tasks -> do
-              _ <- var-write s.tasks tasks
+              _ <- write s.tasks tasks
               case guard-membership s membership False of
                 Err e -> Err e
                 Ok _ -> case apply-control s eos-restore-done True of
@@ -417,12 +436,12 @@ streams-eos-restore runtime timeout-ms = do
                     _ <- consumer-resume s.consumer membership.assigned-partitions
                     Ok ()
 
-resolve-transaction: forall (r: Region). EosSession r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+resolve-transaction: forall (r: Region). EosSession r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 resolve-transaction s = case txn-phase s.producer of
-  TxnFenced -> do
+  Fenced -> do
     _ <- ignore (apply-control s eos-fence False)
     Err (mk-kafka-error ProducerFencedError "Streams transactional producer is fenced")
-  TxnClosed -> Err (streams-error "Streams transactional producer is closed")
+  Closed -> Err (streams-error "Streams transactional producer is closed")
   _ ->
     -- InitProducerId is the broker barrier, including when EndTxn committed
     -- but its ACK was lost. Never infer the outcome from a local checkpoint.
@@ -432,48 +451,48 @@ resolve-transaction s = case txn-phase s.producer of
         Err e
       Ok _ -> Ok ()
 
-streams-eos-recover: forall (r: Region). KafkaStreams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-recover runtime timeout-ms = do
+eos-recover: forall (r: Region). Streams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-recover runtime timeout-ms = do
   let s = session runtime
-  asgn <- consumer-assignment s.consumer
-  _ <- consumer-pause s.consumer asgn
-  _ <- var-write s.tasks list/Nil
-  case apply-control s eos-recover False of
+  asgn <- assignment s.consumer
+  _ <- pause s.consumer asgn
+  _ <- write s.tasks list/Nil
+  case apply-control s kernel/eos-recover False of
     Err e -> Err e
     Ok _ ->
       -- An uncertain EndTxn may already have committed. InitProducerId is
       -- the epoch barrier; never send a contradictory blind abort first.
       case resolve-transaction s of
         Err e -> Err e
-        Ok _ -> streams-eos-restore runtime timeout-ms
+        Ok _ -> eos-restore runtime timeout-ms
 
-fail-and-recover: forall (r: Region) a. KafkaStreams r -> KafkaError -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
+fail-and-recover: forall (r: Region) a. Streams r -> Error -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a
 fail-and-recover runtime failure =
   let s = session runtime in
-  if var-read s.closing then Err failure
+  if read s.closing then Err failure
   else if resolution-failure failure then do
-    asgn <- consumer-assignment s.consumer
-    _ <- consumer-pause s.consumer asgn
-    _ <- var-write s.tasks list/Nil
-    ctrl <- var-read s.control
-    _ <- ignore (if eq-u8 ctrl.phase eos-created then Ok () else apply-control s eos-recover False)
+    asgn <- assignment s.consumer
+    _ <- pause s.consumer asgn
+    _ <- write s.tasks list/Nil
+    ctrl <- read s.control
+    _ <- ignore (if eq-u8 ctrl.phase eos-created then Ok () else apply-control s kernel/eos-recover False)
     Err failure
   else if is-fenced failure then do
     _ <- service-suspend-membership s.service
-    asgn <- consumer-assignment s.consumer
-    _ <- consumer-pause s.consumer asgn
-    _ <- var-write s.tasks list/Nil
+    asgn <- assignment s.consumer
+    _ <- pause s.consumer asgn
+    _ <- write s.tasks list/Nil
     _ <- ignore (apply-control s eos-fence False)
     Err failure
   else case pending-event s of
     Some event -> do
-      _ <- var-write s.pending-rejoin (Some event)
-      case streams-eos-lost runtime of Err recovery -> Err recovery; Ok _ -> Err failure
-    None -> case streams-eos-recover runtime 1000 of
+      _ <- write s.pending-rejoin (Some event)
+      case eos-lost runtime of Err recovery -> Err recovery; Ok _ -> Err failure
+    None -> case eos-recover runtime 1000 of
       Err recovery -> Err recovery
       Ok _ -> Err failure
 
-send-records: forall (r: Region). TransactionalProducer r -> list/List RawStreamRecord -> I64 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError I64
+send-records: forall (r: Region). TransactionalProducer r -> list/List RawStreamRecord -> I64 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error I64
 send-records producer records last-offset = case records of
   list/Nil -> Ok last-offset
   list/Cons rec rest -> case txn-send producer rec.topic rec.partition rec.key rec.val rec.headers of
@@ -482,7 +501,7 @@ send-records producer records last-offset = case records of
       if not (same-string metadata.topic rec.topic && eq-i32 metadata.partition rec.partition) || lt-i64 metadata.offset 0 || eq-i64 metadata.offset 9223372036854775807 then Err (streams-error "Produce acknowledgement has a different partition/invalid offset")
       else send-records producer rest (wrapping-add-i64 metadata.offset 1)
 
-send-output-records: forall (r: Region). TransactionalProducer r -> list/List RawStreamRecord -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+send-output-records: forall (r: Region). TransactionalProducer r -> list/List RawStreamRecord -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 send-output-records producer records = case records of
   list/Nil -> Ok ()
   list/Cons rec rest -> case txn-send-auto producer rec.topic rec.key rec.val rec.headers of
@@ -491,43 +510,43 @@ send-output-records producer records = case records of
       if not (same-string metadata.topic rec.topic) || lt-i32 metadata.partition 0 || lt-i64 metadata.offset 0 then Err (streams-error "output Produce acknowledgement identity/offset mismatch")
       else send-output-records producer rest
 
-send-buffers: forall (r: Region). TransactionalProducer r -> list/List TopicBuffer -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+send-buffers: forall (r: Region). TransactionalProducer r -> list/List TopicBuffer -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 send-buffers producer buffers = case buffers of
   list/Nil -> Ok ()
   list/Cons buffer rest -> case send-output-records producer buffer.records of
     Err e -> Err e
     Ok _ -> send-buffers producer rest
 
-send-task-outputs: forall (r: Region). TransactionalProducer r -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+send-task-outputs: forall (r: Region). TransactionalProducer r -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 send-task-outputs producer tasks = case tasks of
   list/Nil -> Ok ()
   list/Cons task rest -> case send-buffers producer task.live.outputs of
     Err e -> Err e
     Ok _ -> send-task-outputs producer rest
 
-send-store-deltas: forall (r: Region). TransactionalProducer r -> list/List ChangelogBinding -> EosTask -> list/List StorePosition -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (list/List StorePosition)
+send-store-deltas: forall (r: Region). TransactionalProducer r -> list/List ChangelogBinding -> EosTask -> list/List StorePosition -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (list/List StorePosition)
 send-store-deltas producer bindings task positions = case bindings of
   list/Nil -> Ok positions
   list/Cons binding rest ->
     if binding.source-backed then case offset-for binding.tp task.offsets of
       None -> Err (streams-error "source-backed changelog has no processed source boundary")
-      Some end -> send-store-deltas producer rest task (checkpoint-set-store-position binding.store.store-name end positions)
+      Some end -> send-store-deltas producer rest task (set-store-position binding.store.store-name end positions)
     else
-      let records = checkpoint-delta binding task.committed-state task.live in
-      case checkpoint-store-position binding.store.store-name positions of
+      let records = delta binding task.committed-state task.live in
+      case store-position binding.store.store-name positions of
         None -> Err (streams-error "missing prior changelog boundary")
         Some prior -> case send-records producer records prior of
           Err e -> Err e
-          Ok end -> send-store-deltas producer rest task (checkpoint-set-store-position binding.store.store-name end positions)
+          Ok end -> send-store-deltas producer rest task (set-store-position binding.store.store-name end positions)
 
-prepare-task: forall (r: Region). EosSession r -> EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError EosTask
+prepare-task: forall (r: Region). EosSession r -> EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result Error EosTask
 prepare-task s task =
   if not task.dirty then Ok task
   else case send-store-deltas s.producer task.bindings task task.committed-checkpoint.stores of
     Err e -> Err e
     Ok stores ->
       let checkpoint = DurableCheckpoint { sources = task.offsets, stores = stores, wall-clock-ms = task.live.wall-clock-ms } in
-      case txn-send s.producer task.checkpoint-tp.topic task.checkpoint-tp.partition (Some marker-key) (Some (checkpoint-encode checkpoint)) (checkpoint-headers task.checkpoint-id) of
+      case txn-send s.producer task.checkpoint-tp.topic task.checkpoint-tp.partition (Some marker-key) (Some (encode checkpoint)) (headers task.checkpoint-id) of
         Err e -> Err e
         Ok metadata ->
           if not (same-string metadata.topic task.checkpoint-tp.topic && eq-i32 metadata.partition task.checkpoint-tp.partition) || lt-i64 metadata.offset 0 then Err (streams-error "checkpoint marker acknowledgement identity/offset mismatch")
@@ -538,7 +557,7 @@ prepare-task s task =
             committed-checkpoint = task.committed-checkpoint, prepared-checkpoint = checkpoint, dirty = True
           })
 
-prepare-tasks: forall (r: Region). EosSession r -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (list/List EosTask)
+prepare-tasks: forall (r: Region). EosSession r -> list/List EosTask -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (list/List EosTask)
 prepare-tasks s tasks = case tasks of
   list/Nil -> Ok list/Nil
   list/Cons task rest -> case prepare-task s task of
@@ -556,7 +575,7 @@ mark-committed: list/List EosTask -> list/List EosTask
 mark-committed tasks = case tasks of
   list/Nil -> list/Nil
   list/Cons task rest ->
-    let clean = checkpoint-without-outputs task.live in
+    let clean = without-outputs task.live in
     list/Cons (EosTask {
       plan = task.plan, partition = task.partition, bindings = task.bindings,
       checkpoint-tp = task.checkpoint-tp, checkpoint-id = task.checkpoint-id,
@@ -564,12 +583,12 @@ mark-committed tasks = case tasks of
       committed-checkpoint = task.prepared-checkpoint, prepared-checkpoint = task.prepared-checkpoint, dirty = False
     }) (mark-committed rest)
 
-commit-prepared: forall (r: Region). KafkaStreams r -> list/List EosTask -> GroupMembership -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+commit-prepared: forall (r: Region). Streams r -> list/List EosTask -> Membership -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 commit-prepared runtime prepared membership rejoining =
   let s = session runtime in
   case guard-membership s membership rejoining of
     Err e -> fail-and-recover runtime e
-    Ok _ -> case txn-send-offsets s.producer (group-txn-metadata membership) (task-offsets prepared) of
+    Ok _ -> case txn-send-offsets s.producer (txn-metadata membership) (task-offsets prepared) of
       Err e -> fail-and-recover runtime e
       Ok _ -> case apply-control s eos-offsets-ack True of
         Err e -> fail-and-recover runtime e
@@ -582,35 +601,35 @@ commit-prepared runtime prepared membership rejoining =
               Ok _ -> case apply-control s eos-commit-ack True of
                 Err e -> fail-and-recover runtime e
                 Ok _ -> do
-                  _ <- var-write s.tasks (mark-committed prepared)
-                  now <- clock-monotonic-ns
-                  _ <- var-write s.last-commit-ns now
+                  _ <- write s.tasks (mark-committed prepared)
+                  now <- monotonic-ns
+                  _ <- write s.last-commit-ns now
                   Ok ()
 
-commit-with-membership: forall (r: Region). KafkaStreams r -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+commit-with-membership: forall (r: Region). Streams r -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 commit-with-membership runtime rejoining = do
   let s = session runtime
-  control <- var-read s.control
+  control <- read s.control
   if eq-u8 control.phase eos-running then Ok ()
     else if not (eq-u8 control.phase eos-open) then Err (streams-error "Streams commit requires an open restored transaction")
-    else case var-read s.membership of
+    else case read s.membership of
       None -> Err (streams-error "Streams transaction has no group membership")
       Some membership -> case guard-membership s membership rejoining of
         Err e -> fail-and-recover runtime e
-        Ok _ -> case send-task-outputs s.producer (var-read s.tasks) of
+        Ok _ -> case send-task-outputs s.producer (read s.tasks) of
           Err e -> fail-and-recover runtime e
           Ok _ -> case apply-control s eos-outputs-ack True of
             Err e -> fail-and-recover runtime e
-            Ok _ -> case prepare-tasks s (var-read s.tasks) of
+            Ok _ -> case prepare-tasks s (read s.tasks) of
               Err e -> fail-and-recover runtime e
               Ok prepared -> case apply-control s eos-changelog-ack True of
                 Err e -> fail-and-recover runtime e
                 Ok _ -> commit-prepared runtime prepared membership rejoining
 
-streams-eos-commit: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-commit runtime = commit-with-membership runtime False
+eos-commit: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-commit runtime = commit-with-membership runtime False
 
-process-one: StreamGraph -> I64 -> ConsumerRecord -> list/List EosTask -> Result KafkaError (list/List EosTask)
+process-one: StreamGraph -> I64 -> ConsumerRecord -> list/List EosTask -> Result Error (list/List EosTask)
 process-one graph wall-ms rec tasks = case tasks of
   list/Nil -> Err (streams-error "polled record is not owned by a complete Streams task")
   list/Cons task rest ->
@@ -682,7 +701,7 @@ consume-head tp queues = case queues of
         _ -> list/Cons (RecordQueue { tp = queue.tp, records = remaining }) rest
     else list/Cons queue (consume-head tp rest)
 
-process-queues: StreamGraph -> I64 -> list/List RecordQueue -> list/List EosTask -> Result KafkaError (list/List EosTask)
+process-queues: StreamGraph -> I64 -> list/List RecordQueue -> list/List EosTask -> Result Error (list/List EosTask)
 process-queues graph wall-ms queues tasks = case earliest-head queues None of
   None -> Ok tasks
   Some rec -> case process-one graph wall-ms rec tasks of
@@ -691,56 +710,56 @@ process-queues graph wall-ms queues tasks = case earliest-head queues None of
 
 -- Choose the earliest available partition head without reordering records
 -- within a partition, even when that partition's event timestamps regress.
-process-records: StreamGraph -> I64 -> list/List ConsumerRecord -> list/List EosTask -> Result KafkaError (list/List EosTask)
+process-records: StreamGraph -> I64 -> list/List ConsumerRecord -> list/List EosTask -> Result Error (list/List EosTask)
 process-records graph wall-ms records tasks =
   process-queues graph wall-ms (reverse-queues (collect-queues records list/Nil)) tasks
 
-maybe-commit: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+maybe-commit: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 maybe-commit runtime = do
   let s = session runtime
   let interval = s.config.commit-interval-ms
-  last-ns <- var-read s.last-commit-ns
-  now <- clock-monotonic-ns
+  last-ns <- read s.last-commit-ns
+  now <- monotonic-ns
   let elapsed = duration-millis (monotonic-elapsed last-ns now)
   case checked-i64-to-u64 interval of
-    Some ms -> if ge-u64 elapsed ms then streams-eos-commit runtime else Ok ()
+    Some ms -> if ge-u64 elapsed ms then eos-commit runtime else Ok ()
     None -> Ok ()
 
-consume-service-event: forall (r: Region). KafkaStreams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+consume-service-event: forall (r: Region). Streams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 consume-service-event runtime timeout-ms =
   let s = session runtime in
   case pending-event s of
     None -> Ok ()
     Some event -> do
-      _ <- var-write s.pending-rejoin (Some event)
+      _ <- write s.pending-rejoin (Some event)
       case event of
-        RejoinPending _ -> case streams-eos-join runtime timeout-ms of Err e -> Err e; Ok _ -> Ok ()
+        RejoinPending _ -> case eos-join runtime timeout-ms of Err e -> Err e; Ok _ -> Ok ()
         MembershipLost failure ->
           if is-fenced failure then fail-and-recover runtime failure
           else do
-            released <- case var-read s.membership of None -> Ok (); Some _ -> streams-eos-lost runtime
-            case released of Err e -> Err e; Ok _ -> case streams-eos-join runtime timeout-ms of Err e -> Err e; Ok _ -> Ok ()
+            released <- case read s.membership of None -> Ok (); Some _ -> eos-lost runtime
+            case released of Err e -> Err e; Ok _ -> case eos-join runtime timeout-ms of Err e -> Err e; Ok _ -> Ok ()
         ReprepareRequired failure -> fail-and-recover runtime failure
-        ServiceFailed failure -> do
+        Failed failure -> do
           _ <- service-suspend-membership s.service
-          asgn <- consumer-assignment s.consumer
-          _ <- consumer-pause s.consumer asgn
-          _ <- var-write s.tasks list/Nil
-          ctrl <- var-read s.control
+          asgn <- assignment s.consumer
+          _ <- pause s.consumer asgn
+          _ <- write s.tasks list/Nil
+          ctrl <- read s.control
           _ <- ignore (if is-fenced failure then apply-control s eos-fence False
-            else if eq-u8 ctrl.phase eos-created then Ok () else apply-control s eos-recover False)
+            else if eq-u8 ctrl.phase eos-created then Ok () else apply-control s kernel/eos-recover False)
           Err failure
 
-poll-streams-input: forall (r: Region). KafkaStreams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Nat
+poll-streams-input: forall (r: Region). Streams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Nat
 poll-streams-input runtime timeout-ms = do
   let s = session runtime
-  control <- var-read s.control
+  control <- read s.control
   if not (eq-u8 control.phase eos-running || eq-u8 control.phase eos-open) then Err (streams-error "Streams input is blocked until restoration/transaction recovery completes")
-    else case var-read s.membership of
+    else case read s.membership of
       None -> Err (streams-error "Streams input requires group membership")
       Some membership -> case guard-membership s membership False of
         Err e -> fail-and-recover runtime e
-        Ok _ -> case consumer-poll s.consumer timeout-ms of
+        Ok _ -> case poll s.consumer timeout-ms of
           Err e -> fail-and-recover runtime e
           Ok records -> case records of
             list/Nil -> case maybe-commit runtime of Err e -> Err e; Ok _ -> Ok 0
@@ -756,121 +775,121 @@ poll-streams-input runtime timeout-ms = do
                   Err e -> fail-and-recover runtime e
                   Ok _ -> case apply-control s eos-process True of
                     Err e -> fail-and-recover runtime e
-                    Ok _ -> case checked-u64-to-i64 (div-u64 (clock-wall-ns) 1000000) of
+                    Ok _ -> case checked-u64-to-i64 (div-u64 (wall-ns) 1000000) of
                       None -> fail-and-recover runtime (streams-error "wall clock exceeds I64 milliseconds")
-                      Some wall-ms -> case process-records s.graph wall-ms records (var-read s.tasks) of
+                      Some wall-ms -> case process-records s.graph wall-ms records (read s.tasks) of
                         Err e -> do
-                          _ <- var-write s.failure-origin EosProcessor
+                          _ <- write s.failure-origin EosProcessor
                           fail-and-recover runtime e
                         Ok tasks -> do
-                          _ <- var-write s.tasks tasks
+                          _ <- write s.tasks tasks
                           case maybe-commit runtime of Err e -> Err e; Ok _ -> Ok (length-nat records)
 
-streams-eos-cycle: forall (r: Region). KafkaStreams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Nat
-streams-eos-cycle runtime timeout-ms = do
-  _ <- var-write (session runtime).failure-origin EosInfrastructure
-  ctrl <- var-read (session runtime).control
+eos-cycle: forall (r: Region). Streams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Nat
+eos-cycle runtime timeout-ms = do
+  _ <- write (session runtime).failure-origin EosInfrastructure
+  ctrl <- read (session runtime).control
   let phase = ctrl.phase
   if eq-u8 phase eos-fenced || eq-u8 phase eos-closed then Err (streams-error "fenced/closed Streams runtime cannot process input")
     else case consume-service-event runtime timeout-ms of Err e -> Err e; Ok _ -> poll-streams-input runtime timeout-ms
 
-streams-eos-before-rejoin: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-before-rejoin runtime = commit-with-membership runtime True
+eos-before-rejoin: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-before-rejoin runtime = commit-with-membership runtime True
 
-streams-eos-revoke: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-revoke runtime =
+eos-revoke: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-revoke runtime =
   let s = session runtime in
-  case streams-eos-before-rejoin runtime of
+  case eos-before-rejoin runtime of
     Err e -> Err e
     Ok _ -> do
       _ <- service-suspend-membership s.service
-      asgn <- consumer-assignment s.consumer
-      _ <- consumer-pause s.consumer asgn
-      cleared <- consumer-assign s.consumer list/Nil
-      _ <- var-write s.membership None
-      _ <- var-write s.tasks list/Nil
-      case apply-control s eos-recover False of Err e -> Err e; Ok _ -> cleared
+      asgn <- assignment s.consumer
+      _ <- pause s.consumer asgn
+      cleared <- assign s.consumer list/Nil
+      _ <- write s.membership None
+      _ <- write s.tasks list/Nil
+      case apply-control s kernel/eos-recover False of Err e -> Err e; Ok _ -> cleared
 
-streams-eos-lost: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-lost runtime = do
+eos-lost: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-lost runtime = do
   let s = session runtime
   _ <- service-suspend-membership s.service
-  asgn <- consumer-assignment s.consumer
-  _ <- consumer-pause s.consumer asgn
-  cleared <- consumer-assign s.consumer list/Nil
-  _ <- var-write s.membership None
-  _ <- var-write s.tasks list/Nil
-  case apply-control s eos-recover False of
+  asgn <- assignment s.consumer
+  _ <- pause s.consumer asgn
+  cleared <- assign s.consumer list/Nil
+  _ <- write s.membership None
+  _ <- write s.tasks list/Nil
+  case apply-control s kernel/eos-recover False of
     Err e -> Err e
     Ok _ -> case resolve-transaction s of Err e -> Err e; Ok _ -> cleared
 
-streams-eos-assign: forall (r: Region). KafkaStreams r -> GroupMembership -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+streams-eos-assign: forall (r: Region). Streams r -> Membership -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 streams-eos-assign runtime membership timeout-ms =
   let s = session runtime in
   if not (same-string membership.group-id s.config.application-id) || lt-i32 membership.generation-id 0 || same-string membership.member-id "" then Err (streams-error "EOS assignment requires actual nonempty group membership and generation")
-  else if eq-u8 (var-read s.control).phase eos-fenced || eq-u8 (var-read s.control).phase eos-closed then Err (streams-error "cannot assign a fenced/closed Streams instance")
+  else if eq-u8 (read s.control).phase eos-fenced || eq-u8 (read s.control).phase eos-closed then Err (streams-error "cannot assign a fenced/closed Streams instance")
   else if not (valid-assignment s.plans membership.assigned-partitions list/Nil) then Err (streams-error "assignment contains an unknown, negative or duplicate source partition")
-  else if not (advances-membership (var-read s.last-membership) membership) then Err (streams-error "Streams assignment regressed group generation/member identity")
+  else if not (advances-membership (read s.last-membership) membership) then Err (streams-error "Streams assignment regressed group generation/member identity")
   else do
-    asgn <- consumer-assignment s.consumer
-    _ <- consumer-pause s.consumer asgn
-    _ <- var-write s.tasks list/Nil
+    asgn <- assignment s.consumer
+    _ <- pause s.consumer asgn
+    _ <- write s.tasks list/Nil
     case resolve-transaction s of
       Err e -> Err e
       Ok _ -> do
-        current <- var-read s.control
-        moved <- if eq-u8 current.phase eos-created || eq-u8 current.phase eos-recovering then Ok () else apply-control s eos-recover False
+        current <- read s.control
+        moved <- if eq-u8 current.phase eos-created || eq-u8 current.phase eos-recovering then Ok () else apply-control s kernel/eos-recover False
         case moved of
           Err e -> Err e
           Ok _ -> do
-            _ <- var-write s.membership (Some membership)
-            _ <- var-write s.last-membership (Some membership)
+            _ <- write s.membership (Some membership)
+            _ <- write s.last-membership (Some membership)
             case service-set-membership s.service membership of
               Err e -> Err e
               Ok _ -> do
-                _ <- var-write s.pending-rejoin None
-                case consumer-assign s.consumer membership.assigned-partitions of
+                _ <- write s.pending-rejoin None
+                case assign s.consumer membership.assigned-partitions of
                   Err e -> Err e
                   Ok _ -> do
-                    _ <- consumer-pause s.consumer membership.assigned-partitions
-                    streams-eos-restore runtime timeout-ms
+                    _ <- pause s.consumer membership.assigned-partitions
+                    eos-restore runtime timeout-ms
 
-make-streams-eos: forall (r: Region). StreamsConfig -> StreamsBuilder r -> BrokerPool r -> Consumer r -> Consumer r -> TransactionalProducer r -> GroupService -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError (KafkaStreams r)
+make-streams-eos: forall (r: Region). types/Config -> dsl/Builder r -> BrokerPool r -> Consumer r -> Consumer r -> TransactionalProducer r -> Service -> [Async r, IO, Mut r, Cancel r, MVar] Result Error (Streams r)
 make-streams-eos config builder pool consumer reader producer service =
   let eos = case config.processing-guarantee of ExactlyOnceV2 -> True; AtLeastOnce -> False in
   if not eos || same-string config.application-id "" || lt-i64 config.commit-interval-ms 0 || le-i32 config.close-timeout-ms 0 then Err (mk-kafka-error (ConfigurationError ["EOS v2 needs an application id, nonnegative commit interval and positive close timeout"]) "invalid Streams configuration")
-  else if not (same-string (consumer-group-id consumer) config.application-id) || not (same-string (consumer-group-id reader) "") then Err (streams-error "EOS main consumer needs application.id; restore reader must be group-less")
-  else if (consumer-config consumer).enable-auto-commit || (consumer-config reader).enable-auto-commit then Err (mk-kafka-error (ConfigurationError ["EOS consumers must disable auto-commit"]) "auto-commit would publish input offsets outside the transaction")
-  else case consumer-assign consumer list/Nil of
+  else if not (same-string (group-id consumer) config.application-id) || not (same-string (group-id reader) "") then Err (streams-error "EOS main consumer needs application.id; restore reader must be group-less")
+  else if (consumer/config consumer).enable-auto-commit || (consumer/config reader).enable-auto-commit then Err (mk-kafka-error (ConfigurationError ["EOS consumers must disable auto-commit"]) "auto-commit would publish input offsets outside the transaction")
+  else case assign consumer list/Nil of
     Err e -> Err e
-    Ok _ -> case consumer-assign reader list/Nil of
+    Ok _ -> case assign reader list/Nil of
       Err e -> Err e
       Ok _ -> do
         graph <- builder-graph builder
-        case topology-task-plans graph.topology of
+        case task-plans graph.topology of
           Err e -> Err (streams-error e)
           Ok plans -> do
-            _ <- consumer-set-isolation consumer ReadCommitted
-            _ <- consumer-set-isolation reader ReadCommitted
-            case streams-provision pool config.application-id plans of
+            _ <- set-isolation consumer ReadCommitted
+            _ <- set-isolation reader ReadCommitted
+            case provision pool config.application-id plans of
               Err e -> Err e
               Ok _ -> case (pool-metadata pool).cluster-id of
                 None -> Err (streams-error "EOS checkpoint identity requires a broker cluster id")
                 Some cluster ->
                   if same-string cluster "" then Err (streams-error "EOS checkpoint identity requires a nonempty broker cluster id")
                   else do
-                    pending-rejoin-var <- var-new None
-                    membership-var <- var-new None
-                    last-membership-var <- var-new None
-                    tasks-var <- var-new list/Nil
-                    control-var <- var-new eos-empty
-                    now <- clock-monotonic-ns
-                    last-commit-var <- var-new now
-                    failure-origin-var <- var-new EosInfrastructure
-                    closing-var <- var-new False
+                    pending-rejoin-var <- var/new None
+                    membership-var <- var/new None
+                    last-membership-var <- var/new None
+                    tasks-var <- var/new list/Nil
+                    control-var <- var/new eos-empty
+                    now <- monotonic-ns
+                    last-commit-var <- var/new now
+                    failure-origin-var <- var/new EosInfrastructure
+                    closing-var <- var/new False
                     let s = EosSession {
                       config = config, graph = graph, plans = plans,
-                      state-identity = checkpoint-namespace cluster (topology-identity graph.topology),
+                      state-identity = namespace cluster (topology/identity graph.topology),
                       pool = pool, consumer = consumer, reader = reader, producer = producer, service = service,
                       pending-rejoin = pending-rejoin-var, membership = membership-var, last-membership = last-membership-var,
                       tasks = tasks-var, control = control-var, last-commit-ns = last-commit-var,
@@ -882,7 +901,7 @@ make-streams-eos config builder pool consumer reader producer service =
 -- builds/owns its dedicated pool; no foreground Var or socket is shared.
 -- Every client is constructed from this same foreground pool and owned until
 -- bracket exit. Configured clients cannot accidentally cross cluster pools.
-with-streams-eos-configured: forall (r: Region) a. StreamsConfig -> StreamsBuilder r -> BrokerPool r -> PreparedBrokerPool %aff -> ConsumerConfig -> ConsumerConfig -> TransactionConfig -> (KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
+with-streams-eos-configured: forall (r: Region) a. types/Config -> dsl/Builder r -> BrokerPool r -> PreparedBrokerPool %aff -> ConsumerConfig -> ConsumerConfig -> TransactionConfig -> (Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a
 with-streams-eos-configured config builder pool prepared source-config restore-config transaction-config body =
   if source-config.enable-auto-commit || restore-config.enable-auto-commit then Err (mk-kafka-error (ConfigurationError ["EOS consumers must disable auto-commit"]) "auto-commit would publish input offsets outside the transaction")
   else if le-i32 source-config.heartbeat-interval-ms 0 || le-i32 config.close-timeout-ms 0 then Err (streams-error "EOS heartbeat and close intervals must be positive")
@@ -891,20 +910,20 @@ with-streams-eos-configured config builder pool prepared source-config restore-c
 
 -- Partial application transfers the affine callback once; a nested lambda
 -- would give its captured callback unrestricted multiplicity.
-run-eos-body: forall (r: Region) a. StreamsConfig -> StreamsBuilder r -> BrokerPool r -> ConsumerConfig -> ConsumerConfig -> TransactionConfig -> (KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> GroupService -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
+run-eos-body: forall (r: Region) a. types/Config -> dsl/Builder r -> BrokerPool r -> ConsumerConfig -> ConsumerConfig -> TransactionConfig -> (Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a) %aff -> Service -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a
 run-eos-body config builder pool source-config restore-config transaction-config body service =
-  case consumer-from-pool source-config pool of
+  case from-pool source-config pool of
     Err e -> Err e
-    Ok consumer -> case consumer-from-pool restore-config pool of
+    Ok consumer -> case from-pool restore-config pool of
       Err e -> do
         deadline <- service-close-deadline service config.close-timeout-ms
-        _ <- consumer-close (consumer-with-deadline consumer deadline False)
+        _ <- close (with-deadline consumer deadline False)
         Err e
       Ok reader -> case txn-producer-from-pool transaction-config pool of
         Err e -> do
           deadline <- service-close-deadline service config.close-timeout-ms
-          _ <- consumer-close (consumer-with-deadline consumer deadline False)
-          _ <- consumer-close (consumer-with-deadline reader deadline False)
+          _ <- close (with-deadline consumer deadline False)
+          _ <- close (with-deadline reader deadline False)
           Err e
         Ok producer -> do
           result <- case make-streams-eos config builder pool consumer reader producer service of
@@ -915,17 +934,17 @@ run-eos-body config builder pool source-config restore-config transaction-config
               case outcome of Err e -> Err e; Ok value -> case finished of Err e -> Err e; Ok _ -> Ok value
           deadline <- service-close-deadline service config.close-timeout-ms
           _ <- txn-close (txn-with-deadline producer deadline False)
-          _ <- consumer-close (consumer-with-deadline consumer deadline False)
-          _ <- consumer-close (consumer-with-deadline reader deadline False)
+          _ <- close (with-deadline consumer deadline False)
+          _ <- close (with-deadline reader deadline False)
           result
 
-with-streams-eos: forall (r: Region) a. StreamsConfig -> StreamsBuilder r -> BrokerPool r -> PreparedBrokerPool %aff -> String -> (KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError a
+with-streams-eos: forall (r: Region) a. types/Config -> dsl/Builder r -> BrokerPool r -> PreparedBrokerPool %aff -> String -> (Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result Error a
 with-streams-eos config builder pool prepared instance-id body =
   if same-string instance-id "" then Err (streams-error "EOS v2 requires a unique process instance id")
   else
     let txid = string/concat config.application-id (string/concat "-" instance-id) in
     with-streams-eos-configured config builder pool prepared
-      (default-consumer-config config.application-id) (default-consumer-config "") (default-transaction-config txid) body
+      (default-consumer config.application-id) (default-consumer "") (default-transaction txid) body
 
 -- Release the complete task assignment before cooperative rejoin. This
 -- retains the broker member id, but never advertises partitions still being
@@ -937,93 +956,93 @@ source-topics-for-group counts = case counts of
 
 -- Only a real JoinGroup/SyncGroup response can install an assignment. Source
 -- topics, task-aware strategy and topology fingerprint are not caller-forged.
-streams-eos-join: forall (r: Region). KafkaStreams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError GroupMembership
-streams-eos-join runtime timeout-ms = do
+eos-join: forall (r: Region). Streams r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Membership
+eos-join runtime timeout-ms = do
   let s = session runtime
-  ctrl <- var-read s.control
+  ctrl <- read s.control
   let phase = ctrl.phase
-  released <- if eq-u8 phase eos-running || eq-u8 phase eos-open then streams-eos-revoke runtime
-    else if eq-u8 phase eos-restoring || eq-u8 phase eos-committing then streams-eos-lost runtime
+  released <- if eq-u8 phase eos-running || eq-u8 phase eos-open then eos-revoke runtime
+    else if eq-u8 phase eos-restoring || eq-u8 phase eos-committing then eos-lost runtime
     else if eq-u8 phase eos-created || eq-u8 phase eos-recovering then Ok ()
     else Err (streams-error "fenced/closed Streams instance cannot rejoin")
   case released of
     Err e -> Err e
     Ok _ -> do
       _ <- service-suspend-membership s.service
-      case streams-source-counts s.pool s.plans of
+      case source-counts s.pool s.plans of
         Err e -> Err e
-        Ok counts -> case streams-task-assigner s.plans counts of
+        Ok counts -> case task-assigner s.plans counts of
           Err why -> Err (streams-error why)
           Ok assigner -> do
             let config = GroupConfig {
-              consumer = consumer-config s.consumer, topics = source-topics-for-group counts,
-              assignor-name = streams-assignment-protocol s.graph.topology,
-              commit-mode = CommitManual, on-error = LogAndRaise, poll-timeout-ms = 1000, close-timeout-ms = s.config.close-timeout-ms
+              consumer = consumer/config s.consumer, topics = source-topics-for-group counts,
+              assignor-name = assignment-protocol s.graph.topology,
+              commit-mode = Manual, on-error = LogAndRaise, poll-timeout-ms = 1000, close-timeout-ms = s.config.close-timeout-ms
             }
-            joined <- case var-read s.last-membership of
-              None -> group-join-with-assigner s.pool config assigner
-              Some previous -> case group-rejoin-with-assigner s.pool config assigner previous list/Nil of
+            joined <- case read s.last-membership of
+              None -> join-with-assigner s.pool config assigner
+              Some previous -> case rejoin-with-assigner s.pool config assigner previous list/Nil of
                 Ok next -> Ok next
                 Err failure ->
                   if not (eq-i16 failure.error-code 25) then Err failure
                   else do
                     -- Only a real unknown-member response releases the old
                     -- identity and permits a fresh group generation.
-                    _ <- var-write s.last-membership None
-                    group-join-with-assigner s.pool config assigner
+                    _ <- write s.last-membership None
+                    join-with-assigner s.pool config assigner
             case joined of
               Err e -> Err e
               Ok membership -> case streams-eos-assign runtime membership timeout-ms of
                 Err e -> Err e
                 Ok _ -> Ok membership
 
-streams-eos-close: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
-streams-eos-close runtime = finish-streams runtime True
+eos-close: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
+eos-close runtime = finish-streams runtime True
 
-resolution-failure: KafkaError -> Bool
+resolution-failure: Error -> Bool
 resolution-failure failure = case failure.kind of ResolutionRequired _ _ -> True; _ -> False
 
 bounded-session: forall (r: Region). EosSession r -> I64 -> EosSession r
 bounded-session s deadline = EosSession {
   config = s.config, graph = s.graph, plans = s.plans, state-identity = s.state-identity,
   pool = pool-with-deadline s.pool deadline False,
-  consumer = consumer-with-deadline s.consumer deadline False,
-  reader = consumer-with-deadline s.reader deadline False,
+  consumer = with-deadline s.consumer deadline False,
+  reader = with-deadline s.reader deadline False,
   producer = txn-with-deadline s.producer deadline False,
   service = s.service, pending-rejoin = s.pending-rejoin, membership = s.membership,
   last-membership = s.last-membership, tasks = s.tasks, control = s.control,
   last-commit-ns = s.last-commit-ns, failure-origin = s.failure-origin, closing = s.closing
 }
 
-finish-streams: forall (r: Region). KafkaStreams r -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+finish-streams: forall (r: Region). Streams r -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 finish-streams runtime commit-clean =
   let original = session runtime in
-  if eq-u8 (var-read original.control).phase eos-closed then Ok ()
+  if eq-u8 (read original.control).phase eos-closed then Ok ()
   else do
     -- Latch BEFORE any foreground transaction or client cleanup. The group
     -- worker, drain and Leave reuse this exact deadline after this body exits.
     deadline <- service-close-deadline original.service original.config.close-timeout-ms
     let s = bounded-session original deadline
     let bounded = MkKafkaStreams s
-    _ <- var-write s.closing True
-    ctrl0 <- var-read s.control
-    finished <- if commit-clean && not (pollCancel ()) && eq-u8 ctrl0.phase eos-open then streams-eos-commit bounded else Ok ()
-    resolved <- case txn-phase s.producer of TxnInTransaction -> resolve-transaction s; _ -> Ok ()
-    ctrl1 <- var-read s.control
+    _ <- write s.closing True
+    ctrl0 <- read s.control
+    finished <- if commit-clean && not (pollCancel ()) && eq-u8 ctrl0.phase eos-open then eos-commit bounded else Ok ()
+    resolved <- case txn-phase s.producer of InTransaction -> resolve-transaction s; _ -> Ok ()
+    ctrl1 <- read s.control
     let phase = ctrl1.phase
-    recovered <- if eq-u8 phase eos-open || eq-u8 phase eos-committing then apply-control s eos-recover False else Ok ()
+    recovered <- if eq-u8 phase eos-open || eq-u8 phase eos-committing then apply-control s kernel/eos-recover False else Ok ()
     left <- service-leave-now s.pool s.service s.config.close-timeout-ms
-    asgn <- consumer-assignment s.consumer
-    _ <- consumer-pause s.consumer asgn
-    unassigned <- consumer-assign s.consumer list/Nil
-    reader-cleared <- consumer-assign s.reader list/Nil
-    _ <- var-write s.tasks list/Nil
-    _ <- var-write s.membership None
-    _ <- var-write s.last-membership None
-    _ <- var-write s.pending-rejoin None
+    asgn <- assignment s.consumer
+    _ <- pause s.consumer asgn
+    unassigned <- assign s.consumer list/Nil
+    reader-cleared <- assign s.reader list/Nil
+    _ <- write s.tasks list/Nil
+    _ <- write s.membership None
+    _ <- write s.last-membership None
+    _ <- write s.pending-rejoin None
     -- On failed Leave, retain the actual GroupService membership so the
     -- bracket can retry within this SAME budget and return a real receipt.
-    closed <- apply-control s eos-close False
+    closed <- apply-control s kernel/eos-close False
     case finished of
       Err e -> Err e
       Ok _ -> case resolved of
@@ -1037,17 +1056,17 @@ finish-streams runtime commit-clean =
               Ok _ -> case reader-cleared of Err e -> Err e; Ok _ -> closed
 
 #[diverges]
-owned-eos-loop: forall (r: Region). KafkaStreams r -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+owned-eos-loop: forall (r: Region). Streams r -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 owned-eos-loop runtime =
   if pollCancel () then Ok ()
-  else case streams-eos-cycle runtime 1000 of
+  else case eos-cycle runtime 1000 of
     Ok _ -> owned-eos-loop runtime
-    Err failure -> case var-read (session runtime).failure-origin of
+    Err failure -> case read (session runtime).failure-origin of
       EosProcessor -> Err failure
       EosInfrastructure ->
         -- A recovered transient failure has already crossed InitProducerId
         -- and restored broker truth. Only the pure graph loop is replayable.
-        if is-retriable failure && eq-u8 (var-read (session runtime).control).phase eos-running then owned-eos-loop runtime
+        if is-retriable failure && eq-u8 (read (session runtime).control).phase eos-running then owned-eos-loop runtime
         else Err failure
 
 eos-host-present: (String, I32) -> list/List (String, I32) -> Bool
@@ -1060,18 +1079,18 @@ eos-required-hosts required hosts = case required of
   list/Nil -> hosts
   list/Cons address rest -> eos-required-hosts rest (if eos-host-present address hosts then hosts else list/Cons address hosts)
 
-eos-pinned-cluster: forall (r: Region). BrokerPool r -> Option String -> [Mut r] Result KafkaError String
+eos-pinned-cluster: forall (r: Region). BrokerPool r -> Option String -> [Mut r] Result Error String
 eos-pinned-cluster pool pinned = case (pool-metadata pool).cluster-id of
   None -> Err (streams-error "EOS route preparation omitted actual cluster identity")
   Some actual -> if same-string actual "" then Err (streams-error "EOS actual cluster identity is empty")
     else case pinned of None -> Ok actual; Some expected -> if same-string actual expected then Ok actual else Err (streams-error "EOS cluster identity changed during route recovery")
 
-eos-recovery-deadline: I32 -> [IO] Result KafkaError I64
+eos-recovery-deadline: I32 -> [IO] Result Error I64
 eos-recovery-deadline close-ms =
   if le-i32 close-ms 0 then Err (streams-error "EOS membership recovery requires a positive close timeout")
   else case checked-i64-to-u64 (i32-to-i64 close-ms) of
     None -> Err (streams-error "EOS membership recovery timeout is negative")
-    Some milliseconds -> case checked-add-u64 (clock-monotonic-ns) (wrapping-mul-u64 milliseconds 1000000) of
+    Some milliseconds -> case checked-add-u64 (monotonic-ns) (wrapping-mul-u64 milliseconds 1000000) of
       None -> Err (mk-kafka-error TimeoutError "EOS membership recovery deadline exceeds the native clock range")
       Some total -> case checked-u64-to-i64 total of
         None -> Err (mk-kafka-error TimeoutError "EOS membership recovery deadline exceeds the native clock range")
@@ -1080,24 +1099,24 @@ eos-recovery-deadline close-ms =
 eos-pending-expired: Option EosPendingLeave -> [IO] Bool
 eos-pending-expired pending = case pending of
   None -> False
-  Some previous -> case checked-i64-to-u64 previous.deadline-ns of None -> True; Some deadline -> ge-u64 (clock-monotonic-ns) deadline
+  Some previous -> case checked-i64-to-u64 previous.deadline-ns of None -> True; Some deadline -> ge-u64 (monotonic-ns) deadline
 
-eos-leave-pending: forall (r: Region). BrokerPool r -> Option EosPendingLeave -> [IO, Mut r, Cancel r] Result KafkaError Unit
+eos-leave-pending: forall (r: Region). BrokerPool r -> Option EosPendingLeave -> [IO, Mut r, Cancel r] Result Error Unit
 eos-leave-pending pool pending = case pending of
   None -> Ok ()
   Some previous ->
     if eos-pending-expired pending then Err (mk-kafka-error TimeoutError "EOS membership recovery deadline expired")
-    else case group-leave-member (pool-with-deadline pool previous.deadline-ns False) previous.group-id previous.member-id of
+    else case leave-member (pool-with-deadline pool previous.deadline-ns False) previous.group-id previous.member-id of
       Ok _ -> Ok ()
       Err failure -> if eq-i16 failure.error-code 25 then Ok () else Err failure
 
-run-streams-eos: forall (r: Region). StreamsConfig -> StreamsBuilder r -> BrokerPool r -> ConnectionConfig -> String -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+run-streams-eos: forall (r: Region). types/Config -> dsl/Builder r -> BrokerPool r -> connection/Config -> String -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 run-streams-eos config builder raw connection instance-id =
   if same-string instance-id "" || le-i32 config.close-timeout-ms 0 then Err (streams-error "EOS requires a unique process instance id and positive close timeout")
   else run-prepared-eos config builder raw connection instance-id None list/Nil None
 
 #[diverges]
-run-prepared-eos: forall (r: Region). StreamsConfig -> StreamsBuilder r -> BrokerPool r -> ConnectionConfig -> String -> Option String -> list/List (String, I32) -> Option EosPendingLeave -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+run-prepared-eos: forall (r: Region). types/Config -> dsl/Builder r -> BrokerPool r -> connection/Config -> String -> Option String -> list/List (String, I32) -> Option EosPendingLeave -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 run-prepared-eos config builder raw connection instance-id pinned hosts pending =
   if pollCancel () then case pending of
     None -> Ok ()
@@ -1112,20 +1131,20 @@ run-prepared-eos config builder raw connection instance-id pinned hosts pending 
         Ok _ ->
           if pollCancel () then Ok ()
           else do
-            origin <- var-new EosInfrastructure
+            origin <- var/new EosInfrastructure
             outcome <- with-streams-eos config builder foreground prepared instance-id (\runtime -> do
-              result <- case streams-eos-join runtime 1000 of Err failure -> Err failure; Ok _ -> owned-eos-loop runtime
-              fo <- var-read (session runtime).failure-origin
-              _ <- var-write origin fo
+              result <- case eos-join runtime 1000 of Err failure -> Err failure; Ok _ -> owned-eos-loop runtime
+              fo <- read (session runtime).failure-origin
+              _ <- write origin fo
               result)
             case outcome of
               Ok _ -> Ok ()
               Err failure -> do
-                fo <- var-read origin
+                fo <- read origin
                 restart-prepared-eos config builder raw connection instance-id (Some actual) hosts None fo failure
 
 #[diverges]
-restart-prepared-eos: forall (r: Region). StreamsConfig -> StreamsBuilder r -> BrokerPool r -> ConnectionConfig -> String -> Option String -> list/List (String, I32) -> Option EosPendingLeave -> EosFailureOrigin -> KafkaError -> [Async r, IO, Mut r, Cancel r, MVar] Result KafkaError Unit
+restart-prepared-eos: forall (r: Region). types/Config -> dsl/Builder r -> BrokerPool r -> connection/Config -> String -> Option String -> list/List (String, I32) -> Option EosPendingLeave -> EosFailureOrigin -> Error -> [Async r, IO, Mut r, Cancel r, MVar] Result Error Unit
 restart-prepared-eos config builder raw connection instance-id pinned hosts pending origin failure = case origin of
   EosProcessor -> Err failure
   EosInfrastructure -> case failure.kind of

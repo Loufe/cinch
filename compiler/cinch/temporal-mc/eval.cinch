@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol, definition-member)
 import algebra/semigroup
@@ -18,7 +19,7 @@ import cinch/total (total-decimal-value)
 import cinch/total-semantics (total-numeric-operation, total-numeric-comparison, arithmetic-constant)
 import cinch/type/syntax (UType, UCon, UApp, UFun, UFunEff, URow, UTuple, UArg, UEnd, URefine, UCompare, UPropAnd, UIndex, UIndexPromote, UIndexForget, UBound, type-text)
 import cinch/type (scheme-body, scheme-arity, scheme-requirements, mono)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/hash-map (HashMap, empty, to-list)
 import data/int (add, sub, neg)
 import data/list (any, find, foldl, length-nat, map, nth)
 import data/machine
@@ -87,8 +88,8 @@ mc-root-call: McNativeSession -> McContext -> McValue -> Option (String, CoreIns
 mc-root-call session ctx scope self definition dictionaries args fuel = case self of
   Some (symbol, factory) | mc-native-mode scope -> case mc-field-named (definition.name) (factory.fields) of
     Some field | mc-strict-slot factory (field.field-definition) -> case mc-given symbol (mc-dictionaries scope) of
-      Some (McDictionaryRef id) -> case hash-map-lookup id (session.dictionaries) of
-        Some object -> (case hash-map-lookup (field.field-slot) (object.strict-values) of
+      Some (McDictionaryRef id) -> case hash-map/lookup id (session.dictionaries) of
+        Some object -> (case hash-map/lookup (field.field-slot) (object.strict-values) of
           Some value -> mc-apply-list-in session ctx scope value args fuel
           None -> Err "root strict dictionary value was not initialized")
         None -> Err "root dictionary belongs to a missing native session"
@@ -240,7 +241,7 @@ mc-library-operations =
   [ "data/nat.to-int", "data/nat.from-int", "data/nat.add", "data/nat.sub", "data/nat.mul", "data/nat.div", "data/nat.rem", "data/nat.cmp"
   , "data/int.add", "data/int.sub", "data/int.mul", "data/int.cmp"
   , "data/nat.saturating-sub", "data/bool.not", "data/string.concat", "data/string.compare"
-  , "data/finite.finite-map", "data/finite.finite-product", "data/finite.finite-product3", "data/finite.finite-sum", "data/finite.finite-range"
+  , "data/finite.map", "data/finite.product", "data/finite.product3", "data/finite.sum", "data/finite.range"
   ]
 
 #[diverges]
@@ -262,7 +263,7 @@ mc-eval-external-use ctx self name role ty args fuel =
       [McBool b] -> Ok (McBool (not b), fuel)
       list/Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
       other -> Err "invalid argument to `not`")
-    "data/finite.finite-map" -> (case args of
+    "data/finite.map" -> (case args of
       [f, xs-val] -> case unpack-list-val xs-val of
         Err msg -> Err msg
         Ok xs -> case mc-finite-map ctx self f xs fuel of
@@ -270,7 +271,7 @@ mc-eval-external-use ctx self name role ty args fuel =
           Ok (ys, rem) -> Ok (pack-list-val ys, rem)
       other | length-nat args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
       other -> Err "invalid arguments to `finite-map`")
-    "data/finite.finite-product" -> (case args of
+    "data/finite.product" -> (case args of
       [f, xs-val, ys-val] -> case (unpack-list-val xs-val, unpack-list-val ys-val) of
         (Ok xs, Ok ys) -> case mc-finite-product ctx self f xs ys fuel of
           Err msg -> Err msg
@@ -278,7 +279,7 @@ mc-eval-external-use ctx self name role ty args fuel =
         other -> Err "invalid list argument to `finite-product`"
       other | length-nat args < 3 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
       other -> Err "invalid arguments to `finite-product`")
-    "data/finite.finite-product3" -> (case args of
+    "data/finite.product3" -> (case args of
       [f, xs-val, ys-val, zs-val] -> case (unpack-list-val xs-val, unpack-list-val ys-val, unpack-list-val zs-val) of
         (Ok xs, Ok ys, Ok zs) -> case mc-finite-product3 ctx self f xs ys zs fuel of
           Err msg -> Err msg
@@ -286,7 +287,7 @@ mc-eval-external-use ctx self name role ty args fuel =
         other -> Err "invalid list argument to `finite-product3`"
       other | length-nat args < 4 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
       other -> Err "invalid arguments to `finite-product3`")
-    "data/finite.finite-sum" -> (case args of
+    "data/finite.sum" -> (case args of
       [xss-val] -> case unpack-list-val xss-val of
         Err msg -> Err msg
         Ok xss -> case mc-finite-sum xss of
@@ -294,7 +295,7 @@ mc-eval-external-use ctx self name role ty args fuel =
           Ok flat -> Ok (pack-list-val flat, fuel)
       list/Nil -> Ok (McCallable name role ty McFieldsEnd, fuel)
       other -> Err "invalid arguments to `finite-sum`")
-    "data/finite.finite-range" -> (case args of
+    "data/finite.range" -> (case args of
       [McInt lo, McInt hi] -> Ok (pack-list-val (int-range-values lo hi), fuel)
       other | length-nat args < 2 -> Ok (McCallable name role ty (mc-fields-from-list args), fuel)
       other -> Err "invalid arguments to `finite-range`")
@@ -371,14 +372,14 @@ mc-realize-instance session ctx scope factory captures fuel =
   if fuel <= cost || session.allocated + cost > 1048576 then Err "native dictionary allocation exhausted evaluation or heap budget"
   else if length-nat (mc-fields-to-list captures) /= length-nat (scheme-requirements (factory.scheme)) then Err "checked dictionary factory context arity mismatch"
   else let id = session.next-dictionary in
-    let object = McDictionaryObject factory captures hash-map-empty
-        created = McNativeSession (session.next-buffer) (session.allocated + cost) (session.buffers) (id + 1) (hash-map-insert id object (session.dictionaries))
+    let object = McDictionaryObject factory captures empty
+        created = McNativeSession (session.next-buffer) (session.allocated + cost) (session.buffers) (id + 1) (hash-map/insert id object (session.dictionaries))
     in mc-initialize-dictionary created ctx scope id factory captures (mc-strict-fields factory (factory.fields)) (fuel - cost)
 #[diverges]
 mc-initialize-dictionary: McNativeSession -> McContext -> McValue -> Nat -> CoreInstance -> McValue -> list/List CoreDictionaryField -> Nat -> Result String (McValue, Nat, McNativeSession)
 mc-initialize-dictionary session ctx scope id factory captures fields fuel = case fields of
   [] -> Ok (McDictionaryRef id, fuel, session)
-  first : rest -> case hash-map-lookup id (session.dictionaries) of
+  first : rest -> case hash-map/lookup id (session.dictionaries) of
     None -> Err "initializing dictionary disappeared from its native session"
     Some object -> case mc-ready-field object [] fields fuel of
       Err error -> Err error
@@ -386,10 +387,10 @@ mc-initialize-dictionary session ctx scope id factory captures fields fuel = cas
         let arguments = mc-append-fields captures (McField (McDictionaryRef id) McFieldsEnd) in
         case mc-call-definition session ctx scope (field.field-definition) arguments [] ready of
           Err error -> Err error
-          Ok (value, rem, after) -> case hash-map-lookup id (after.dictionaries) of
+          Ok (value, rem, after) -> case hash-map/lookup id (after.dictionaries) of
             None -> Err "initializing dictionary disappeared from its native session"
             Some latest ->
-              let initialized = McDictionaryObject (latest.factory) (latest.captures) (hash-map-insert (field.field-slot) value (latest.strict-values)) in
+              let initialized = McDictionaryObject (latest.factory) (latest.captures) (hash-map/insert (field.field-slot) value (latest.strict-values)) in
               mc-initialize-dictionary (mc-store-dictionary after id initialized) ctx scope id factory captures pending rem
 #[diverges]
 mc-eval-evidence: McNativeSession -> McContext -> McValue -> CoreEvidence -> Nat -> Result String (McValue, Nat, McNativeSession)
@@ -433,12 +434,12 @@ mc-evidence-list session ctx scope arguments fuel = case arguments of
 mc-eval-method-in: McNativeSession -> McContext -> McValue -> CoreTerm -> String -> Nat -> list/List CoreEvidence -> list/List CoreTerm -> list/List McValue -> Nat -> Result String (McValue, Nat, McNativeSession)
 mc-eval-method-in session ctx scope method mname slot evidence arg-terms values fuel =
   case mc-evidence-list session ctx scope evidence fuel of
-    Ok (McField (McDictionaryRef id) extra, rem, after) -> case hash-map-lookup id (after.dictionaries) of
+    Ok (McField (McDictionaryRef id) extra, rem, after) -> case hash-map/lookup id (after.dictionaries) of
       None -> Err "method receiver belongs to a missing native dictionary session"
       Some object -> case field-at slot ((object.factory).fields) of
         None -> Err ("selected checked dictionary has no method slot: " <> mname)
         Some field -> if mc-strict-slot (object.factory) (field.field-definition) then
-          (case (extra, hash-map-lookup slot (object.strict-values)) of
+          (case (extra, hash-map/lookup slot (object.strict-values)) of
             (McFieldsEnd, Some value) -> mc-apply-list-in after ctx scope value values rem
             other -> Err "strict dictionary value used before initialization or with extra evidence")
           else let arguments = mc-append-fields (object.captures) (McField (McDictionaryRef id) extra) in
@@ -709,7 +710,7 @@ render-mc-value-with rfields v = case v of
   McNominal name McFieldsEnd -> short-ident name
   McNominal name fs ->
     let short = short-ident name in
-    (case hash-map-lookup short rfields of
+    (case hash-map/lookup short rfields of
       Some labels -> concat-all [short, " { ", render-record-fields-with rfields labels fs, " }"]
       None -> concat-all [short, "(", render-mc-fields-with rfields fs, ")"])
   other -> "<fn>"
@@ -729,7 +730,7 @@ render-mc-fields-with rfields fs = case fs of
   other -> ""
 
 render-mc-value: McValue -> String
-render-mc-value v = render-mc-value-with hash-map-empty v
+render-mc-value v = render-mc-value-with empty v
 
 -- ------------------------------------------------------------------ symmetry reduction & soundness
 
@@ -776,27 +777,27 @@ validate-symmetry-types sp sym-types datas instances acc = case sym-types of
       None -> Err (mc-diag sp (concat-all ["symmetry type `", display, "` is not a finite data type in scope"]))
       Some dt -> case nullary-ctor-names (core-data-constructors dt) of
         Some ctors | length-nat ctors >= 2 ->
-          validate-symmetry-types sp rest datas instances (hash-map-insert (core-data-name dt) ctors acc)
+          validate-symmetry-types sp rest datas instances (hash-map/insert (core-data-name dt) ctors acc)
         other -> Err (mc-diag sp (concat-all ["symmetry type `", display, "` must be a finite enum with at least two nullary constructors"]))
 
 -- Map each symmetric constructor name to (owner-type, canonical-ctors-list).
 build-sym-ctor-owner: list/List (String, list/List String) -> HashMap String (String, list/List String)
 build-sym-ctor-owner entries = case entries of
-  list/Nil -> hash-map-empty
+  list/Nil -> empty
   list/Cons (owner, ctors) rest -> insert-sym-ctors owner ctors ctors (build-sym-ctor-owner rest)
 
 insert-sym-ctors: String -> list/List String -> list/List String -> HashMap String (String, list/List String) -> HashMap String (String, list/List String)
-insert-sym-ctors owner all-ctors rem acc = foldl (\a c -> hash-map-insert (short-ident c) (owner, all-ctors) a) acc rem
+insert-sym-ctors owner all-ctors rem acc = foldl (\a c -> hash-map/insert (short-ident c) (owner, all-ctors) a) acc rem
 
 -- First-appearance canonicalization over symmetric constructors.
 canonicalize-symmetry: HashMap String (list/List String) -> McValue -> McValue
 canonicalize-symmetry sym-map val =
-  let entries = hash-map-to-list sym-map in
+  let entries = to-list sym-map in
   case entries of
     list/Nil -> val
     other ->
       let owners = build-sym-ctor-owner entries in
-      case canon-val owners hash-map-empty hash-map-empty val of
+      case canon-val owners empty empty val of
         (out, _, _) -> out
 
 nth-str: Nat -> list/List String -> Option String
@@ -806,14 +807,14 @@ canon-val: HashMap String (String, list/List String) -> HashMap String String ->
 canon-val owners renames next-idx val = case val of
   McNominal name McFieldsEnd ->
     let short = short-ident name in
-    (case hash-map-lookup short owners of
+    (case hash-map/lookup short owners of
       None -> (val, renames, next-idx)
-      Some (owner, all-ctors) -> case hash-map-lookup short renames of
+      Some (owner, all-ctors) -> case hash-map/lookup short renames of
         Some mapped -> (McNominal mapped McFieldsEnd, renames, next-idx)
         None ->
-          let idx = (case hash-map-lookup owner next-idx of Some n -> n; None -> 0) in
+          let idx = (case hash-map/lookup owner next-idx of Some n -> n; None -> 0) in
           let mapped = (case nth-str idx all-ctors of Some c -> c; None -> name) in
-          (McNominal mapped McFieldsEnd, hash-map-insert short mapped renames, hash-map-insert owner (idx + 1) next-idx))
+          (McNominal mapped McFieldsEnd, hash-map/insert short mapped renames, hash-map/insert owner (idx + 1) next-idx))
   McNominal name fs -> case canon-fields owners renames next-idx fs of
     (fs2, r2, n2) -> (McNominal name fs2, r2, n2)
   McTuple fs -> case canon-fields owners renames next-idx fs of
@@ -1055,7 +1056,7 @@ analyze-action-footprint: String -> CoreDefinition -> Footprint
 analyze-action-footprint state-ctor def = case def.clauses of
   [CoreClause sp pats body] -> case last-pattern-id pats of
     None -> FootprintOpaque
-    Some state-id -> walk-footprint state-id state-ctor hash-map-empty body (FootprintKnown list/Nil list/Nil)
+    Some state-id -> walk-footprint state-id state-ctor empty body (FootprintKnown list/Nil list/Nil)
   other -> FootprintOpaque
 
 last-pattern-id: list/List CorePattern -> Option Nat
@@ -1088,12 +1089,12 @@ walk-footprint sid sctor pass term fp = case fp of
         None -> case term of
           CLocal _ _ id _ _ ->
             if id == sid then FootprintOpaque
-            else case hash-map-lookup id pass of
+            else case hash-map/lookup id pass of
               Some slot -> fp-add-read slot fp
               None -> fp
           CLet _ _ id _ _ rhs body ->
             (case projection-slot-of sid rhs of
-              Some slot -> walk-footprint sid sctor (hash-map-insert id slot pass) body fp
+              Some slot -> walk-footprint sid sctor (hash-map/insert id slot pass) body fp
               None ->
                 let fp1 = walk-footprint sid sctor pass rhs fp in
                 walk-footprint sid sctor pass body fp1)
@@ -1129,7 +1130,7 @@ walk-record-ctor-fields sid sctor pass args slot fp = case args of
     let unchanged = (case projection-slot-of sid arg of
           Some s -> s == slot
           None -> case arg of
-            CLocal _ _ id _ _ -> (case hash-map-lookup id pass of Some s -> s == slot; None -> False)
+            CLocal _ _ id _ _ -> (case hash-map/lookup id pass of Some s -> s == slot; None -> False)
             other -> False) in
     if unchanged then walk-record-ctor-fields sid sctor pass rest (slot + 1) fp
     else

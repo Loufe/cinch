@@ -1,6 +1,7 @@
 -- Specialize a recursive function with a static prefix of known functions.
 -- Compose their case trees, then pass the fields of a stable constructor
 -- directly across each back edge. No source-level protocol is assumed.
+import data/hash-map as hash-map
 import data/list as list
 import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition)
@@ -14,7 +15,7 @@ import cinch/type (mono, scheme-body)
 import cinch/type/subst (same-shape, substitute)
 import cinch/type/syntax (UFun, UFunEff, UType)
 import cinch/ownership (term-uses-id)
-import data/hash-map (HashMap, hash-map-lookup, hash-map-insert, hash-map-empty)
+import data/hash-map (HashMap, empty)
 import data/list (all, any, length-nat, reverse)
 import text/lex/token (Span)
 import algebra/semigroup
@@ -28,9 +29,9 @@ adapter-candidate d = case (d.givens, d.private-types, d.clauses) of
   _ -> False
 
 lookup-step: HashMap String CoreDefinition -> String -> Option CoreDefinition
-lookup-step defs name = case hash-map-lookup name defs of
+lookup-step defs name = case hash-map/lookup name defs of
   Some d -> if adapter-candidate d then Some d else None
-  None -> hash-map-lookup ("#adapter:" <> name) defs
+  None -> hash-map/lookup ("#adapter:" <> name) defs
 
 -- An undersaturated call capturing only other known functions is a value.
 #[diverges]
@@ -73,7 +74,7 @@ scalar defs nid term =
       Some d -> case d.clauses of
         [CoreClause _ _ body] | pe-mentions-global name body -> descend True
         _ -> case pe-static-view sp nid d tys [] args of
-          Some view -> propagate-aliases hash-map-empty view
+          Some view -> propagate-aliases empty view
           None -> descend True
       None -> descend True
     _ -> descend True
@@ -190,7 +191,7 @@ packet-body defs fuel term =
   if fuel == 0 || pe-term-nodes term > 192 then None else
   case term of
     CLet _ _ id _ _ rhs body | packet-value defs rhs ->
-      packet-body defs (fuel - 1) (propagate-aliases (hash-map-insert id rhs hash-map-empty) body)
+      packet-body defs (fuel - 1) (propagate-aliases (hash-map/insert id rhs empty) body)
     CCase _ _ value arms -> case pe-spine value [] of
       (CUse _ _ (GlobalSymbol name) "constructor" _, fields) | all (packet-value defs) fields ->
         (case select-arm name fields arms of
@@ -214,9 +215,9 @@ packet-alias id value term = case term of
   CApplyEff sp ty row f x -> CApplyEff sp ty row (packet-alias id value f) (packet-alias id value x)
   CPrimitive sp ty op args -> CPrimitive sp ty op (packet-alias id value args)
   CArgument sp x rest -> CArgument sp (packet-alias id value x) (packet-alias id value rest)
-  CCase sp ty v arms -> CCase sp ty (packet-alias id value v) (propagate-aliases (hash-map-insert id value hash-map-empty) arms)
+  CCase sp ty v arms -> CCase sp ty (packet-alias id value v) (propagate-aliases (hash-map/insert id value empty) arms)
   CHandle sp ty label residual body h -> CHandle sp ty label residual (packet-alias id value body) h
-  _ -> propagate-aliases (hash-map-insert id value hash-map-empty) term
+  _ -> propagate-aliases (hash-map/insert id value empty) term
 
 packet-fields: Nat -> CoreTerm -> Option CoreTerm
 packet-fields count body = if count == 0 then Some body else case body of
@@ -261,7 +262,7 @@ drive defs plan unrolled fuel nid stack term =
         _ -> None
       None -> None
     CLet sp _ id name sc value body ->
-      let alias = (\v -> propagate-aliases (hash-map-insert id v hash-map-empty) body)
+      let alias = (\v -> propagate-aliases (hash-map/insert id v empty) body)
       in case pe-spine value [] of
         (CUse loc t (GlobalSymbol tag) "constructor" ts, fields) | matches-state plan.split tag && not (all field-value fields) ->
           (case parameters loc nid fields of

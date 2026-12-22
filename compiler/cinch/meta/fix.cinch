@@ -6,6 +6,7 @@
 -- and atomically applies edits only if verification succeeds (leaving ALL
 -- disk files untouched on failure in `--strict` mode).
 
+import data/path as path
 import algebra/semigroup ((<>))
 import cinch/ast (DImport, DMeta, Decl, Module, Program, decl-spine, module-decls)
 import cinch/check (check-and-retain)
@@ -16,12 +17,12 @@ import cinch/resolve (resolve-program-with)
 import cinch/report (render-diagnostic)
 import data/bool (not)
 import data/bytes (bytes-data, len-i64)
-import data/hash-map (hash-map-empty)
+import data/hash-map (empty)
 import data/list (List, lookup, map, reverse)
 import data/option (Option, None, Some)
-import data/path (path-basename, path-dirname, path-from-string, path-join, path-to-string)
+import data/path (basename, dirname, from-string, to-string)
 import data/string (pack, from-bytes, length, to-bytes, unpack)
-import effect/fs (fs-read, fs-write)
+import effect/fs (read, write)
 import text/parse (Parsed, Failed, render-bundle)
 import text/scan (string-contains, join, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
@@ -68,10 +69,10 @@ parse-fix-args args strict file-opt = case args of
 -- Discover all `.cinch` files referenced in sibling `package.toml`, or just `[file]`.
 discover-project-files: String -> [IO] List String
 discover-project-files file =
-  let raw-dir = path-dirname (path-from-string file)
+  let raw-dir = dirname (from-string file)
       dir = if raw-dir == "" then "." else raw-dir
-      pkg-p = path-join (path-from-string dir) (path-from-string "package.toml")
-  in case fs-read pkg-p of
+      pkg-p = path/join (from-string dir) (from-string "package.toml")
+  in case read pkg-p of
     Err _ -> [file]
     Ok bs -> case from-bytes bs of
       None -> [file]
@@ -90,14 +91,14 @@ extract-pkg-paths dir parts acc = case parts of
   _ : [] -> reverse acc
   _ : after : rest -> case string-split-on "\"" after of
     rel : _ | rel /= "" ->
-      let full = if dir == "." then rel else path-to-string (path-join (path-from-string dir) (path-from-string rel))
+      let full = if dir == "." then rel else to-string (path/join (from-string dir) (from-string rel))
       in extract-pkg-paths dir (after : rest) (full : acc)
     _ -> extract-pkg-paths dir (after : rest) acc
 
 load-files-texts: List String -> List (String, String) -> [IO] Result String (List (String, String))
 load-files-texts paths acc = case paths of
   [] -> Ok (reverse acc)
-  p : rest -> case fs-read (path-from-string p) of
+  p : rest -> case read (from-string p) of
     Err _ -> Err ("cannot read `" <> p <> "`")
     Ok bs -> case from-bytes bs of
       None -> Err ("invalid UTF-8 in `" <> p <> "`")
@@ -185,7 +186,7 @@ merge-docs-loop docs acc = case docs of
     [] -> Err "no modules"
     m : _ -> Ok (Program (m: Module).span (reverse acc))
   (path, text) : rest ->
-    case parse-program-with-index path (to-bytes text) hash-map-empty of
+    case parse-program-with-index path (to-bytes text) empty of
       Parsed prog [] -> merge-docs-loop rest (reverse (prog: Program).modules <> acc)
       Failed bundle -> Err (render-bundle bundle)
       Parsed _ _ -> Err ("parse errors in `" <> path <> "`")
@@ -218,7 +219,7 @@ write-changed-docs origs updated modified = case (origs, updated) of
   ([], []) -> Ok modified
   ((p, old-t) : ro, (_, new-t) : ru) ->
     if old-t == new-t then write-changed-docs ro ru modified
-    else case fs-write (path-from-string p) (to-bytes new-t) of
+    else case write (from-string p) (to-bytes new-t) of
       Err _ -> Err ("cannot write `" <> p <> "`")
       Ok () -> write-changed-docs ro ru (modified + 1)
   _ -> Ok modified

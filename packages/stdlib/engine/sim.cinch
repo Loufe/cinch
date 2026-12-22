@@ -23,6 +23,11 @@
 --   and fault decision folds into `sim-world-trace-hash` for instant replay
 --   verification.
 
+import data/mutable/hash-table as hash-table
+import data/mutable/var as var
+import data/mutable/heap as heap
+import data/mutable/deque as deque
+import data/mutable/vec as vec
 import data/bytes as bytes
 import data/bool
 import data/bytes hiding (len)
@@ -33,42 +38,42 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/mutable/deque
-import data/mutable/hash-table
-import data/mutable/heap
-import data/mutable/var
-import data/mutable/vec
+import data/mutable/deque (Deque, push-back, pop-front, front)
+import data/mutable/hash-table (HashTable, member)
+import data/mutable/heap (Heap, push-by, pop-by, peek)
+import data/mutable/var (Var, read, write)
+import data/mutable/vec (Vec)
 import engine/types
 import engine/sim/faults
 
 -- World construction, virtual clock, fault control, stepping, trace digest
-export SimWorld (..), sim-world-new, sim-world-now, sim-world-now-ns
-export sim-world-wall-now, sim-world-set-wall-base
-export sim-world-set-faults, sim-world-get-faults
-export sim-world-set-partition, sim-world-block-link, sim-world-heal-link, sim-world-heal-all
-export sim-world-step, sim-world-advance-to, sim-world-run-for, sim-world-run-until-idle
-export sim-world-pending-events, sim-world-events-processed
-export sim-world-trace-hash, sim-world-next-u64, sim-world-schedule-timer
+export World (..), world-new, world-now, world-now-ns
+export world-wall-now, world-set-wall-base
+export world-set-faults, world-get-faults
+export world-set-partition, world-block-link, world-heal-link, world-heal-all
+export world-step, world-advance-to, world-run-for, world-run-until-idle
+export world-pending-events, world-events-processed
+export world-trace-hash, world-next-u64, world-schedule-timer
 
 -- Simulated TCP stream pairs
-export sim-tcp-pair, sim-tcp-send, sim-tcp-recv, sim-tcp-shutdown-write
-export sim-tcp-inject-rst, sim-tcp-available, sim-tcp-is-eof, sim-tcp-is-reset, sim-tcp-close
+export tcp-pair, tcp-send, tcp-recv, tcp-shutdown-write
+export tcp-inject-rst, tcp-available, tcp-is-eof, tcp-is-reset, tcp-close
 
 -- Simulated UDP endpoints & NAT rebinding
-export SimUdpAddr (..), SimUdpDatagram (..)
-export sim-udp-addr-make, sim-udp-addr-eq, sim-udp-addr-pack, sim-udp-addr-unpack
-export sim-udp-bind, sim-udp-addr, sim-udp-nat-rebind
-export sim-udp-send, sim-udp-recv, sim-udp-pending-count, sim-udp-close
+export UdpAddr (..), UdpDatagram (..)
+export udp-addr-make, udp-addr-eq, udp-addr-pack, udp-addr-unpack
+export udp-bind, udp-addr, udp-nat-rebind
+export udp-send, udp-recv, udp-pending-count, udp-close
 
 -- Simulated O_DIRECT virtual disks & crash injection
-export sim-disk-open, sim-disk-sector-size, sim-disk-sector-count
-export sim-disk-write-sector, sim-disk-read-sector
-export sim-disk-pwrite, sim-disk-pread
-export sim-disk-fsync, sim-disk-crash-power-loss!
-export sim-disk-durable-count, sim-disk-volatile-count, sim-disk-close
+export disk-open, disk-sector-size, disk-sector-count
+export disk-write-sector, disk-read-sector
+export disk-pwrite, disk-pread
+export disk-fsync, disk-crash-power-loss!
+export disk-durable-count, disk-volatile-count, disk-close
 
 -- Bridge to Engine.Types capability dictionaries
-export sim-reactor-ops, sim-clock-ops, sim-entropy-ops
+export reactor-ops, clock-ops, entropy-ops
 
 -- =========================================================================
 -- 1. Raw memory bridge for `IoSqe.sqe-buf-addr`
@@ -122,52 +127,52 @@ id-opt o = o
 -- callers returning boxed `Result` or `Unit`.
 #[inline(never)]
 ht-get: forall r k v. (h: Hash k, eq: Eq k) => HashTable r k v -> k -> [Mut r] Option v
-ht-get ht k = hash-table-lookup ht k
+ht-get ht k = hash-table/lookup ht k
 
 -- | Non-inlined `HashTable` delete barrier.
 #[inline(never)]
 ht-del: forall r k v. (h: Hash k, eq: Eq k) => HashTable r k v -> k -> [Mut r] Option v
-ht-del ht k = hash-table-delete ht k
+ht-del ht k = hash-table/delete ht k
 
 -- | Non-inlined `Deque` pop-front barrier.
 #[inline(never)]
 dq-pop-front: forall r a. Deque r a -> [Mut r] Option a
-dq-pop-front q = deque-pop-front q
+dq-pop-front q = pop-front q
 
 -- | Non-inlined `Deque` front-peek barrier.
 #[inline(never)]
 dq-front: forall r a. Deque r a -> [Mut r] Option a
-dq-front q = deque-front q
+dq-front q = front q
 
 -- | Non-inlined `Heap` pop barrier for `SimEvent`.
 #[inline(never)]
 ev-heap-pop: forall r. Heap r SimEvent -> [Mut r] Option SimEvent
-ev-heap-pop hp = heap-pop-by event-comes-first hp
+ev-heap-pop hp = pop-by event-comes-first hp
 
 -- | Non-inlined `Heap` peek barrier for `SimEvent`.
 #[inline(never)]
 ev-heap-peek: forall r. Heap r SimEvent -> [Mut r] Option SimEvent
-ev-heap-peek hp = heap-peek hp
+ev-heap-peek hp = peek hp
 
 -- | Non-inlined `HashTable` insert barrier.
 #[inline(never)]
 ht-put: forall r k v. (h: Hash k, eq: Eq k) => HashTable r k v -> k -> v -> [Mut r] Unit
-ht-put ht k v = hash-table-insert ht k v
+ht-put ht k v = hash-table/insert ht k v
 
 -- | Non-inlined `HashTable` membership barrier.
 #[inline(never)]
 ht-has: forall r k v. (h: Hash k, eq: Eq k) => HashTable r k v -> k -> [Mut r] Bool
-ht-has ht k = hash-table-member ht k
+ht-has ht k = member ht k
 
 -- | Non-inlined `HashTable` clear barrier.
 #[inline(never)]
 ht-clear: forall r k v. HashTable r k v -> [Mut r] Unit
-ht-clear ht = hash-table-clear ht
+ht-clear ht = hash-table/clear ht
 
 -- | Non-inlined `HashTable` size barrier.
 #[inline(never)]
 ht-size: forall r k v. HashTable r k v -> [Mut r] Nat
-ht-size ht = u64-to-nat (hash-table-size ht)
+ht-size ht = u64-to-nat (hash-table/size ht)
 
 -- | Convert an unsigned 64-bit integer to `Nat` (clamping top bit).
 u64-to-nat: U64 -> Nat
@@ -221,7 +226,7 @@ slice-bytes src off len =
 -- | Fold a `U64` value into an incremental 64-bit trace digest.
 mix-digest: U64 -> U64 -> U64
 mix-digest acc word =
-  sim-mix-u64 (bit-xor-u64 (wrapping-mul-u64 acc 0x9E3779B97F4A7C15) (wrapping-add-u64 word 0x517CC1B727220A95))
+  mix-u64 (bit-xor-u64 (wrapping-mul-u64 acc 0x9E3779B97F4A7C15) (wrapping-add-u64 word 0x517CC1B727220A95))
 
 -- | Fold a `Bytes` buffer's length and content hash into a trace digest.
 mix-bytes-digest: U64 -> Bytes -> U64
@@ -235,7 +240,7 @@ mix-bytes-digest acc b =
 -- =========================================================================
 
 -- | Simulated UDP endpoint address `(node-id, port)` across node IDs `0..7`.
-data SimUdpAddr = {
+data UdpAddr = {
   -- | Simulated node identifier (`0..7`).
   udp-node: U8,
   -- | UDP port number on the simulated node.
@@ -243,37 +248,37 @@ data SimUdpAddr = {
 
 }
 -- | Construct a `SimUdpAddr` from a simulated node ID and UDP port.
-sim-udp-addr-make: U8 -> U16 -> SimUdpAddr
-sim-udp-addr-make node port = SimUdpAddr node port
+udp-addr-make: U8 -> U16 -> UdpAddr
+udp-addr-make node port = UdpAddr node port
 
 -- | Compare two `SimUdpAddr` values for equality.
-sim-udp-addr-eq: SimUdpAddr -> SimUdpAddr -> Bool
-sim-udp-addr-eq a b = eq-u8 a.udp-node b.udp-node && eq-u16 a.udp-port b.udp-port
+udp-addr-eq: UdpAddr -> UdpAddr -> Bool
+udp-addr-eq a b = eq-u8 a.udp-node b.udp-node && eq-u16 a.udp-port b.udp-port
 
 -- | Pack a `SimUdpAddr` into a 32-bit word `(node << 16) | port` for
 -- `IoSqe.sqe-aux` and `Completion.cqe-flags`.
-sim-udp-addr-pack: SimUdpAddr -> U32
-sim-udp-addr-pack addr =
+udp-addr-pack: UdpAddr -> U32
+udp-addr-pack addr =
   bit-or-u32 (wrapping-shl-u32 (u8-to-u32 addr.udp-node) 16) (u16-to-u32 addr.udp-port)
 
 -- | Unpack a `SimUdpAddr` from a 32-bit word `(node << 16) | port`.
-sim-udp-addr-unpack: U32 -> SimUdpAddr
-sim-udp-addr-unpack word =
+udp-addr-unpack: U32 -> UdpAddr
+udp-addr-unpack word =
   let node = wrapping-u32-to-u8 (wrapping-shr-u32 word 16) in
   let port = wrapping-u32-to-u16 word in
-  SimUdpAddr node port
+  UdpAddr node port
 
 -- | Hash-table key for a UDP address `(node, port)`.
-udp-addr-key: SimUdpAddr -> Nat
-udp-addr-key addr = u32-to-nat (sim-udp-addr-pack addr)
+udp-addr-key: UdpAddr -> Nat
+udp-addr-key addr = u32-to-nat (udp-addr-pack addr)
 
 -- | Delivered UDP datagram carrying its source address, destination address,
 -- and payload bytes.
-data SimUdpDatagram = {
+data UdpDatagram = {
   -- | Source endpoint address at the time the datagram was sent.
-  dgram-src: SimUdpAddr,
+  dgram-src: UdpAddr,
   -- | Destination endpoint address.
-  dgram-dst: SimUdpAddr,
+  dgram-dst: UdpAddr,
   -- | Datagram payload bytes.
   dgram-payload: Bytes,
 
@@ -311,9 +316,9 @@ data SimUdpEnd (r: Region) = {
   -- | Local descriptor for this UDP endpoint.
   udp-fd: Fd,
   -- | Current bound `(node, port)` address (mutated on NAT rebind).
-  udp-cur-addr: Var r SimUdpAddr,
+  udp-cur-addr: Var r UdpAddr,
   -- | FIFO queue of delivered datagrams awaiting receive.
-  udp-rx-queue: Deque r SimUdpDatagram,
+  udp-rx-queue: Deque r UdpDatagram,
   -- | Whether this endpoint descriptor has been closed.
   udp-closed: Var r Bool,
 
@@ -348,7 +353,7 @@ data SimEventKind
   -- | TCP RST arriving at `dst-fd`.
   | EvTcpRst: Fd -> SimEventKind
   -- | UDP datagram arriving at `dst-addr` from `src-addr`.
-  | EvUdpDatagram: SimUdpAddr -> SimUdpAddr -> Bytes -> SimEventKind
+  | EvUdpDatagram: UdpAddr -> UdpAddr -> Bytes -> SimEventKind
   -- | Virtual disk async write completion `(fd, epoch, off, payload, tok)`.
   | EvDiskWrite: Fd -> U64 -> U64 -> Bytes -> IoToken -> SimEventKind
   -- | Virtual disk async read completion `(fd, epoch, off, buf-addr, len, tok)`.
@@ -393,7 +398,7 @@ data BoxedCqe
 -- Owns the virtual clock, min-heap event scheduler, fault configuration,
 -- seeded PRNG streams, TCP pairs, UDP endpoints, virtual disks, reactor
 -- SQE/CQE queues, and incremental replay trace digest.
-data SimWorld (r: Region) = {
+data World (r: Region) = {
   -- | Virtual monotonic clock in nanoseconds.
   sim-now-ns: Var r U64,
   -- | Deterministic wall-clock epoch offset in nanoseconds.
@@ -403,11 +408,11 @@ data SimWorld (r: Region) = {
   -- | Next unique simulated file/socket descriptor to allocate.
   sim-next-fd: Var r I32,
   -- | Active programmable fault-injection configuration.
-  sim-faults: Var r SimFaultConfig,
+  sim-faults: Var r FaultConfig,
   -- | Seeded PRNG stream driving fault injection and latency jitter.
-  sim-rng: Var r SimRng,
+  sim-rng: Var r Rng,
   -- | Dedicated forked PRNG stream backing `EntropyOps`.
-  sim-entropy-rng: Var r SimRng,
+  sim-entropy-rng: Var r Rng,
   -- | Incremental 64-bit replay trace digest.
   sim-trace-hash: Var r U64,
   -- | Total number of discrete events dispatched so far.
@@ -440,90 +445,90 @@ data SimWorld (r: Region) = {
 
 -- | Construct a fresh deterministic simulation world from a 64-bit `seed`
 -- and initial `SimFaultConfig`.
-sim-world-new: forall r. U64 -> SimFaultConfig -> [Mut r] SimWorld r
-sim-world-new seed faults = do
+world-new: forall r. U64 -> FaultConfig -> [Mut r] World r
+world-new seed faults = do
   let
-    base-rng = sim-rng-new seed
-    ent-rng = sim-rng-fork base-rng 0x454E54524F505901
-  now-v <- var-new (0: U64)
-  wall-v <- var-new (1700000000000000000: U64)
-  seq-v <- var-new (0: U64)
-  fd-v <- var-new (100: I32)
-  faults-v <- var-new faults
-  rng-v <- var-new base-rng
-  ent-v <- var-new ent-rng
-  trace-v <- var-new (sim-mix-u64 (bit-xor-u64 seed 0x53494D574F524C44))
-  done-v <- var-new (0: U64)
-  closed-v <- var-new False
-  hp <- heap-new
-  sqes <- deque-new
-  cqes <- deque-new
-  canceled <- hash-table-new
-  tcps <- hash-table-new
-  udps <- hash-table-new
-  udp-map <- hash-table-new
-  disks <- hash-table-new
-  recvs <- hash-table-new
-  SimWorld now-v wall-v seq-v fd-v faults-v rng-v ent-v trace-v done-v closed-v hp sqes cqes canceled tcps udps udp-map disks recvs
+    base-rng = rng-new seed
+    ent-rng = rng-fork base-rng 0x454E54524F505901
+  now-v <- var/new (0: U64)
+  wall-v <- var/new (1700000000000000000: U64)
+  seq-v <- var/new (0: U64)
+  fd-v <- var/new (100: I32)
+  faults-v <- var/new faults
+  rng-v <- var/new base-rng
+  ent-v <- var/new ent-rng
+  trace-v <- var/new (mix-u64 (bit-xor-u64 seed 0x53494D574F524C44))
+  done-v <- var/new (0: U64)
+  closed-v <- var/new False
+  hp <- heap/new
+  sqes <- deque/new
+  cqes <- deque/new
+  canceled <- hash-table/new
+  tcps <- hash-table/new
+  udps <- hash-table/new
+  udp-map <- hash-table/new
+  disks <- hash-table/new
+  recvs <- hash-table/new
+  World now-v wall-v seq-v fd-v faults-v rng-v ent-v trace-v done-v closed-v hp sqes cqes canceled tcps udps udp-map disks recvs
 
 -- | Fold a tagged event record into the world's deterministic trace digest.
-record-trace: forall r. SimWorld r -> U64 -> U64 -> U64 -> [Mut r] Unit
+record-trace: forall r. World r -> U64 -> U64 -> U64 -> [Mut r] Unit
 record-trace w tag a b = do
-  h0 <- var-read w.sim-trace-hash
-  now <- var-read w.sim-now-ns
+  h0 <- read w.sim-trace-hash
+  now <- read w.sim-now-ns
   h1 <- mix-digest h0 now
   let
     h2 = mix-digest h1 tag
     h3 = mix-digest h2 a
     h4 = mix-digest h3 b
-  var-write w.sim-trace-hash h4
+  write w.sim-trace-hash h4
 
 -- | Fold a tagged event with payload bytes into the world's trace digest.
-record-trace-bytes: forall r. SimWorld r -> U64 -> U64 -> Bytes -> [Mut r] Unit
+record-trace-bytes: forall r. World r -> U64 -> U64 -> Bytes -> [Mut r] Unit
 record-trace-bytes w tag a payload = do
-  h0 <- var-read w.sim-trace-hash
-  now <- var-read w.sim-now-ns
+  h0 <- read w.sim-trace-hash
+  now <- read w.sim-now-ns
   h1 <- mix-digest (mix-digest (mix-digest h0 now) tag) a
-  var-write w.sim-trace-hash (mix-bytes-digest h1 payload)
+  write w.sim-trace-hash (mix-bytes-digest h1 payload)
 
 -- | Allocate the next unique simulated file/socket descriptor.
-alloc-fd: forall r. SimWorld r -> [Mut r] Fd
+alloc-fd: forall r. World r -> [Mut r] Fd
 alloc-fd w = do
-  raw <- var-read w.sim-next-fd
-  var-write w.sim-next-fd (wrapping-add-i32 raw 1)
+  raw <- read w.sim-next-fd
+  write w.sim-next-fd (wrapping-add-i32 raw 1)
   fd-of raw
 
 -- | Draw a uniform 64-bit word from the simulator's internal fault PRNG.
-sim-world-next-u64: forall r. SimWorld r -> [Mut r] U64
-sim-world-next-u64 w = do
-  r <- var-read w.sim-rng
-  case sim-rng-u64 r of
+world-next-u64: forall r. World r -> [Mut r] U64
+world-next-u64 w = do
+  r <- read w.sim-rng
+  case rng-u64 r of
     (v, r2) -> do
-      var-write w.sim-rng r2
+      write w.sim-rng r2
       v
 
 -- | Draw a uniform value in `[lo, hi)` from the simulator's internal PRNG.
-world-rng-range: forall r. SimWorld r -> U64 -> U64 -> [Mut r] U64
+world-rng-range: forall r. World r -> U64 -> U64 -> [Mut r] U64
 world-rng-range w lo hi = do
-  r <- var-read w.sim-rng
-  case sim-rng-range r lo hi of
+  r <- read w.sim-rng
+  case rng-range r lo hi of
     (v, r2) -> do
-      var-write w.sim-rng r2
+      write w.sim-rng r2
       v
 
 -- | Sample a parts-per-million fault probability from the internal PRNG.
-world-chance-ppm: forall r. SimWorld r -> U32 -> [Mut r] Bool
+world-chance-ppm: forall r. World r -> U32 -> [Mut r] Bool
 world-chance-ppm w ppm = do
-  r <- var-read w.sim-rng
-  case sim-rng-chance-ppm r ppm of
+  r <- read w.sim-rng
+  case rng-chance-ppm r ppm of
     (hit, r2) -> do
-      var-write w.sim-rng r2
+      write w.sim-rng r2
       hit
 
 -- | Sample a network propagation delay in `[min-delay, max-delay]` ns.
-sample-net-delay: forall r. SimWorld r -> [Mut r] U64
+sample-net-delay: forall r. World r -> [Mut r] U64
 sample-net-delay w = do
-  cfg <- var-read w.sim-faults
+  cfg <- read w.sim-faults
   let
     lo = cfg.udp-min-delay-ns
     hi = cfg.udp-max-delay-ns
@@ -534,82 +539,82 @@ sample-net-delay w = do
       else world-rng-range w lo (wrapping-add-u64 hi 1)
 
 -- | Push a discrete event onto the min-heap with a fresh monotonic tie-break sequence.
-schedule-event: forall r. SimWorld r -> U64 -> SimEventKind -> [Mut r] U64
+schedule-event: forall r. World r -> U64 -> SimEventKind -> [Mut r] U64
 schedule-event w deliver-ns kind = do
-  seq <- var-read w.sim-next-seq
-  var-write w.sim-next-seq (wrapping-add-u64 seq 1)
-  heap-push-by event-comes-first w.sim-heap (SimEvent deliver-ns seq kind)
+  seq <- read w.sim-next-seq
+  write w.sim-next-seq (wrapping-add-u64 seq 1)
+  push-by event-comes-first w.sim-heap (SimEvent deliver-ns seq kind)
   seq
 
 -- | Schedule a virtual timer event firing after `delay-ns` nanoseconds.
-sim-world-schedule-timer: forall r. SimWorld r -> U64 -> IoToken -> [Mut r] Unit
-sim-world-schedule-timer w delay-ns tok = do
-  now <- var-read w.sim-now-ns
+world-schedule-timer: forall r. World r -> U64 -> IoToken -> [Mut r] Unit
+world-schedule-timer w delay-ns tok = do
+  now <- read w.sim-now-ns
   deliver <- saturating-add-u64 now delay-ns
   seq <- schedule-event w deliver (EvTimer tok)
   record-trace w 101 deliver (bit-xor-u64 seq tok.io-token-raw)
 
 -- | Current virtual monotonic timestamp.
-sim-world-now: forall r. SimWorld r -> [Mut r] TimeNs
-sim-world-now w = time-ns-of (var-read w.sim-now-ns)
+world-now: forall r. World r -> [Mut r] TimeNs
+world-now w = time-ns-of (read w.sim-now-ns)
 
 -- | Current virtual monotonic timestamp in raw nanoseconds.
-sim-world-now-ns: forall r. SimWorld r -> [Mut r] U64
-sim-world-now-ns w = var-read w.sim-now-ns
+world-now-ns: forall r. World r -> [Mut r] U64
+world-now-ns w = read w.sim-now-ns
 
 -- | Current virtual wall-clock timestamp (`wall-base-ns + now-ns`).
-sim-world-wall-now: forall r. SimWorld r -> [Mut r] TimeNs
-sim-world-wall-now w =
-  time-ns-of (saturating-add-u64 (var-read w.sim-wall-base-ns) (var-read w.sim-now-ns))
+world-wall-now: forall r. World r -> [Mut r] TimeNs
+world-wall-now w =
+  time-ns-of (saturating-add-u64 (read w.sim-wall-base-ns) (read w.sim-now-ns))
 
 -- | Configure the deterministic epoch base for `clock-wall-ns`.
-sim-world-set-wall-base: forall r. SimWorld r -> TimeNs -> [Mut r] Unit
-sim-world-set-wall-base w base = var-write w.sim-wall-base-ns (time-ns-value base)
+world-set-wall-base: forall r. World r -> TimeNs -> [Mut r] Unit
+world-set-wall-base w base = write w.sim-wall-base-ns (time-ns-value base)
 
 -- | Replace the active `SimFaultConfig` mid-simulation.
-sim-world-set-faults: forall r. SimWorld r -> SimFaultConfig -> [Mut r] Unit
-sim-world-set-faults w cfg = do
-  var-write w.sim-faults cfg
+world-set-faults: forall r. World r -> FaultConfig -> [Mut r] Unit
+world-set-faults w cfg = do
+  write w.sim-faults cfg
   record-trace w 102 (u32-to-u64 cfg.udp-drop-ppm) cfg.partition-mask
 
 -- | Inspect the active `SimFaultConfig`.
-sim-world-get-faults: forall r. SimWorld r -> [Mut r] SimFaultConfig
-sim-world-get-faults w = var-read w.sim-faults
+world-get-faults: forall r. World r -> [Mut r] FaultConfig
+world-get-faults w = read w.sim-faults
 
 -- | Replace the active asymmetric 8x8 network partition matrix.
-sim-world-set-partition: forall r. SimWorld r -> U64 -> [Mut r] Unit
-sim-world-set-partition w mask = do
-  cfg <- var-read w.sim-faults
-  sim-world-set-faults w (sim-fault-with-partition cfg mask)
+world-set-partition: forall r. World r -> U64 -> [Mut r] Unit
+world-set-partition w mask = do
+  cfg <- read w.sim-faults
+  world-set-faults w (fault-with-partition cfg mask)
 
 -- | Block directed traffic from `src` to `dst` in the active partition mask.
-sim-world-block-link: forall r. SimWorld r -> U8 -> U8 -> [Mut r] Unit
-sim-world-block-link w src dst = do
-  cfg <- var-read w.sim-faults
-  sim-world-set-partition w (partition-block-link cfg.partition-mask src dst)
+world-block-link: forall r. World r -> U8 -> U8 -> [Mut r] Unit
+world-block-link w src dst = do
+  cfg <- read w.sim-faults
+  world-set-partition w (partition-block-link cfg.partition-mask src dst)
 
 -- | Heal directed traffic from `src` to `dst` in the active partition mask.
-sim-world-heal-link: forall r. SimWorld r -> U8 -> U8 -> [Mut r] Unit
-sim-world-heal-link w src dst = do
-  cfg <- var-read w.sim-faults
-  sim-world-set-partition w (partition-heal-link cfg.partition-mask src dst)
+world-heal-link: forall r. World r -> U8 -> U8 -> [Mut r] Unit
+world-heal-link w src dst = do
+  cfg <- read w.sim-faults
+  world-set-partition w (partition-heal-link cfg.partition-mask src dst)
 
 -- | Heal all network partitions across all simulated nodes.
-sim-world-heal-all: forall r. SimWorld r -> [Mut r] Unit
-sim-world-heal-all w = sim-world-set-partition w partition-heal-all
+world-heal-all: forall r. World r -> [Mut r] Unit
+world-heal-all w = world-set-partition w partition-heal-all
 
 -- | Number of discrete events currently queued in the min-heap.
-sim-world-pending-events: forall r. SimWorld r -> [Mut r] U64
-sim-world-pending-events w = heap-length w.sim-heap
+world-pending-events: forall r. World r -> [Mut r] U64
+world-pending-events w = heap/length w.sim-heap
 
 -- | Total number of discrete events dispatched so far.
-sim-world-events-processed: forall r. SimWorld r -> [Mut r] U64
-sim-world-events-processed w = var-read w.sim-events-done
+world-events-processed: forall r. World r -> [Mut r] U64
+world-events-processed w = read w.sim-events-done
 
 -- | Deterministic 64-bit trace digest summarizing all simulation state
 -- transitions, clock jumps, I/O operations, and injected faults.
-sim-world-trace-hash: forall r. SimWorld r -> [Mut r] U64
-sim-world-trace-hash w = var-read w.sim-trace-hash
+world-trace-hash: forall r. World r -> [Mut r] U64
+world-trace-hash w = read w.sim-trace-hash
 
 -- =========================================================================
 -- 6. Simulated TCP stream pairs
@@ -617,12 +622,12 @@ sim-world-trace-hash w = var-read w.sim-trace-hash
 
 -- | Create a connected bidirectional simulated TCP stream pair `(fd-a, fd-b)`
 -- attached to simulated node IDs `node-a` and `node-b` (`0..7`).
-sim-tcp-pair: forall r. SimWorld r -> U8 -> U8 -> [Mut r] (Fd, Fd)
-sim-tcp-pair w node-a node-b = do
+tcp-pair: forall r. World r -> U8 -> U8 -> [Mut r] (Fd, Fd)
+tcp-pair w node-a node-b = do
   fd-a <- alloc-fd w
   fd-b <- alloc-fd w
-  end-a <- SimTcpEnd fd-a fd-b node-a node-b (deque-new) (var-new False) (var-new False) (var-new False) (var-new False) (var-new 0)
-  end-b <- SimTcpEnd fd-b fd-a node-b node-a (deque-new) (var-new False) (var-new False) (var-new False) (var-new False) (var-new 0)
+  end-a <- SimTcpEnd fd-a fd-b node-a node-b (deque/new) (var/new False) (var/new False) (var/new False) (var/new False) (var/new 0)
+  end-b <- SimTcpEnd fd-b fd-a node-b node-a (deque/new) (var/new False) (var/new False) (var/new False) (var/new False) (var/new 0)
   ht-put w.sim-tcps (fd-to-nat fd-a) end-a
   ht-put w.sim-tcps (fd-to-nat fd-b) end-b
   record-trace w 200 (wrapping-i64-to-u64 (i32-to-i64 fd-a.fd-raw)) (wrapping-i64-to-u64 (i32-to-i64 fd-b.fd-raw))
@@ -632,7 +637,7 @@ sim-tcp-pair w node-a node-b = do
 tcp-push-bytes: forall r. Deque r U8 -> Bytes -> I64 -> I64 -> [Mut r] Unit
 tcp-push-bytes buf payload i n =
   if 0 <= i && i < n && i < len-i64 payload then do
-    deque-push-back buf (get-u8-at payload i)
+    push-back buf (get-u8-at payload i)
     tcp-push-bytes buf payload (wrapping-add-i64 i 1) n
   else ()
 
@@ -649,14 +654,14 @@ tcp-pop-bytes buf out i n =
 
 -- | Compute the next FIFO delivery timestamp for a TCP sender so byte streams
 -- and half-close EOFs never reorder even under random latency jitter.
-next-tcp-deliver-ns: forall r. SimWorld r -> SimTcpEnd r -> [Mut r] U64
+next-tcp-deliver-ns: forall r. World r -> SimTcpEnd r -> [Mut r] U64
 next-tcp-deliver-ns w ep = do
-  now <- var-read w.sim-now-ns
+  now <- read w.sim-now-ns
   delay <- sample-net-delay w
   cand <- saturating-add-u64 now delay
-  prev <- var-read ep.tcp-last-deliver-ns
+  prev <- read ep.tcp-last-deliver-ns
   let deliver = if lt-u64 cand prev then prev else cand
-  var-write ep.tcp-last-deliver-ns deliver
+  write ep.tcp-last-deliver-ns deliver
   deliver
 
 -- | Send bytes over a simulated TCP endpoint.
@@ -664,24 +669,24 @@ next-tcp-deliver-ns w ep = do
 -- Applies `tcp-rst-ppm` (connection reset), `tcp-partial-io-ppm` (forcing a
 -- short write of `1..len-1` bytes), and the asymmetric `partition-mask`
 -- between `ep.tcp-node` and `ep.tcp-peer-node`.
-sim-tcp-send: forall r. SimWorld r -> Fd -> Bytes -> [Mut r] Result IoError U32
-sim-tcp-send w fd data-buf = id-res (sim-tcp-send-body w fd.fd-raw data-buf)
+tcp-send: forall r. World r -> Fd -> Bytes -> [Mut r] Result IoError U32
+tcp-send w fd data-buf = id-res (sim-tcp-send-body w fd.fd-raw data-buf)
 
 -- | Internal implementation of `sim-tcp-send` taking raw descriptor word.
-sim-tcp-send-body: forall r. SimWorld r -> I32 -> Bytes -> [Mut r] Result IoError U32
+sim-tcp-send-body: forall r. World r -> I32 -> Bytes -> [Mut r] Result IoError U32
 sim-tcp-send-body w fd-raw data-buf =
   let fd = fd-of fd-raw in
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> Err IoBadFd
     Some ep ->
-      if var-read ep.tcp-closed then Err IoBadFd
-      else if var-read ep.tcp-reset then Err IoConnReset
-      else if var-read ep.tcp-tx-closed then Err IoBrokenPipe
+      if read ep.tcp-closed then Err IoBadFd
+      else if read ep.tcp-reset then Err IoConnReset
+      else if read ep.tcp-tx-closed then Err IoBrokenPipe
       else do
-        cfg <- var-read w.sim-faults
+        cfg <- read w.sim-faults
         hit-rst <- world-chance-ppm w cfg.tcp-rst-ppm
         if hit-rst then do
-            var-write ep.tcp-reset True
+            write ep.tcp-reset True
             deliver <- next-tcp-deliver-ns w ep
             schedule-event w deliver (EvTcpRst ep.tcp-peer-fd)
             record-trace w 203 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) deliver
@@ -709,27 +714,27 @@ sim-tcp-send-body w fd-raw data-buf =
 -- Applies `tcp-partial-io-ppm` (short reads of `1..want-1` bytes). Returns
 -- `Err IoAgain` if no bytes are buffered yet, `Err IoEof` once the peer
 -- half-closed and the buffer is drained, or `Err IoConnReset` on RST.
-sim-tcp-recv: forall r. SimWorld r -> Fd -> U32 -> [Mut r] Result IoError Bytes
-sim-tcp-recv w fd max-len = id-res (sim-tcp-recv-body w fd.fd-raw max-len)
+tcp-recv: forall r. World r -> Fd -> U32 -> [Mut r] Result IoError Bytes
+tcp-recv w fd max-len = id-res (sim-tcp-recv-body w fd.fd-raw max-len)
 
 -- | Internal implementation of `sim-tcp-recv` taking raw descriptor word.
-sim-tcp-recv-body: forall r. SimWorld r -> I32 -> U32 -> [Mut r] Result IoError Bytes
+sim-tcp-recv-body: forall r. World r -> I32 -> U32 -> [Mut r] Result IoError Bytes
 sim-tcp-recv-body w fd-raw max-len =
   let fd = fd-of fd-raw in
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> Err IoBadFd
     Some ep ->
-      if var-read ep.tcp-closed then Err IoBadFd
-      else if var-read ep.tcp-reset then Err IoConnReset
+      if read ep.tcp-closed then Err IoBadFd
+      else if read ep.tcp-reset then Err IoConnReset
       else do
-        avail <- u64-to-u32 (deque-length ep.tcp-rx-buf)
+        avail <- u64-to-u32 (deque/length ep.tcp-rx-buf)
         if eq-u32 avail 0 then
-            if var-read ep.tcp-rx-eof then Err IoEof
+            if read ep.tcp-rx-eof then Err IoEof
             else Err IoAgain
           else if eq-u32 max-len 0 then Ok (new 0)
           else do
             let want = if lt-u32 max-len avail then max-len else avail
-            cfg <- var-read w.sim-faults
+            cfg <- read w.sim-faults
             partial <- if gt-u32 want 1 then world-chance-ppm w cfg.tcp-partial-io-ppm else False
             actual <- (if partial then wrapping-u64-to-u32 (world-rng-range w 1 (u32-to-u64 want)) else want)
             let
@@ -741,66 +746,66 @@ sim-tcp-recv-body w fd-raw max-len =
 
 -- | Half-close the write direction of a simulated TCP endpoint, delivering
 -- an in-order EOF to the peer after all previously sent bytes.
-sim-tcp-shutdown-write: forall r. SimWorld r -> Fd -> [Mut r] IoError
-sim-tcp-shutdown-write w fd =
+tcp-shutdown-write: forall r. World r -> Fd -> [Mut r] IoError
+tcp-shutdown-write w fd =
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> IoBadFd
     Some ep ->
-      if var-read ep.tcp-closed then IoBadFd
+      if read ep.tcp-closed then IoBadFd
       else do
-        var-write ep.tcp-tx-closed True
+        write ep.tcp-tx-closed True
         deliver <- next-tcp-deliver-ns w ep
         schedule-event w deliver (EvTcpEof ep.tcp-peer-fd)
         record-trace w 205 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) deliver
         IoOk
 
 -- | Explicitly inject a TCP RST on `fd` and schedule RST delivery to its peer.
-sim-tcp-inject-rst: forall r. SimWorld r -> Fd -> [Mut r] IoError
-sim-tcp-inject-rst w fd =
+tcp-inject-rst: forall r. World r -> Fd -> [Mut r] IoError
+tcp-inject-rst w fd =
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> IoBadFd
     Some ep -> do
-      var-write ep.tcp-reset True
+      write ep.tcp-reset True
       deliver <- next-tcp-deliver-ns w ep
       schedule-event w deliver (EvTcpRst ep.tcp-peer-fd)
       record-trace w 206 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) deliver
       IoOk
 
 -- | Number of buffered unread bytes currently available on a TCP endpoint.
-sim-tcp-available: forall r. SimWorld r -> Fd -> [Mut r] U32
-sim-tcp-available w fd =
+tcp-available: forall r. World r -> Fd -> [Mut r] U32
+tcp-available w fd =
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> 0
-    Some ep -> u64-to-u32 (deque-length ep.tcp-rx-buf)
+    Some ep -> u64-to-u32 (deque/length ep.tcp-rx-buf)
 
 -- | Whether the peer has delivered half-close EOF to `fd`.
-sim-tcp-is-eof: forall r. SimWorld r -> Fd -> [Mut r] Bool
-sim-tcp-is-eof w fd =
+tcp-is-eof: forall r. World r -> Fd -> [Mut r] Bool
+tcp-is-eof w fd =
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> False
-    Some ep -> var-read ep.tcp-rx-eof
+    Some ep -> read ep.tcp-rx-eof
 
 -- | Whether `fd` has entered the TCP RST state.
-sim-tcp-is-reset: forall r. SimWorld r -> Fd -> [Mut r] Bool
-sim-tcp-is-reset w fd =
+tcp-is-reset: forall r. World r -> Fd -> [Mut r] Bool
+tcp-is-reset w fd =
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> False
-    Some ep -> var-read ep.tcp-reset
+    Some ep -> read ep.tcp-reset
 
 -- | Close a simulated TCP endpoint and deliver half-close EOF to its peer.
-sim-tcp-close: forall r. SimWorld r -> Fd -> [Mut r] IoError
-sim-tcp-close w fd =
+tcp-close: forall r. World r -> Fd -> [Mut r] IoError
+tcp-close w fd =
   case ht-get w.sim-tcps (fd-to-nat fd) of
     None -> IoBadFd
     Some ep -> do
-      (if not (var-read ep.tcp-tx-closed) then do
-                var-write ep.tcp-tx-closed True
+      (if not (read ep.tcp-tx-closed) then do
+                write ep.tcp-tx-closed True
                 deliver <- next-tcp-deliver-ns w ep
                 schedule-event w deliver (EvTcpEof ep.tcp-peer-fd)
                 ()
               else ())
-      var-write ep.tcp-closed True
-      deque-clear ep.tcp-rx-buf
+      write ep.tcp-closed True
+      deque/clear ep.tcp-rx-buf
       record-trace w 207 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) 0
       IoOk
 
@@ -820,63 +825,63 @@ wrap-fd-err e = id-res (Err e)
 
 -- | Bind a simulated UDP endpoint to `(node-id, port)`.
 -- Returns `Err IoAddrInUse` if `(node-id, port)` is already bound.
-sim-udp-bind: forall r. SimWorld r -> U8 -> U16 -> [Mut r] Result IoError Fd
-sim-udp-bind w node port =
-  let addr = SimUdpAddr node port in
+udp-bind: forall r. World r -> U8 -> U16 -> [Mut r] Result IoError Fd
+udp-bind w node port =
+  let addr = UdpAddr node port in
   let key = udp-addr-key addr in
   if ht-has w.sim-udp-by-addr key then wrap-fd-err IoAddrInUse
   else do
     fd <- alloc-fd w
-    ep <- SimUdpEnd fd (var-new addr) (deque-new) (var-new False)
+    ep <- SimUdpEnd fd (var/new addr) (deque/new) (var/new False)
     ht-put w.sim-udps (fd-to-nat fd) ep
     ht-put w.sim-udp-by-addr key fd.fd-raw
-    record-trace w 300 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) (u32-to-u64 (sim-udp-addr-pack addr))
+    record-trace w 300 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) (u32-to-u64 (udp-addr-pack addr))
     wrap-fd-ok fd
 
 -- | Inspect the current `(node-id, port)` address of a UDP endpoint.
-sim-udp-addr: forall r. SimWorld r -> Fd -> [Mut r] Option SimUdpAddr
-sim-udp-addr w fd = id-opt (sim-udp-addr-body w fd.fd-raw)
+udp-addr: forall r. World r -> Fd -> [Mut r] Option UdpAddr
+udp-addr w fd = id-opt (sim-udp-addr-body w fd.fd-raw)
 
 -- | Internal implementation of `sim-udp-addr` taking raw descriptor word.
-sim-udp-addr-body: forall r. SimWorld r -> I32 -> [Mut r] Option SimUdpAddr
+sim-udp-addr-body: forall r. World r -> I32 -> [Mut r] Option UdpAddr
 sim-udp-addr-body w fd-raw =
   let fd = fd-of fd-raw in
   case ht-get w.sim-udps (fd-to-nat fd) of
     None -> None
-    Some ep -> if var-read ep.udp-closed then None else Some (var-read ep.udp-cur-addr)
+    Some ep -> if read ep.udp-closed then None else Some (read ep.udp-cur-addr)
 
 -- | Simulate NAT address/port rebinding (e.g., for QUIC connection migration)
 -- by moving `fd` to `new-port` on its simulated node.
 --
 -- Packets addressed to the old port are no longer delivered to `fd`; future
 -- sends from `fd` carry `new-port` as their source address.
-sim-udp-nat-rebind: forall r. SimWorld r -> Fd -> U16 -> [Mut r] Result IoError SimUdpAddr
-sim-udp-nat-rebind w fd new-port = id-res (sim-udp-nat-rebind-body w fd.fd-raw new-port)
+udp-nat-rebind: forall r. World r -> Fd -> U16 -> [Mut r] Result IoError UdpAddr
+udp-nat-rebind w fd new-port = id-res (sim-udp-nat-rebind-body w fd.fd-raw new-port)
 
 -- | Internal implementation of `sim-udp-nat-rebind` taking raw descriptor word.
-sim-udp-nat-rebind-body: forall r. SimWorld r -> I32 -> U16 -> [Mut r] Result IoError SimUdpAddr
+sim-udp-nat-rebind-body: forall r. World r -> I32 -> U16 -> [Mut r] Result IoError UdpAddr
 sim-udp-nat-rebind-body w fd-raw new-port =
   let fd = fd-of fd-raw in
   case ht-get w.sim-udps (fd-to-nat fd) of
     None -> Err IoBadFd
     Some ep ->
-      if var-read ep.udp-closed then Err IoBadFd
+      if read ep.udp-closed then Err IoBadFd
       else do
-        old-addr <- var-read ep.udp-cur-addr
-        let new-addr = SimUdpAddr old-addr.udp-node new-port
-        if sim-udp-addr-eq old-addr new-addr then Ok new-addr
+        old-addr <- read ep.udp-cur-addr
+        let new-addr = UdpAddr old-addr.udp-node new-port
+        if udp-addr-eq old-addr new-addr then Ok new-addr
           else
             let new-key = udp-addr-key new-addr in
             if ht-has w.sim-udp-by-addr new-key then Err IoAddrInUse
             else do
               ht-del w.sim-udp-by-addr (udp-addr-key old-addr)
               ht-put w.sim-udp-by-addr new-key fd.fd-raw
-              var-write ep.udp-cur-addr new-addr
-              record-trace w 306 (u32-to-u64 (sim-udp-addr-pack old-addr)) (u32-to-u64 (sim-udp-addr-pack new-addr))
+              write ep.udp-cur-addr new-addr
+              record-trace w 306 (u32-to-u64 (udp-addr-pack old-addr)) (u32-to-u64 (udp-addr-pack new-addr))
               Ok new-addr
 
 -- | Deterministic single-byte corruption of a freshly cloned datagram.
-corrupt-payload: forall r. SimWorld r -> Bytes -> [Mut r] Bytes
+corrupt-payload: forall r. World r -> Bytes -> [Mut r] Bytes
 corrupt-payload w buf =
   let n = bytes/len buf in
   if n == 0 then buf
@@ -895,16 +900,16 @@ corrupt-payload w buf =
 -- Applies asymmetric `partition-mask` filtering, `udp-drop-ppm`,
 -- `udp-corrupt-ppm`, `udp-min-delay-ns..udp-max-delay-ns` jitter,
 -- `udp-reorder-ppm` extra delay, and `udp-dup-ppm` duplicate injection.
-sim-udp-send: forall r. SimWorld r -> Fd -> SimUdpAddr -> Bytes -> [Mut r] IoError
-sim-udp-send w fd dst-addr payload =
+udp-send: forall r. World r -> Fd -> UdpAddr -> Bytes -> [Mut r] IoError
+udp-send w fd dst-addr payload =
   case ht-get w.sim-udps (fd-to-nat fd) of
     None -> IoBadFd
     Some ep ->
-      if var-read ep.udp-closed then IoBadFd
+      if read ep.udp-closed then IoBadFd
       else do
-        src-addr <- var-read ep.udp-cur-addr
-        cfg <- var-read w.sim-faults
-        let packed-pair = bit-or-u64 (wrapping-shl-u64 (u32-to-u64 (sim-udp-addr-pack src-addr)) 32) (u32-to-u64 (sim-udp-addr-pack dst-addr))
+        src-addr <- read ep.udp-cur-addr
+        cfg <- read w.sim-faults
+        let packed-pair = bit-or-u64 (wrapping-shl-u64 (u32-to-u64 (udp-addr-pack src-addr)) 32) (u32-to-u64 (udp-addr-pack dst-addr))
         if partition-is-blocked cfg.partition-mask src-addr.udp-node dst-addr.udp-node then do
             record-trace w 304 packed-pair (nat-to-u64 (bytes/len payload))
             IoOk
@@ -918,7 +923,7 @@ sim-udp-send w fd dst-addr payload =
                 record-trace-bytes w 302 packed-pair c
                 c
               else copy0)
-            now <- var-read w.sim-now-ns
+            now <- read w.sim-now-ns
             base-delay <- sample-net-delay w
             reorder-extra <- (if world-chance-ppm w cfg.udp-reorder-ppm then
                 let spread = saturating-sub-u64 cfg.udp-max-delay-ns cfg.udp-min-delay-ns in
@@ -939,41 +944,41 @@ sim-udp-send w fd dst-addr payload =
 
 -- | Receive the next delivered datagram queued on UDP endpoint `fd`.
 -- Returns `Err IoAgain` if no datagram has arrived yet.
-sim-udp-recv: forall r. SimWorld r -> Fd -> [Mut r] Result IoError SimUdpDatagram
-sim-udp-recv w fd = id-res (sim-udp-recv-body w fd.fd-raw)
+udp-recv: forall r. World r -> Fd -> [Mut r] Result IoError UdpDatagram
+udp-recv w fd = id-res (sim-udp-recv-body w fd.fd-raw)
 
 -- | Internal implementation of `sim-udp-recv` taking raw descriptor word.
-sim-udp-recv-body: forall r. SimWorld r -> I32 -> [Mut r] Result IoError SimUdpDatagram
+sim-udp-recv-body: forall r. World r -> I32 -> [Mut r] Result IoError UdpDatagram
 sim-udp-recv-body w fd-raw =
   let fd = fd-of fd-raw in
   case ht-get w.sim-udps (fd-to-nat fd) of
     None -> Err IoBadFd
     Some ep ->
-      if var-read ep.udp-closed then Err IoBadFd
+      if read ep.udp-closed then Err IoBadFd
       else case dq-pop-front ep.udp-rx-queue of
         None -> Err IoAgain
         Some dgram -> do
-          record-trace-bytes w 307 (u32-to-u64 (sim-udp-addr-pack dgram.dgram-src)) dgram.dgram-payload
+          record-trace-bytes w 307 (u32-to-u64 (udp-addr-pack dgram.dgram-src)) dgram.dgram-payload
           Ok dgram
 
 -- | Number of delivered datagrams currently queued on UDP endpoint `fd`.
-sim-udp-pending-count: forall r. SimWorld r -> Fd -> [Mut r] U32
-sim-udp-pending-count w fd =
+udp-pending-count: forall r. World r -> Fd -> [Mut r] U32
+udp-pending-count w fd =
   case ht-get w.sim-udps (fd-to-nat fd) of
     None -> 0
-    Some ep -> u64-to-u32 (deque-length ep.udp-rx-queue)
+    Some ep -> u64-to-u32 (deque/length ep.udp-rx-queue)
 
 -- | Close a simulated UDP endpoint and release its bound `(node, port)` slot.
-sim-udp-close: forall r. SimWorld r -> Fd -> [Mut r] IoError
-sim-udp-close w fd =
+udp-close: forall r. World r -> Fd -> [Mut r] IoError
+udp-close w fd =
   case ht-get w.sim-udps (fd-to-nat fd) of
     None -> IoBadFd
     Some ep -> do
-      addr <- var-read ep.udp-cur-addr
+      addr <- read ep.udp-cur-addr
       ht-del w.sim-udp-by-addr (udp-addr-key addr)
-      var-write ep.udp-closed True
-      deque-clear ep.udp-rx-queue
-      record-trace w 308 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) (u32-to-u64 (sim-udp-addr-pack addr))
+      write ep.udp-closed True
+      deque/clear ep.udp-rx-queue
+      record-trace w 308 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) (u32-to-u64 (udp-addr-pack addr))
       IoOk
 
 -- =========================================================================
@@ -982,25 +987,25 @@ sim-udp-close w fd =
 
 -- | Open a simulated `O_DIRECT` virtual disk with `sector-size` bytes per
 -- sector (minimum 512; `0` defaults to 4096) and `sector-count` total sectors.
-sim-disk-open: forall r. SimWorld r -> U32 -> U64 -> [Mut r] Fd
-sim-disk-open w req-sec-size sec-count = do
+disk-open: forall r. World r -> U32 -> U64 -> [Mut r] Fd
+disk-open w req-sec-size sec-count = do
   let sec-size = if eq-u32 req-sec-size 0 then (4096: U32) else if lt-u32 req-sec-size 512 then (512: U32) else req-sec-size
   fd <- alloc-fd w
-  disk <- SimDisk fd sec-size sec-count (hash-table-new) (hash-table-new) (vec-new) (var-new 0) (var-new False)
+  disk <- SimDisk fd sec-size sec-count (hash-table/new) (hash-table/new) (vec/new) (var/new 0) (var/new False)
   ht-put w.sim-disks (fd-to-nat fd) disk
   record-trace w 400 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 sec-size) 32) sec-count)
   fd
 
 -- | Sector size in bytes of a virtual disk (or `0` if invalid).
-sim-disk-sector-size: forall r. SimWorld r -> Fd -> [Mut r] U32
-sim-disk-sector-size w fd =
+disk-sector-size: forall r. World r -> Fd -> [Mut r] U32
+disk-sector-size w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> 0
     Some d -> d.disk-sec-size
 
 -- | Total sector capacity of a virtual disk (or `0` if invalid).
-sim-disk-sector-count: forall r. SimWorld r -> Fd -> [Mut r] U64
-sim-disk-sector-count w fd =
+disk-sector-count: forall r. World r -> Fd -> [Mut r] U64
+disk-sector-count w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> 0
     Some d -> d.disk-sec-count
@@ -1018,9 +1023,9 @@ disk-read-raw-sector disk sec-key =
         None -> new sz
 
 -- | Flip a single deterministic bit in a sector buffer when `disk-bitflip-ppm` hits.
-maybe-bitflip-sector: forall r. SimWorld r -> Bytes -> [Mut r] Bytes
+maybe-bitflip-sector: forall r. World r -> Bytes -> [Mut r] Bytes
 maybe-bitflip-sector w buf = do
-  cfg <- var-read w.sim-faults
+  cfg <- read w.sim-faults
   let n = bytes/len buf
   if n == 0 then buf
     else if world-chance-ppm w cfg.disk-bitflip-ppm then do
@@ -1037,12 +1042,12 @@ maybe-bitflip-sector w buf = do
 
 -- | Write one sector at `sector-idx` into the disk's volatile (un-fsynced)
 -- buffer. Data does NOT become durable until `sim-disk-fsync` completes.
-sim-disk-write-sector: forall r. SimWorld r -> Fd -> U64 -> Bytes -> [Mut r] IoError
-sim-disk-write-sector w fd sector-idx payload =
+disk-write-sector: forall r. World r -> Fd -> U64 -> Bytes -> [Mut r] IoError
+disk-write-sector w fd sector-idx payload =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> IoBadFd
     Some disk ->
-      if var-read disk.disk-closed then IoBadFd
+      if read disk.disk-closed then IoBadFd
       else if ge-u64 sector-idx disk.disk-sec-count then IoOther
       else do
         let
@@ -1056,23 +1061,23 @@ sim-disk-write-sector w fd sector-idx payload =
         let sec-key = u64-to-nat sector-idx
         already <- ht-has disk.disk-volatile sec-key
         ht-put disk.disk-volatile sec-key final-buf
-        if not already then vec-push disk.disk-volatile-keys sec-key else ()
+        if not already then vec/push disk.disk-volatile-keys sec-key else ()
         record-trace-bytes w 401 sector-idx final-buf
         IoOk
 
 -- | Read one sector at `sector-idx` (observing uncommitted volatile writes
 -- first, then durable `fsync`ed sectors, then zeroes).
-sim-disk-read-sector: forall r. SimWorld r -> Fd -> U64 -> [Mut r] Result IoError Bytes
-sim-disk-read-sector w fd sector-idx = id-res (sim-disk-read-sector-body w fd.fd-raw sector-idx)
+disk-read-sector: forall r. World r -> Fd -> U64 -> [Mut r] Result IoError Bytes
+disk-read-sector w fd sector-idx = id-res (sim-disk-read-sector-body w fd.fd-raw sector-idx)
 
 -- | Internal implementation of `sim-disk-read-sector` taking raw descriptor word.
-sim-disk-read-sector-body: forall r. SimWorld r -> I32 -> U64 -> [Mut r] Result IoError Bytes
+sim-disk-read-sector-body: forall r. World r -> I32 -> U64 -> [Mut r] Result IoError Bytes
 sim-disk-read-sector-body w fd-raw sector-idx =
   let fd = fd-of fd-raw in
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> Err IoBadFd
     Some disk ->
-      if var-read disk.disk-closed then Err IoBadFd
+      if read disk.disk-closed then Err IoBadFd
       else if ge-u64 sector-idx disk.disk-sec-count then Err IoOther
       else do
         out <- disk-read-raw-sector disk (u64-to-nat sector-idx)
@@ -1081,17 +1086,17 @@ sim-disk-read-sector-body w fd-raw sector-idx =
 
 -- | Write an arbitrary byte range starting at `byte-off` across one or more
 -- sectors into the disk's volatile buffer.
-sim-disk-pwrite: forall r. SimWorld r -> Fd -> U64 -> Bytes -> [Mut r] Result IoError U32
-sim-disk-pwrite w fd byte-off payload = id-res (sim-disk-pwrite-body w fd.fd-raw byte-off payload)
+disk-pwrite: forall r. World r -> Fd -> U64 -> Bytes -> [Mut r] Result IoError U32
+disk-pwrite w fd byte-off payload = id-res (sim-disk-pwrite-body w fd.fd-raw byte-off payload)
 
 -- | Internal implementation of `sim-disk-pwrite` taking raw descriptor word.
-sim-disk-pwrite-body: forall r. SimWorld r -> I32 -> U64 -> Bytes -> [Mut r] Result IoError U32
+sim-disk-pwrite-body: forall r. World r -> I32 -> U64 -> Bytes -> [Mut r] Result IoError U32
 sim-disk-pwrite-body w fd-raw byte-off payload =
   let fd = fd-of fd-raw in
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> Err IoBadFd
     Some disk ->
-      if var-read disk.disk-closed then Err IoBadFd
+      if read disk.disk-closed then Err IoBadFd
       else
         let total = wrapping-i64-to-u64 (len-i64 payload) in
         let sec-sz-u64 = u32-to-u64 disk.disk-sec-size in
@@ -1106,7 +1111,7 @@ sim-disk-pwrite-body w fd-raw byte-off payload =
 
 -- | Sector-by-sector helper for `sim-disk-pwrite`.
 #[diverges]
-pwrite-loop: forall r. SimWorld r -> SimDisk r -> Bytes -> U64 -> U64 -> U64 -> [Mut r] Unit
+pwrite-loop: forall r. World r -> SimDisk r -> Bytes -> U64 -> U64 -> U64 -> [Mut r] Unit
 pwrite-loop w disk payload cur-off pos rem =
   if eq-u64 rem 0 then ()
   else
@@ -1133,24 +1138,24 @@ pwrite-loop w disk payload cur-off pos rem =
               final-sec <- maybe-bitflip-sector w cur-sec
               already <- ht-has disk.disk-volatile sec-key
               ht-put disk.disk-volatile sec-key final-sec
-              if not already then vec-push disk.disk-volatile-keys sec-key else ()
+              if not already then vec/push disk.disk-volatile-keys sec-key else ()
               record-trace-bytes w 401 sec-idx final-sec
               let next-rem = if le-u64 step rem then wrapping-sub-u64 rem step else 0
               pwrite-loop w disk payload (saturating-add-u64 cur-off step) (wrapping-add-u64 pos step) next-rem
 
 -- | Read up to `req-len` bytes starting at `byte-off` across one or more
 -- sectors from the virtual disk.
-sim-disk-pread: forall r. SimWorld r -> Fd -> U64 -> U32 -> [Mut r] Result IoError Bytes
-sim-disk-pread w fd byte-off req-len = id-res (sim-disk-pread-body w fd.fd-raw byte-off req-len)
+disk-pread: forall r. World r -> Fd -> U64 -> U32 -> [Mut r] Result IoError Bytes
+disk-pread w fd byte-off req-len = id-res (sim-disk-pread-body w fd.fd-raw byte-off req-len)
 
 -- | Internal implementation of `sim-disk-pread` taking raw descriptor word.
-sim-disk-pread-body: forall r. SimWorld r -> I32 -> U64 -> U32 -> [Mut r] Result IoError Bytes
+sim-disk-pread-body: forall r. World r -> I32 -> U64 -> U32 -> [Mut r] Result IoError Bytes
 sim-disk-pread-body w fd-raw byte-off req-len =
   let fd = fd-of fd-raw in
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> Err IoBadFd
     Some disk ->
-      if var-read disk.disk-closed then Err IoBadFd
+      if read disk.disk-closed then Err IoBadFd
       else
         let sec-sz-u64 = u32-to-u64 disk.disk-sec-size in
         let disk-bytes = saturating-mul-u64 disk.disk-sec-count sec-sz-u64 in
@@ -1168,7 +1173,7 @@ sim-disk-pread-body w fd-raw byte-off req-len =
 
 -- | Sector-by-sector helper for `sim-disk-pread`.
 #[diverges]
-pread-loop: forall r. SimWorld r -> SimDisk r -> Bytes -> U64 -> U64 -> U64 -> [Mut r] Unit
+pread-loop: forall r. World r -> SimDisk r -> Bytes -> U64 -> U64 -> U64 -> [Mut r] Unit
 pread-loop w disk out cur-off pos rem =
   if eq-u64 rem 0 then ()
   else
@@ -1198,7 +1203,7 @@ pread-loop w disk out cur-off pos rem =
 fsync-keys-loop: forall r. SimDisk r -> U64 -> U64 -> [Mut r] Unit
 fsync-keys-loop disk i n =
   if lt-u64 i n then do
-    (case vec-get disk.disk-volatile-keys i of
+    (case vec/get disk.disk-volatile-keys i of
               None -> ()
               Some sec-key ->
                 case ht-get disk.disk-volatile sec-key of
@@ -1208,17 +1213,17 @@ fsync-keys-loop disk i n =
   else ()
 
 -- | Atomically promote all `volatile-pending` sectors to `durable-sectors`.
-sim-disk-fsync: forall r. SimWorld r -> Fd -> [Mut r] IoError
-sim-disk-fsync w fd =
+disk-fsync: forall r. World r -> Fd -> [Mut r] IoError
+disk-fsync w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> IoBadFd
     Some disk ->
-      if var-read disk.disk-closed then IoBadFd
+      if read disk.disk-closed then IoBadFd
       else do
-        count <- vec-length disk.disk-volatile-keys
+        count <- vec/length disk.disk-volatile-keys
         fsync-keys-loop disk 0 count
         ht-clear disk.disk-volatile
-        vec-clear disk.disk-volatile-keys
+        vec/clear disk.disk-volatile-keys
         record-trace w 403 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) count
         IoOk
 
@@ -1240,16 +1245,16 @@ make-torn-sector sec-size new-sec old-sec =
 
 -- | Crash loop applying `disk-torn-sector-ppm` to each dirty volatile sector
 -- in deterministic write order, returning the count of torn sectors written.
-crash-volatile-loop: forall r. SimWorld r -> SimDisk r -> U64 -> U64 -> U32 -> [Mut r] U32
+crash-volatile-loop: forall r. World r -> SimDisk r -> U64 -> U64 -> U32 -> [Mut r] U32
 crash-volatile-loop w disk i n torn-acc =
   if lt-u64 i n then do
-    next-acc <- (case vec-get disk.disk-volatile-keys i of
+    next-acc <- (case vec/get disk.disk-volatile-keys i of
         None -> torn-acc
         Some sec-key ->
           case ht-get disk.disk-volatile sec-key of
             None -> torn-acc
             Some new-sec -> do
-              cfg <- var-read w.sim-faults
+              cfg <- read w.sim-faults
               if world-chance-ppm w cfg.disk-torn-sector-ppm then do
                   old-sec <- (case ht-get disk.disk-durable sec-key of
                       Some b -> b
@@ -1269,41 +1274,41 @@ crash-volatile-loop w disk i n torn-acc =
 -- per `disk-torn-sector-ppm`, and invalidates any pre-crash in-flight async
 -- disk events. Returns the number of volatile sectors that were affected
 -- (discarded or torn).
-sim-disk-crash-power-loss!: forall r. SimWorld r -> Fd -> [Mut r] U32
-sim-disk-crash-power-loss! w fd =
+disk-crash-power-loss!: forall r. World r -> Fd -> [Mut r] U32
+disk-crash-power-loss! w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> 0
     Some disk -> do
-      dirty-count <- vec-length disk.disk-volatile-keys
+      dirty-count <- vec/length disk.disk-volatile-keys
       torn <- crash-volatile-loop w disk 0 dirty-count 0
       ht-clear disk.disk-volatile
-      vec-clear disk.disk-volatile-keys
-      ep <- wrapping-add-u64 (var-read disk.disk-epoch) 1
-      var-write disk.disk-epoch ep
+      vec/clear disk.disk-volatile-keys
+      ep <- wrapping-add-u64 (read disk.disk-epoch) 1
+      write disk.disk-epoch ep
       record-trace w 404 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 torn) 32) dirty-count)
       if lt-u64 dirty-count 4294967295 then wrapping-u64-to-u32 dirty-count else 4294967295
 
 -- | Number of `fsync`ed durable sectors currently stored on virtual disk `fd`.
-sim-disk-durable-count: forall r. SimWorld r -> Fd -> [Mut r] U32
-sim-disk-durable-count w fd =
+disk-durable-count: forall r. World r -> Fd -> [Mut r] U32
+disk-durable-count w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> 0
     Some disk -> nat-to-u32 (ht-size disk.disk-durable)
 
 -- | Number of uncommitted volatile sectors currently pending on virtual disk `fd`.
-sim-disk-volatile-count: forall r. SimWorld r -> Fd -> [Mut r] U32
-sim-disk-volatile-count w fd =
+disk-volatile-count: forall r. World r -> Fd -> [Mut r] U32
+disk-volatile-count w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> 0
     Some disk -> nat-to-u32 (ht-size disk.disk-volatile)
 
 -- | Close a virtual disk descriptor.
-sim-disk-close: forall r. SimWorld r -> Fd -> [Mut r] IoError
-sim-disk-close w fd =
+disk-close: forall r. World r -> Fd -> [Mut r] IoError
+disk-close w fd =
   case ht-get w.sim-disks (fd-to-nat fd) of
     None -> IoBadFd
     Some disk -> do
-      var-write disk.disk-closed True
+      write disk.disk-closed True
       record-trace w 407 (wrapping-i64-to-u64 (i32-to-i64 fd.fd-raw)) 0
       IoOk
 
@@ -1312,13 +1317,13 @@ sim-disk-close w fd =
 -- =========================================================================
 
 -- | Emit a reactor `Completion` onto `sim-cqes` and fold it into the trace digest.
-push-cqe: forall r. SimWorld r -> Completion -> [Mut r] Unit
+push-cqe: forall r. World r -> Completion -> [Mut r] Unit
 push-cqe w cqe = do
-  deque-push-back w.sim-cqes (BoxedCqe cqe)
+  push-back w.sim-cqes (BoxedCqe cqe)
   record-trace w 500 cqe.cqe-token (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 cqe.cqe-flags) 32) (wrapping-i64-to-u64 (i32-to-i64 cqe.cqe-res)))
 
 -- | Check whether `tok` was canceled via `OpCancel`, consuming the tombstone.
-consume-canceled: forall r. SimWorld r -> IoToken -> [Mut r] Bool
+consume-canceled: forall r. World r -> IoToken -> [Mut r] Bool
 consume-canceled w tok =
   let key = u64-to-nat tok.io-token-raw in
   case ht-del w.sim-canceled key of
@@ -1326,19 +1331,19 @@ consume-canceled w tok =
     None -> False
 
 -- | Park a pending `OpRecv`/`OpRecvMsg` SQE until data arrives on `fd`.
-park-recv: forall r. SimWorld r -> Fd -> IoSqe -> [Mut r] Unit
+park-recv: forall r. World r -> Fd -> IoSqe -> [Mut r] Unit
 park-recv w fd sqe =
   let key = fd-to-nat fd in
   let boxed = BoxedSqe sqe in
   case ht-get w.sim-pending-recvs key of
-    Some q -> deque-push-back q boxed
+    Some q -> push-back q boxed
     None -> do
-      q <- deque-new
-      deque-push-back q boxed
+      q <- deque/new
+      push-back q boxed
       ht-put w.sim-pending-recvs key q
 
 -- | Complete any parked `OpRecv` SQEs waiting on TCP endpoint `fd`.
-wake-tcp-recvs: forall r. SimWorld r -> Fd -> [IO, Mut r] Unit
+wake-tcp-recvs: forall r. World r -> Fd -> [IO, Mut r] Unit
 wake-tcp-recvs w fd =
   case ht-get w.sim-pending-recvs (fd-to-nat fd) of
     None -> ()
@@ -1346,7 +1351,7 @@ wake-tcp-recvs w fd =
 
 -- | Loop draining parked TCP `OpRecv` SQEs while data, EOF, or RST is ready.
 #[diverges]
-wake-tcp-recvs-loop: forall r. SimWorld r -> Fd -> Deque r BoxedSqe -> [IO, Mut r] Unit
+wake-tcp-recvs-loop: forall r. World r -> Fd -> Deque r BoxedSqe -> [IO, Mut r] Unit
 wake-tcp-recvs-loop w fd q =
   case dq-front q of
     None -> ()
@@ -1359,7 +1364,7 @@ wake-tcp-recvs-loop w fd q =
             push-cqe w (completion-make tok (neg-io-err IoCanceled) 0)
             wake-tcp-recvs-loop w fd q
           else
-            case sim-tcp-recv w fd sqe.sqe-len of
+            case tcp-recv w fd sqe.sqe-len of
               Ok chunk -> do
                 dq-pop-front q
                 copied <- write-raw-buf sqe.sqe-buf-addr sqe.sqe-len chunk
@@ -1376,7 +1381,7 @@ wake-tcp-recvs-loop w fd q =
                 wake-tcp-recvs-loop w fd q
 
 -- | Complete any parked `OpRecvMsg` SQEs waiting on UDP endpoint `fd`.
-wake-udp-recvs: forall r. SimWorld r -> Fd -> [IO, Mut r] Unit
+wake-udp-recvs: forall r. World r -> Fd -> [IO, Mut r] Unit
 wake-udp-recvs w fd =
   case ht-get w.sim-pending-recvs (fd-to-nat fd) of
     None -> ()
@@ -1384,7 +1389,7 @@ wake-udp-recvs w fd =
 
 -- | Loop draining parked UDP `OpRecvMsg` SQEs while datagrams are queued.
 #[diverges]
-wake-udp-recvs-loop: forall r. SimWorld r -> Fd -> Deque r BoxedSqe -> [IO, Mut r] Unit
+wake-udp-recvs-loop: forall r. World r -> Fd -> Deque r BoxedSqe -> [IO, Mut r] Unit
 wake-udp-recvs-loop w fd q =
   case dq-front q of
     None -> ()
@@ -1397,11 +1402,11 @@ wake-udp-recvs-loop w fd q =
             push-cqe w (completion-make tok (neg-io-err IoCanceled) 0)
             wake-udp-recvs-loop w fd q
           else
-            case sim-udp-recv w fd of
+            case udp-recv w fd of
               Ok dgram -> do
                 dq-pop-front q
                 copied <- write-raw-buf sqe.sqe-buf-addr sqe.sqe-len dgram.dgram-payload
-                let flags = sim-udp-addr-pack dgram.dgram-src
+                let flags = udp-addr-pack dgram.dgram-src
                 push-cqe w (completion-make tok (wrapping-u32-to-i32 copied) flags)
                 wake-udp-recvs-loop w fd q
               Err IoAgain -> ()
@@ -1411,18 +1416,18 @@ wake-udp-recvs-loop w fd q =
                 wake-udp-recvs-loop w fd q
 
 -- | Execute one popped discrete event at its delivery timestamp.
-dispatch-event: forall r. SimWorld r -> SimEvent -> [IO, Mut r] Unit
+dispatch-event: forall r. World r -> SimEvent -> [IO, Mut r] Unit
 dispatch-event w ev = do
-  cur <- var-read w.sim-now-ns
-  if gt-u64 ev.ev-deliver-ns cur then var-write w.sim-now-ns ev.ev-deliver-ns else ()
-  var-write w.sim-events-done (wrapping-add-u64 (var-read w.sim-events-done) 1)
+  cur <- read w.sim-now-ns
+  if gt-u64 ev.ev-deliver-ns cur then write w.sim-now-ns ev.ev-deliver-ns else ()
+  write w.sim-events-done (wrapping-add-u64 (read w.sim-events-done) 1)
   record-trace w 100 ev.ev-deliver-ns ev.ev-seq
   case ev.ev-kind of
     EvTcpData dst-fd chunk ->
       case ht-get w.sim-tcps (fd-to-nat dst-fd) of
         None -> ()
         Some ep ->
-          if var-read ep.tcp-closed || var-read ep.tcp-reset then ()
+          if read ep.tcp-closed || read ep.tcp-reset then ()
           else do
             tcp-push-bytes ep.tcp-rx-buf chunk 0 (len-i64 chunk)
             wake-tcp-recvs w dst-fd
@@ -1430,17 +1435,17 @@ dispatch-event w ev = do
       case ht-get w.sim-tcps (fd-to-nat dst-fd) of
         None -> ()
         Some ep ->
-          if var-read ep.tcp-closed then ()
+          if read ep.tcp-closed then ()
           else do
-            var-write ep.tcp-rx-eof True
+            write ep.tcp-rx-eof True
             wake-tcp-recvs w dst-fd
     EvTcpRst dst-fd ->
       case ht-get w.sim-tcps (fd-to-nat dst-fd) of
         None -> ()
         Some ep ->
-          if var-read ep.tcp-closed then ()
+          if read ep.tcp-closed then ()
           else do
-            var-write ep.tcp-reset True
+            write ep.tcp-reset True
             wake-tcp-recvs w dst-fd
     EvUdpDatagram src-addr dst-addr payload ->
       case ht-get w.sim-udp-by-addr (udp-addr-key dst-addr) of
@@ -1450,9 +1455,9 @@ dispatch-event w ev = do
           case ht-get w.sim-udps (fd-to-nat dst-fd) of
             None -> ()
             Some ep ->
-              if var-read ep.udp-closed then ()
+              if read ep.udp-closed then ()
               else do
-                deque-push-back ep.udp-rx-queue (SimUdpDatagram src-addr dst-addr payload)
+                push-back ep.udp-rx-queue (UdpDatagram src-addr dst-addr payload)
                 wake-udp-recvs w dst-fd
     EvDiskWrite fd epoch off payload tok ->
       if consume-canceled w tok then
@@ -1461,10 +1466,10 @@ dispatch-event w ev = do
         case ht-get w.sim-disks (fd-to-nat fd) of
           None -> push-cqe w (completion-make tok (neg-io-err IoBadFd) 0)
           Some disk ->
-            if ne-u64 (var-read disk.disk-epoch) epoch then
+            if ne-u64 (read disk.disk-epoch) epoch then
               push-cqe w (completion-make tok (neg-io-err IoCanceled) 0)
             else
-              case sim-disk-pwrite w fd off payload of
+              case disk-pwrite w fd off payload of
                 Ok written -> push-cqe w (completion-make tok (wrapping-u32-to-i32 written) 0)
                 Err err -> push-cqe w (completion-make tok (neg-io-err err) 0)
     EvDiskRead fd epoch off buf-addr len tok ->
@@ -1474,10 +1479,10 @@ dispatch-event w ev = do
         case ht-get w.sim-disks (fd-to-nat fd) of
           None -> push-cqe w (completion-make tok (neg-io-err IoBadFd) 0)
           Some disk ->
-            if ne-u64 (var-read disk.disk-epoch) epoch then
+            if ne-u64 (read disk.disk-epoch) epoch then
               push-cqe w (completion-make tok (neg-io-err IoCanceled) 0)
             else
-              case sim-disk-pread w fd off len of
+              case disk-pread w fd off len of
                 Ok buf -> do
                   copied <- write-raw-buf buf-addr len buf
                   push-cqe w (completion-make tok (wrapping-u32-to-i32 copied) 0)
@@ -1489,10 +1494,10 @@ dispatch-event w ev = do
         case ht-get w.sim-disks (fd-to-nat fd) of
           None -> push-cqe w (completion-make tok (neg-io-err IoBadFd) 0)
           Some disk ->
-            if ne-u64 (var-read disk.disk-epoch) epoch then
+            if ne-u64 (read disk.disk-epoch) epoch then
               push-cqe w (completion-make tok (neg-io-err IoCanceled) 0)
             else do
-              err <- sim-disk-fsync w fd
+              err <- disk-fsync w fd
               push-cqe w (completion-make tok (neg-io-err err) 0)
     EvTimer tok ->
       if consume-canceled w tok then
@@ -1503,8 +1508,8 @@ dispatch-event w ev = do
 -- | Pop and execute the single next scheduled discrete event, jumping the
 -- virtual clock to its delivery timestamp. Returns `False` when no events
 -- remain in the min-heap.
-sim-world-step: forall r. SimWorld r -> [IO, Mut r] Bool
-sim-world-step w =
+world-step: forall r. World r -> [IO, Mut r] Bool
+world-step w =
   case ev-heap-pop w.sim-heap of
     None -> False
     Some ev -> do
@@ -1513,7 +1518,7 @@ sim-world-step w =
 
 -- | Helper dispatching all events with `ev-deliver-ns <= goal-ns`.
 #[diverges]
-advance-loop: forall r. SimWorld r -> U64 -> U64 -> [IO, Mut r] U64
+advance-loop: forall r. World r -> U64 -> U64 -> [IO, Mut r] U64
 advance-loop w goal-ns count =
   case ev-heap-peek w.sim-heap of
     None -> count
@@ -1529,73 +1534,73 @@ advance-loop w goal-ns count =
 -- | Dispatch every event scheduled at or before `goal` and advance the
 -- virtual clock to `goal` (never moving backwards). Returns the number of
 -- events dispatched.
-sim-world-advance-to: forall r. SimWorld r -> TimeNs -> [IO, Mut r] U64
-sim-world-advance-to w goal = do
+world-advance-to: forall r. World r -> TimeNs -> [IO, Mut r] U64
+world-advance-to w goal = do
   let goal-ns = time-ns-value goal
   ran <- advance-loop w goal-ns 0
-  cur <- var-read w.sim-now-ns
-  if gt-u64 goal-ns cur then var-write w.sim-now-ns goal-ns else ()
+  cur <- read w.sim-now-ns
+  if gt-u64 goal-ns cur then write w.sim-now-ns goal-ns else ()
   ran
 
 -- | Advance virtual time by `delta-ns` nanoseconds, executing all events due
 -- within the interval. Returns the number of events dispatched.
-sim-world-run-for: forall r. SimWorld r -> U64 -> [IO, Mut r] U64
-sim-world-run-for w delta-ns = do
-  goal-ns <- saturating-add-u64 (var-read w.sim-now-ns) delta-ns
-  sim-world-advance-to w (time-ns-of goal-ns)
+world-run-for: forall r. World r -> U64 -> [IO, Mut r] U64
+world-run-for w delta-ns = do
+  goal-ns <- saturating-add-u64 (read w.sim-now-ns) delta-ns
+  world-advance-to w (time-ns-of goal-ns)
 
 -- | Helper draining the min-heap until empty.
 #[diverges]
-run-idle-loop: forall r. SimWorld r -> U64 -> [IO, Mut r] U64
+run-idle-loop: forall r. World r -> U64 -> [IO, Mut r] U64
 run-idle-loop w count =
-  if sim-world-step w then run-idle-loop w (wrapping-add-u64 count 1)
+  if world-step w then run-idle-loop w (wrapping-add-u64 count 1)
   else count
 
 -- | Execute all queued discrete events until the simulator becomes idle.
 -- Returns the total number of events dispatched.
-sim-world-run-until-idle: forall r. SimWorld r -> [IO, Mut r] U64
-sim-world-run-until-idle w = run-idle-loop w 0
+world-run-until-idle: forall r. World r -> [IO, Mut r] U64
+world-run-until-idle w = run-idle-loop w 0
 
 -- =========================================================================
 -- 10. Bridge to `Engine.Types` (`ReactorOps`, `ClockOps`, `EntropyOps`)
 -- =========================================================================
 
 -- | Dispatch one flushed `IoSqe` against `SimWorld`.
-exec-sqe: forall r. SimWorld r -> IoSqe -> [IO, Mut r] Unit
+exec-sqe: forall r. World r -> IoSqe -> [IO, Mut r] Unit
 exec-sqe w sqe = do
   let
     op = io-sqe-op-kind sqe
     fd = fd-of sqe.sqe-fd
     tok = io-sqe-token-id sqe
-  cfg <- var-read w.sim-faults
-  now <- var-read w.sim-now-ns
+  cfg <- read w.sim-faults
+  now <- read w.sim-now-ns
   case op of
-    OpNop ->
+    Nop ->
       push-cqe w (completion-make tok 0 0)
-    OpTimeout -> do
-      sim-world-schedule-timer w sqe.sqe-off tok
+    Timeout -> do
+      world-schedule-timer w sqe.sqe-off tok
       ()
-    OpCancel -> do
+    Cancel -> do
       ht-put w.sim-canceled (u64-to-nat sqe.sqe-off) True
       push-cqe w (completion-make tok 0 0)
-    OpClose -> do
-      err <- (if ht-has w.sim-tcps (fd-to-nat fd) then sim-tcp-close w fd
-        else if ht-has w.sim-udps (fd-to-nat fd) then sim-udp-close w fd
-        else if ht-has w.sim-disks (fd-to-nat fd) then sim-disk-close w fd
+    Close -> do
+      err <- (if ht-has w.sim-tcps (fd-to-nat fd) then tcp-close w fd
+        else if ht-has w.sim-udps (fd-to-nat fd) then udp-close w fd
+        else if ht-has w.sim-disks (fd-to-nat fd) then disk-close w fd
         else IoBadFd)
       push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpSend -> do
+    Send -> do
       payload <- read-raw-buf sqe.sqe-buf-addr sqe.sqe-len
-      case sim-tcp-send w fd payload of
+      case tcp-send w fd payload of
         Ok sent -> push-cqe w (completion-make tok (wrapping-u32-to-i32 sent) 0)
         Err err -> push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpSendZc -> do
+    SendZc -> do
       payload <- read-raw-buf sqe.sqe-buf-addr sqe.sqe-len
-      case sim-tcp-send w fd payload of
+      case tcp-send w fd payload of
         Ok sent -> push-cqe w (completion-make tok (wrapping-u32-to-i32 sent) 0)
         Err err -> push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpRecv ->
-      case sim-tcp-recv w fd sqe.sqe-len of
+    Recv ->
+      case tcp-recv w fd sqe.sqe-len of
         Ok chunk -> do
           copied <- write-raw-buf sqe.sqe-buf-addr sqe.sqe-len chunk
           push-cqe w (completion-make tok (wrapping-u32-to-i32 copied) 0)
@@ -1605,8 +1610,8 @@ exec-sqe w sqe = do
           park-recv w fd sqe
         Err err ->
           push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpRecvMultishot ->
-      case sim-tcp-recv w fd sqe.sqe-len of
+    RecvMultishot ->
+      case tcp-recv w fd sqe.sqe-len of
         Ok chunk -> do
           copied <- write-raw-buf sqe.sqe-buf-addr sqe.sqe-len chunk
           push-cqe w (completion-make tok (wrapping-u32-to-i32 copied) 0)
@@ -1616,52 +1621,52 @@ exec-sqe w sqe = do
           park-recv w fd sqe
         Err err ->
           push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpSendMsg -> do
-      let dst = sim-udp-addr-unpack sqe.sqe-aux
+    SendMsg -> do
+      let dst = udp-addr-unpack sqe.sqe-aux
       payload <- read-raw-buf sqe.sqe-buf-addr sqe.sqe-len
-      err <- sim-udp-send w fd dst payload
+      err <- udp-send w fd dst payload
       if io-error-is-ok err then
           push-cqe w (completion-make tok (wrapping-u32-to-i32 sqe.sqe-len) 0)
         else
           push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpRecvMsg ->
-      case sim-udp-recv w fd of
+    RecvMsg ->
+      case udp-recv w fd of
         Ok dgram -> do
           copied <- write-raw-buf sqe.sqe-buf-addr sqe.sqe-len dgram.dgram-payload
-          let flags = sim-udp-addr-pack dgram.dgram-src
+          let flags = udp-addr-pack dgram.dgram-src
           push-cqe w (completion-make tok (wrapping-u32-to-i32 copied) flags)
         Err IoAgain ->
           park-recv w fd sqe
         Err err ->
           push-cqe w (completion-make tok (neg-io-err err) 0)
-    OpWriteDirect ->
+    WriteDirect ->
       case ht-get w.sim-disks (fd-to-nat fd) of
         None -> push-cqe w (completion-make tok (neg-io-err IoBadFd) 0)
         Some disk -> do
           payload <- read-raw-buf sqe.sqe-buf-addr sqe.sqe-len
           deliver <- saturating-add-u64 now cfg.disk-write-delay-ns
-          schedule-event w deliver (EvDiskWrite fd (var-read disk.disk-epoch) sqe.sqe-off payload tok)
+          schedule-event w deliver (EvDiskWrite fd (read disk.disk-epoch) sqe.sqe-off payload tok)
           ()
-    OpReadDirect ->
+    ReadDirect ->
       case ht-get w.sim-disks (fd-to-nat fd) of
         None -> push-cqe w (completion-make tok (neg-io-err IoBadFd) 0)
         Some disk -> do
           deliver <- saturating-add-u64 now cfg.disk-write-delay-ns
-          schedule-event w deliver (EvDiskRead fd (var-read disk.disk-epoch) sqe.sqe-off sqe.sqe-buf-addr sqe.sqe-len tok)
+          schedule-event w deliver (EvDiskRead fd (read disk.disk-epoch) sqe.sqe-off sqe.sqe-buf-addr sqe.sqe-len tok)
           ()
-    OpFsync ->
+    Fsync ->
       case ht-get w.sim-disks (fd-to-nat fd) of
         None -> push-cqe w (completion-make tok (neg-io-err IoBadFd) 0)
         Some disk -> do
           deliver <- saturating-add-u64 now cfg.disk-write-delay-ns
-          schedule-event w deliver (EvDiskFsync fd (var-read disk.disk-epoch) tok)
+          schedule-event w deliver (EvDiskFsync fd (read disk.disk-epoch) tok)
           ()
     _ ->
       push-cqe w (completion-make tok (neg-io-err IoUnsupported) 0)
 
 -- | Drain all queued SQEs and return the flushed count.
 #[diverges]
-flush-sqes-loop: forall r. SimWorld r -> I32 -> [IO, Mut r] I32
+flush-sqes-loop: forall r. World r -> I32 -> [IO, Mut r] I32
 flush-sqes-loop w count =
   case dq-pop-front w.sim-sqes of
     None -> count
@@ -1674,9 +1679,9 @@ flush-sqes-loop w count =
 -- | Step the event heap until at least one CQE is available or the next
 -- event exceeds `deadline-ns`.
 #[diverges]
-wait-until-cqe: forall r. SimWorld r -> U64 -> [IO, Mut r] Unit
+wait-until-cqe: forall r. World r -> U64 -> [IO, Mut r] Unit
 wait-until-cqe w deadline-ns =
-  if not (deque-is-empty w.sim-cqes) then ()
+  if not (deque/is-empty w.sim-cqes) then ()
   else
     case ev-heap-peek w.sim-heap of
       None -> ()
@@ -1690,7 +1695,7 @@ wait-until-cqe w deadline-ns =
         else ()
 
 -- | Helper for `ReactorOps.reactor-pop-cqe`.
-sim-pop-cqe-impl: forall r. SimWorld r -> [IO, Mut r] Completion
+sim-pop-cqe-impl: forall r. World r -> [IO, Mut r] Completion
 sim-pop-cqe-impl w =
   case dq-pop-front w.sim-cqes of
     Some boxed ->
@@ -1699,22 +1704,22 @@ sim-pop-cqe-impl w =
     None -> completion-empty ()
 
 -- | Helper for `EntropyOps.entropy-next-u64`.
-sim-entropy-u64-impl: forall r. SimWorld r -> [IO, Mut r] U64
+sim-entropy-u64-impl: forall r. World r -> [IO, Mut r] U64
 sim-entropy-u64-impl w = do
-  r <- var-read w.sim-entropy-rng
-  case sim-rng-u64 r of
+  r <- read w.sim-entropy-rng
+  case rng-u64 r of
     (v, r2) -> do
-      var-write w.sim-entropy-rng r2
+      write w.sim-entropy-rng r2
       record-trace w 600 v 0
       v
 
 -- | Helper for `EntropyOps.entropy-next-u32`.
-sim-entropy-u32-impl: forall r. SimWorld r -> [IO, Mut r] U32
+sim-entropy-u32-impl: forall r. World r -> [IO, Mut r] U32
 sim-entropy-u32-impl w = do
-  r <- var-read w.sim-entropy-rng
-  case sim-rng-u32 r of
+  r <- read w.sim-entropy-rng
+  case rng-u32 r of
     (v, r2) -> do
-      var-write w.sim-entropy-rng r2
+      write w.sim-entropy-rng r2
       record-trace w 601 (u32-to-u64 v) 0
       v
 
@@ -1722,51 +1727,51 @@ sim-entropy-u32-impl w = do
 --
 -- Any protocol, transport, consensus, or storage engine written against
 -- `ReactorOps r` runs unmodified inside deterministic simulation.
-sim-reactor-ops: forall r. SimWorld r -> ReactorOps r
-sim-reactor-ops w = ReactorOps {
+reactor-ops: forall r. World r -> ReactorOps r
+reactor-ops w = ReactorOps {
   reactor-submit = (\sqe ->
-    if var-read w.sim-closed then IoBadFd
+    if read w.sim-closed then IoBadFd
     else do
-      deque-push-back w.sim-sqes (BoxedSqe sqe)
+      push-back w.sim-sqes (BoxedSqe sqe)
       record-trace w 501 (u8-to-u64 sqe.sqe-op) sqe.sqe-token
       IoOk),
   reactor-flush = (
-    if var-read w.sim-closed then neg-io-err IoBadFd
+    if read w.sim-closed then neg-io-err IoBadFd
     else flush-sqes-loop w 0),
   reactor-wait = (\timeout-ns ->
-    if var-read w.sim-closed then neg-io-err IoBadFd
+    if read w.sim-closed then neg-io-err IoBadFd
     else do
       flush-sqes-loop w 0
-      if not (deque-is-empty w.sim-cqes) then
-          wrapping-u32-to-i32 (u64-to-u32 (deque-length w.sim-cqes))
+      if not (deque/is-empty w.sim-cqes) then
+          wrapping-u32-to-i32 (u64-to-u32 (deque/length w.sim-cqes))
         else do
-          now <- var-read w.sim-now-ns
+          now <- read w.sim-now-ns
           deadline <- saturating-add-u64 now (time-ns-value timeout-ns)
           wait-until-cqe w deadline
-          (if deque-is-empty w.sim-cqes && gt-u64 deadline (var-read w.sim-now-ns) then
-                    var-write w.sim-now-ns deadline
+          (if deque/is-empty w.sim-cqes && gt-u64 deadline (read w.sim-now-ns) then
+                    write w.sim-now-ns deadline
                   else ())
-          wrapping-u32-to-i32 (u64-to-u32 (deque-length w.sim-cqes))),
-  reactor-cqe-count = (u64-to-u32 (deque-length w.sim-cqes)),
+          wrapping-u32-to-i32 (u64-to-u32 (deque/length w.sim-cqes))),
+  reactor-cqe-count = (u64-to-u32 (deque/length w.sim-cqes)),
   reactor-pop-cqe = (sim-pop-cqe-impl w),
   reactor-close = ( do
-    var-write w.sim-closed True
+    write w.sim-closed True
     record-trace w 502 0 0
     IoOk)
 }
 
 -- | Build an `Engine.Types.ClockOps r` capability backed by `SimWorld r`'s
 -- virtual monotonic and wall clocks.
-sim-clock-ops: forall r. SimWorld r -> ClockOps r
-sim-clock-ops w = ClockOps {
-  clock-mono-ns = (sim-world-now w),
-  clock-wall-ns = (sim-world-wall-now w)
+clock-ops: forall r. World r -> ClockOps r
+clock-ops w = ClockOps {
+  clock-mono-ns = (world-now w),
+  clock-wall-ns = (world-wall-now w)
 }
 
 -- | Build an `Engine.Types.EntropyOps r` capability backed by `SimWorld r`'s
 -- dedicated forked deterministic PRNG stream.
-sim-entropy-ops: forall r. SimWorld r -> EntropyOps r
-sim-entropy-ops w = EntropyOps {
+entropy-ops: forall r. World r -> EntropyOps r
+entropy-ops w = EntropyOps {
   entropy-next-u64 = (sim-entropy-u64-impl w),
   entropy-next-u32 = (sim-entropy-u32-impl w)
 }

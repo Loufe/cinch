@@ -1,5 +1,6 @@
 -- | Generate native Cinch data declarations and typed XML codecs from XSD.
 
+import text/xml/schema as schema
 import data/list as list
 import data/string as string
 import algebra/semigroup
@@ -8,14 +9,17 @@ import data/nat
 import data/string hiding (from-int, from-i64, join)
 import text/scan (string-capitalize-ascii)
 import text/show (nat-to-string, char-string)
-import text/xml/schema
+import text/xml/schema (
+  XmlSchema, XmlSchemaType, XsdSimple, XsdComplex, Content, XsdSequence, XsdChoice, XsdAll,
+  XsdSimpleContent, XsdEmpty, Field, XsdField, Occurrence, XsdOnce, XsdOptional, XsdUnbounded,
+  XsdRange, local-type)
 
-export xml-generate-types, xml-cinch-literal
+export generate-types, cinch-literal
 
 -- | Emit a source module suitable for a normal Cinch build.
-xml-generate-types: XmlSchema -> String
-xml-generate-types schema =
-  let types = xml-schema-types schema in
+generate-types: XmlSchema -> String
+generate-types schema =
+  let types = schema/types schema in
   let binary = if uses-binary types then "  import Text.Xml.Binary\n" else "" in
   concat-all [
     "module Generated.Xsd where\n  import Algebra.Semigroup\n  import Data.Bytes\n  import Data.Result\n  import Text.Xml.Codec\n  import Text.Xml.Value\n",
@@ -25,23 +29,23 @@ uses-binary: list/List XmlSchemaType -> Bool
 uses-binary entries = case entries of
   list/Nil -> False
   list/Cons (XsdSimple _ base _) rest ->
-    xml-schema-local-type base == "base64Binary" || uses-binary rest
+    local-type base == "base64Binary" || uses-binary rest
   list/Cons (XsdComplex _ content attrs) rest ->
     binary-fields attrs || binary-content content || uses-binary rest
 
-binary-content: XmlSchemaContent -> Bool
+binary-content: Content -> Bool
 binary-content content = case content of
   XsdSequence fields -> binary-fields fields
   XsdAll fields -> binary-fields fields
   XsdChoice fields -> binary-fields fields
-  XsdSimpleContent base -> xml-schema-local-type base == "base64Binary"
+  XsdSimpleContent base -> local-type base == "base64Binary"
   XsdEmpty -> False
 
-binary-fields: list/List XmlSchemaField -> Bool
+binary-fields: list/List Field -> Bool
 binary-fields fields = case fields of
   list/Nil -> False
   list/Cons (XsdField _ base _ _ _) rest ->
-    xml-schema-local-type base == "base64Binary" || binary-fields rest
+    local-type base == "base64Binary" || binary-fields rest
 
 generate-type: XmlSchemaType -> String
 generate-type entry = case entry of
@@ -69,7 +73,7 @@ identifiers chars = case chars of
 
 native-type: String -> String
 native-type reference =
-  let local = xml-schema-local-type reference in
+  let local = local-type reference in
   case local of
     "string" -> "String"
     "normalizedString" -> "String"
@@ -93,7 +97,7 @@ native-type reference =
     "anyURI" -> "String"
     other -> type-name other
 
-field-type: XmlSchemaField -> String
+field-type: Field -> String
 field-type field = case field of
   XsdField _ reference _ interval _ ->
     let value = native-type reference in
@@ -108,7 +112,7 @@ join separator strings = string/join strings separator
 var: Nat -> String
 var n = concat "field" (nat-to-string n)
 
-pattern-vars: list/List XmlSchemaField -> Nat -> list/List String
+pattern-vars: list/List Field -> Nat -> list/List String
 pattern-vars fields index = case fields of
   list/Nil -> list/Nil
   list/Cons _ rest -> list/Cons (var index) (pattern-vars rest (index + 1))
@@ -117,7 +121,7 @@ node-constructor: String -> list/List String -> String -> String
 node-constructor name fields output-type =
   concat-all ["    ", name, " :: ", join " -> " (fields <> [output-type]), "\n"]
 
-record-type: String -> list/List XmlSchemaField -> String
+record-type: String -> list/List Field -> String
 record-type raw fields =
   let name = type-name raw in
   concat-all [
@@ -128,7 +132,7 @@ record-type raw fields =
     "    from-xml node =\n", decode-fields fields 6 0 name (pattern-vars fields 0), "\n"]
 
 -- | Separate text content from any separately declared attributes.
-scalar-type: String -> String -> list/List XmlSchemaField -> String
+scalar-type: String -> String -> list/List Field -> String
 scalar-type raw reference attrs =
   let name = type-name raw in
   let fields = map-list field-type attrs <> [native-type reference] in
@@ -141,7 +145,7 @@ scalar-type raw reference attrs =
     decode-fields (attrs <> [XsdField "" reference False XsdOnce False]) 6 0 name
       (pattern-vars attrs 0 <> [var (count-fields attrs)]), "\n"]
 
-choice-type: String -> list/List XmlSchemaField -> list/List XmlSchemaField -> String
+choice-type: String -> list/List Field -> list/List Field -> String
 choice-type raw attrs variants =
   let name = type-name raw in
   let constructors = choice-constructors name attrs variants in
@@ -155,18 +159,18 @@ choice-type raw attrs variants =
     "        _ -> Err \"unknown XML choice\"\n",
     "      _ -> Err \"expected exactly one XML choice\"\n\n"]
 
-choice-constructors: String -> list/List XmlSchemaField -> list/List XmlSchemaField -> String
+choice-constructors: String -> list/List Field -> list/List Field -> String
 choice-constructors name attrs variants = case variants of
   list/Nil -> ""
   list/Cons field rest ->
     let all-fields = attrs <> [field] in
     concat (node-constructor (variant-name name field) (map-list field-type all-fields) name) (choice-constructors name attrs rest)
 
-variant-name: String -> XmlSchemaField -> String
+variant-name: String -> Field -> String
 variant-name name field = case field of
   XsdField key _ _ _ _ -> concat name (type-name key)
 
-choice-encoders: String -> String -> list/List XmlSchemaField -> list/List XmlSchemaField -> String
+choice-encoders: String -> String -> list/List Field -> list/List Field -> String
 choice-encoders raw name attrs variants = case variants of
   list/Nil -> ""
   list/Cons field rest ->
@@ -174,13 +178,13 @@ choice-encoders raw name attrs variants = case variants of
     let pattern = join " " (list/Cons (variant-name name field) (pattern-vars all-fields 0)) in
     concat-all ["      ", pattern, " -> ", element-expr raw all-fields list/Nil, "\n", choice-encoders raw name attrs rest]
 
-choice-decoders: String -> list/List XmlSchemaField -> list/List XmlSchemaField -> String
+choice-decoders: String -> list/List Field -> list/List Field -> String
 choice-decoders name attrs variants = case variants of
   list/Nil -> ""
   list/Cons field rest -> case field of
     XsdField key _ _ _ _ ->
       let all-fields = attrs <> [field] in
-      concat-all ["        ", xml-cinch-literal key, " ->\n",
+      concat-all ["        ", cinch-literal key, " ->\n",
         decode-fields all-fields 10 0 (variant-name name field) (pattern-vars all-fields 0),
         choice-decoders name attrs rest]
 
@@ -201,66 +205,66 @@ enum-lines raw name values index kind = case values of
   list/Cons value rest ->
     let tag = concat-all [name, "Value", nat-to-string index] in
     let line = if kind == 0 then node-constructor tag list/Nil name
-               else if kind == 1 then concat-all ["      ", tag, " -> xml-adapt-element ", xml-cinch-literal raw, " (to-xml ", xml-cinch-literal value, ")\n"]
-               else concat-all ["      ", xml-cinch-literal value, " -> Ok ", tag, "\n"] in
+               else if kind == 1 then concat-all ["      ", tag, " -> xml-adapt-element ", cinch-literal raw, " (to-xml ", cinch-literal value, ")\n"]
+               else concat-all ["      ", cinch-literal value, " -> Ok ", tag, "\n"] in
     concat line (enum-lines raw name rest (index + 1) kind)
 
-count-fields: list/List XmlSchemaField -> Nat
+count-fields: list/List Field -> Nat
 count-fields fields = case fields of list/Nil -> 0; list/Cons _ rest -> 1 + count-fields rest
 
-element-expr: String -> list/List XmlSchemaField -> list/List String -> String
+element-expr: String -> list/List Field -> list/List String -> String
 element-expr raw fields extra =
   let attrs = write-fields fields 0 True in
   let children = write-fields fields 0 False <> extra in
-  concat-all ["xml-make-element ", xml-cinch-literal raw, " (", append-expr attrs, ") (", append-expr children, ")"]
+  concat-all ["xml-make-element ", cinch-literal raw, " (", append-expr attrs, ") (", append-expr children, ")"]
 
 append-expr: list/List String -> String
 append-expr fragments = case fragments of list/Nil -> "Nil"; _ -> join " <> " fragments
 
-write-fields: list/List XmlSchemaField -> Nat -> Bool -> list/List String
+write-fields: list/List Field -> Nat -> Bool -> list/List String
 write-fields fields index attr = case fields of
   list/Nil -> list/Nil
   list/Cons (XsdField key _ _ interval is-attr) rest ->
     let tail = write-fields rest (index + 1) attr in
     if attr == is-attr then
       let f = write-function interval attr in
-      list/Cons (concat-all [f, " ", xml-cinch-literal key, " ", var index]) tail
+      list/Cons (concat-all [f, " ", cinch-literal key, " ", var index]) tail
     else tail
 
-write-function: XmlOccurrence -> Bool -> String
+write-function: Occurrence -> Bool -> String
 write-function interval attr = case interval of
   XsdOnce -> if attr then "xml-write-attribute" else "xml-write-child"
   XsdOptional -> if attr then "xml-write-optional-attribute" else "xml-write-optional"
   _ -> "xml-write-many"
 
-decode-fields: list/List XmlSchemaField -> Nat -> Nat -> String -> list/List String -> String
+decode-fields: list/List Field -> Nat -> Nat -> String -> list/List String -> String
 decode-fields fields indent index name bound =
   let pad = repeat indent " " in
   case fields of
     list/Nil -> concat-all [pad, "Ok (", join " " (list/Cons name bound), ")\n"]
     list/Cons (XsdField key _ _ interval attr) rest ->
-      let parser = if key == "" then "from-xml node" else concat-all [read-function interval attr, " ", xml-cinch-literal key, read-range interval, " node"] in
+      let parser = if key == "" then "from-xml node" else concat-all [read-function interval attr, " ", cinch-literal key, read-range interval, " node"] in
       concat-all [
         pad, "case ", parser, " of\n",
         pad, "  Err error -> Err error\n",
         pad, "  Ok ", var index, " ->\n",
         decode-fields rest (indent + 4) (index + 1) name bound]
 
-read-function: XmlOccurrence -> Bool -> String
+read-function: Occurrence -> Bool -> String
 read-function interval attr = case interval of
   XsdOnce -> if attr then "xml-read-attribute" else "xml-read-required"
   XsdOptional -> if attr then "xml-read-optional-attribute" else "xml-read-optional"
   _ -> "xml-read-many"
 
-read-range: XmlOccurrence -> String
+read-range: Occurrence -> String
 read-range interval = case interval of
   XsdUnbounded minimum -> concat-all [" ", nat-to-string minimum, " None"]
   XsdRange minimum maximum -> concat-all [" ", nat-to-string minimum, " (Some ", nat-to-string maximum, ")"]
   _ -> ""
 
 -- | Escape a string for native Cinch source generation.
-xml-cinch-literal: String -> String
-xml-cinch-literal value = concat-all ["\"", concat-all (map-list escaped (unpack value)), "\""]
+cinch-literal: String -> String
+cinch-literal value = concat-all ["\"", concat-all (map-list escaped (unpack value)), "\""]
 
 escaped: Char -> String
 escaped char =

@@ -9,6 +9,7 @@
 --   cinch pkg licenses [--project DIR] [--json] [--check] [--allow "..."] [--deny "..."]
 --   cinch pkg sbom [--project DIR] [--format spdx|cyclonedx] [-o PATH]
 
+import data/path as path
 import data/bytes as bytes
 import data/bool as bool
 import algebra/semigroup ((<>))
@@ -21,11 +22,11 @@ import data/list (List, reverse)
 import data/machine (wrapping-add-i64, wrapping-sub-i64)
 import data/nat (to-i64, saturating-sub)
 import data/option (Option, None, Some)
-import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/path (dirname, from-string, to-string)
 import data/string (from-bytes, join, to-bytes)
-import effect/env (env-lookup)
-import effect/fs (fs-read)
-import effect/process (command, process-run)
+import effect/env as env
+import effect/fs (read)
+import effect/process (command, run)
 import prim/sys (write)
 import text/scan (string-contains, string-strip)
 import text/show (nat-to-string)
@@ -74,19 +75,19 @@ ancestor-stdlib-paths: String -> Nat -> List String -> List String
 ancestor-stdlib-paths dir depth acc =
   if depth == 0 then reverse acc
   else
-    let c1 = path-to-string (path-join (path-from-string dir) (path-from-string "packages/stdlib/package.toml"))
-        c2 = path-to-string (path-join (path-from-string dir) (path-from-string "package.toml"))
+    let c1 = to-string (path/join (from-string dir) (from-string "packages/stdlib/package.toml"))
+        c2 = to-string (path/join (from-string dir) (from-string "package.toml"))
         next-acc = c2 : c1 : acc
     in if dir == "." || dir == "/" || dir == "" then reverse next-acc
        else
-         let up = path-dirname (path-from-string dir) in
+         let up = dirname (from-string dir) in
          if up == dir then reverse next-acc
          else ancestor-stdlib-paths up (saturating-sub depth 1) next-acc
 
 find-first-readable: List String -> [IO] Option String
 find-first-readable xs = case xs of
   [] -> None
-  p : rest -> case fs-read (path-from-string p) of
+  p : rest -> case read (from-string p) of
     Ok bs -> case from-bytes bs of
       Some txt -> Some txt
       None -> find-first-readable rest
@@ -94,18 +95,18 @@ find-first-readable xs = case xs of
 
 exe-stdlib-candidates: [IO] List String
 exe-stdlib-candidates =
-  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+  case run (command (from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
     Ok (0, bs) -> case from-bytes bs of
       Some raw ->
         let exe = string-strip raw in
-        if exe == "" then [] else ancestor-stdlib-paths (path-dirname (path-from-string exe)) 8 []
+        if exe == "" then [] else ancestor-stdlib-paths (dirname (from-string exe)) 8 []
       None -> []
     _ -> []
 
 load-stdlib-manifest: [IO] Result String String
 load-stdlib-manifest = do
-  e-base <- env-lookup "CINCH_BASE"
-  e-std <- env-lookup "CINCH_STDLIB"
+  e-base <- env/lookup "CINCH_BASE"
+  e-std <- env/lookup "CINCH_STDLIB"
   exe-cands <- exe-stdlib-candidates
   let from-base = case e-base of Ok (Some b) | b /= "" -> [b <> "/package.toml"]; _ -> []
       from-std = case e-std of Ok (Some s) | s /= "" -> [s <> "/package.toml"]; _ -> []
@@ -130,13 +131,13 @@ read-pkg-manifest-for-info project name =
           Err _ -> None
     case locked-opt of
       Some e ->
-        let mp = path-to-string (path-join (path-from-string project) (path-from-string (e.le-source-dir <> "/package.toml"))) in
-        case fs-read (path-from-string mp) of
+        let mp = to-string (path/join (from-string project) (from-string (e.le-source-dir <> "/package.toml"))) in
+        case read (from-string mp) of
           Ok bs -> case from-bytes bs of Some t -> Ok t; None -> Err ("invalid UTF-8 in `" <> mp <> "`")
           Err _ -> Err ("cannot read `" <> mp <> "`")
       None ->
-        let root-mp = path-to-string (path-join (path-from-string project) (path-from-string "package.toml")) in
-        case fs-read (path-from-string root-mp) of
+        let root-mp = to-string (path/join (from-string project) (from-string "package.toml")) in
+        case read (from-string root-mp) of
           Ok bs -> case from-bytes bs of
             Some t -> case parse-package-manifest t of
               Ok mf | mf.pkg-name == name -> Ok t

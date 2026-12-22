@@ -17,20 +17,22 @@ import data/bool
 import data/core
 import data/machine
 import data/option
-import engine/ring/spsc
+import engine/ring/spsc (
+  PopEnvelope, pop-envelope-empty, pop-envelope-is-some, pop-envelope-msg, is-power-of-two-u64,
+  store-msg-envelope)
 import engine/types
 import prim/atomic
 import prim/sys/io
 
 -- Versioned SHM header constants & handle
-export shm-magic, shm-version, shm-slot-bytes, shm-header-bytes
-export shm-required-bytes
-export ShmRing (..)
+export magic, version, slot-bytes, header-bytes
+export required-bytes
+export Ring (..)
 
 -- Init, attach, file-backed mmap helper, detach, and zero-copy push/pop
-export shm-ring-init, shm-ring-attach, shm-ring-map-fd, shm-ring-detach
-export shm-ring-try-push, shm-ring-try-pop, shm-ring-try-pop-unboxed
-export shm-ring-len, shm-ring-capacity
+export init, attach, map-fd, detach
+export try-push, try-pop, try-pop-unboxed
+export len, capacity
 
 -- =========================================================================
 -- 1. Constants & handle
@@ -38,23 +40,23 @@ export shm-ring-len, shm-ring-capacity
 
 -- | ASCII `"CINCHRIN"` (`0x43494E434852494E`).
 #[no-alloc]
-shm-magic: U64
-shm-magic = 0x43494E434852494E
+magic: U64
+magic = 0x43494E434852494E
 
 -- | Current SHM ring wire format version (`1`).
 #[no-alloc]
-shm-version: U64
-shm-version = 1
+version: U64
+version = 1
 
 -- | Fixed 64-byte `MsgEnvelope` slot size.
 #[no-alloc]
-shm-slot-bytes: U64
-shm-slot-bytes = 64
+slot-bytes: U64
+slot-bytes = 64
 
 -- | 384-byte (3 x 128B cache lines) header preceding the slot array.
 #[no-alloc]
-shm-header-bytes: U64
-shm-header-bytes = 384
+header-bytes: U64
+header-bytes = 384
 
 -- Field byte offsets inside the mapped shared-memory region
 off-magic: I64
@@ -91,7 +93,7 @@ off-slots: I64
 off-slots = 384
 
 -- | Handle to a mapped shared-memory IPC ring.
-data ShmRing = {
+data Ring = {
   shm-base: I64,
   shm-mask: I64,
   shm-cap: I64,
@@ -101,9 +103,9 @@ data ShmRing = {
 -- | Minimum byte length required for an SHM ring of `cap` 64-byte slots,
 -- rounded up to a 4 KiB page boundary for `ftruncate` / `mmap`.
 #[no-alloc]
-shm-required-bytes: U64 -> U64
-shm-required-bytes cap =
-  let raw = wrapping-add-u64 shm-header-bytes (wrapping-mul-u64 cap shm-slot-bytes) in
+required-bytes: U64 -> U64
+required-bytes cap =
+  let raw = wrapping-add-u64 header-bytes (wrapping-mul-u64 cap slot-bytes) in
   bit-and-u64 (wrapping-add-u64 raw 4095) (bit-not-u64 4095)
 
 #[inline(always)]
@@ -120,70 +122,70 @@ shm-slot-addr base mask idx =
 -- | Initialize a mapped shared-memory region at `base` (of length
 -- `region-bytes`) as a fresh version-1 SHM ring with power-of-two capacity
 -- `cap >= 2`. Publishes `SHM_MAGIC` last with `release` ordering.
-shm-ring-init: I64 -> U64 -> U64 -> [MVar] Option ShmRing
-shm-ring-init base region-bytes cap =
+init: I64 -> U64 -> U64 -> [MVar] Option Ring
+init base region-bytes cap =
   if eq-i64 base 0 then None
   else if not (is-power-of-two-u64 cap) then None
   else if gt-u64 cap 1073741824 then None
   else
-    let needed = wrapping-add-u64 shm-header-bytes (wrapping-mul-u64 cap shm-slot-bytes) in
+    let needed = wrapping-add-u64 header-bytes (wrapping-mul-u64 cap slot-bytes) in
     if lt-u64 region-bytes needed then None
     else do
       let mask-u = wrapping-sub-u64 cap 1
       -- Clear magic first while initializing header & cursors
       _ <- store-relaxed-u64 (wrapping-add-i64 base off-magic) 0
-      _ <- raw-store-u64 (wrapping-add-i64 base off-version) shm-version
+      _ <- raw-store-u64 (wrapping-add-i64 base off-version) version
       _ <- raw-store-u64 (wrapping-add-i64 base off-cap) cap
       _ <- raw-store-u64 (wrapping-add-i64 base off-mask) mask-u
-      _ <- raw-store-u64 (wrapping-add-i64 base off-slot-bytes) shm-slot-bytes
+      _ <- raw-store-u64 (wrapping-add-i64 base off-slot-bytes) slot-bytes
       _ <- raw-store-u64 (wrapping-add-i64 base off-total-bytes) needed
       _ <- store-relaxed-i64 (wrapping-add-i64 base off-head) 0
       _ <- raw-store-i64 (wrapping-add-i64 base off-cached-tail) 0
       _ <- store-relaxed-i64 (wrapping-add-i64 base off-tail) 0
       _ <- raw-store-i64 (wrapping-add-i64 base off-cached-head) 0
       -- Publish magic with release ordering so attachers observe full header
-      _ <- store-release-u64 (wrapping-add-i64 base off-magic) shm-magic
-      Some (ShmRing base (wrapping-u64-to-i64 mask-u) (wrapping-u64-to-i64 cap) region-bytes)
+      _ <- store-release-u64 (wrapping-add-i64 base off-magic) magic
+      Some (Ring base (wrapping-u64-to-i64 mask-u) (wrapping-u64-to-i64 cap) region-bytes)
 
 -- | Attach to an already-initialized shared-memory ring mapped at `base`
 -- (`region-bytes` mapped). Validates `SHM_MAGIC` (acquire load), `version == 1`,
 -- `slot-bytes == 64`, power-of-two `cap`, `mask == cap - 1`, and bounds.
-shm-ring-attach: I64 -> U64 -> [MVar] Option ShmRing
-shm-ring-attach base region-bytes =
+attach: I64 -> U64 -> [MVar] Option Ring
+attach base region-bytes =
   if eq-i64 base 0 then None
-  else if lt-u64 region-bytes shm-header-bytes then None
+  else if lt-u64 region-bytes header-bytes then None
   else do
     magic <- load-acquire-u64 (wrapping-add-i64 base off-magic)
-    case ne-u64 magic shm-magic of
+    case ne-u64 magic engine/ring/shm/magic of
       True -> None
       False -> do
         ver <- raw-load-u64 (wrapping-add-i64 base off-version)
         cap <- raw-load-u64 (wrapping-add-i64 base off-cap)
         mask-u <- raw-load-u64 (wrapping-add-i64 base off-mask)
         sb <- raw-load-u64 (wrapping-add-i64 base off-slot-bytes)
-        let needed = wrapping-add-u64 shm-header-bytes (wrapping-mul-u64 cap shm-slot-bytes)
-        if ne-u64 ver shm-version then None
-          else if ne-u64 sb shm-slot-bytes then None
+        let needed = wrapping-add-u64 header-bytes (wrapping-mul-u64 cap slot-bytes)
+        if ne-u64 ver version then None
+          else if ne-u64 sb slot-bytes then None
           else if not (is-power-of-two-u64 cap) then None
           else if ne-u64 mask-u (wrapping-sub-u64 cap 1) then None
           else if lt-u64 region-bytes needed then None
-          else Some (ShmRing base (wrapping-u64-to-i64 mask-u) (wrapping-u64-to-i64 cap) region-bytes)
+          else Some (Ring base (wrapping-u64-to-i64 mask-u) (wrapping-u64-to-i64 cap) region-bytes)
 
 -- | Map an open shared-memory file descriptor `fd` with `MAP_SHARED` and
 -- either initialize (`create = True`) or attach (`create = False`) an SHM
 -- ring of capacity `cap` (ignored when `create = False`). On validation
 -- failure, unmaps the region cleanly before returning `None`.
-shm-ring-map-fd: Fd -> U64 -> U64 -> Bool -> [IO, MVar] Option ShmRing
-shm-ring-map-fd fd region-bytes cap create =
+map-fd: Fd -> U64 -> U64 -> Bool -> [IO, MVar] Option Ring
+map-fd fd region-bytes cap create =
   if not (fd-is-valid fd) then None
-  else if lt-u64 region-bytes shm-header-bytes then None
+  else if lt-u64 region-bytes header-bytes then None
   else do
     let prot = bit-or-i64 prot-read prot-write
     addr <- mmap 0 (wrapping-u64-to-i64 region-bytes) prot map-shared (i32-to-i64 fd.fd-raw) 0
     case is-err addr || eq-i64 addr 0 of
       True -> None
       False -> do
-        res <- if create then shm-ring-init addr region-bytes cap else shm-ring-attach addr region-bytes
+        res <- if create then init addr region-bytes cap else attach addr region-bytes
         case res of
           None -> do
             _ <- munmap addr (wrapping-u64-to-i64 region-bytes)
@@ -191,8 +193,8 @@ shm-ring-map-fd fd region-bytes cap create =
           Some ring -> Some ring
 
 -- | Unmap the shared-memory region mapped for `ring`.
-shm-ring-detach: ShmRing -> [IO] IoError
-shm-ring-detach ring = do
+detach: Ring -> [IO] IoError
+detach ring = do
   rc <- munmap ring.shm-base (wrapping-u64-to-i64 ring.shm-bytes)
   if eq-i64 rc 0 then IoOk else IoOther
 
@@ -201,8 +203,8 @@ shm-ring-detach ring = do
 -- =========================================================================
 
 -- | Push one 64-byte `MsgEnvelope` into the shared-memory ring (zero alloc).
-shm-ring-try-push: ShmRing -> MsgEnvelope -> [MVar] Bool
-shm-ring-try-push ring msg = do
+try-push: Ring -> MsgEnvelope -> [MVar] Bool
+try-push ring msg = do
   let base = ring.shm-base
   let head-addr = wrapping-add-i64 base off-head
   let ctail-addr = wrapping-add-i64 base off-cached-tail
@@ -224,8 +226,8 @@ shm-ring-try-push ring msg = do
       eq-u32 0 0
 
 -- | Pop one 64-byte `MsgEnvelope` from the shared-memory ring (unboxed, zero alloc).
-shm-ring-try-pop-unboxed: ShmRing -> [MVar] PopEnvelope
-shm-ring-try-pop-unboxed ring = do
+try-pop-unboxed: Ring -> [MVar] PopEnvelope
+try-pop-unboxed ring = do
   let base = ring.shm-base
   let tail-addr = wrapping-add-i64 base off-tail
   let chead-addr = wrapping-add-i64 base off-cached-head
@@ -253,14 +255,14 @@ shm-ring-try-pop-unboxed ring = do
       PopEnvelope 1 (wrapping-u64-to-u32 hdr) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 32)) (wrapping-u64-to-u16 (wrapping-shr-u64 hdr 48)) seq w0 w1 w2 w3 w4 w5
 
 -- | Pop one 64-byte `MsgEnvelope` from the shared-memory ring.
-shm-ring-try-pop: ShmRing -> [MVar] Option MsgEnvelope
-shm-ring-try-pop ring = do
-  res <- shm-ring-try-pop-unboxed ring
+try-pop: Ring -> [MVar] Option MsgEnvelope
+try-pop ring = do
+  res <- try-pop-unboxed ring
   if pop-envelope-is-some res then Some (pop-envelope-msg res) else None
 
 -- | Current unread envelope count in the shared-memory ring.
-shm-ring-len: ShmRing -> [MVar] U64
-shm-ring-len ring = do
+len: Ring -> [MVar] U64
+len ring = do
   let base = ring.shm-base
   head <- load-acquire-i64 (wrapping-add-i64 base off-head)
   tail <- load-acquire-i64 (wrapping-add-i64 base off-tail)
@@ -270,5 +272,5 @@ shm-ring-len ring = do
 -- | Capacity of the shared-memory ring in `MsgEnvelope` slots.
 #[inline(always)]
 #[no-alloc]
-shm-ring-capacity: ShmRing -> U64
-shm-ring-capacity ring = wrapping-i64-to-u64 ring.shm-cap
+capacity: Ring -> U64
+capacity ring = wrapping-i64-to-u64 ring.shm-cap

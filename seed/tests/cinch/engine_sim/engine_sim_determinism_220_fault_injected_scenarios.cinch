@@ -19,7 +19,7 @@ nat-to-u64-safe n =
 fill-pattern: Bytes -> U64 -> Nat -> Nat -> Unit
 fill-pattern buf seed i n =
   if i < n && i < len buf then
-    let b = wrapping-u64-to-u8 (sim-mix-u64 (wrapping-add-u64 seed (nat-to-u64-safe i))) in
+    let b = wrapping-u64-to-u8 (mix-u64 (wrapping-add-u64 seed (nat-to-u64-safe i))) in
     let _ = set-u8 buf i b in
     fill-pattern buf seed (i + 1) n
   else ()
@@ -31,13 +31,13 @@ make-pattern seed n =
   b
 
 -- | Select a fault profile for scenario `idx`.
-scenario-faults: U64 -> SimFaultConfig
+scenario-faults: U64 -> FaultConfig
 scenario-faults idx =
   let k = rem-u64 idx 4 in
-  if eq-u64 k 0 then faults-lossy-wan
-  else if eq-u64 k 1 then faults-chaos-disk
-  else if eq-u64 k 2 then faults-split-brain
-  else SimFaultConfig {
+  if eq-u64 k 0 then lossy-wan
+  else if eq-u64 k 1 then chaos-disk
+  else if eq-u64 k 2 then split-brain
+  else FaultConfig {
     udp-drop-ppm = 150000,
     udp-dup-ppm = 100000,
     udp-reorder-ppm = 300000,
@@ -53,27 +53,27 @@ scenario-faults idx =
   }
 
 -- | Drain all buffered TCP bytes from `fd`, folding them into an accumulator.
-drain-tcp-hash: forall r. SimWorld r -> Fd -> U64 -> U32 -> [Mut r] U64
+drain-tcp-hash: forall r. World r -> Fd -> U64 -> U32 -> [Mut r] U64
 drain-tcp-hash w fd acc budget =
   if eq-u32 budget 0 then acc
   else
-    case sim-tcp-recv w fd 32 of
+    case tcp-recv w fd 32 of
       Ok chunk ->
-        let h = sim-mix-u64 (bit-xor-u64 acc (nat-to-u64-safe (hash chunk))) in
-        let h2 = sim-mix-u64 (bit-xor-u64 h (nat-to-u64-safe (len chunk))) in
+        let h = mix-u64 (bit-xor-u64 acc (nat-to-u64-safe (hash chunk))) in
+        let h2 = mix-u64 (bit-xor-u64 h (nat-to-u64-safe (len chunk))) in
         drain-tcp-hash w fd h2 (wrapping-sub-u32 budget 1)
       Err err ->
-        sim-mix-u64 (bit-xor-u64 acc (u8-to-u64 (io-error-to-u8 err)))
+        mix-u64 (bit-xor-u64 acc (u8-to-u64 (io-error-to-u8 err)))
 
 -- | Drain all buffered UDP datagrams from `fd`, folding src addr + payload.
-drain-udp-hash: forall r. SimWorld r -> Fd -> U64 -> U32 -> [Mut r] U64
+drain-udp-hash: forall r. World r -> Fd -> U64 -> U32 -> [Mut r] U64
 drain-udp-hash w fd acc budget =
   if eq-u32 budget 0 then acc
   else
-    case sim-udp-recv w fd of
+    case udp-recv w fd of
       Ok dgram ->
-        let h1 = sim-mix-u64 (bit-xor-u64 acc (u32-to-u64 (sim-udp-addr-pack dgram.dgram-src))) in
-        let h2 = sim-mix-u64 (bit-xor-u64 h1 (nat-to-u64-safe (hash dgram.dgram-payload))) in
+        let h1 = mix-u64 (bit-xor-u64 acc (u32-to-u64 (udp-addr-pack dgram.dgram-src))) in
+        let h2 = mix-u64 (bit-xor-u64 h1 (nat-to-u64-safe (hash dgram.dgram-payload))) in
         drain-udp-hash w fd h2 (wrapping-sub-u32 budget 1)
       Err _ -> acc
 
@@ -108,51 +108,51 @@ sector-or-empty read = case read of
 run-scenario: forall (r: Region). U64 -> [IO r, Mut r] RunSummary
 run-scenario seed = do
   let cfg = scenario-faults seed
-  w <- sim-world-new seed cfg
-  (tcp-a, tcp-b) <- sim-tcp-pair w 0 1
-  udp-a <- case sim-udp-bind w 0 4000 of Ok f -> f; Err _ -> fd-invalid ()
-  udp-b <- case sim-udp-bind w 1 5000 of Ok f -> f; Err _ -> fd-invalid ()
-  disk <- sim-disk-open w 512 8
+  w <- world-new seed cfg
+  (tcp-a, tcp-b) <- tcp-pair w 0 1
+  udp-a <- case udp-bind w 0 4000 of Ok f -> f; Err _ -> fd-invalid ()
+  udp-b <- case udp-bind w 1 5000 of Ok f -> f; Err _ -> fd-invalid ()
+  disk <- disk-open w 512 8
   -- Round 1: TCP bursts, UDP bursts, durable + volatile disk writes
-  sent-a <- sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 11) 64)
+  sent-a <- tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 11) 64)
   ignore sent-a
-  sent-b <- sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 12) 48)
+  sent-b <- tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 12) 48)
   ignore sent-b
-  sent-c <- sim-tcp-send w tcp-b (make-pattern (wrapping-add-u64 seed 13) 32)
+  sent-c <- tcp-send w tcp-b (make-pattern (wrapping-add-u64 seed 13) 32)
   ignore sent-c
-  _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 21) 40)
-  _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 22) 40)
-  _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 23) 40)
-  _ <- sim-udp-send w udp-b (sim-udp-addr-make 0 4000) (make-pattern (wrapping-add-u64 seed 24) 24)
-  _ <- sim-disk-write-sector w disk 0 (make-pattern (wrapping-add-u64 seed 31) 512)
-  _ <- sim-disk-fsync w disk
-  _ <- sim-disk-write-sector w disk 1 (make-pattern (wrapping-add-u64 seed 32) 512)
+  _ <- udp-send w udp-a (udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 21) 40)
+  _ <- udp-send w udp-a (udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 22) 40)
+  _ <- udp-send w udp-a (udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 23) 40)
+  _ <- udp-send w udp-b (udp-addr-make 0 4000) (make-pattern (wrapping-add-u64 seed 24) 24)
+  _ <- disk-write-sector w disk 0 (make-pattern (wrapping-add-u64 seed 31) 512)
+  _ <- disk-fsync w disk
+  _ <- disk-write-sector w disk 1 (make-pattern (wrapping-add-u64 seed 32) 512)
   -- Step part way, apply asymmetric partition + NAT rebind + power-loss crash
-  _ <- sim-world-run-for w 25000000
-  _ <- sim-world-block-link w 0 1
-  sent-d <- sim-udp-nat-rebind w udp-a 4099
+  _ <- world-run-for w 25000000
+  _ <- world-block-link w 0 1
+  sent-d <- udp-nat-rebind w udp-a 4099
   ignore sent-d
-  _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 25) 36)
-  _ <- sim-udp-send w udp-b (sim-udp-addr-make 0 4099) (make-pattern (wrapping-add-u64 seed 26) 36)
-  _ <- sim-disk-crash-power-loss! w disk
+  _ <- udp-send w udp-a (udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 25) 36)
+  _ <- udp-send w udp-b (udp-addr-make 0 4099) (make-pattern (wrapping-add-u64 seed 26) 36)
+  _ <- disk-crash-power-loss! w disk
   -- Heal partition, send final burst + half-close, drain until idle
-  _ <- sim-world-heal-all w
-  _ <- sim-udp-send w udp-a (sim-udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 27) 28)
-  sent-e <- sim-tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 14) 20)
+  _ <- world-heal-all w
+  _ <- udp-send w udp-a (udp-addr-make 1 5000) (make-pattern (wrapping-add-u64 seed 27) 28)
+  sent-e <- tcp-send w tcp-a (make-pattern (wrapping-add-u64 seed 14) 20)
   ignore sent-e
-  _ <- sim-tcp-shutdown-write w tcp-a
-  _ <- sim-world-run-until-idle w
+  _ <- tcp-shutdown-write w tcp-a
+  _ <- world-run-until-idle w
   tcp-h0 <- drain-tcp-hash w tcp-a 1 64
   tcp-h <- drain-tcp-hash w tcp-b tcp-h0 64
   udp-h0 <- drain-udp-hash w udp-a 2 64
   udp-h <- drain-udp-hash w udp-b udp-h0 64
-  read-s0 <- sim-disk-read-sector w disk 0
+  read-s0 <- disk-read-sector w disk 0
   let s0 = sector-or-empty read-s0
-  read-s1 <- sim-disk-read-sector w disk 1
+  read-s1 <- disk-read-sector w disk 1
   let s1 = sector-or-empty read-s1
-  now-ns <- sim-world-now-ns w
-  ev-cnt <- sim-world-events-processed w
-  tr-hash <- sim-world-trace-hash w
+  now-ns <- world-now-ns w
+  ev-cnt <- world-events-processed w
+  tr-hash <- world-trace-hash w
   RunSummary now-ns ev-cnt tr-hash tcp-h udp-h s0 s1
 
 -- | Verify scenarios `i..limit` replay bit-for-bit identically twice.

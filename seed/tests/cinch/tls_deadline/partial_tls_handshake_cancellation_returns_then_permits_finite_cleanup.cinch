@@ -1,16 +1,17 @@
 
-import crypto/tls
+import effect/net as net
+import crypto/tls (X25519, config-default, config-with-server-name, config-with-curves)
 import data/bool
 import data/bytes
 import data/nat
 import data/result
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import effect/clock
-import effect/net
-import effect/tls
+import effect/net (Cancelled, Socket, connect-until, write-deadline)
+import effect/tls (IoNet, io-error-message, client-until, abort)
 
 deadline: forall r. [IO r] I64
-deadline = case checked-add-u64 (clock-monotonic-ns ()) 5000000000 of
+deadline = case checked-add-u64 (monotonic-ns ()) 5000000000 of
   None -> 9223372036854775807
   Some total -> case checked-u64-to-i64 total of
     None -> 9223372036854775807
@@ -18,30 +19,30 @@ deadline = case checked-add-u64 (clock-monotonic-ns ()) 5000000000 of
 
 reader: forall r. Socket -> [IO r, Cancel r] Result LoadError Nat
 reader sock =
-  let cfg = tls-config-with-curves [CurveX25519] (tls-config-with-server-name "broker.test" tls-config-default) in
-  case tls-client-until sock cfg 9223372036854775807 True of
-    Err (TlsIoNet NetCancelled) -> do
-      sent <- net-write-deadline sock (to-bytes "C") (deadline)
-      closed <- net-close sock
+  let cfg = config-with-curves [X25519] (config-with-server-name "broker.test" config-default) in
+  case client-until sock cfg 9223372036854775807 True of
+    Err (IoNet Cancelled) -> do
+      sent <- write-deadline sock (to-bytes "C") (deadline)
+      closed <- net/close sock
       case (sent, closed) of
         (Ok 1, Ok _) -> case ioWrite (to-bytes "C") of
           _ -> Ok 0
         (Err _, _) -> Err (LoadError 2)
         (_, Err _) -> Err (LoadError 5)
         _ -> Err (LoadError 2)
-    Ok conn -> case tls-abort conn of
+    Ok conn -> case abort conn of
       Ok _ -> Err (LoadError 3)
       Err _ -> Err (LoadError 3)
     Err error -> do
-      _ <- ioWrite (to-bytes (tls-io-error-message error))
-      case net-close sock of
+      _ <- ioWrite (to-bytes (io-error-message error))
+      case net/close sock of
         Ok _ -> Err (LoadError 4)
         Err _ -> Err (LoadError 4)
 
 fail-after-partial: forall r. Socket -> [IO r, Cancel r] Result LoadError Nat
 fail-after-partial control = do
-  received <- net-read-until control 1 (deadline)
-  closed <- net-close control
+  received <- net/read-until control 1 (deadline)
+  closed <- net/close control
   case (received, closed) of
     (Err _, _) -> Err (LoadError 9)
     (Ok _, Err _) -> Err (LoadError 13)
@@ -57,10 +58,10 @@ work sock control = withScope $ \scope -> do
 
 #[diverges]
 main: [Async r, IO r, Cancel r] Int
-main = case net-connect-until "127.0.0.1" __PORT__ (deadline) of
+main = case connect-until "127.0.0.1" __PORT__ (deadline) of
     Err _ -> 10
-    Ok sock -> case net-connect-until "127.0.0.1" __PORT__ (deadline) of
-      Err _ -> case net-close sock of
+    Ok sock -> case connect-until "127.0.0.1" __PORT__ (deadline) of
+      Err _ -> case net/close sock of
         Ok _ -> 11
         Err _ -> 11
       Ok control -> case work sock control of

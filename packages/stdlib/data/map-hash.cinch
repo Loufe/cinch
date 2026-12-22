@@ -31,11 +31,11 @@ import data/list
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
-import data/string hiding (clear, is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-clear, sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 import relation/eq
 
-export MapSeed, maphash-seed-from-u64, maphash-seed-from-u128, maphash-seed-bytes, maphash-seed-from-bytes
+export Seed, maphash-seed-from-u64, maphash-seed-from-u128, maphash-seed-bytes, maphash-seed-from-bytes
 export MapHash, maphash-new, maphash-seed, maphash-set-seed, maphash-reset
 export maphash-size, maphash-block-size
 export maphash-write, maphash-write-string, maphash-write-byte
@@ -112,12 +112,12 @@ finalize-hash s0 s1 tail total-len =
 
 -- | A 128-bit key selecting a specific MapHash function.
 -- Equal seeds produce identical digests for identical inputs; distinct seeds produce independent digests.
-data MapSeed
+data Seed
   -- | The 128-bit seed key stored in one wide scalar.
-  | MapSeedBits: U128 -> MapSeed
+  | MapSeedBits: U128 -> Seed
 
 -- | Equality on 128-bit hash seeds.
-instance Eq_MapSeed: Eq MapSeed
+instance Eq_MapSeed: Eq Seed
   (==) a b = case a of
     MapSeedBits x -> case b of
       MapSeedBits y -> x == y
@@ -126,13 +126,13 @@ instance Eq_MapSeed: Eq MapSeed
       MapSeedBits y -> x /= y
 
 -- | Construct a 128-bit MapSeed deterministically from a 64-bit word.
-maphash-seed-from-u64: U64 -> MapSeed
+maphash-seed-from-u64: U64 -> Seed
 maphash-seed-from-u64 lo =
   let hi = wymix (lo ^ secret0) secret1 in
   MapSeedBits (pack-u128 hi lo)
 
 -- | Construct a MapSeed directly from a 128-bit unsigned key.
-maphash-seed-from-u128: U128 -> MapSeed
+maphash-seed-from-u128: U128 -> Seed
 maphash-seed-from-u128 bits = MapSeedBits bits
 
 -- | Allocate an independent byte buffer from a checked non-negative signed length.
@@ -152,21 +152,21 @@ copy-slice-i64 dst src di si n =
   else ()
 
 -- | Encode a MapSeed as a fresh 16-byte big-endian buffer.
-maphash-seed-bytes: MapSeed -> Bytes
+maphash-seed-bytes: Seed -> Bytes
 maphash-seed-bytes seed = case seed of
   MapSeedBits bits -> do
     out <- new 16
-    if 8 <= len-i64 out then bytes-write-le64 out 0 (swap-bytes-u64 (high-u64 bits)) else ()
-    if 16 <= len-i64 out then bytes-write-le64 out 8 (swap-bytes-u64 (low-u64 bits)) else ()
+    if 8 <= len-i64 out then write-le64 out 0 (swap-bytes-u64 (high-u64 bits)) else ()
+    if 16 <= len-i64 out then write-le64 out 8 (swap-bytes-u64 (low-u64 bits)) else ()
     out
 
 -- | Decode a MapSeed from a 16-byte big-endian buffer, returning None for any other length.
-maphash-seed-from-bytes: Bytes -> Option MapSeed
+maphash-seed-from-bytes: Bytes -> Option Seed
 maphash-seed-from-bytes b =
   if len b == 16 then
     let
-      hi = swap-bytes-u64 (bytes-read-le64 b 0)
-      lo = swap-bytes-u64 (bytes-read-le64 b 8)
+      hi = swap-bytes-u64 (read-le64 b 0)
+      lo = swap-bytes-u64 (read-le64 b 8)
     in Some (MapSeedBits (pack-u128 hi lo))
   else None
 
@@ -188,7 +188,7 @@ data MapHash
   | MapHashState: U64 -> U64 -> U64 -> U64 -> U64 -> U8 -> U64 -> MapHash
 
 -- | Create a new empty MapHash initialized with the given seed.
-maphash-new: MapSeed -> MapHash
+maphash-new: Seed -> MapHash
 maphash-new seed = case seed of
   MapSeedBits bits ->
     let
@@ -197,12 +197,12 @@ maphash-new seed = case seed of
     in MapHashState k0 k1 (init-lane0 k0 k1) (init-lane1 k0 k1) 0 0 0
 
 -- | Return the MapSeed governing this MapHash.
-maphash-seed: MapHash -> MapSeed
+maphash-seed: MapHash -> Seed
 maphash-seed h = case h of
   MapHashState k0 k1 s0 s1 buf buf-len total-len -> MapSeedBits (pack-u128 k1 k0)
 
 -- | Replace the seed and discard any previously written bytes.
-maphash-set-seed: MapHash -> MapSeed -> MapHash
+maphash-set-seed: MapHash -> Seed -> MapHash
 maphash-set-seed h seed = maphash-new seed
 
 -- | Discard all previously written bytes while keeping the same seed.
@@ -226,7 +226,7 @@ read-tail: Bytes -> I64 -> U64
 read-tail b pos =
   let n = len b in
   if 0 <= pos && 4 <= n && nat/from-i64 pos <= n - 4 then
-    let lo32 = u32-to-u64 (bytes-read-le32 b pos) in
+    let lo32 = u32-to-u64 (read-le32 b pos) in
     read-tail-bytes b (wrapping-add-i64 pos 4) 32 lo32
   else
     read-tail-bytes b pos 0 0
@@ -281,7 +281,7 @@ write-aligned k0 k1 s0 s1 total-len b pos lim8-n =
   with (add = WrappingAddU64) in with (mul = WrappingMulU128) in
   if 0 <= pos && nat/from-i64 pos <= lim8-n then
     let
-      w = bytes-read-le64 b pos
+      w = read-le64 b pos
       p = u64-to-u128 (w ^ s0) * u64-to-u128 (s1 ^ secret2)
       ns0 = (s1 + secret0) ^ low-u64 p
       ns1 = (s0 + w) ^ high-u64 p
@@ -346,7 +346,7 @@ maphash-sum h prefix =
         out = alloc-bytes-i64 total-i
         copied = copy-slice-i64 out prefix 0 0 plen-i
         out-n = len out
-        written = if 8 <= out-n && 0 <= plen-i && nat/from-i64 plen-i <= out-n - 8 then bytes-write-le64 out plen-i (swap-bytes-u64 digest) else ()
+        written = if 8 <= out-n && 0 <= plen-i && nat/from-i64 plen-i <= out-n - 8 then write-le64 out plen-i (swap-bytes-u64 digest) else ()
       in out
 
 -- ---------------------------------------------------------------------
@@ -374,7 +374,7 @@ hash-bytes-loop s0 s1 total-len b pos lim8-n =
   with (add = WrappingAddU64) in with (mul = WrappingMulU128) in
   if 0 <= pos && nat/from-i64 pos <= lim8-n then
     let
-      w = bytes-read-le64 b pos
+      w = read-le64 b pos
       p = u64-to-u128 (w ^ s0) * u64-to-u128 (s1 ^ secret2)
       ns0 = (s1 + secret0) ^ low-u64 p
       ns1 = (s0 + w) ^ high-u64 p
@@ -383,7 +383,7 @@ hash-bytes-loop s0 s1 total-len b pos lim8-n =
     hash-bytes-tail s0 s1 total-len b pos
 
 -- | Hash a byte buffer in one pass with the given seed, matching streaming maphash-write and maphash-sum64.
-maphash-bytes: MapSeed -> Bytes -> U64
+maphash-bytes: Seed -> Bytes -> U64
 maphash-bytes seed b = case seed of
   MapSeedBits bits ->
     let
@@ -396,7 +396,7 @@ maphash-bytes seed b = case seed of
     else hash-bytes-tail s0 s1 0 b 0
 
 -- | Hash a UTF-8 string in one pass with the given seed, matching maphash-write-string and maphash-sum64.
-maphash-string: MapSeed -> String -> U64
+maphash-string: Seed -> String -> U64
 maphash-string seed s = maphash-bytes seed (to-bytes s)
 
 -- ---------------------------------------------------------------------
@@ -469,7 +469,7 @@ maphash-write-comparable: forall a. (mh: MapHashable a) => MapHash -> a -> MapHa
 maphash-write-comparable h x = maphash-write-value h x
 
 -- | Compute the seeded 64-bit digest of a comparable value.
-maphash-comparable: forall a. (mh: MapHashable a) => MapSeed -> a -> U64
+maphash-comparable: forall a. (mh: MapHashable a) => Seed -> a -> U64
 maphash-comparable seed x = maphash-sum64 (maphash-write-value (maphash-new seed) x)
 
 -- | Hash a boolean as one byte (0 for False, 1 for True).
@@ -521,12 +521,12 @@ instance MapHashable_I128: MapHashable I128
 -- | Hash a 32-bit float, normalizing negative zero to positive zero and NaN to a canonical quiet NaN.
 instance MapHashable_F32: MapHashable F32
   maphash-write-value h x =
-    write-u32-le h (if feq-f32 x 0 then 0 else if is-nf32 x then 0x7FC00000 else f32-bits x)
+    write-u32-le h (if feq-f32 x 0 then 0 else if is-na-nf32 x then 0x7FC00000 else f32-bits x)
 
 -- | Hash a 64-bit float, normalizing negative zero to positive zero and NaN to a canonical quiet NaN.
 instance MapHashable_F64: MapHashable F64
   maphash-write-value h x =
-    write-u64-le h (if feq-f64 x 0 then 0 else if is-nf64 x then 0x7FF8000000000000 else f64-bits x)
+    write-u64-le h (if feq-f64 x 0 then 0 else if is-na-nf64 x then 0x7FF8000000000000 else f64-bits x)
 
 -- | Hash a Unicode scalar value by its 32-bit code point.
 instance MapHashable_Char: MapHashable Char

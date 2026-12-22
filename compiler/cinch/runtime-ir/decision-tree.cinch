@@ -11,9 +11,10 @@
 --     irrefutable products/single-constructor types, exhaustive constructor
 --     default elimination, and shared per-arm leaf blocks with SSA phis.
 
+import data/hash-map as hash-map
 import data/list as list
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (all, any, elem, filter, map, reverse)
 import data/option (is-some)
 import text/lex/token (Span)
@@ -63,7 +64,7 @@ alloc-occ occspec tab =
 
 cache-children: String -> list/List Nat -> OccTable -> OccTable
 cache-children key ids tab =
-  OccTable (tab.occs) (hash-map-insert key ids (tab.children)) (tab.next-occ)
+  OccTable (tab.occs) (hash-map/insert key ids (tab.children)) (tab.next-occ)
 
 find-occ-entry: Nat -> list/List (Nat, OccSpec) -> Option OccSpec
 find-occ-entry wanted xs = case xs of
@@ -130,7 +131,7 @@ data DTreeDag = {
 }
 
 empty-dtree-dag: DTreeDag
-empty-dtree-dag = DTreeDag hash-map-empty hash-map-empty 0
+empty-dtree-dag = DTreeDag empty empty 0
 
 max-dt-nodes: Nat
 max-dt-nodes = 1024
@@ -404,7 +405,7 @@ alloc-niche-child-occs parent ctors cname ftys tab = case ftys of
   _ : _ ->
     let key = cat ["C:", nat-to-string parent, ":", cname]
         expected = length-nat ftys
-    in case hash-map-lookup key (tab.children) of
+    in case hash-map/lookup key (tab.children) of
       Some cached | length-nat cached == expected -> (cached, tab)
       other ->
         let (ids, t1) = alloc-niche-occs parent ctors cname ftys tab
@@ -420,7 +421,7 @@ alloc-ctor-child-occs w parent pat tab = case pat of
       _ : _ ->
         let key = "T:" <> nat-to-string parent
             expected = length-nat ftys
-        in case hash-map-lookup key (tab.children) of
+        in case hash-map/lookup key (tab.children) of
           Some cached | length-nat cached == expected -> (cached, tab)
           other ->
             let (ids, t1) = alloc-ptr-slot-occs w parent 0 ftys tab
@@ -435,7 +436,7 @@ alloc-ctor-child-occs w parent pat tab = case pat of
       _ : _ ->
         let key = cat ["C:", nat-to-string parent, ":", name]
             expected = length-nat ftys
-        in case hash-map-lookup key (tab.children) of
+        in case hash-map/lookup key (tab.children) of
           Some cached | length-nat cached == expected -> (cached, tab)
           other ->
             let (ids, t1) = case constructor name (writer-program w) of
@@ -767,12 +768,12 @@ dtree-node-key node = case node of
 intern-dtree: DTree -> DTreeDag -> (Nat, DTreeDag)
 intern-dtree node dag =
   let key = dtree-node-key node
-  in case hash-map-lookup key (dag.dag-by-key) of
+  in case hash-map/lookup key (dag.dag-by-key) of
     Some existing -> (existing, dag)
     None ->
       let nid = dag.dag-next
-          next-by-key = hash-map-insert key nid (dag.dag-by-key)
-          next-nodes = hash-map-insert nid node (dag.dag-nodes)
+          next-by-key = hash-map/insert key nid (dag.dag-by-key)
+          next-nodes = hash-map/insert nid node (dag.dag-nodes)
       in (nid, DTreeDag next-by-key next-nodes (nid + 1))
 
 #[diverges]
@@ -1123,7 +1124,7 @@ is-shareable-node node = case node of
   other -> True
 
 ref-count-of: Nat -> HashMap Nat Nat -> Nat
-ref-count-of nid refs = case hash-map-lookup nid refs of
+ref-count-of nid refs = case hash-map/lookup nid refs of
   Some c -> c
   None -> 0
 
@@ -1135,11 +1136,11 @@ count-branch-refs bs dag refs = case bs of
 
 #[diverges]
 count-dag-refs: Nat -> DTreeDag -> HashMap Nat Nat -> HashMap Nat Nat
-count-dag-refs nid dag refs = case hash-map-lookup nid refs of
-  Some c -> hash-map-insert nid (c + 1) refs
+count-dag-refs nid dag refs = case hash-map/lookup nid refs of
+  Some c -> hash-map/insert nid (c + 1) refs
   None ->
-    let r1 = hash-map-insert nid 1 refs
-    in case hash-map-lookup nid (dag.dag-nodes) of
+    let r1 = hash-map/insert nid 1 refs
+    in case hash-map/lookup nid (dag.dag-nodes) of
       None -> r1
       Some node -> case node of
         DTFail -> r1
@@ -1180,7 +1181,7 @@ term-may-use-fail-label term = case term of
   other -> False
 
 arm-ref-count-of: Nat -> HashMap Nat Nat -> Nat
-arm-ref-count-of idx counts = case hash-map-lookup idx counts of
+arm-ref-count-of idx counts = case hash-map/lookup idx counts of
   Some c -> c
   None -> 0
 
@@ -1192,17 +1193,17 @@ count-branch-arm-refs bs dag node-refs st = case bs of
 
 #[diverges]
 count-arm-refs: Nat -> DTreeDag -> HashMap Nat Nat -> (HashMap Nat Nat, HashMap Nat Nat) -> (HashMap Nat Nat, HashMap Nat Nat)
-count-arm-refs nid dag node-refs (visited, acounts) = case hash-map-lookup nid (dag.dag-nodes) of
+count-arm-refs nid dag node-refs (visited, acounts) = case hash-map/lookup nid (dag.dag-nodes) of
   None -> (visited, acounts)
   Some node ->
-    if is-shareable-node node && is-some (hash-map-lookup nid visited) then (visited, acounts)
+    if is-shareable-node node && is-some (hash-map/lookup nid visited) then (visited, acounts)
     else
-      let v1 = if is-shareable-node node then hash-map-insert nid 1 visited else visited
+      let v1 = if is-shareable-node node then hash-map/insert nid 1 visited else visited
       in case node of
         DTFail -> (v1, acounts)
         DTLeaf idx _ ->
           let cur = arm-ref-count-of idx acounts
-          in (v1, hash-map-insert idx (cur + 1) acounts)
+          in (v1, hash-map/insert idx (cur + 1) acounts)
         DTGuard _ _ fb -> count-arm-refs fb dag node-refs (v1, acounts)
         DTSwitchBoxed _ _ _ _ branches def-opt ->
           let st2 = count-branch-arm-refs branches dag node-refs (v1, acounts)
@@ -1398,7 +1399,7 @@ format-switch-entries items = case items of
 #[diverges]
 emit-dtree-ref: Option (String -> String -> list/List (Option Nat, UType, String) -> list/List (UType, String) -> list/List Local -> Writer -> CoreTerm -> Option (Writer, String)) -> String -> Option (String, list/List Nat) -> (list/List Local -> Writer -> String -> CoreTerm -> (Writer, Option (String, String))) -> list/List Local -> String -> list/List PreparedArm -> OccTable -> DTreeDag -> HashMap Nat Nat -> HashMap Nat Nat -> EmitCache -> EmitAcc -> Nat -> EmitAcc
 emit-dtree-ref try-reuse-opt joined root-match emit-leaf leaf-locals arm-base arms tab dag refs arm-refs cache acc nid =
-  case hash-map-lookup nid (dag.dag-nodes) of
+  case hash-map/lookup nid (dag.dag-nodes) of
     None -> EmitAcc (line (acc.ea-writer) "  unreachable") (acc.ea-incomings) (acc.ea-node-edges) (acc.ea-phis)
     Some node ->
       if ref-count-of nid refs >= 2 && is-shareable-node node then
@@ -1554,7 +1555,7 @@ emit-shared-nodes try-reuse-opt joined emit-leaf leaf-locals arm-base arms tab d
   if rem == 0 then acc
   else
     let nid = rem - 1
-        next-acc = case hash-map-lookup nid (dag.dag-nodes) of
+        next-acc = case hash-map/lookup nid (dag.dag-nodes) of
           Some node | ref-count-of nid refs >= 2 && is-shareable-node node ->
             let edges = filter (\e -> e.ni-node == nid) (acc.ea-node-edges)
             in case edges of
@@ -1641,7 +1642,7 @@ collect-alt-arms roots ls w0 alts n roccs tab = case alts of
 
 prepare-alt-arms: list/List Local -> Writer -> CoreTerm -> Nat -> list/List (UType, String) -> Option (list/List PreparedArm, list/List DTRow, OccTable, Writer)
 prepare-alt-arms locals w alternatives idx roots =
-  let init-tab = make-root-occs roots (OccTable [] hash-map-empty 0)
+  let init-tab = make-root-occs roots (OccTable [] empty 0)
       root-occs = reverse-nat-range 0 (length-nat roots) []
   in collect-alt-arms roots locals w alternatives idx root-occs init-tab
 
@@ -1665,8 +1666,8 @@ dtree-compile-expr-reuse try-reuse-opt eval-arm locals w hoisted-tag roots leaf-
       else case build-dtree w1 rows tab empty-dtree-dag max-dt-nodes of
         None -> None
         Some (root-id, final-tab, final-dag, _) ->
-          let refs = count-dag-refs root-id final-dag hash-map-empty
-              (_, arm-refs) = count-arm-refs root-id final-dag refs (hash-map-empty, hash-map-empty)
+          let refs = count-dag-refs root-id final-dag empty
+              (_, arm-refs) = count-arm-refs root-id final-dag refs (empty, empty)
               (w2, arm-base) = fresh w1 "dt"
               (w3, joined) = fresh w2 "casejoin"
               init-cache = init-emit-cache hoisted-tag (number-roots roots 0)
@@ -1696,8 +1697,8 @@ dtree-compile-tail eval-tail locals w hoisted-tag roots leaf-locals alternatives
       else case build-dtree w1 rows tab empty-dtree-dag max-dt-nodes of
         None -> None
         Some (root-id, final-tab, final-dag, _) ->
-          let refs = count-dag-refs root-id final-dag hash-map-empty
-              (_, arm-refs) = count-arm-refs root-id final-dag refs (hash-map-empty, hash-map-empty)
+          let refs = count-dag-refs root-id final-dag empty
+              (_, arm-refs) = count-arm-refs root-id final-dag refs (empty, empty)
               (w2, arm-base) = fresh w1 "dt"
               init-cache = init-emit-cache hoisted-tag (number-roots roots 0)
               emit-leaf = \arm-ls w0 fail-lbl body -> (eval-tail arm-ls w0 fail-lbl body, None)
@@ -1729,7 +1730,7 @@ prepare-clause-arms offset ls w0 cs n root-info = case cs of
         else
           let (cols-cur, next-info) = case root-info of
                 None ->
-                  let (cs0, vs0, t0) = make-clause-roots rpats offset (OccTable [] hash-map-empty 0)
+                  let (cs0, vs0, t0) = make-clause-roots rpats offset (OccTable [] empty 0)
                   in (Some cs0, Some (t0, vs0))
                 Some (_, vs0) ->
                   let roccs = map (\(o, _) -> o) vs0
@@ -1755,8 +1756,8 @@ dtree-compile-clauses eval-tail prefix w offset clauses =
       case build-dtree w1 rows tab empty-dtree-dag max-dt-nodes of
         None -> None
         Some (root-id, final-tab, final-dag, _) ->
-          let refs = count-dag-refs root-id final-dag hash-map-empty
-              (_, arm-refs) = count-arm-refs root-id final-dag refs (hash-map-empty, hash-map-empty)
+          let refs = count-dag-refs root-id final-dag empty
+              (_, arm-refs) = count-arm-refs root-id final-dag refs (empty, empty)
               (w2, arm-base) = fresh w1 "dt"
               init-cache = EmitCache root-vals [] []
               emit-leaf = \arm-ls w0 fail-lbl body -> (eval-tail arm-ls w0 fail-lbl body, None)

@@ -15,58 +15,60 @@ import data/string (load-le64-at)
 import data/option
 import data/wide
 import engine/types
-import net/http/types
+import net/http/types (
+  hdr-unknown, hdr-authority, hdr-method, hdr-path, hdr-scheme, hdr-status, hdr-accept,
+  known-header-match-dma, HeaderPair)
 import net/http/qpack/static-table
 import prim/atomic
 
 -- Error & instruction kind constants
-export qpack-ok, qpack-err-truncated, qpack-err-buf-too-small, qpack-err-int-overflow
-export qpack-err-huffman-invalid, qpack-err-invalid-static-index, qpack-err-invalid-dynamic-index
-export qpack-err-invalid-req-insert-count, qpack-err-invalid-base, qpack-err-blocked
-export qpack-err-decompression-failed, qpack-err-encoder-stream, qpack-err-decoder-stream
-export qpack-err-too-many-headers, qpack-err-invalid-prefix
-export qpack-dinst-none, qpack-dinst-section-ack, qpack-dinst-stream-cancel, qpack-dinst-insert-inc
-export qpack-huff-never, qpack-huff-auto, qpack-huff-force
+export ok, err-truncated, err-buf-too-small, err-int-overflow
+export err-huffman-invalid, err-invalid-static-index, err-invalid-dynamic-index
+export err-invalid-req-insert-count, err-invalid-base, err-blocked
+export err-decompression-failed, err-encoder-stream, err-decoder-stream
+export err-too-many-headers, err-invalid-prefix
+export dinst-none, dinst-section-ack, dinst-stream-cancel, dinst-insert-inc
+export huff-never, huff-auto, huff-force
 
 -- POD result structs & dynamic table handle
-export QpackIntResult (..), QpackStrResult (..), QpackPrefixResult (..)
-export QpackEncodeResult (..), QpackDecodeResult (..), QpackDecoderInst (..)
-export QpackDynamicTable
+export IntResult (..), StrResult (..), PrefixResult (..)
+export EncodeResult (..), DecodeResult (..), DecoderInst (..)
+export DynamicTable
 
 -- DMA HeaderPair array helpers
-export qpack-pair-store, qpack-pair-load
+export pair-store, pair-load
 
 -- RFC 9204 §4.1.1 prefixed integers & §4.1.2 Huffman/string literals
-export qpack-encode-int, qpack-decode-int
-export qpack-huffman-encoded-len, qpack-huffman-encode, qpack-huffman-decode
-export qpack-encode-string, qpack-decode-string
+export encode-int, decode-int
+export huffman-encoded-len, huffman-encode, huffman-decode
+export encode-string, decode-string
 
 -- RFC 9204 §4.5.1 Field Section Prefix
-export qpack-max-entries, qpack-encode-prefix, qpack-decode-prefix
+export max-entries, encode-prefix, decode-prefix
 
 -- Bounded DMA-backed dynamic table lifecycle, telemetry & operations
-export qpack-table-new, qpack-table-destroy
-export qpack-table-max-cap, qpack-table-capacity, qpack-table-size
-export qpack-table-insert-count, qpack-table-dropped-count, qpack-table-known-received
-export qpack-table-live-count, qpack-table-blocked-streams
-export qpack-table-set-capacity, qpack-table-insert, qpack-table-duplicate
-export qpack-table-copy-name-abs, qpack-table-copy-val-abs
-export qpack-table-ack-ric, qpack-table-inc-known-received
+export table-new, table-destroy
+export table-max-cap, table-capacity, table-size
+export table-insert-count, table-dropped-count, table-known-received
+export table-live-count, table-blocked-streams
+export table-set-capacity, table-insert, table-duplicate
+export table-copy-name-abs, table-copy-val-abs
+export table-ack-ric, table-inc-known-received
 
 -- RFC 9204 §4.3 Encoder stream instructions
-export qpack-enc-set-capacity, qpack-enc-insert-name-ref
-export qpack-enc-insert-literal, qpack-enc-duplicate
-export qpack-process-encoder-stream
+export enc-set-capacity, enc-insert-name-ref
+export enc-insert-literal, enc-duplicate
+export process-encoder-stream
 
 -- RFC 9204 §4.4 Decoder stream instructions
-export qpack-dec-section-ack, qpack-dec-stream-cancel, qpack-dec-insert-count-inc
-export qpack-decode-decoder-inst, qpack-apply-decoder-inst
+export dec-section-ack, dec-stream-cancel, dec-insert-count-inc
+export decode-decoder-inst, apply-decoder-inst
 
 -- RFC 9204 §4.5 Field line encoders & Zero-HOL / Dynamic section codecs
-export qpack-encode-indexed-static, qpack-encode-indexed-dynamic, qpack-encode-indexed-post-base
-export qpack-encode-literal-name-ref-static, qpack-encode-literal-name-ref-dynamic
-export qpack-encode-literal-post-base-ref, qpack-encode-literal-name
-export qpack-encode-section-zero-hol, qpack-decode-section-zero-hol, qpack-decode-section
+export encode-indexed-static, encode-indexed-dynamic, encode-indexed-post-base
+export encode-literal-name-ref-static, encode-literal-name-ref-dynamic
+export encode-literal-post-base-ref, encode-literal-name
+export encode-section-zero-hol, decode-section-zero-hol, decode-section
 
 -- =========================================================================
 -- 0. Error codes, constants & internal #[no-alloc] helpers
@@ -74,113 +76,113 @@ export qpack-encode-section-zero-hol, qpack-decode-section-zero-hol, qpack-decod
 
 #[inline(always)]
 #[no-alloc]
-qpack-ok: U8
-qpack-ok = 0
+ok: U8
+ok = 0
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-truncated: U8
-qpack-err-truncated = 1
+err-truncated: U8
+err-truncated = 1
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-buf-too-small: U8
-qpack-err-buf-too-small = 2
+err-buf-too-small: U8
+err-buf-too-small = 2
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-int-overflow: U8
-qpack-err-int-overflow = 3
+err-int-overflow: U8
+err-int-overflow = 3
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-huffman-invalid: U8
-qpack-err-huffman-invalid = 4
+err-huffman-invalid: U8
+err-huffman-invalid = 4
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-invalid-static-index: U8
-qpack-err-invalid-static-index = 5
+err-invalid-static-index: U8
+err-invalid-static-index = 5
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-invalid-dynamic-index: U8
-qpack-err-invalid-dynamic-index = 6
+err-invalid-dynamic-index: U8
+err-invalid-dynamic-index = 6
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-invalid-req-insert-count: U8
-qpack-err-invalid-req-insert-count = 7
+err-invalid-req-insert-count: U8
+err-invalid-req-insert-count = 7
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-invalid-base: U8
-qpack-err-invalid-base = 8
+err-invalid-base: U8
+err-invalid-base = 8
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-blocked: U8
-qpack-err-blocked = 9
+err-blocked: U8
+err-blocked = 9
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-decompression-failed: U8
-qpack-err-decompression-failed = 10
+err-decompression-failed: U8
+err-decompression-failed = 10
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-encoder-stream: U8
-qpack-err-encoder-stream = 11
+err-encoder-stream: U8
+err-encoder-stream = 11
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-decoder-stream: U8
-qpack-err-decoder-stream = 12
+err-decoder-stream: U8
+err-decoder-stream = 12
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-too-many-headers: U8
-qpack-err-too-many-headers = 13
+err-too-many-headers: U8
+err-too-many-headers = 13
 
 #[inline(always)]
 #[no-alloc]
-qpack-err-invalid-prefix: U8
-qpack-err-invalid-prefix = 14
+err-invalid-prefix: U8
+err-invalid-prefix = 14
 
 #[inline(always)]
 #[no-alloc]
-qpack-dinst-none: U8
-qpack-dinst-none = 0
+dinst-none: U8
+dinst-none = 0
 
 #[inline(always)]
 #[no-alloc]
-qpack-dinst-section-ack: U8
-qpack-dinst-section-ack = 1
+dinst-section-ack: U8
+dinst-section-ack = 1
 
 #[inline(always)]
 #[no-alloc]
-qpack-dinst-stream-cancel: U8
-qpack-dinst-stream-cancel = 2
+dinst-stream-cancel: U8
+dinst-stream-cancel = 2
 
 #[inline(always)]
 #[no-alloc]
-qpack-dinst-insert-inc: U8
-qpack-dinst-insert-inc = 3
+dinst-insert-inc: U8
+dinst-insert-inc = 3
 
 #[inline(always)]
 #[no-alloc]
-qpack-huff-never: U8
-qpack-huff-never = 0
+huff-never: U8
+huff-never = 0
 
 #[inline(always)]
 #[no-alloc]
-qpack-huff-auto: U8
-qpack-huff-auto = 1
+huff-auto: U8
+huff-auto = 1
 
 #[inline(always)]
 #[no-alloc]
-qpack-huff-force: U8
-qpack-huff-force = 2
+huff-force: U8
+huff-force = 2
 
 -- RFC 9204 §4.1.1 maximum 62-bit unsigned integer: (1 << 62) - 1
 #[inline(always)]
@@ -259,7 +261,7 @@ dma-copy-fast dst src len =
 -- =========================================================================
 
 #[repr(C, value)]
-data QpackIntResult = {
+data IntResult = {
   qi-val: U64,
   qi-next: U32,
   qi-err: U8,
@@ -268,7 +270,7 @@ data QpackIntResult = {
 
 }
 #[repr(C, value)]
-data QpackStrResult = {
+data StrResult = {
   qs-out-len: U32,
   qs-next: U32,
   qs-err: U8,
@@ -277,17 +279,17 @@ data QpackStrResult = {
 
 }
 #[repr(C, value)]
-data QpackPrefixResult = {
-  qp-req-insert-count: U64,
-  qp-base: U64,
-  qp-next: U32,
-  qp-err: U8,
-  qp-pad0: U8,
-  qp-pad1: U16,
+data PrefixResult = {
+  req-insert-count: U64,
+  base: U64,
+  next: U32,
+  err: U8,
+  pad0: U8,
+  pad1: U16,
 
 }
 #[repr(C, value)]
-data QpackEncodeResult = {
+data EncodeResult = {
   qe-written: U32,
   qe-err: U8,
   qe-pad0: U8,
@@ -295,7 +297,7 @@ data QpackEncodeResult = {
 
 }
 #[repr(C, value)]
-data QpackDecodeResult = {
+data DecodeResult = {
   qd-header-count: U32,
   qd-text-written: U32,
   qd-req-insert-count: U64,
@@ -307,33 +309,33 @@ data QpackDecodeResult = {
 
 }
 #[repr(C, value)]
-data QpackDecoderInst = {
-  qdi-kind: U8,
-  qdi-err: U8,
-  qdi-pad0: U16,
-  qdi-next: U32,
-  qdi-val: U64,
+data DecoderInst = {
+  kind: U8,
+  err: U8,
+  pad0: U16,
+  next: U32,
+  val: U64,
 
 }
 -- | Store a 20-byte `HeaderPair` into a contiguous DMA `HeaderPair` array at `idx`.
 #[inline(always)]
 #[no-alloc]
-qpack-pair-store: I64 -> U32 -> HeaderPair -> [MVar] Unit
-qpack-pair-store base idx hp = do
+pair-store: I64 -> U32 -> HeaderPair -> [MVar] Unit
+pair-store base idx hp = do
   let off = wrapping-mul-i64 (u32-to-i64 idx) 20
   let p = wrapping-add-i64 base off
-  let w0 = bit-or-u32 (bit-or-u32 (u8-to-u32 hp.hp-known) (wrapping-shl-u32 (u8-to-u32 hp.hp-pad0) 8)) (wrapping-shl-u32 (u16-to-u32 hp.hp-pad1) 16)
-  let q0 = bit-or-u64 (u32-to-u64 w0) (wrapping-shl-u64 (u32-to-u64 hp.hp-name-off) 32)
-  let q1 = bit-or-u64 (u32-to-u64 hp.hp-name-len) (wrapping-shl-u64 (u32-to-u64 hp.hp-val-off) 32)
+  let w0 = bit-or-u32 (bit-or-u32 (u8-to-u32 hp.known) (wrapping-shl-u32 (u8-to-u32 hp.pad0) 8)) (wrapping-shl-u32 (u16-to-u32 hp.pad1) 16)
+  let q0 = bit-or-u64 (u32-to-u64 w0) (wrapping-shl-u64 (u32-to-u64 hp.name-off) 32)
+  let q1 = bit-or-u64 (u32-to-u64 hp.name-len) (wrapping-shl-u64 (u32-to-u64 hp.val-off) 32)
   _0 <- raw-store-u64 p q0
   _1 <- raw-store-u64 (wrapping-add-i64 p 8) q1
-  raw-store-u32 (wrapping-add-i64 p 16) hp.hp-val-len
+  raw-store-u32 (wrapping-add-i64 p 16) hp.val-len
 
 -- | Load a 20-byte `HeaderPair` from a contiguous DMA `HeaderPair` array at `idx`.
 #[inline(always)]
 #[no-alloc]
-qpack-pair-load: I64 -> U32 -> [MVar] HeaderPair
-qpack-pair-load base idx = do
+pair-load: I64 -> U32 -> [MVar] HeaderPair
+pair-load base idx = do
   let off = wrapping-mul-i64 (u32-to-i64 idx) 20
   let p = wrapping-add-i64 base off
   q0 <- raw-load-u64 p
@@ -360,78 +362,78 @@ prefix-max-u8 n =
   else wrapping-sub-u8 (wrapping-shl-u8 1 (u8-to-u32 n)) 1
 
 #[no-alloc]
-encode-int-cont: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
+encode-int-cont: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
 encode-int-cont out-addr pos out-cap rem =
-  if ge-u32 pos out-cap then QpackEncodeResult pos qpack-err-buf-too-small 0 0
+  if ge-u32 pos out-cap then EncodeResult pos err-buf-too-small 0 0
   else if ge-u64 rem 128 then do
     let b = bit-or-u8 (wrapping-u64-to-u8 (bit-and-u64 rem 127)) 128
     _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 pos)) b
     encode-int-cont out-addr (wrapping-add-u32 pos 1) out-cap (wrapping-shr-u64 rem 7)
   else do
     _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 pos)) (wrapping-u64-to-u8 rem)
-    QpackEncodeResult (wrapping-add-u32 pos 1) qpack-ok 0 0
+    EncodeResult (wrapping-add-u32 pos 1) ok 0 0
 
 -- | Encode a prefixed integer (`n` in `1..8`) with leading `prefix-mask` into
 -- `[out-addr + out-pos, out-addr + out-cap)`. Returns new offset in `qe-written`.
 #[no-alloc]
-qpack-encode-int: I64 -> U32 -> U32 -> U8 -> U8 -> U64 -> [MVar] QpackEncodeResult
-qpack-encode-int out-addr out-pos out-cap prefix-mask n val =
+encode-int: I64 -> U32 -> U32 -> U8 -> U8 -> U64 -> [MVar] EncodeResult
+encode-int out-addr out-pos out-cap prefix-mask n val =
   if either (lt-u8 n 1) (gt-u8 n 8) then
-    QpackEncodeResult out-pos qpack-err-invalid-prefix 0 0
+    EncodeResult out-pos err-invalid-prefix 0 0
   else if gt-u64 val qpack-max-int62 then
-    QpackEncodeResult out-pos qpack-err-int-overflow 0 0
+    EncodeResult out-pos err-int-overflow 0 0
   else if ge-u32 out-pos out-cap then
-    QpackEncodeResult out-pos qpack-err-buf-too-small 0 0
+    EncodeResult out-pos err-buf-too-small 0 0
   else
     let pmax = prefix-max-u8 n in
     let pmax64 = u8-to-u64 pmax in
     if lt-u64 val pmax64 then do
       let b0 = bit-or-u8 prefix-mask (wrapping-u64-to-u8 val)
       _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 out-pos)) b0
-      QpackEncodeResult (wrapping-add-u32 out-pos 1) qpack-ok 0 0
+      EncodeResult (wrapping-add-u32 out-pos 1) ok 0 0
     else do
       let b0 = bit-or-u8 prefix-mask pmax
       _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 out-pos)) b0
       encode-int-cont out-addr (wrapping-add-u32 out-pos 1) out-cap (wrapping-sub-u64 val pmax64)
 
 #[no-alloc]
-decode-int-cont: I64 -> U32 -> U32 -> U64 -> U32 -> [MVar] QpackIntResult
+decode-int-cont: I64 -> U32 -> U32 -> U64 -> U32 -> [MVar] IntResult
 decode-int-cont in-addr pos in-len acc shift =
-  if ge-u32 pos in-len then QpackIntResult 0 pos qpack-err-truncated 0 0
-  else if ge-u32 shift 63 then QpackIntResult 0 pos qpack-err-int-overflow 0 0
+  if ge-u32 pos in-len then IntResult 0 pos err-truncated 0 0
+  else if ge-u32 shift 63 then IntResult 0 pos err-int-overflow 0 0
   else do
     b <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 pos))
     let part = u8-to-u64 (bit-and-u8 b 127)
     let max-part = wrapping-shr-u64 qpack-max-int62 shift
-    if gt-u64 part max-part then QpackIntResult 0 pos qpack-err-int-overflow 0 0
+    if gt-u64 part max-part then IntResult 0 pos err-int-overflow 0 0
       else
         let addend = wrapping-shl-u64 part shift in
         if gt-u64 addend (wrapping-sub-u64 qpack-max-int62 acc) then
-          QpackIntResult 0 pos qpack-err-int-overflow 0 0
+          IntResult 0 pos err-int-overflow 0 0
         else
           let next-acc = wrapping-add-u64 acc addend in
           let next-pos = wrapping-add-u32 pos 1 in
           if eq-u8 (bit-and-u8 b 128) 0 then
-            QpackIntResult next-acc next-pos qpack-ok 0 0
+            IntResult next-acc next-pos ok 0 0
           else
             decode-int-cont in-addr next-pos in-len next-acc (wrapping-add-u32 shift 7)
 
 -- | Decode a prefixed integer (`n` in `1..8`) from `[in-addr + in-pos, in-addr + in-len)`.
 -- Enforces RFC 9204 §4.1.1 62-bit limit and rejects overlong varint continuation attacks.
 #[no-alloc]
-qpack-decode-int: I64 -> U32 -> U32 -> U8 -> [MVar] QpackIntResult
-qpack-decode-int in-addr in-pos in-len n =
+decode-int: I64 -> U32 -> U32 -> U8 -> [MVar] IntResult
+decode-int in-addr in-pos in-len n =
   if either (lt-u8 n 1) (gt-u8 n 8) then
-    QpackIntResult 0 in-pos qpack-err-invalid-prefix 0 0
+    IntResult 0 in-pos err-invalid-prefix 0 0
   else if ge-u32 in-pos in-len then
-    QpackIntResult 0 in-pos qpack-err-truncated 0 0
+    IntResult 0 in-pos err-truncated 0 0
   else do
     let pmax = prefix-max-u8 n
     b0 <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 in-pos))
     let v0 = bit-and-u8 b0 pmax
     let next-pos = wrapping-add-u32 in-pos 1
     if lt-u8 v0 pmax then
-        QpackIntResult (u8-to-u64 v0) next-pos qpack-ok 0 0
+        IntResult (u8-to-u64 v0) next-pos ok 0 0
       else
         decode-int-cont in-addr next-pos in-len (u8-to-u64 pmax) 0
 
@@ -510,8 +512,8 @@ huff-len-loop src i len bits =
 
 -- | Exact byte length of the RFC 7541 Huffman encoding of `[src, src + len)`.
 #[no-alloc]
-qpack-huffman-encoded-len: I64 -> U32 -> [MVar] U32
-qpack-huffman-encoded-len src len = do
+huffman-encoded-len: I64 -> U32 -> [MVar] U32
+huffman-encoded-len src len = do
   bits <- huff-len-loop src 0 len 0
   wrapping-u64-to-u32 (wrapping-shr-u64 (wrapping-add-u64 bits 7) 3)
 
@@ -523,7 +525,7 @@ huff-enc-finish-tco dst pos cap acc nbits =
   if eq-u32 nbits 0 then
     u32-to-u64 pos
   else if ge-u32 pos cap then
-    bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-buf-too-small) 32) (u32-to-u64 pos)
+    bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-buf-too-small) 32) (u32-to-u64 pos)
   else if ge-u32 nbits 8 then do
     let byte = wrapping-u64-to-u8 (wrapping-shr-u64 acc 56)
     _ <- raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 pos)) byte
@@ -552,7 +554,7 @@ huff-enc-tail-tco src i len dst pos cap acc nbits =
     if lt-u32 nbits2 32 then
         huff-enc-tail-tco src (wrapping-add-u32 i 1) len dst pos cap acc2 nbits2
       else if gt-u32 4 (saturating-sub-u32 cap pos) then
-        bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-buf-too-small) 32) (u32-to-u64 pos)
+        bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-buf-too-small) 32) (u32-to-u64 pos)
       else do
         let w32 = wrapping-u64-to-u32 (wrapping-shr-u64 acc2 32)
         _ <- raw-store-u32 (wrapping-add-i64 dst (u32-to-i64 pos)) (swap-bytes-u32 w32)
@@ -588,7 +590,7 @@ huff-enc-tco src i len dst pos cap acc nbits =
         if lt-u32 nbits2 32 then
           huff-enc-tco src (wrapping-add-u32 i 2) len dst pos cap acc2 nbits2
         else if gt-u32 4 (saturating-sub-u32 cap pos) then
-          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-buf-too-small) 32) (u32-to-u64 pos)
+          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-buf-too-small) 32) (u32-to-u64 pos)
         else do
           let w32 = wrapping-u64-to-u32 (wrapping-shr-u64 acc2 32)
           _ <- raw-store-u32 (wrapping-add-i64 dst (u32-to-i64 pos)) (swap-bytes-u32 w32)
@@ -597,28 +599,28 @@ huff-enc-tco src i len dst pos cap acc nbits =
           if lt-u32 nbits3 32 then
               huff-enc-tco src (wrapping-add-u32 i 2) len dst (wrapping-add-u32 pos 4) cap acc3 nbits3
             else if gt-u32 8 (saturating-sub-u32 cap pos) then
-              bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-buf-too-small) 32) (u32-to-u64 (wrapping-add-u32 pos 4))
+              bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-buf-too-small) 32) (u32-to-u64 (wrapping-add-u32 pos 4))
             else do
               let w32b = wrapping-u64-to-u32 (wrapping-shr-u64 acc3 32)
               _2 <- raw-store-u32 (wrapping-add-i64 dst (u32-to-i64 (wrapping-add-u32 pos 4))) (swap-bytes-u32 w32b)
               huff-enc-tco src (wrapping-add-u32 i 2) len dst (wrapping-add-u32 pos 8) cap 0 0
 
 #[no-alloc]
-huff-enc-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U64 -> U32 -> [MVar] QpackEncodeResult
+huff-enc-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U64 -> U32 -> [MVar] EncodeResult
 huff-enc-loop src i len dst pos cap acc nbits = do
   r <- huff-enc-tco src i len dst pos cap acc nbits
   let err = wrapping-u64-to-u8 (wrapping-shr-u64 r 32)
   let out-pos = wrapping-u64-to-u32 r
-  QpackEncodeResult out-pos err 0 0
+  EncodeResult out-pos err 0 0
 
 -- | RFC 7541/9204 Huffman-encode `[src, src + len)` into `[dst + pos, dst + cap)`.
 #[no-alloc]
-qpack-huffman-encode: I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] QpackEncodeResult
-qpack-huffman-encode src len dst pos cap = do
+huffman-encode: I64 -> U32 -> I64 -> U32 -> U32 -> [MVar] EncodeResult
+huffman-encode src len dst pos cap = do
   r <- huff-enc-tco src 0 len dst pos cap 0 0
   let err = wrapping-u64-to-u8 (wrapping-shr-u64 r 32)
   let out-pos = wrapping-u64-to-u32 r
-  QpackEncodeResult out-pos err 0 0
+  EncodeResult out-pos err 0 0
 
 -- Deep-state (`state >= 64`) 2-nibble cold helper for `huff-dec-fast-tco`.
 -- Marked `#[inline(never)]` so the hot 8-bit fast loop stays tiny with zero `.shared`.
@@ -664,14 +666,14 @@ huff-dec-fast-tco: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] U64
 huff-dec-fast-tco src pos end dst out-pos state =
   if ge-u32 pos end then
     if huff-dfa-is-accept state then u32-to-u64 out-pos
-    else bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-huffman-invalid) 32) (u32-to-u64 pos)
+    else bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-huffman-invalid) 32) (u32-to-u64 pos)
   else do
     b <- raw-load-u8 (wrapping-add-i64 src (u32-to-i64 pos))
     if lt-u32 state 64 then
         let off = bit-or-u32 (wrapping-shl-u32 state 10) (wrapping-shl-u32 (u8-to-u32 b) 2) in
         let v = wrapping-u64-to-u32 (load-le64-at huff-dfa8-tbl (u32-to-i64 off)) in
         if ne-u32 (bit-and-u32 v 512) 0 then
-          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-huffman-invalid) 32) (u32-to-u64 pos)
+          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-huffman-invalid) 32) (u32-to-u64 pos)
         else do
           let st2 = bit-and-u32 v 127
           let nemit = bit-and-u32 (wrapping-shr-u32 v 10) 3
@@ -684,7 +686,7 @@ huff-dec-fast-tco src pos end dst out-pos state =
       else do
         r <- huff-dec-deep-step state b dst out-pos
         if eq-u64 r 18446744073709551615 then
-            bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-huffman-invalid) 32) (u32-to-u64 pos)
+            bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-huffman-invalid) 32) (u32-to-u64 pos)
           else
             let out2 = wrapping-u64-to-u32 r in
             let st2 = wrapping-u64-to-u32 (wrapping-shr-u64 r 32) in
@@ -698,7 +700,7 @@ huff-dec-nib-tco: I64 -> U32 -> U32 -> U32 -> U8 -> I64 -> U32 -> U32 -> U32 -> 
 huff-dec-nib-tco src pos end phase cur-b dst out-pos out-cap state =
   if ge-u32 pos end then
     if huff-dfa-is-accept state then u32-to-u64 out-pos
-    else bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-huffman-invalid) 32) (u32-to-u64 pos)
+    else bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-huffman-invalid) 32) (u32-to-u64 pos)
   else do
     b <- if eq-u32 phase 0 then raw-load-u8 (wrapping-add-i64 src (u32-to-i64 pos)) else cur-b
     let nib-u8 = if eq-u32 phase 0 then wrapping-shr-u8 b 4 else bit-and-u8 b 15
@@ -706,7 +708,7 @@ huff-dec-nib-tco src pos end phase cur-b dst out-pos out-cap state =
     let off = wrapping-shl-u32 (bit-or-u32 (wrapping-shl-u32 state 4) nib) 1
     let v = wrapping-u64-to-u32 (load-le64-at huff-dfa4-tbl (u32-to-i64 off))
     if ne-u32 (bit-and-u32 v 8192) 0 then
-        bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-huffman-invalid) 32) (u32-to-u64 pos)
+        bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-huffman-invalid) 32) (u32-to-u64 pos)
       else
         let emit = bit-and-u32 (wrapping-shr-u32 v 14) 1 in
         let low = bit-and-u32 v 127 in
@@ -719,7 +721,7 @@ huff-dec-nib-tco src pos end phase cur-b dst out-pos out-cap state =
             else bit-or-u32 low (wrapping-shr-u32 (bit-and-u32 v 256) 1))
           huff-dec-nib-tco src (wrapping-add-u32 pos phase) end (bit-xor-u32 phase 1) b dst out1 out-cap st1
         else if ne-u32 emit 0 then
-          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-buf-too-small) 32) (u32-to-u64 pos)
+          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-buf-too-small) 32) (u32-to-u64 pos)
         else
           let st1 = bit-or-u32 low (wrapping-shr-u32 (bit-and-u32 v 256) 1) in
           huff-dec-nib-tco src (wrapping-add-u32 pos phase) end (bit-xor-u32 phase 1) b dst out-pos out-cap st1
@@ -739,83 +741,83 @@ huff-dec-tco src pos end dst out-pos out-cap state =
     huff-dec-nib-tco src pos end 0 0 dst out-pos out-cap state
 
 #[no-alloc]
-huff-dec-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] QpackStrResult
+huff-dec-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] StrResult
 huff-dec-loop src pos end dst out-pos out-cap state = do
   r <- huff-dec-tco src pos end dst out-pos out-cap state
   let err = wrapping-u64-to-u8 (wrapping-shr-u64 r 32)
   let val = wrapping-u64-to-u32 r
-  if eq-u8 err qpack-ok then QpackStrResult val end qpack-ok 0 0
-    else QpackStrResult 0 val err 0 0
+  if eq-u8 err ok then StrResult val end ok 0 0
+    else StrResult 0 val err 0 0
 
 -- | RFC 7541/9204 4-bit nibble DFA Huffman decode `[src + pos, src + pos + enc-len)`
 -- into `[dst + out-pos, dst + out-cap)`. Returns decoded bytes written in `qs-out-len`
 -- (relative to `out-pos`) and next input offset in `qs-next`.
 #[no-alloc]
-qpack-huffman-decode: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] QpackStrResult
-qpack-huffman-decode src pos enc-len dst out-pos out-cap = do
+huffman-decode: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] StrResult
+huffman-decode src pos enc-len dst out-pos out-cap = do
   let end = wrapping-add-u32 pos enc-len
   r <- huff-dec-tco src pos end dst out-pos out-cap 0
   let err = wrapping-u64-to-u8 (wrapping-shr-u64 r 32)
   let val = wrapping-u64-to-u32 r
-  if ne-u8 err qpack-ok then QpackStrResult 0 val err 0 0
-    else QpackStrResult (wrapping-sub-u32 val out-pos) end qpack-ok 0 0
+  if ne-u8 err ok then StrResult 0 val err 0 0
+    else StrResult (wrapping-sub-u32 val out-pos) end ok 0 0
 
 -- | Encode an N-bit prefix string literal (RFC 9204 §4.1.2, `str-prefix-n` in `2..8`,
 -- typically 4, 6, or 8). `huff-mode`: `0` = never, `1` = auto (if smaller), `2` = force.
 #[no-alloc]
-qpack-encode-string: I64 -> U32 -> U32 -> U8 -> U8 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-encode-string out-addr out-pos out-cap prefix-mask str-prefix-n huff-mode src-addr src-len =
+encode-string: I64 -> U32 -> U32 -> U8 -> U8 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+encode-string out-addr out-pos out-cap prefix-mask str-prefix-n huff-mode src-addr src-len =
   if either (lt-u8 str-prefix-n 2) (gt-u8 str-prefix-n 8) then
-    QpackEncodeResult out-pos qpack-err-invalid-prefix 0 0
+    EncodeResult out-pos err-invalid-prefix 0 0
   else do
     let len-prefix = wrapping-sub-u8 str-prefix-n 1
     let h-bit = wrapping-shl-u8 1 (u8-to-u32 len-prefix)
     let pmax = wrapping-sub-u8 h-bit 1
-    hlen <- if eq-u8 huff-mode qpack-huff-never then src-len else qpack-huffman-encoded-len src-addr src-len
+    hlen <- if eq-u8 huff-mode huff-never then src-len else huffman-encoded-len src-addr src-len
     let do-huff = (
-      if eq-u8 huff-mode qpack-huff-force then b-true
-      else if eq-u8 huff-mode qpack-huff-auto then lt-u32 hlen src-len
+      if eq-u8 huff-mode huff-force then b-true
+      else if eq-u8 huff-mode huff-auto then lt-u32 hlen src-len
       else b-false)
     if do-huff then
         if lt-u32 hlen (u8-to-u32 pmax) then
-          if ge-u32 out-pos out-cap then QpackEncodeResult out-pos qpack-err-buf-too-small 0 0
+          if ge-u32 out-pos out-cap then EncodeResult out-pos err-buf-too-small 0 0
           else do
             _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 out-pos)) (bit-or-u8 (bit-or-u8 prefix-mask h-bit) (wrapping-u32-to-u8 hlen))
             r <- huff-enc-tco src-addr 0 src-len out-addr (wrapping-add-u32 out-pos 1) out-cap 0 0
-            QpackEncodeResult (wrapping-u64-to-u32 r) (wrapping-u64-to-u8 (wrapping-shr-u64 r 32)) 0 0
+            EncodeResult (wrapping-u64-to-u32 r) (wrapping-u64-to-u8 (wrapping-shr-u64 r 32)) 0 0
         else do
-          r0 <- qpack-encode-int out-addr out-pos out-cap (bit-or-u8 prefix-mask h-bit) len-prefix (u32-to-u64 hlen)
-          if ne-u8 r0.qe-err qpack-ok then r0
+          r0 <- encode-int out-addr out-pos out-cap (bit-or-u8 prefix-mask h-bit) len-prefix (u32-to-u64 hlen)
+          if ne-u8 r0.qe-err ok then r0
             else do
               r <- huff-enc-tco src-addr 0 src-len out-addr r0.qe-written out-cap 0 0
-              QpackEncodeResult (wrapping-u64-to-u32 r) (wrapping-u64-to-u8 (wrapping-shr-u64 r 32)) 0 0
+              EncodeResult (wrapping-u64-to-u32 r) (wrapping-u64-to-u8 (wrapping-shr-u64 r 32)) 0 0
       else
         if lt-u32 src-len (u8-to-u32 pmax) then
           if gt-u32 (wrapping-add-u32 src-len 1) (saturating-sub-u32 out-cap out-pos) then
-            QpackEncodeResult out-pos qpack-err-buf-too-small 0 0
+            EncodeResult out-pos err-buf-too-small 0 0
           else do
             _0 <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 out-pos)) (bit-or-u8 prefix-mask (wrapping-u32-to-u8 src-len))
             _1 <- dma-copy-fast (wrapping-add-i64 out-addr (u32-to-i64 (wrapping-add-u32 out-pos 1))) src-addr src-len
-            QpackEncodeResult (wrapping-add-u32 (wrapping-add-u32 out-pos 1) src-len) qpack-ok 0 0
+            EncodeResult (wrapping-add-u32 (wrapping-add-u32 out-pos 1) src-len) ok 0 0
         else do
-          r0 <- qpack-encode-int out-addr out-pos out-cap prefix-mask len-prefix (u32-to-u64 src-len)
-          if ne-u8 r0.qe-err qpack-ok then r0
+          r0 <- encode-int out-addr out-pos out-cap prefix-mask len-prefix (u32-to-u64 src-len)
+          if ne-u8 r0.qe-err ok then r0
             else if gt-u32 src-len (saturating-sub-u32 out-cap r0.qe-written) then
-              QpackEncodeResult r0.qe-written qpack-err-buf-too-small 0 0
+              EncodeResult r0.qe-written err-buf-too-small 0 0
             else do
               _ <- dma-copy-fast (wrapping-add-i64 out-addr (u32-to-i64 r0.qe-written)) src-addr src-len
-              QpackEncodeResult (wrapping-add-u32 r0.qe-written src-len) qpack-ok 0 0
+              EncodeResult (wrapping-add-u32 r0.qe-written src-len) ok 0 0
 
 -- | Decode an N-bit prefix string literal (RFC 9204 §4.1.2, `str-prefix-n` in `2..8`)
 -- from `[in-addr + in-pos, in-addr + in-len)` into `[out-addr + out-pos, out-addr + out-cap)`.
 -- Returns decoded byte count in `qs-out-len` and next input position in `qs-next`.
 #[no-alloc]
-qpack-decode-string: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> U32 -> [MVar] QpackStrResult
-qpack-decode-string in-addr in-pos in-len str-prefix-n out-addr out-pos out-cap =
+decode-string: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> U32 -> [MVar] StrResult
+decode-string in-addr in-pos in-len str-prefix-n out-addr out-pos out-cap =
   if either (lt-u8 str-prefix-n 2) (gt-u8 str-prefix-n 8) then
-    QpackStrResult 0 in-pos qpack-err-invalid-prefix 0 0
+    StrResult 0 in-pos err-invalid-prefix 0 0
   else if ge-u32 in-pos in-len then
-    QpackStrResult 0 in-pos qpack-err-truncated 0 0
+    StrResult 0 in-pos err-truncated 0 0
   else do
     let len-prefix = wrapping-sub-u8 str-prefix-n 1
     let h-bit = wrapping-shl-u8 1 (u8-to-u32 len-prefix)
@@ -824,12 +826,12 @@ qpack-decode-string in-addr in-pos in-len str-prefix-n out-addr out-pos out-cap 
     let is-huff = ne-u8 (bit-and-u8 b0 h-bit) 0
     let v0 = bit-and-u8 b0 pmax
     lr <- (
-      if lt-u8 v0 pmax then QpackIntResult (u8-to-u64 v0) (wrapping-add-u32 in-pos 1) qpack-ok 0 0
+      if lt-u8 v0 pmax then IntResult (u8-to-u64 v0) (wrapping-add-u32 in-pos 1) ok 0 0
       else decode-int-cont in-addr (wrapping-add-u32 in-pos 1) in-len (u8-to-u64 pmax) 0)
-    if ne-u8 lr.qi-err qpack-ok then QpackStrResult 0 lr.qi-next lr.qi-err 0 0
+    if ne-u8 lr.qi-err ok then StrResult 0 lr.qi-next lr.qi-err 0 0
       else
         let rem-in = u32-to-u64 (saturating-sub-u32 in-len lr.qi-next) in
-        if gt-u64 lr.qi-val rem-in then QpackStrResult 0 lr.qi-next qpack-err-truncated 0 0
+        if gt-u64 lr.qi-val rem-in then StrResult 0 lr.qi-next err-truncated 0 0
         else
           let enc-len = wrapping-u64-to-u32 lr.qi-val in
           if is-huff then do
@@ -837,13 +839,13 @@ qpack-decode-string in-addr in-pos in-len str-prefix-n out-addr out-pos out-cap 
             r <- huff-dec-tco in-addr lr.qi-next end out-addr out-pos out-cap 0
             let err = wrapping-u64-to-u8 (wrapping-shr-u64 r 32)
             let val = wrapping-u64-to-u32 r
-            if ne-u8 err qpack-ok then QpackStrResult 0 val err 0 0
-              else QpackStrResult (wrapping-sub-u32 val out-pos) end qpack-ok 0 0
+            if ne-u8 err ok then StrResult 0 val err 0 0
+              else StrResult (wrapping-sub-u32 val out-pos) end ok 0 0
           else if gt-u32 enc-len (saturating-sub-u32 out-cap out-pos) then
-            QpackStrResult 0 lr.qi-next qpack-err-buf-too-small 0 0
+            StrResult 0 lr.qi-next err-buf-too-small 0 0
           else do
             _ <- dma-copy-fast (wrapping-add-i64 out-addr (u32-to-i64 out-pos)) (wrapping-add-i64 in-addr (u32-to-i64 lr.qi-next)) enc-len
-            QpackStrResult enc-len (wrapping-add-u32 lr.qi-next enc-len) qpack-ok 0 0
+            StrResult enc-len (wrapping-add-u32 lr.qi-next enc-len) ok 0 0
 
 -- =========================================================================
 -- 5. RFC 9204 §4.5.1 Field Section Prefix (Required Insert Count + Base)
@@ -852,8 +854,8 @@ qpack-decode-string in-addr in-pos in-len str-prefix-n out-addr out-pos out-cap 
 -- | RFC 9204 §4.5.1.1: `MaxEntries = floor(max_table_cap / 32)`.
 #[inline(always)]
 #[no-alloc]
-qpack-max-entries: U64 -> U64
-qpack-max-entries max-table-cap = wrapping-shr-u64 max-table-cap 5
+max-entries: U64 -> U64
+max-entries max-table-cap = wrapping-shr-u64 max-table-cap 5
 
 #[inline(always)]
 #[no-alloc]
@@ -869,73 +871,73 @@ safe-div-u64 a b =
 
 -- | Encode RFC 9204 §4.5.1 Field Section Prefix (`Required Insert Count` + `S | Delta Base`).
 #[no-alloc]
-qpack-encode-prefix: I64 -> U32 -> U32 -> U64 -> U64 -> U64 -> [MVar] QpackEncodeResult
-qpack-encode-prefix out-addr out-pos out-cap max-table-cap req-insert-count base =
-  let max-entries = qpack-max-entries max-table-cap in
+encode-prefix: I64 -> U32 -> U32 -> U64 -> U64 -> U64 -> [MVar] EncodeResult
+encode-prefix out-addr out-pos out-cap max-table-cap req-insert-count base =
+  let max-entries = net/http/qpack/codec/max-entries max-table-cap in
   if both (ne-u64 req-insert-count 0) (eq-u64 max-entries 0) then
-    QpackEncodeResult out-pos qpack-err-invalid-req-insert-count 0 0
+    EncodeResult out-pos err-invalid-req-insert-count 0 0
   else do
     let enc-ric = (
       if eq-u64 req-insert-count 0 then 0
       else
         let full-range = wrapping-shl-u64 max-entries 1 in
         wrapping-add-u64 (safe-rem-u64 req-insert-count full-range) 1)
-    r0 <- qpack-encode-int out-addr out-pos out-cap 0 8 enc-ric
-    if ne-u8 r0.qe-err qpack-ok then r0
+    r0 <- encode-int out-addr out-pos out-cap 0 8 enc-ric
+    if ne-u8 r0.qe-err ok then r0
       else if ge-u64 base req-insert-count then
-        qpack-encode-int out-addr r0.qe-written out-cap 0 7 (wrapping-sub-u64 base req-insert-count)
+        encode-int out-addr r0.qe-written out-cap 0 7 (wrapping-sub-u64 base req-insert-count)
       else
         let delta = wrapping-sub-u64 (wrapping-sub-u64 req-insert-count base) 1 in
-        qpack-encode-int out-addr r0.qe-written out-cap 128 7 delta
+        encode-int out-addr r0.qe-written out-cap 128 7 delta
 
 -- | Decode RFC 9204 §4.5.1 Field Section Prefix (`Required Insert Count` + `Base`)
 -- with exact §4.5.1.1 wraparound reconstruction and §4.5.1.2 negative-Base guard.
 #[no-alloc]
-qpack-decode-prefix: I64 -> U32 -> U32 -> U64 -> U64 -> [MVar] QpackPrefixResult
-qpack-decode-prefix in-addr in-pos in-len max-table-cap total-inserts = do
-  r0 <- qpack-decode-int in-addr in-pos in-len 8
-  if ne-u8 r0.qi-err qpack-ok then
-      QpackPrefixResult 0 0 r0.qi-next r0.qi-err 0 0
+decode-prefix: I64 -> U32 -> U32 -> U64 -> U64 -> [MVar] PrefixResult
+decode-prefix in-addr in-pos in-len max-table-cap total-inserts = do
+  r0 <- decode-int in-addr in-pos in-len 8
+  if ne-u8 r0.qi-err ok then
+      PrefixResult 0 0 r0.qi-next r0.qi-err 0 0
     else if ge-u32 r0.qi-next in-len then
-      QpackPrefixResult 0 0 r0.qi-next qpack-err-truncated 0 0
+      PrefixResult 0 0 r0.qi-next err-truncated 0 0
     else do
       sign-byte <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 r0.qi-next))
       let sign-neg = ne-u8 (bit-and-u8 sign-byte 128) 0
-      r1 <- qpack-decode-int in-addr r0.qi-next in-len 7
-      if ne-u8 r1.qi-err qpack-ok then
-          QpackPrefixResult 0 0 r1.qi-next r1.qi-err 0 0
+      r1 <- decode-int in-addr r0.qi-next in-len 7
+      if ne-u8 r1.qi-err ok then
+          PrefixResult 0 0 r1.qi-next r1.qi-err 0 0
         else
           let enc-ric = r0.qi-val in
           let delta = r1.qi-val in
           if eq-u64 enc-ric 0 then
-            if sign-neg then QpackPrefixResult 0 0 r1.qi-next qpack-err-invalid-base 0 0
-            else QpackPrefixResult 0 delta r1.qi-next qpack-ok 0 0
+            if sign-neg then PrefixResult 0 0 r1.qi-next err-invalid-base 0 0
+            else PrefixResult 0 delta r1.qi-next ok 0 0
           else
-            let max-entries = qpack-max-entries max-table-cap in
+            let max-entries = net/http/qpack/codec/max-entries max-table-cap in
             let full-range = wrapping-shl-u64 max-entries 1 in
             if either (eq-u64 full-range 0) (gt-u64 enc-ric full-range) then
-              QpackPrefixResult 0 0 r1.qi-next qpack-err-invalid-req-insert-count 0 0
+              PrefixResult 0 0 r1.qi-next err-invalid-req-insert-count 0 0
             else
               let max-val = saturating-add-u64 total-inserts max-entries in
               let max-wrapped = wrapping-mul-u64 (safe-div-u64 max-val full-range) full-range in
               let ric0 = wrapping-add-u64 max-wrapped (wrapping-sub-u64 enc-ric 1) in
               let bad-wrap = both (gt-u64 ric0 max-val) (le-u64 ric0 full-range) in
               if bad-wrap then
-                QpackPrefixResult 0 0 r1.qi-next qpack-err-invalid-req-insert-count 0 0
+                PrefixResult 0 0 r1.qi-next err-invalid-req-insert-count 0 0
               else
                 let ric = if gt-u64 ric0 max-val then wrapping-sub-u64 ric0 full-range else ric0 in
                 if eq-u64 ric 0 then
-                  QpackPrefixResult 0 0 r1.qi-next qpack-err-invalid-req-insert-count 0 0
+                  PrefixResult 0 0 r1.qi-next err-invalid-req-insert-count 0 0
                 else if sign-neg then
                   if le-u64 ric delta then
-                    QpackPrefixResult 0 0 r1.qi-next qpack-err-invalid-base 0 0
+                    PrefixResult 0 0 r1.qi-next err-invalid-base 0 0
                   else
                     let base = wrapping-sub-u64 (wrapping-sub-u64 ric delta) 1 in
-                    QpackPrefixResult ric base r1.qi-next qpack-ok 0 0
+                    PrefixResult ric base r1.qi-next ok 0 0
                 else if gt-u64 delta (wrapping-sub-u64 qpack-max-int62 ric) then
-                  QpackPrefixResult 0 0 r1.qi-next qpack-err-int-overflow 0 0
+                  PrefixResult 0 0 r1.qi-next err-int-overflow 0 0
                 else
-                  QpackPrefixResult ric (wrapping-add-u64 ric delta) r1.qi-next qpack-ok 0 0
+                  PrefixResult ric (wrapping-add-u64 ric delta) r1.qi-next ok 0 0
 
 -- =========================================================================
 -- 6. DMA-Backed Bounded Dynamic Table Ring Buffer (RFC 9204 §3.2)
@@ -962,22 +964,22 @@ qpack-decode-prefix in-addr in-pos in-len max-table-cap total-inserts = do
 -- Byte ring at `ring-addr`: `data_cap` bytes (power of two >= max(4096, 2 * max_cap)).
 -- Scratch at `scratch-addr`: `scratch_cap` bytes (>= max(4096, 2 * max_cap)).
 
-data QpackDynamicTable
-  | MkQpackDynamicTable: I64 -> I64 -> I64 -> QpackDynamicTable
+data DynamicTable
+  | MkQpackDynamicTable: I64 -> I64 -> I64 -> DynamicTable
 
 #[inline(never)]
 #[no-alloc]
-tbl-hdr: QpackDynamicTable -> I64
+tbl-hdr: DynamicTable -> I64
 tbl-hdr t = case t of MkQpackDynamicTable h _ _ -> h
 
 #[inline(never)]
 #[no-alloc]
-tbl-slots: QpackDynamicTable -> I64
+tbl-slots: DynamicTable -> I64
 tbl-slots t = case t of MkQpackDynamicTable _ s _ -> s
 
 #[inline(never)]
 #[no-alloc]
-tbl-ring: QpackDynamicTable -> I64
+tbl-ring: DynamicTable -> I64
 tbl-ring t = case t of MkQpackDynamicTable _ _ r -> r
 
 #[diverges]
@@ -989,8 +991,8 @@ next-pow2-u32 need cur =
 
 -- | Allocate a DMA-backed bounded `QpackDynamicTable` with maximum capacity `max-cap`.
 -- Initial active capacity is `0` per RFC 9204 §3.2.2; pass `0` for zero-HOL mode.
-qpack-table-new: U64 -> [IO, MVar] Option QpackDynamicTable
-qpack-table-new max-cap =
+table-new: U64 -> [IO, MVar] Option DynamicTable
+table-new max-cap =
   -- Cap max-cap at 64 MiB for safe single-slab DMA allocation
   if gt-u64 max-cap 67108864 then None
   else do
@@ -1027,8 +1029,8 @@ qpack-table-new max-cap =
         Some (MkQpackDynamicTable hdr slots ring)
 
 -- | Unmap the DMA slab backing `table`.
-qpack-table-destroy: QpackDynamicTable -> [IO, MVar] Unit
-qpack-table-destroy table =
+table-destroy: DynamicTable -> [IO, MVar] Unit
+table-destroy table =
   let hdr = tbl-hdr table in
   if eq-i64 hdr 0 then ()
   else do
@@ -1042,48 +1044,48 @@ qpack-table-destroy table =
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-max-cap: QpackDynamicTable -> [MVar] U64
-qpack-table-max-cap t = raw-load-u64 (tbl-hdr t)
+table-max-cap: DynamicTable -> [MVar] U64
+table-max-cap t = raw-load-u64 (tbl-hdr t)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-capacity: QpackDynamicTable -> [MVar] U64
-qpack-table-capacity t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 8)
+table-capacity: DynamicTable -> [MVar] U64
+table-capacity t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 8)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-size: QpackDynamicTable -> [MVar] U64
-qpack-table-size t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 16)
+table-size: DynamicTable -> [MVar] U64
+table-size t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 16)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-insert-count: QpackDynamicTable -> [MVar] U64
-qpack-table-insert-count t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 24)
+table-insert-count: DynamicTable -> [MVar] U64
+table-insert-count t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 24)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-dropped-count: QpackDynamicTable -> [MVar] U64
-qpack-table-dropped-count t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 32)
+table-dropped-count: DynamicTable -> [MVar] U64
+table-dropped-count t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 32)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-known-received: QpackDynamicTable -> [MVar] U64
-qpack-table-known-received t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 40)
+table-known-received: DynamicTable -> [MVar] U64
+table-known-received t = raw-load-u64 (wrapping-add-i64 (tbl-hdr t) 40)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-live-count: QpackDynamicTable -> [MVar] U64
-qpack-table-live-count t =
-  wrapping-sub-u64 (qpack-table-insert-count t) (qpack-table-dropped-count t)
+table-live-count: DynamicTable -> [MVar] U64
+table-live-count t =
+  wrapping-sub-u64 (table-insert-count t) (table-dropped-count t)
 
 #[inline(always)]
 #[no-alloc]
-qpack-table-blocked-streams: QpackDynamicTable -> [MVar] U32
-qpack-table-blocked-streams t = raw-load-u32 (wrapping-add-i64 (tbl-hdr t) 84)
+table-blocked-streams: DynamicTable -> [MVar] U32
+table-blocked-streams t = raw-load-u32 (wrapping-add-i64 (tbl-hdr t) 84)
 
 #[inline(always)]
 #[no-alloc]
-slot-ptr: QpackDynamicTable -> U64 -> [MVar] I64
+slot-ptr: DynamicTable -> U64 -> [MVar] I64
 slot-ptr t abs-idx = do
   mask <- raw-load-u32 (wrapping-add-i64 (tbl-hdr t) 48)
   let idx = bit-and-u32 (wrapping-u64-to-u32 abs-idx) mask
@@ -1127,7 +1129,7 @@ ring-read-bytes ring mask off len dst =
 -- Evict oldest entries until `cur-size <= goal`.
 #[no-alloc]
 #[diverges]
-evict-to-size: QpackDynamicTable -> U64 -> [MVar] Unit
+evict-to-size: DynamicTable -> U64 -> [MVar] Unit
 evict-to-size t goal = do
   let hdr = tbl-hdr t
   cur-size <- raw-load-u64 (wrapping-add-i64 hdr 16)
@@ -1148,25 +1150,25 @@ evict-to-size t goal = do
 -- | Set Dynamic Table Capacity (RFC 9204 §3.2.2 / §4.3.1), evicting oldest entries
 -- if needed. Rejects `new-cap > max-cap` with `qpack-err-encoder-stream`.
 #[no-alloc]
-qpack-table-set-capacity: QpackDynamicTable -> U64 -> [MVar] U8
-qpack-table-set-capacity t new-cap = do
+table-set-capacity: DynamicTable -> U64 -> [MVar] U8
+table-set-capacity t new-cap = do
   let hdr = tbl-hdr t
   max-cap <- raw-load-u64 hdr
-  if gt-u64 new-cap max-cap then qpack-err-encoder-stream
+  if gt-u64 new-cap max-cap then err-encoder-stream
     else do
       _ <- evict-to-size t new-cap
       _ <- raw-store-u64 (wrapping-add-i64 hdr 8) new-cap
-      qpack-ok
+      ok
 
 -- | Insert `(name, value)` into `table` (RFC 9204 §3.2.2), evicting oldest entries
 -- as required. Rejects `name-len + val-len + 32 > cur-cap` with `qpack-err-encoder-stream`.
 #[no-alloc]
-qpack-table-insert: QpackDynamicTable -> I64 -> U32 -> I64 -> U32 -> [MVar] U8
-qpack-table-insert t name-addr name-len val-addr val-len = do
+table-insert: DynamicTable -> I64 -> U32 -> I64 -> U32 -> [MVar] U8
+table-insert t name-addr name-len val-addr val-len = do
   let hdr = tbl-hdr t
   cur-cap <- raw-load-u64 (wrapping-add-i64 hdr 8)
   let esize = wrapping-add-u64 (wrapping-add-u64 (u32-to-u64 name-len) (u32-to-u64 val-len)) 32
-  if gt-u64 esize cur-cap then qpack-err-encoder-stream
+  if gt-u64 esize cur-cap then err-encoder-stream
     else do
       _ <- evict-to-size t (wrapping-sub-u64 cur-cap esize)
       let ring = tbl-ring t
@@ -1186,19 +1188,19 @@ qpack-table-insert t name-addr name-len val-addr val-len = do
       cur-size <- raw-load-u64 (wrapping-add-i64 hdr 16)
       _ <- raw-store-u64 (wrapping-add-i64 hdr 16) (wrapping-add-u64 cur-size esize)
       _ <- raw-store-u64 (wrapping-add-i64 hdr 24) (wrapping-add-u64 ins 1)
-      qpack-ok
+      ok
 
 -- | Duplicate an existing entry by encoder-stream relative index `rel-idx`
 -- (`abs = insert_count - rel_idx - 1`, RFC 9204 §4.3.4). Safely stages name & value
 -- through the slab scratch buffer so self-eviction during duplication never clobbers data.
 #[no-alloc]
-qpack-table-duplicate: QpackDynamicTable -> U64 -> [MVar] U8
-qpack-table-duplicate t rel-idx = do
+table-duplicate: DynamicTable -> U64 -> [MVar] U8
+table-duplicate t rel-idx = do
   let hdr = tbl-hdr t
   ins <- raw-load-u64 (wrapping-add-i64 hdr 24)
   dropped <- raw-load-u64 (wrapping-add-i64 hdr 32)
   let live = wrapping-sub-u64 ins dropped
-  if ge-u64 rel-idx live then qpack-err-encoder-stream
+  if ge-u64 rel-idx live then err-encoder-stream
     else do
       let abs-idx = wrapping-sub-u64 (wrapping-sub-u64 ins rel-idx) 1
       sp <- slot-ptr t abs-idx
@@ -1209,84 +1211,84 @@ qpack-table-duplicate t rel-idx = do
       scratch <- raw-load-i64 (wrapping-add-i64 hdr 72)
       scap <- raw-load-u32 (wrapping-add-i64 hdr 60)
       if gt-u64 (wrapping-add-u64 (u32-to-u64 nlen) (u32-to-u64 vlen)) (u32-to-u64 scap) then
-          qpack-err-encoder-stream
+          err-encoder-stream
         else do
           let ring = tbl-ring t
           dmask <- raw-load-u32 (wrapping-add-i64 hdr 52)
           _ <- ring-read-bytes ring dmask noff nlen scratch
           let vscratch = wrapping-add-i64 scratch (u32-to-i64 nlen)
           _ <- ring-read-bytes ring dmask voff vlen vscratch
-          qpack-table-insert t scratch nlen vscratch vlen
+          table-insert t scratch nlen vscratch vlen
 
 -- | Copy dynamic table entry `abs-idx`'s name into `[out-addr + out-pos, out-addr + out-cap)`.
 #[no-alloc]
-qpack-table-copy-name-abs: QpackDynamicTable -> U64 -> I64 -> U32 -> U32 -> [MVar] QpackEncodeResult
-qpack-table-copy-name-abs t abs-idx out-addr out-pos out-cap = do
+table-copy-name-abs: DynamicTable -> U64 -> I64 -> U32 -> U32 -> [MVar] EncodeResult
+table-copy-name-abs t abs-idx out-addr out-pos out-cap = do
   let hdr = tbl-hdr t
   ins <- raw-load-u64 (wrapping-add-i64 hdr 24)
   dropped <- raw-load-u64 (wrapping-add-i64 hdr 32)
   if either (lt-u64 abs-idx dropped) (ge-u64 abs-idx ins) then
-      QpackEncodeResult out-pos qpack-err-invalid-dynamic-index 0 0
+      EncodeResult out-pos err-invalid-dynamic-index 0 0
     else do
       sp <- slot-ptr t abs-idx
       noff <- raw-load-u32 sp
       nlen <- raw-load-u32 (wrapping-add-i64 sp 4)
       if gt-u32 nlen (saturating-sub-u32 out-cap out-pos) then
-          QpackEncodeResult out-pos qpack-err-buf-too-small 0 0
+          EncodeResult out-pos err-buf-too-small 0 0
         else do
           let ring = tbl-ring t
           dmask <- raw-load-u32 (wrapping-add-i64 hdr 52)
           _ <- ring-read-bytes ring dmask noff nlen (wrapping-add-i64 out-addr (u32-to-i64 out-pos))
-          QpackEncodeResult (wrapping-add-u32 out-pos nlen) qpack-ok 0 0
+          EncodeResult (wrapping-add-u32 out-pos nlen) ok 0 0
 
 -- | Copy dynamic table entry `abs-idx`'s value into `[out-addr + out-pos, out-addr + out-cap)`.
 #[no-alloc]
-qpack-table-copy-val-abs: QpackDynamicTable -> U64 -> I64 -> U32 -> U32 -> [MVar] QpackEncodeResult
-qpack-table-copy-val-abs t abs-idx out-addr out-pos out-cap = do
+table-copy-val-abs: DynamicTable -> U64 -> I64 -> U32 -> U32 -> [MVar] EncodeResult
+table-copy-val-abs t abs-idx out-addr out-pos out-cap = do
   let hdr = tbl-hdr t
   ins <- raw-load-u64 (wrapping-add-i64 hdr 24)
   dropped <- raw-load-u64 (wrapping-add-i64 hdr 32)
   if either (lt-u64 abs-idx dropped) (ge-u64 abs-idx ins) then
-      QpackEncodeResult out-pos qpack-err-invalid-dynamic-index 0 0
+      EncodeResult out-pos err-invalid-dynamic-index 0 0
     else do
       sp <- slot-ptr t abs-idx
       voff <- raw-load-u32 (wrapping-add-i64 sp 8)
       vlen <- raw-load-u32 (wrapping-add-i64 sp 12)
       if gt-u32 vlen (saturating-sub-u32 out-cap out-pos) then
-          QpackEncodeResult out-pos qpack-err-buf-too-small 0 0
+          EncodeResult out-pos err-buf-too-small 0 0
         else do
           let ring = tbl-ring t
           dmask <- raw-load-u32 (wrapping-add-i64 hdr 52)
           _ <- ring-read-bytes ring dmask voff vlen (wrapping-add-i64 out-addr (u32-to-i64 out-pos))
-          QpackEncodeResult (wrapping-add-u32 out-pos vlen) qpack-ok 0 0
+          EncodeResult (wrapping-add-u32 out-pos vlen) ok 0 0
 
 -- | Acknowledge a field section with Required Insert Count `ric` (advancing
 -- `known-received = max(known-received, ric)` per RFC 9204 §2.1.4).
 #[no-alloc]
-qpack-table-ack-ric: QpackDynamicTable -> U64 -> [MVar] U8
-qpack-table-ack-ric t ric = do
+table-ack-ric: DynamicTable -> U64 -> [MVar] U8
+table-ack-ric t ric = do
   let hdr = tbl-hdr t
   ins <- raw-load-u64 (wrapping-add-i64 hdr 24)
-  if either (eq-u64 ric 0) (gt-u64 ric ins) then qpack-err-decoder-stream
+  if either (eq-u64 ric 0) (gt-u64 ric ins) then err-decoder-stream
     else do
       kr <- raw-load-u64 (wrapping-add-i64 hdr 40)
       _ <- if gt-u64 ric kr then raw-store-u64 (wrapping-add-i64 hdr 40) ric else ()
-      qpack-ok
+      ok
 
 -- | Increment `known-received` by `inc` (RFC 9204 §4.4.3).
 -- Rejects `inc == 0` or `known-received + inc > insert-count` with `qpack-err-decoder-stream`.
 #[no-alloc]
-qpack-table-inc-known-received: QpackDynamicTable -> U64 -> [MVar] U8
-qpack-table-inc-known-received t inc =
-  if eq-u64 inc 0 then qpack-err-decoder-stream
+table-inc-known-received: DynamicTable -> U64 -> [MVar] U8
+table-inc-known-received t inc =
+  if eq-u64 inc 0 then err-decoder-stream
   else do
     let hdr = tbl-hdr t
     ins <- raw-load-u64 (wrapping-add-i64 hdr 24)
     kr <- raw-load-u64 (wrapping-add-i64 hdr 40)
-    if gt-u64 inc (saturating-sub-u64 ins kr) then qpack-err-decoder-stream
+    if gt-u64 inc (saturating-sub-u64 ins kr) then err-decoder-stream
       else do
         _ <- raw-store-u64 (wrapping-add-i64 hdr 40) (wrapping-add-u64 kr inc)
-        qpack-ok
+        ok
 
 -- =========================================================================
 -- 7. RFC 9204 §4.3 Encoder Stream Instructions
@@ -1294,117 +1296,117 @@ qpack-table-inc-known-received t inc =
 
 -- | Encode `Set Dynamic Table Capacity` (`001xxxxx`, 5-bit prefix, §4.3.1).
 #[no-alloc]
-qpack-enc-set-capacity: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-enc-set-capacity out-addr out-pos out-cap cap =
-  qpack-encode-int out-addr out-pos out-cap 32 5 cap
+enc-set-capacity: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+enc-set-capacity out-addr out-pos out-cap cap =
+  encode-int out-addr out-pos out-cap 32 5 cap
 
 -- | Encode `Insert With Name Reference` (`1Txxxxxx`, 6-bit prefix, §4.3.2).
 -- `is-static`: `1` = static index, `0` = dynamic relative index.
 #[no-alloc]
-qpack-enc-insert-name-ref: I64 -> U32 -> U32 -> U8 -> U64 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-enc-insert-name-ref out-addr out-pos out-cap is-static name-idx huff-mode val-addr val-len = do
+enc-insert-name-ref: I64 -> U32 -> U32 -> U8 -> U64 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+enc-insert-name-ref out-addr out-pos out-cap is-static name-idx huff-mode val-addr val-len = do
   let mask = if ne-u8 is-static 0 then 192 else 128
-  r0 <- qpack-encode-int out-addr out-pos out-cap mask 6 name-idx
-  if ne-u8 r0.qe-err qpack-ok then r0
-    else qpack-encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
+  r0 <- encode-int out-addr out-pos out-cap mask 6 name-idx
+  if ne-u8 r0.qe-err ok then r0
+    else encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
 
 -- | Encode `Insert With Literal Name` (`01Hxxxxx`, 6-bit string name + 8-bit string value, §4.3.3).
 #[no-alloc]
-qpack-enc-insert-literal: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-enc-insert-literal out-addr out-pos out-cap name-huff name-addr name-len val-huff val-addr val-len = do
-  r0 <- qpack-encode-string out-addr out-pos out-cap 64 6 name-huff name-addr name-len
-  if ne-u8 r0.qe-err qpack-ok then r0
-    else qpack-encode-string out-addr r0.qe-written out-cap 0 8 val-huff val-addr val-len
+enc-insert-literal: I64 -> U32 -> U32 -> U8 -> I64 -> U32 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+enc-insert-literal out-addr out-pos out-cap name-huff name-addr name-len val-huff val-addr val-len = do
+  r0 <- encode-string out-addr out-pos out-cap 64 6 name-huff name-addr name-len
+  if ne-u8 r0.qe-err ok then r0
+    else encode-string out-addr r0.qe-written out-cap 0 8 val-huff val-addr val-len
 
 -- | Encode `Duplicate` (`000xxxxx`, 5-bit prefix relative index, §4.3.4).
 #[no-alloc]
-qpack-enc-duplicate: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-enc-duplicate out-addr out-pos out-cap rel-idx =
-  qpack-encode-int out-addr out-pos out-cap 0 5 rel-idx
+enc-duplicate: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+enc-duplicate out-addr out-pos out-cap rel-idx =
+  encode-int out-addr out-pos out-cap 0 5 rel-idx
 
 #[no-alloc]
 #[diverges]
-process-enc-step: QpackDynamicTable -> I64 -> U32 -> U32 -> [MVar] QpackEncodeResult
+process-enc-step: DynamicTable -> I64 -> U32 -> U32 -> [MVar] EncodeResult
 process-enc-step t in-addr pos in-len =
-  if ge-u32 pos in-len then QpackEncodeResult pos qpack-ok 0 0
+  if ge-u32 pos in-len then EncodeResult pos ok 0 0
   else do
     let hdr = tbl-hdr t
     b0 <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 pos))
     if ne-u8 (bit-and-u8 b0 128) 0 then do
         -- 1 T NameIndex(6+) + Value(8) : Insert With Name Reference
         let is-static = ne-u8 (bit-and-u8 b0 64) 0
-        ir <- qpack-decode-int in-addr pos in-len 6
-        if ne-u8 ir.qi-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+        ir <- decode-int in-addr pos in-len 6
+        if ne-u8 ir.qi-err ok then EncodeResult pos err-encoder-stream 0 0
           else do
             scratch <- raw-load-i64 (wrapping-add-i64 hdr 72)
             scap <- raw-load-u32 (wrapping-add-i64 hdr 60)
             if is-static then
-                if ge-u64 ir.qi-val 99 then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+                if ge-u64 ir.qi-val 99 then EncodeResult pos err-encoder-stream 0 0
                 else do
                   let sidx = wrapping-u64-to-u8 ir.qi-val
-                  nend <- qpack-static-write-name-dma sidx scratch 0 scap
-                  if gt-u32 nend scap then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+                  nend <- static-write-name-dma sidx scratch 0 scap
+                  if gt-u32 nend scap then EncodeResult pos err-encoder-stream 0 0
                     else do
-                      vr <- qpack-decode-string in-addr ir.qi-next in-len 8 scratch nend scap
-                      if ne-u8 vr.qs-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+                      vr <- decode-string in-addr ir.qi-next in-len 8 scratch nend scap
+                      if ne-u8 vr.qs-err ok then EncodeResult pos err-encoder-stream 0 0
                         else do
-                          e <- qpack-table-insert t scratch nend (wrapping-add-i64 scratch (u32-to-i64 nend)) vr.qs-out-len
-                          if ne-u8 e qpack-ok then QpackEncodeResult pos e 0 0
+                          e <- table-insert t scratch nend (wrapping-add-i64 scratch (u32-to-i64 nend)) vr.qs-out-len
+                          if ne-u8 e ok then EncodeResult pos e 0 0
                             else process-enc-step t in-addr vr.qs-next in-len
               else do
                 ins <- raw-load-u64 (wrapping-add-i64 hdr 24)
                 dropped <- raw-load-u64 (wrapping-add-i64 hdr 32)
                 let live = wrapping-sub-u64 ins dropped
-                if ge-u64 ir.qi-val live then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+                if ge-u64 ir.qi-val live then EncodeResult pos err-encoder-stream 0 0
                   else do
                     let abs-idx = wrapping-sub-u64 (wrapping-sub-u64 ins ir.qi-val) 1
-                    nr <- qpack-table-copy-name-abs t abs-idx scratch 0 scap
-                    if ne-u8 nr.qe-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+                    nr <- table-copy-name-abs t abs-idx scratch 0 scap
+                    if ne-u8 nr.qe-err ok then EncodeResult pos err-encoder-stream 0 0
                       else do
-                        vr <- qpack-decode-string in-addr ir.qi-next in-len 8 scratch nr.qe-written scap
-                        if ne-u8 vr.qs-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+                        vr <- decode-string in-addr ir.qi-next in-len 8 scratch nr.qe-written scap
+                        if ne-u8 vr.qs-err ok then EncodeResult pos err-encoder-stream 0 0
                           else do
-                            e <- qpack-table-insert t scratch nr.qe-written (wrapping-add-i64 scratch (u32-to-i64 nr.qe-written)) vr.qs-out-len
-                            if ne-u8 e qpack-ok then QpackEncodeResult pos e 0 0
+                            e <- table-insert t scratch nr.qe-written (wrapping-add-i64 scratch (u32-to-i64 nr.qe-written)) vr.qs-out-len
+                            if ne-u8 e ok then EncodeResult pos e 0 0
                               else process-enc-step t in-addr vr.qs-next in-len
       else if ne-u8 (bit-and-u8 b0 64) 0 then do
         -- 0 1 H NameLen(5+) + Name + Value(8) : Insert With Literal Name
         scratch <- raw-load-i64 (wrapping-add-i64 hdr 72)
         scap <- raw-load-u32 (wrapping-add-i64 hdr 60)
-        nr <- qpack-decode-string in-addr pos in-len 6 scratch 0 scap
-        if ne-u8 nr.qs-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+        nr <- decode-string in-addr pos in-len 6 scratch 0 scap
+        if ne-u8 nr.qs-err ok then EncodeResult pos err-encoder-stream 0 0
           else do
-            vr <- qpack-decode-string in-addr nr.qs-next in-len 8 scratch nr.qs-out-len scap
-            if ne-u8 vr.qs-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+            vr <- decode-string in-addr nr.qs-next in-len 8 scratch nr.qs-out-len scap
+            if ne-u8 vr.qs-err ok then EncodeResult pos err-encoder-stream 0 0
               else do
-                e <- qpack-table-insert t scratch nr.qs-out-len (wrapping-add-i64 scratch (u32-to-i64 nr.qs-out-len)) vr.qs-out-len
-                if ne-u8 e qpack-ok then QpackEncodeResult pos e 0 0
+                e <- table-insert t scratch nr.qs-out-len (wrapping-add-i64 scratch (u32-to-i64 nr.qs-out-len)) vr.qs-out-len
+                if ne-u8 e ok then EncodeResult pos e 0 0
                   else process-enc-step t in-addr vr.qs-next in-len
       else if ne-u8 (bit-and-u8 b0 32) 0 then do
         -- 0 0 1 Capacity(5+) : Set Dynamic Table Capacity
-        cr <- qpack-decode-int in-addr pos in-len 5
-        if ne-u8 cr.qi-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+        cr <- decode-int in-addr pos in-len 5
+        if ne-u8 cr.qi-err ok then EncodeResult pos err-encoder-stream 0 0
           else do
-            e <- qpack-table-set-capacity t cr.qi-val
-            if ne-u8 e qpack-ok then QpackEncodeResult pos e 0 0
+            e <- table-set-capacity t cr.qi-val
+            if ne-u8 e ok then EncodeResult pos e 0 0
               else process-enc-step t in-addr cr.qi-next in-len
       else do
         -- 0 0 0 Index(5+) : Duplicate
-        dr <- qpack-decode-int in-addr pos in-len 5
-        if ne-u8 dr.qi-err qpack-ok then QpackEncodeResult pos qpack-err-encoder-stream 0 0
+        dr <- decode-int in-addr pos in-len 5
+        if ne-u8 dr.qi-err ok then EncodeResult pos err-encoder-stream 0 0
           else do
-            e <- qpack-table-duplicate t dr.qi-val
-            if ne-u8 e qpack-ok then QpackEncodeResult pos e 0 0
+            e <- table-duplicate t dr.qi-val
+            if ne-u8 e ok then EncodeResult pos e 0 0
               else process-enc-step t in-addr dr.qi-next in-len
 
 -- | Process all QPACK encoder stream instructions in `[in-addr + in-pos, in-addr + in-len)`.
 -- Rejects any encoder stream data when `max-cap == 0` (RFC 9204 §3.2.3).
 #[no-alloc]
-qpack-process-encoder-stream: QpackDynamicTable -> I64 -> U32 -> U32 -> [MVar] QpackEncodeResult
-qpack-process-encoder-stream t in-addr in-pos in-len =
-  if ge-u32 in-pos in-len then QpackEncodeResult in-pos qpack-ok 0 0
-  else if eq-u64 (qpack-table-max-cap t) 0 then
-    QpackEncodeResult in-pos qpack-err-encoder-stream 0 0
+process-encoder-stream: DynamicTable -> I64 -> U32 -> U32 -> [MVar] EncodeResult
+process-encoder-stream t in-addr in-pos in-len =
+  if ge-u32 in-pos in-len then EncodeResult in-pos ok 0 0
+  else if eq-u64 (table-max-cap t) 0 then
+    EncodeResult in-pos err-encoder-stream 0 0
   else process-enc-step t in-addr in-pos in-len
 
 -- =========================================================================
@@ -1413,59 +1415,59 @@ qpack-process-encoder-stream t in-addr in-pos in-len =
 
 -- | Encode `Section Acknowledgment` (`1xxxxxxx`, 7-bit prefix stream ID, §4.4.1).
 #[no-alloc]
-qpack-dec-section-ack: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-dec-section-ack out-addr out-pos out-cap stream-id =
-  qpack-encode-int out-addr out-pos out-cap 128 7 stream-id
+dec-section-ack: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+dec-section-ack out-addr out-pos out-cap stream-id =
+  encode-int out-addr out-pos out-cap 128 7 stream-id
 
 -- | Encode `Stream Cancellation` (`01xxxxxx`, 6-bit prefix stream ID, §4.4.2).
 #[no-alloc]
-qpack-dec-stream-cancel: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-dec-stream-cancel out-addr out-pos out-cap stream-id =
-  qpack-encode-int out-addr out-pos out-cap 64 6 stream-id
+dec-stream-cancel: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+dec-stream-cancel out-addr out-pos out-cap stream-id =
+  encode-int out-addr out-pos out-cap 64 6 stream-id
 
 -- | Encode `Insert Count Increment` (`00xxxxxx`, 6-bit prefix increment, §4.4.3).
 -- Rejects `increment == 0` with `qpack-err-decoder-stream`.
 #[no-alloc]
-qpack-dec-insert-count-inc: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-dec-insert-count-inc out-addr out-pos out-cap inc =
-  if eq-u64 inc 0 then QpackEncodeResult out-pos qpack-err-decoder-stream 0 0
-  else qpack-encode-int out-addr out-pos out-cap 0 6 inc
+dec-insert-count-inc: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+dec-insert-count-inc out-addr out-pos out-cap inc =
+  if eq-u64 inc 0 then EncodeResult out-pos err-decoder-stream 0 0
+  else encode-int out-addr out-pos out-cap 0 6 inc
 
 -- | Decode one QPACK decoder stream instruction (§4.4).
 #[no-alloc]
-qpack-decode-decoder-inst: I64 -> U32 -> U32 -> [MVar] QpackDecoderInst
-qpack-decode-decoder-inst in-addr in-pos in-len =
+decode-decoder-inst: I64 -> U32 -> U32 -> [MVar] DecoderInst
+decode-decoder-inst in-addr in-pos in-len =
   if ge-u32 in-pos in-len then
-    QpackDecoderInst qpack-dinst-none qpack-err-truncated 0 in-pos 0
+    DecoderInst dinst-none err-truncated 0 in-pos 0
   else do
     b0 <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 in-pos))
     if ne-u8 (bit-and-u8 b0 128) 0 then do
-        r <- qpack-decode-int in-addr in-pos in-len 7
-        if ne-u8 r.qi-err qpack-ok then QpackDecoderInst qpack-dinst-none r.qi-err 0 r.qi-next 0
-          else QpackDecoderInst qpack-dinst-section-ack qpack-ok 0 r.qi-next r.qi-val
+        r <- decode-int in-addr in-pos in-len 7
+        if ne-u8 r.qi-err ok then DecoderInst dinst-none r.qi-err 0 r.qi-next 0
+          else DecoderInst dinst-section-ack ok 0 r.qi-next r.qi-val
       else if ne-u8 (bit-and-u8 b0 64) 0 then do
-        r <- qpack-decode-int in-addr in-pos in-len 6
-        if ne-u8 r.qi-err qpack-ok then QpackDecoderInst qpack-dinst-none r.qi-err 0 r.qi-next 0
-          else QpackDecoderInst qpack-dinst-stream-cancel qpack-ok 0 r.qi-next r.qi-val
+        r <- decode-int in-addr in-pos in-len 6
+        if ne-u8 r.qi-err ok then DecoderInst dinst-none r.qi-err 0 r.qi-next 0
+          else DecoderInst dinst-stream-cancel ok 0 r.qi-next r.qi-val
       else do
-        r <- qpack-decode-int in-addr in-pos in-len 6
-        if ne-u8 r.qi-err qpack-ok then QpackDecoderInst qpack-dinst-none r.qi-err 0 r.qi-next 0
+        r <- decode-int in-addr in-pos in-len 6
+        if ne-u8 r.qi-err ok then DecoderInst dinst-none r.qi-err 0 r.qi-next 0
           else if eq-u64 r.qi-val 0 then
-            QpackDecoderInst qpack-dinst-none qpack-err-decoder-stream 0 r.qi-next 0
-          else QpackDecoderInst qpack-dinst-insert-inc qpack-ok 0 r.qi-next r.qi-val
+            DecoderInst dinst-none err-decoder-stream 0 r.qi-next 0
+          else DecoderInst dinst-insert-inc ok 0 r.qi-next r.qi-val
 
 -- | Apply a decoded `QpackDecoderInst` to `table` (`Insert Count Increment` updates
 -- `known-received`; `Stream Cancellation` is a valid no-op on table state; `Section Ack`
 -- validates cleanly and callers invoke `qpack-table-ack-ric` with the stream's RIC).
 #[no-alloc]
-qpack-apply-decoder-inst: QpackDynamicTable -> QpackDecoderInst -> [MVar] U8
-qpack-apply-decoder-inst t inst =
-  if ne-u8 inst.qdi-err qpack-ok then inst.qdi-err
-  else if eq-u8 inst.qdi-kind qpack-dinst-insert-inc then
-    qpack-table-inc-known-received t inst.qdi-val
-  else if either (eq-u8 inst.qdi-kind qpack-dinst-section-ack) (eq-u8 inst.qdi-kind qpack-dinst-stream-cancel) then
-    qpack-ok
-  else qpack-err-decoder-stream
+apply-decoder-inst: DynamicTable -> DecoderInst -> [MVar] U8
+apply-decoder-inst t inst =
+  if ne-u8 inst.err ok then inst.err
+  else if eq-u8 inst.kind dinst-insert-inc then
+    table-inc-known-received t inst.val
+  else if either (eq-u8 inst.kind dinst-section-ack) (eq-u8 inst.kind dinst-stream-cancel) then
+    ok
+  else err-decoder-stream
 
 -- =========================================================================
 -- 9. RFC 9204 §4.5 Field Line Encoders & Zero-HOL / Dynamic Section Codecs
@@ -1473,62 +1475,62 @@ qpack-apply-decoder-inst t inst =
 
 -- | Encode `Indexed Field Line` referencing static table (`11xxxxxx`, §4.5.2).
 #[no-alloc]
-qpack-encode-indexed-static: I64 -> U32 -> U32 -> U8 -> [MVar] QpackEncodeResult
-qpack-encode-indexed-static out-addr out-pos out-cap static-idx =
-  if ge-u8 static-idx qpack-static-count then
-    QpackEncodeResult out-pos qpack-err-invalid-static-index 0 0
-  else qpack-encode-int out-addr out-pos out-cap 192 6 (u8-to-u64 static-idx)
+encode-indexed-static: I64 -> U32 -> U32 -> U8 -> [MVar] EncodeResult
+encode-indexed-static out-addr out-pos out-cap static-idx =
+  if ge-u8 static-idx static-count then
+    EncodeResult out-pos err-invalid-static-index 0 0
+  else encode-int out-addr out-pos out-cap 192 6 (u8-to-u64 static-idx)
 
 -- | Encode `Indexed Field Line` referencing dynamic table (`10xxxxxx`, §4.5.2).
 #[no-alloc]
-qpack-encode-indexed-dynamic: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-encode-indexed-dynamic out-addr out-pos out-cap rel-idx =
-  qpack-encode-int out-addr out-pos out-cap 128 6 rel-idx
+encode-indexed-dynamic: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+encode-indexed-dynamic out-addr out-pos out-cap rel-idx =
+  encode-int out-addr out-pos out-cap 128 6 rel-idx
 
 -- | Encode `Indexed Field Line with Post-Base Index` (`0001xxxx`, §4.5.3).
 #[no-alloc]
-qpack-encode-indexed-post-base: I64 -> U32 -> U32 -> U64 -> [MVar] QpackEncodeResult
-qpack-encode-indexed-post-base out-addr out-pos out-cap pb-idx =
-  qpack-encode-int out-addr out-pos out-cap 16 4 pb-idx
+encode-indexed-post-base: I64 -> U32 -> U32 -> U64 -> [MVar] EncodeResult
+encode-indexed-post-base out-addr out-pos out-cap pb-idx =
+  encode-int out-addr out-pos out-cap 16 4 pb-idx
 
 -- | Encode `Literal Field Line With Name Reference` (static `T=1`, `01N1xxxx`, §4.5.4).
 #[no-alloc]
-qpack-encode-literal-name-ref-static: I64 -> U32 -> U32 -> U8 -> U8 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-encode-literal-name-ref-static out-addr out-pos out-cap never-idx static-idx huff-mode val-addr val-len =
-  if ge-u8 static-idx qpack-static-count then
-    QpackEncodeResult out-pos qpack-err-invalid-static-index 0 0
+encode-literal-name-ref-static: I64 -> U32 -> U32 -> U8 -> U8 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+encode-literal-name-ref-static out-addr out-pos out-cap never-idx static-idx huff-mode val-addr val-len =
+  if ge-u8 static-idx static-count then
+    EncodeResult out-pos err-invalid-static-index 0 0
   else do
     let mask = if ne-u8 never-idx 0 then 112 else 80 -- 0111_0000 (0x70) vs 0101_0000 (0x50)
-    r0 <- qpack-encode-int out-addr out-pos out-cap mask 4 (u8-to-u64 static-idx)
-    if ne-u8 r0.qe-err qpack-ok then r0
-      else qpack-encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
+    r0 <- encode-int out-addr out-pos out-cap mask 4 (u8-to-u64 static-idx)
+    if ne-u8 r0.qe-err ok then r0
+      else encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
 
 -- | Encode `Literal Field Line With Name Reference` (dynamic `T=0`, `01N0xxxx`, §4.5.4).
 #[no-alloc]
-qpack-encode-literal-name-ref-dynamic: I64 -> U32 -> U32 -> U8 -> U64 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-encode-literal-name-ref-dynamic out-addr out-pos out-cap never-idx rel-idx huff-mode val-addr val-len = do
+encode-literal-name-ref-dynamic: I64 -> U32 -> U32 -> U8 -> U64 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+encode-literal-name-ref-dynamic out-addr out-pos out-cap never-idx rel-idx huff-mode val-addr val-len = do
   let mask = if ne-u8 never-idx 0 then 96 else 64 -- 0110_0000 (0x60) vs 0100_0000 (0x40)
-  r0 <- qpack-encode-int out-addr out-pos out-cap mask 4 rel-idx
-  if ne-u8 r0.qe-err qpack-ok then r0
-    else qpack-encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
+  r0 <- encode-int out-addr out-pos out-cap mask 4 rel-idx
+  if ne-u8 r0.qe-err ok then r0
+    else encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
 
 -- | Encode `Literal Field Line With Post-Base Name Reference` (`0000Nxxx`, §4.5.5).
 #[no-alloc]
-qpack-encode-literal-post-base-ref: I64 -> U32 -> U32 -> U8 -> U64 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-encode-literal-post-base-ref out-addr out-pos out-cap never-idx pb-idx huff-mode val-addr val-len = do
+encode-literal-post-base-ref: I64 -> U32 -> U32 -> U8 -> U64 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+encode-literal-post-base-ref out-addr out-pos out-cap never-idx pb-idx huff-mode val-addr val-len = do
   let mask = if ne-u8 never-idx 0 then 8 else 0 -- 0000_1000 (0x08) vs 0000_0000 (0x00)
-  r0 <- qpack-encode-int out-addr out-pos out-cap mask 3 pb-idx
-  if ne-u8 r0.qe-err qpack-ok then r0
-    else qpack-encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
+  r0 <- encode-int out-addr out-pos out-cap mask 3 pb-idx
+  if ne-u8 r0.qe-err ok then r0
+    else encode-string out-addr r0.qe-written out-cap 0 8 huff-mode val-addr val-len
 
 -- | Encode `Literal Field Line With Literal Name` (`001NHxxx`, §4.5.6).
 #[no-alloc]
-qpack-encode-literal-name: I64 -> U32 -> U32 -> U8 -> U8 -> I64 -> U32 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-encode-literal-name out-addr out-pos out-cap never-idx name-huff name-addr name-len val-huff val-addr val-len = do
+encode-literal-name: I64 -> U32 -> U32 -> U8 -> U8 -> I64 -> U32 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+encode-literal-name out-addr out-pos out-cap never-idx name-huff name-addr name-len val-huff val-addr val-len = do
   let mask = if ne-u8 never-idx 0 then 48 else 32 -- 0011_0000 (0x30) vs 0010_0000 (0x20)
-  r0 <- qpack-encode-string out-addr out-pos out-cap mask 4 name-huff name-addr name-len
-  if ne-u8 r0.qe-err qpack-ok then r0
-    else qpack-encode-string out-addr r0.qe-written out-cap 0 8 val-huff val-addr val-len
+  r0 <- encode-string out-addr out-pos out-cap mask 4 name-huff name-addr name-len
+  if ne-u8 r0.qe-err ok then r0
+    else encode-string out-addr r0.qe-written out-cap 0 8 val-huff val-addr val-len
 
 -- Cold fallback for one `HeaderPair` in Zero-HOL encoding (takes `(pairs-addr, i)` as
 -- scalars rather than a 20-byte struct so caller never allocates a stack slot).
@@ -1537,30 +1539,30 @@ qpack-encode-literal-name out-addr out-pos out-cap never-idx name-huff name-addr
 #[no-alloc]
 encode-zero-hol-one-slow: I64 -> U32 -> I64 -> U8 -> I64 -> U32 -> U32 -> [MVar] U64
 encode-zero-hol-one-slow pairs-addr i src-base huff-mode out-addr pos out-cap = do
-  hp <- qpack-pair-load pairs-addr i
-  let naddr = wrapping-add-i64 src-base (u32-to-i64 hp.hp-name-off)
-  let vaddr = wrapping-add-i64 src-base (u32-to-i64 hp.hp-val-off)
+  hp <- pair-load pairs-addr i
+  let naddr = wrapping-add-i64 src-base (u32-to-i64 hp.name-off)
+  let vaddr = wrapping-add-i64 src-base (u32-to-i64 hp.val-off)
   name-idx <- (
-    if ne-u8 hp.hp-known hdr-unknown then qpack-static-from-known hp.hp-known
-    else qpack-static-match-name-dma naddr hp.hp-name-len)
+    if ne-u8 hp.known hdr-unknown then static-from-known hp.known
+    else static-match-name-dma naddr hp.name-len)
   sensitive <- (
-    if ne-u8 hp.hp-pad0 0 then b-true
-    else if ne-u8 name-idx qpack-static-none then qpack-static-is-sensitive name-idx
-    else qpack-static-is-sensitive-dma hp.hp-known naddr hp.hp-name-len)
+    if ne-u8 hp.pad0 0 then b-true
+    else if ne-u8 name-idx static-none then static-is-sensitive name-idx
+    else static-is-sensitive-dma hp.known naddr hp.name-len)
   exact-idx <- (
-    if sensitive then qpack-static-none
-    else if eq-u8 name-idx qpack-static-none then qpack-static-none
-    else qpack-static-match-exact-by-name-dma name-idx vaddr hp.hp-val-len)
-  if ne-u8 exact-idx qpack-static-none then do
-      r <- qpack-encode-indexed-static out-addr pos out-cap exact-idx
+    if sensitive then static-none
+    else if eq-u8 name-idx static-none then static-none
+    else static-match-exact-by-name-dma name-idx vaddr hp.val-len)
+  if ne-u8 exact-idx static-none then do
+      r <- encode-indexed-static out-addr pos out-cap exact-idx
       bit-or-u64 (wrapping-shl-u64 (u8-to-u64 r.qe-err) 32) (u32-to-u64 r.qe-written)
-    else if ne-u8 name-idx qpack-static-none then do
+    else if ne-u8 name-idx static-none then do
       let never-idx = if sensitive then 1 else 0
-      r <- qpack-encode-literal-name-ref-static out-addr pos out-cap never-idx name-idx huff-mode vaddr hp.hp-val-len
+      r <- encode-literal-name-ref-static out-addr pos out-cap never-idx name-idx huff-mode vaddr hp.val-len
       bit-or-u64 (wrapping-shl-u64 (u8-to-u64 r.qe-err) 32) (u32-to-u64 r.qe-written)
     else do
       let never-idx = if sensitive then 1 else 0
-      r <- qpack-encode-literal-name out-addr pos out-cap never-idx huff-mode naddr hp.hp-name-len huff-mode vaddr hp.hp-val-len
+      r <- encode-literal-name out-addr pos out-cap never-idx huff-mode naddr hp.name-len huff-mode vaddr hp.val-len
       bit-or-u64 (wrapping-shl-u64 (u8-to-u64 r.qe-err) 32) (u32-to-u64 r.qe-written)
 
 -- Inline fast-path matcher for the top HTTP/3 pseudo/request headers (`0..5`).
@@ -1573,43 +1575,43 @@ encode-zero-hol-fast-exact known vaddr vlen =
     if eq-u32 vlen 3 then
       if eq-u8 (raw-load-u8 vaddr) 71 then
         if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 1)) 69 then
-          if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 2)) 84 then 17 else qpack-static-none
-        else qpack-static-none
-      else qpack-static-none
+          if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 2)) 84 then 17 else static-none
+        else static-none
+      else static-none
     else if eq-u32 vlen 4 then
-      if eq-u32 (raw-load-u32 vaddr) 0x54534F50 then 20 else qpack-static-none
-    else qpack-static-none
+      if eq-u32 (raw-load-u32 vaddr) 0x54534F50 then 20 else static-none
+    else static-none
   else if eq-u8 known hdr-scheme then
     if eq-u32 vlen 5 then
       if eq-u32 (raw-load-u32 vaddr) 0x70747468 then
-        if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 4)) 115 then 23 else qpack-static-none
-      else qpack-static-none
+        if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 4)) 115 then 23 else static-none
+      else static-none
     else if eq-u32 vlen 4 then
-      if eq-u32 (raw-load-u32 vaddr) 0x70747468 then 22 else qpack-static-none
-    else qpack-static-none
+      if eq-u32 (raw-load-u32 vaddr) 0x70747468 then 22 else static-none
+    else static-none
   else if eq-u8 known hdr-path then
     if eq-u32 vlen 1 then
-      if eq-u8 (raw-load-u8 vaddr) 47 then 1 else qpack-static-none
-    else qpack-static-none
+      if eq-u8 (raw-load-u8 vaddr) 47 then 1 else static-none
+    else static-none
   else if eq-u8 known hdr-accept then
     if eq-u32 vlen 3 then
       if eq-u8 (raw-load-u8 vaddr) 42 then
         if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 1)) 47 then
-          if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 2)) 42 then 29 else qpack-static-none
-        else qpack-static-none
-      else qpack-static-none
-    else qpack-static-none
+          if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 2)) 42 then 29 else static-none
+        else static-none
+      else static-none
+    else static-none
   else if eq-u8 known hdr-authority then
-    if eq-u32 vlen 0 then 0 else qpack-static-none
+    if eq-u32 vlen 0 then 0 else static-none
   else if eq-u8 known hdr-status then
     if eq-u32 vlen 3 then
       if eq-u8 (raw-load-u8 vaddr) 50 then
         if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 1)) 48 then
-          if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 2)) 48 then 25 else qpack-static-none
-        else qpack-static-none
-      else qpack-static-none
-    else qpack-static-none
-  else qpack-static-none
+          if eq-u8 (raw-load-u8 (wrapping-add-i64 vaddr 2)) 48 then 25 else static-none
+        else static-none
+      else static-none
+    else static-none
+  else static-none
 
 -- Pure-TCO Zero-HOL encoding loop over an array of `HeaderPair`s.
 -- Reads raw fields directly without materializing a 20B `HeaderPair` on the stack,
@@ -1631,11 +1633,11 @@ encode-zero-hol-tco pairs-addr i cfg src-base out-addr pos out-cap =
     voff <- raw-load-u32 (wrapping-add-i64 pp 12)
     vlen <- raw-load-u32 (wrapping-add-i64 pp 16)
     let vaddr = wrapping-add-i64 src-base (u32-to-i64 voff)
-    exact-idx <- if eq-u8 pad0 0 then encode-zero-hol-fast-exact known vaddr vlen else qpack-static-none
+    exact-idx <- if eq-u8 pad0 0 then encode-zero-hol-fast-exact known vaddr vlen else static-none
     step-res <- (
-      if ne-u8 exact-idx qpack-static-none then
+      if ne-u8 exact-idx static-none then
         if ge-u32 pos out-cap then
-          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 qpack-err-buf-too-small) 32) (u32-to-u64 pos)
+          bit-or-u64 (wrapping-shl-u64 (u8-to-u64 err-buf-too-small) 32) (u32-to-u64 pos)
         else do
           _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 pos)) (bit-or-u8 192 exact-idx)
           u32-to-u64 (wrapping-add-u32 pos 1)
@@ -1643,10 +1645,10 @@ encode-zero-hol-tco pairs-addr i cfg src-base out-addr pos out-cap =
         let ref-idx = (
           if eq-u8 known hdr-authority then 0
           else if eq-u8 known hdr-path then 1
-          else qpack-static-none) in
+          else static-none) in
         let ok0 = if eq-u8 pad0 0 then 1 else 0 in
-        let ok1 = if ne-u8 ref-idx qpack-static-none then 1 else 0 in
-        let ok2 = if eq-u8 huff-mode qpack-huff-auto then 1 else 0 in
+        let ok1 = if ne-u8 ref-idx static-none then 1 else 0 in
+        let ok2 = if eq-u8 huff-mode huff-auto then 1 else 0 in
         let ok3 = if lt-u32 (wrapping-sub-u32 vlen 1) 126 then 1 else 0 in
         let ok4 = if le-u32 (wrapping-add-u32 vlen 2) (saturating-sub-u32 out-cap pos) then 1 else 0 in
         let ok-all = bit-and-u32 (bit-and-u32 (bit-and-u32 ok0 ok1) (bit-and-u32 ok2 ok3)) ok4 in
@@ -1656,7 +1658,7 @@ encode-zero-hol-tco pairs-addr i cfg src-base out-addr pos out-cap =
           let hstart = wrapping-add-u32 pos 2
           let hcap = wrapping-add-u32 pos1 vlen
           hr <- huff-enc-tco vaddr 0 vlen out-addr hstart hcap 0 0
-          if eq-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 hr 32)) qpack-ok then do
+          if eq-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 hr 32)) ok then do
               let hend = wrapping-u64-to-u32 hr
               let hlen = wrapping-sub-u32 hend hstart
               _ <- raw-store-u8 (wrapping-add-i64 out-addr (u32-to-i64 pos1)) (bit-or-u8 128 (wrapping-u32-to-u8 hlen))
@@ -1667,28 +1669,28 @@ encode-zero-hol-tco pairs-addr i cfg src-base out-addr pos out-cap =
               u32-to-u64 (wrapping-add-u32 hstart vlen)
         else
           encode-zero-hol-one-slow pairs-addr i src-base huff-mode out-addr pos out-cap)
-    if eq-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 step-res 32)) qpack-ok then
+    if eq-u8 (wrapping-u64-to-u8 (wrapping-shr-u64 step-res 32)) ok then
         encode-zero-hol-tco pairs-addr (wrapping-add-u32 i 1) cfg src-base out-addr (wrapping-u64-to-u32 step-res) out-cap
       else step-res
 
 -- Zero-HOL fast-path encoding loop over an array of `HeaderPair`s.
 #[no-alloc]
-encode-zero-hol-loop: I64 -> U32 -> U32 -> I64 -> U8 -> I64 -> U32 -> U32 -> [MVar] QpackEncodeResult
+encode-zero-hol-loop: I64 -> U32 -> U32 -> I64 -> U8 -> I64 -> U32 -> U32 -> [MVar] EncodeResult
 encode-zero-hol-loop pairs-addr i count src-base huff-mode out-addr pos out-cap = do
   let cfg = bit-or-u64 (wrapping-shl-u64 (u8-to-u64 huff-mode) 32) (u32-to-u64 count)
   r <- encode-zero-hol-tco pairs-addr i cfg src-base out-addr pos out-cap
   let err = wrapping-u64-to-u8 (wrapping-shr-u64 r 32)
   let written = wrapping-u64-to-u32 r
-  QpackEncodeResult written err 0 0
+  EncodeResult written err 0 0
 
 -- | Zero-HOL Fast Path (`max_table_cap == 0`): encodes `0x00 0x00` prefix followed
 -- by static indexed / static name-ref / literal field lines with automatic `N=1`
 -- never-indexed protection on `Authorization`, `Cookie`, `Set-Cookie`, and
 -- `Proxy-Authorization` (or any pair with `hp-pad0 != 0`). 100% `#[no-alloc]`.
 #[no-alloc]
-qpack-encode-section-zero-hol: I64 -> U32 -> I64 -> U8 -> I64 -> U32 -> [MVar] QpackEncodeResult
-qpack-encode-section-zero-hol pairs-addr header-count src-base huff-mode out-addr out-cap =
-  if lt-u32 out-cap 2 then QpackEncodeResult 0 qpack-err-buf-too-small 0 0
+encode-section-zero-hol: I64 -> U32 -> I64 -> U8 -> I64 -> U32 -> [MVar] EncodeResult
+encode-section-zero-hol pairs-addr header-count src-base huff-mode out-addr out-cap =
+  if lt-u32 out-cap 2 then EncodeResult 0 err-buf-too-small 0 0
   else do
     _ <- raw-store-u8 out-addr 0
     _ <- raw-store-u8 (wrapping-add-i64 out-addr 1) 0
@@ -1697,34 +1699,34 @@ qpack-encode-section-zero-hol pairs-addr header-count src-base huff-mode out-add
 -- Helper: resolve dynamic relative index against `(ric, base, table)`.
 -- Returns `QpackIntResult { qi-val = abs-idx, qi-err = ok/err }`.
 #[no-alloc]
-resolve-dyn-rel: QpackDynamicTable -> U64 -> U64 -> U64 -> [MVar] QpackIntResult
+resolve-dyn-rel: DynamicTable -> U64 -> U64 -> U64 -> [MVar] IntResult
 resolve-dyn-rel t ric base rel =
-  if eq-u64 ric 0 then QpackIntResult 0 0 qpack-err-decompression-failed 0 0
-  else if ge-u64 rel base then QpackIntResult 0 0 qpack-err-invalid-dynamic-index 0 0
+  if eq-u64 ric 0 then IntResult 0 0 err-decompression-failed 0 0
+  else if ge-u64 rel base then IntResult 0 0 err-invalid-dynamic-index 0 0
   else do
     let abs-idx = wrapping-sub-u64 (wrapping-sub-u64 base rel) 1
-    dropped <- qpack-table-dropped-count t
-    ins <- qpack-table-insert-count t
-    if ge-u64 abs-idx ric then QpackIntResult 0 0 qpack-err-decompression-failed 0 0
+    dropped <- table-dropped-count t
+    ins <- table-insert-count t
+    if ge-u64 abs-idx ric then IntResult 0 0 err-decompression-failed 0 0
       else if either (lt-u64 abs-idx dropped) (ge-u64 abs-idx ins) then
-        QpackIntResult 0 0 qpack-err-invalid-dynamic-index 0 0
-      else QpackIntResult abs-idx 0 qpack-ok 0 0
+        IntResult 0 0 err-invalid-dynamic-index 0 0
+      else IntResult abs-idx 0 ok 0 0
 
 -- Helper: resolve dynamic post-base index against `(ric, base, table)`.
 #[no-alloc]
-resolve-dyn-post-base: QpackDynamicTable -> U64 -> U64 -> U64 -> [MVar] QpackIntResult
+resolve-dyn-post-base: DynamicTable -> U64 -> U64 -> U64 -> [MVar] IntResult
 resolve-dyn-post-base t ric base pb =
-  if eq-u64 ric 0 then QpackIntResult 0 0 qpack-err-decompression-failed 0 0
+  if eq-u64 ric 0 then IntResult 0 0 err-decompression-failed 0 0
   else if gt-u64 pb (wrapping-sub-u64 qpack-max-int62 base) then
-    QpackIntResult 0 0 qpack-err-invalid-dynamic-index 0 0
+    IntResult 0 0 err-invalid-dynamic-index 0 0
   else do
     let abs-idx = wrapping-add-u64 base pb
-    dropped <- qpack-table-dropped-count t
-    ins <- qpack-table-insert-count t
-    if ge-u64 abs-idx ric then QpackIntResult 0 0 qpack-err-decompression-failed 0 0
+    dropped <- table-dropped-count t
+    ins <- table-insert-count t
+    if ge-u64 abs-idx ric then IntResult 0 0 err-decompression-failed 0 0
       else if either (lt-u64 abs-idx dropped) (ge-u64 abs-idx ins) then
-        QpackIntResult 0 0 qpack-err-invalid-dynamic-index 0 0
-      else QpackIntResult abs-idx 0 qpack-ok 0 0
+        IntResult 0 0 err-invalid-dynamic-index 0 0
+      else IntResult abs-idx 0 ok 0 0
 
 #[inline(always)]
 #[no-alloc]
@@ -1751,57 +1753,57 @@ decode-zero-hol-one-slow in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr 
   b0 <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 pos))
   if ne-u8 (bit-and-u8 b0 128) 0 then
       if eq-u8 (bit-and-u8 b0 64) 0 then
-        pack-dz-step qpack-err-decompression-failed pos txt-pos
+        pack-dz-step err-decompression-failed pos txt-pos
       else do
-        ir <- qpack-decode-int in-addr pos in-len 6
-        if ne-u8 ir.qi-err qpack-ok then pack-dz-step ir.qi-err pos txt-pos
-          else if ge-u64 ir.qi-val 99 then pack-dz-step qpack-err-invalid-static-index pos txt-pos
+        ir <- decode-int in-addr pos in-len 6
+        if ne-u8 ir.qi-err ok then pack-dz-step ir.qi-err pos txt-pos
+          else if ge-u64 ir.qi-val 99 then pack-dz-step err-invalid-static-index pos txt-pos
           else do
             let sidx = wrapping-u64-to-u8 ir.qi-val
-            nend <- qpack-static-write-name-dma sidx txt-addr txt-pos txt-cap
-            if gt-u32 nend txt-cap then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            nend <- static-write-name-dma sidx txt-addr txt-pos txt-cap
+            if gt-u32 nend txt-cap then pack-dz-step err-buf-too-small pos txt-pos
               else do
-                vend <- qpack-static-write-value-dma sidx txt-addr nend txt-cap
-                if gt-u32 vend txt-cap then pack-dz-step qpack-err-buf-too-small pos txt-pos
+                vend <- static-write-value-dma sidx txt-addr nend txt-cap
+                if gt-u32 vend txt-cap then pack-dz-step err-buf-too-small pos txt-pos
                   else do
-                    let kh = qpack-static-known-header sidx
-                    _ <- qpack-pair-store pairs-addr hcnt (HeaderPair kh 0 0 txt-pos (wrapping-sub-u32 nend txt-pos) nend (wrapping-sub-u32 vend nend))
-                    pack-dz-step qpack-ok ir.qi-next vend
+                    let kh = static-known-header sidx
+                    _ <- pair-store pairs-addr hcnt (HeaderPair kh 0 0 txt-pos (wrapping-sub-u32 nend txt-pos) nend (wrapping-sub-u32 vend nend))
+                    pack-dz-step ok ir.qi-next vend
     else if ne-u8 (bit-and-u8 b0 64) 0 then
       if eq-u8 (bit-and-u8 b0 16) 0 then
-        pack-dz-step qpack-err-decompression-failed pos txt-pos
+        pack-dz-step err-decompression-failed pos txt-pos
       else do
         let never-bit = if ne-u8 (bit-and-u8 b0 32) 0 then 1 else 0
-        ir <- qpack-decode-int in-addr pos in-len 4
-        if ne-u8 ir.qi-err qpack-ok then pack-dz-step ir.qi-err pos txt-pos
-          else if ge-u64 ir.qi-val 99 then pack-dz-step qpack-err-invalid-static-index pos txt-pos
+        ir <- decode-int in-addr pos in-len 4
+        if ne-u8 ir.qi-err ok then pack-dz-step ir.qi-err pos txt-pos
+          else if ge-u64 ir.qi-val 99 then pack-dz-step err-invalid-static-index pos txt-pos
           else do
             let sidx = wrapping-u64-to-u8 ir.qi-val
-            nend <- qpack-static-write-name-dma sidx txt-addr txt-pos txt-cap
-            if gt-u32 nend txt-cap then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            nend <- static-write-name-dma sidx txt-addr txt-pos txt-cap
+            if gt-u32 nend txt-cap then pack-dz-step err-buf-too-small pos txt-pos
               else do
-                vr <- qpack-decode-string in-addr ir.qi-next in-len 8 txt-addr nend txt-cap
-                if ne-u8 vr.qs-err qpack-ok then pack-dz-step vr.qs-err pos txt-pos
+                vr <- decode-string in-addr ir.qi-next in-len 8 txt-addr nend txt-cap
+                if ne-u8 vr.qs-err ok then pack-dz-step vr.qs-err pos txt-pos
                   else do
                     let vend = wrapping-add-u32 nend vr.qs-out-len
-                    let kh = qpack-static-known-header sidx
-                    _ <- qpack-pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos (wrapping-sub-u32 nend txt-pos) nend vr.qs-out-len)
-                    pack-dz-step qpack-ok vr.qs-next vend
+                    let kh = static-known-header sidx
+                    _ <- pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos (wrapping-sub-u32 nend txt-pos) nend vr.qs-out-len)
+                    pack-dz-step ok vr.qs-next vend
     else if ne-u8 (bit-and-u8 b0 32) 0 then do
       let never-bit = if ne-u8 (bit-and-u8 b0 16) 0 then 1 else 0
-      nr <- qpack-decode-string in-addr pos in-len 4 txt-addr txt-pos txt-cap
-      if ne-u8 nr.qs-err qpack-ok then pack-dz-step nr.qs-err pos txt-pos
+      nr <- decode-string in-addr pos in-len 4 txt-addr txt-pos txt-cap
+      if ne-u8 nr.qs-err ok then pack-dz-step nr.qs-err pos txt-pos
         else do
           let nend = wrapping-add-u32 txt-pos nr.qs-out-len
-          vr <- qpack-decode-string in-addr nr.qs-next in-len 8 txt-addr nend txt-cap
-          if ne-u8 vr.qs-err qpack-ok then pack-dz-step vr.qs-err pos txt-pos
+          vr <- decode-string in-addr nr.qs-next in-len 8 txt-addr nend txt-cap
+          if ne-u8 vr.qs-err ok then pack-dz-step vr.qs-err pos txt-pos
             else do
               let vend = wrapping-add-u32 nend vr.qs-out-len
               kh <- known-header-match-dma (wrapping-add-i64 txt-addr (u32-to-i64 txt-pos)) nr.qs-out-len
-              _ <- qpack-pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos nr.qs-out-len nend vr.qs-out-len)
-              pack-dz-step qpack-ok vr.qs-next vend
+              _ <- pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos nr.qs-out-len nend vr.qs-out-len)
+              pack-dz-step ok vr.qs-next vend
     else
-      pack-dz-step qpack-err-decompression-failed pos txt-pos
+      pack-dz-step err-decompression-failed pos txt-pos
 
 -- Pure-TCO Zero-HOL field-line decode loop (strictly rejects any dynamic or post-base ref).
 -- Packs `(pairs-cap << 32) | txt-cap` into 8 scalar regs (zero stack args), single backedge,
@@ -1815,9 +1817,9 @@ decode-zero-hol-tco in-addr pos in-len txt-addr txt-pos caps pairs-addr hcnt =
   let txt-cap = wrapping-u64-to-u32 caps in
   let pairs-cap = wrapping-u64-to-u32 (wrapping-shr-u64 caps 32) in
   if ge-u32 pos in-len then
-    pack-dz-res qpack-ok hcnt txt-pos
+    pack-dz-res ok hcnt txt-pos
   else if ge-u32 hcnt pairs-cap then
-    pack-dz-res qpack-err-too-many-headers hcnt txt-pos
+    pack-dz-res err-too-many-headers hcnt txt-pos
   else do
     b0 <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 pos))
     let rem0 = saturating-sub-u32 txt-cap txt-pos
@@ -1827,66 +1829,66 @@ decode-zero-hol-tco in-addr pos in-len txt-addr txt-pos caps pairs-addr hcnt =
         case b0 of
           209 ->
             -- 17 (0xD1): ":method" / "GET" (7 + 3 = 10B)
-            if lt-u32 rem0 10 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 10 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u64 dst 0x47646F6874656D3A
               _1 <- raw-store-u32 (wrapping-add-i64 dst 6) 0x54454764
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-method 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 3)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 10)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-method 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 3)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 10)
           215 ->
             -- 23 (0xD7): ":scheme" / "https" (7 + 5 = 12B)
-            if lt-u32 rem0 12 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 12 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u64 dst 0x68656D656863733A
               _1 <- raw-store-u32 (wrapping-add-i64 dst 8) 0x73707474
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-scheme 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 5)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 12)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-scheme 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 5)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 12)
           193 ->
             -- 1 (0xC1): ":path" / "/" (5 + 1 = 6B)
-            if lt-u32 rem0 6 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 6 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u32 dst 0x7461703A
               _1 <- raw-store-u32 (wrapping-add-i64 dst 2) 0x2F687461
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-path 0 0 txt-pos 5 (wrapping-add-u32 txt-pos 5) 1)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 6)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-path 0 0 txt-pos 5 (wrapping-add-u32 txt-pos 5) 1)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 6)
           221 ->
             -- 29 (0xDD): "accept" / "*/*" (6 + 3 = 9B)
-            if lt-u32 rem0 9 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 9 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u64 dst 0x2F2A747065636361
               _1 <- raw-store-u32 (wrapping-add-i64 dst 5) 0x2A2F2A74
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-accept 0 0 txt-pos 6 (wrapping-add-u32 txt-pos 6) 3)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 9)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-accept 0 0 txt-pos 6 (wrapping-add-u32 txt-pos 6) 3)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 9)
           212 ->
             -- 20 (0xD4): ":method" / "POST" (7 + 4 = 11B)
-            if lt-u32 rem0 11 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 11 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u64 dst 0x50646F6874656D3A
               _1 <- raw-store-u32 (wrapping-add-i64 dst 7) 0x54534F50
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-method 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 4)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 11)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-method 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 4)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 11)
           217 ->
             -- 25 (0xD9): ":status" / "200" (7 + 3 = 10B)
-            if lt-u32 rem0 10 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 10 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u64 dst 0x327375746174733A
               _1 <- raw-store-u32 (wrapping-add-i64 dst 6) 0x30303273
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-status 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 3)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 10)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-status 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 3)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 10)
           214 ->
             -- 22 (0xD6): ":scheme" / "http" (7 + 4 = 11B)
-            if lt-u32 rem0 11 then pack-dz-step qpack-err-buf-too-small pos txt-pos
+            if lt-u32 rem0 11 then pack-dz-step err-buf-too-small pos txt-pos
             else do
               _0 <- raw-store-u64 dst 0x68656D656863733A
               _1 <- raw-store-u32 (wrapping-add-i64 dst 7) 0x70747468
-              _2 <- qpack-pair-store pairs-addr hcnt (HeaderPair hdr-scheme 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 4)
-              pack-dz-step qpack-ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 11)
+              _2 <- pair-store pairs-addr hcnt (HeaderPair hdr-scheme 0 0 txt-pos 7 (wrapping-add-u32 txt-pos 7) 4)
+              pack-dz-step ok (wrapping-add-u32 pos 1) (wrapping-add-u32 txt-pos 11)
           other ->
             decode-zero-hol-one-slow in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr hcnt
       else if eq-u8 (bit-and-u8 b0 222) 80 then
         -- 0x50/0x51/0x70/0x71: Literal With Static Name Ref for `:authority` (0) or `:path` (1)
         let vpos = wrapping-add-u32 pos 1 in
-        if ge-u32 vpos in-len then pack-dz-step qpack-err-truncated pos txt-pos
+        if ge-u32 vpos in-len then pack-dz-step err-truncated pos txt-pos
         else do
           vb <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 vpos))
           let vlen0 = bit-and-u8 vb 127
@@ -1896,13 +1898,13 @@ decode-zero-hol-tco in-addr pos in-len txt-addr txt-pos caps pairs-addr hcnt =
               let vstart = wrapping-add-u32 vpos 1 in
               let enc-len = u8-to-u32 vlen0 in
               if gt-u32 enc-len (saturating-sub-u32 in-len vstart) then
-                pack-dz-step qpack-err-truncated pos txt-pos
+                pack-dz-step err-truncated pos txt-pos
               else
                 let is-path = ne-u8 (bit-and-u8 b0 1) 0 in
                 let never-bit = if ne-u8 (bit-and-u8 b0 32) 0 then 1 else 0 in
                 let kh = if is-path then hdr-path else hdr-authority in
                 let nlen = if is-path then 5 else 10 in
-                if lt-u32 rem0 nlen then pack-dz-step qpack-err-buf-too-small pos txt-pos
+                if lt-u32 rem0 nlen then pack-dz-step err-buf-too-small pos txt-pos
                 else do
                   _nm <- (
                     if is-path then do
@@ -1917,24 +1919,24 @@ decode-zero-hol-tco in-addr pos in-len txt-addr txt-pos caps pairs-addr hcnt =
                       if lt-u32 (wrapping-shl-u32 enc-len 1) (saturating-sub-u32 txt-cap nend) then do
                         hr <- huff-dec-fast-tco in-addr vstart vend-in txt-addr nend 0
                         let herr = wrapping-u64-to-u8 (wrapping-shr-u64 hr 32)
-                        if ne-u8 herr qpack-ok then pack-dz-step herr pos txt-pos
+                        if ne-u8 herr ok then pack-dz-step herr pos txt-pos
                           else do
                             let vend = wrapping-u64-to-u32 hr
-                            _ <- qpack-pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos nlen nend (wrapping-sub-u32 vend nend))
-                            pack-dz-step qpack-ok vend-in vend
+                            _ <- pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos nlen nend (wrapping-sub-u32 vend nend))
+                            pack-dz-step ok vend-in vend
                       else
                         decode-zero-hol-one-slow in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr hcnt
                     else if gt-u32 enc-len (saturating-sub-u32 txt-cap nend) then
-                      pack-dz-step qpack-err-buf-too-small pos txt-pos
+                      pack-dz-step err-buf-too-small pos txt-pos
                     else do
                       _0 <- dma-copy-fast (wrapping-add-i64 txt-addr (u32-to-i64 nend)) (wrapping-add-i64 in-addr (u32-to-i64 vstart)) enc-len
                       let vend = wrapping-add-u32 nend enc-len
-                      _1 <- qpack-pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos nlen nend enc-len)
-                      pack-dz-step qpack-ok vend-in vend
+                      _1 <- pair-store pairs-addr hcnt (HeaderPair kh never-bit 0 txt-pos nlen nend enc-len)
+                      pack-dz-step ok vend-in vend
       else
         decode-zero-hol-one-slow in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr hcnt)
     let serr = wrapping-u64-to-u8 (wrapping-u128-to-u64 (wrapping-shr-u128 step 64))
-    if eq-u8 serr qpack-ok then
+    if eq-u8 serr ok then
         let slo = wrapping-u128-to-u64 step in
         let next-txt = wrapping-u64-to-u32 slo in
         let next-in = wrapping-u64-to-u32 (wrapping-shr-u64 slo 32) in
@@ -1944,7 +1946,7 @@ decode-zero-hol-tco in-addr pos in-len txt-addr txt-pos caps pairs-addr hcnt =
 
 -- Shared Zero-HOL field-line decode loop (strictly rejects any dynamic or post-base ref).
 #[no-alloc]
-decode-zero-hol-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] QpackDecodeResult
+decode-zero-hol-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] DecodeResult
 decode-zero-hol-loop in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr hcnt pairs-cap = do
   let caps = bit-or-u64 (wrapping-shl-u64 (u32-to-u64 pairs-cap) 32) (u32-to-u64 txt-cap)
   r <- decode-zero-hol-tco in-addr pos in-len txt-addr txt-pos caps pairs-addr hcnt
@@ -1952,178 +1954,178 @@ decode-zero-hol-loop in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr hcnt
   let out-txt = wrapping-u64-to-u32 lo
   let out-hcnt = wrapping-u64-to-u32 (wrapping-shr-u64 lo 32)
   let err = wrapping-u64-to-u8 (wrapping-u128-to-u64 (wrapping-shr-u128 r 64))
-  QpackDecodeResult out-hcnt out-txt 0 0 err 0 0 0
+  DecodeResult out-hcnt out-txt 0 0 err 0 0 0
 
 -- | Zero-HOL Fast Path Decoder (`max_table_cap == 0`, no dynamic table needed).
 -- Strictly rejects any non-zero Required Insert Count and any dynamic/post-base reference.
 #[no-alloc]
-qpack-decode-section-zero-hol: I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] QpackDecodeResult
-qpack-decode-section-zero-hol in-addr in-len txt-addr txt-cap pairs-addr pairs-cap =
+decode-section-zero-hol: I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] DecodeResult
+decode-section-zero-hol in-addr in-len txt-addr txt-cap pairs-addr pairs-cap =
   if both (ge-u32 in-len 2) (both (eq-u8 (raw-load-u8 in-addr) 0) (eq-u8 (raw-load-u8 (wrapping-add-i64 in-addr 1)) 0)) then
     decode-zero-hol-loop in-addr 2 in-len txt-addr 0 txt-cap pairs-addr 0 pairs-cap
   else do
-    pr <- qpack-decode-prefix in-addr 0 in-len 0 0
-    if ne-u8 pr.qp-err qpack-ok then
-        QpackDecodeResult 0 0 0 0 pr.qp-err 0 0 0
-      else if ne-u64 pr.qp-req-insert-count 0 then
-        QpackDecodeResult 0 0 pr.qp-req-insert-count pr.qp-base qpack-err-decompression-failed 0 0 0
+    pr <- decode-prefix in-addr 0 in-len 0 0
+    if ne-u8 pr.err ok then
+        DecodeResult 0 0 0 0 pr.err 0 0 0
+      else if ne-u64 pr.req-insert-count 0 then
+        DecodeResult 0 0 pr.req-insert-count pr.base err-decompression-failed 0 0 0
       else
-        decode-zero-hol-loop in-addr pr.qp-next in-len txt-addr 0 txt-cap pairs-addr 0 pairs-cap
+        decode-zero-hol-loop in-addr pr.next in-len txt-addr 0 txt-cap pairs-addr 0 pairs-cap
 
 -- Full field-section decode loop (static + dynamic relative + dynamic post-base).
 #[no-alloc]
 #[diverges]
-decode-section-loop: QpackDynamicTable -> U64 -> U64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] QpackDecodeResult
+decode-section-loop: DynamicTable -> U64 -> U64 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] DecodeResult
 decode-section-loop t ric base in-addr pos in-len txt-addr txt-pos txt-cap pairs-addr hcnt pairs-cap =
   if ge-u32 pos in-len then
-    QpackDecodeResult hcnt txt-pos ric base qpack-ok 0 0 0
+    DecodeResult hcnt txt-pos ric base ok 0 0 0
   else if ge-u32 hcnt pairs-cap then
-    QpackDecodeResult hcnt txt-pos ric base qpack-err-too-many-headers 0 0 0
+    DecodeResult hcnt txt-pos ric base err-too-many-headers 0 0 0
   else do
     b0 <- raw-load-u8 (wrapping-add-i64 in-addr (u32-to-i64 pos))
     if ne-u8 (bit-and-u8 b0 128) 0 then do
         -- 1 T Index(6+) : Indexed Field Line (static or dynamic relative)
         let is-static = ne-u8 (bit-and-u8 b0 64) 0
-        ir <- qpack-decode-int in-addr pos in-len 6
-        if ne-u8 ir.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
+        ir <- decode-int in-addr pos in-len 6
+        if ne-u8 ir.qi-err ok then DecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
           else if is-static then
-            if ge-u64 ir.qi-val 99 then QpackDecodeResult hcnt txt-pos ric base qpack-err-invalid-static-index 0 0 0
+            if ge-u64 ir.qi-val 99 then DecodeResult hcnt txt-pos ric base err-invalid-static-index 0 0 0
             else do
               let sidx = wrapping-u64-to-u8 ir.qi-val
-              nend <- qpack-static-write-name-dma sidx txt-addr txt-pos txt-cap
-              if gt-u32 nend txt-cap then QpackDecodeResult hcnt txt-pos ric base qpack-err-buf-too-small 0 0 0
+              nend <- static-write-name-dma sidx txt-addr txt-pos txt-cap
+              if gt-u32 nend txt-cap then DecodeResult hcnt txt-pos ric base err-buf-too-small 0 0 0
                 else do
-                  vend <- qpack-static-write-value-dma sidx txt-addr nend txt-cap
-                  if gt-u32 vend txt-cap then QpackDecodeResult hcnt txt-pos ric base qpack-err-buf-too-small 0 0 0
+                  vend <- static-write-value-dma sidx txt-addr nend txt-cap
+                  if gt-u32 vend txt-cap then DecodeResult hcnt txt-pos ric base err-buf-too-small 0 0 0
                     else do
-                      let kh = qpack-static-known-header sidx
+                      let kh = static-known-header sidx
                       let hp = HeaderPair kh 0 0 txt-pos (wrapping-sub-u32 nend txt-pos) nend (wrapping-sub-u32 vend nend)
-                      _ <- qpack-pair-store pairs-addr hcnt hp
+                      _ <- pair-store pairs-addr hcnt hp
                       decode-section-loop t ric base in-addr ir.qi-next in-len txt-addr vend txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
           else do
             ar <- resolve-dyn-rel t ric base ir.qi-val
-            if ne-u8 ar.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
+            if ne-u8 ar.qi-err ok then DecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
               else do
-                nr <- qpack-table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
-                if ne-u8 nr.qe-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
+                nr <- table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
+                if ne-u8 nr.qe-err ok then DecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
                   else do
-                    vr <- qpack-table-copy-val-abs t ar.qi-val txt-addr nr.qe-written txt-cap
-                    if ne-u8 vr.qe-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base vr.qe-err 0 0 0
+                    vr <- table-copy-val-abs t ar.qi-val txt-addr nr.qe-written txt-cap
+                    if ne-u8 vr.qe-err ok then DecodeResult hcnt txt-pos ric base vr.qe-err 0 0 0
                       else do
                         let nlen = wrapping-sub-u32 nr.qe-written txt-pos
                         let vlen = wrapping-sub-u32 vr.qe-written nr.qe-written
                         kh <- known-header-match-dma (wrapping-add-i64 txt-addr (u32-to-i64 txt-pos)) nlen
                         let hp = HeaderPair kh 0 0 txt-pos nlen nr.qe-written vlen
-                        _ <- qpack-pair-store pairs-addr hcnt hp
+                        _ <- pair-store pairs-addr hcnt hp
                         decode-section-loop t ric base in-addr ir.qi-next in-len txt-addr vr.qe-written txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
       else if ne-u8 (bit-and-u8 b0 64) 0 then do
         -- 0 1 N T NameIdx(4+) + Value(8) : Literal With Name Ref
         let never-bit = if ne-u8 (bit-and-u8 b0 32) 0 then 1 else 0
         let is-static = ne-u8 (bit-and-u8 b0 16) 0
-        ir <- qpack-decode-int in-addr pos in-len 4
-        if ne-u8 ir.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
+        ir <- decode-int in-addr pos in-len 4
+        if ne-u8 ir.qi-err ok then DecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
           else if is-static then
-            if ge-u64 ir.qi-val 99 then QpackDecodeResult hcnt txt-pos ric base qpack-err-invalid-static-index 0 0 0
+            if ge-u64 ir.qi-val 99 then DecodeResult hcnt txt-pos ric base err-invalid-static-index 0 0 0
             else do
               let sidx = wrapping-u64-to-u8 ir.qi-val
-              nend <- qpack-static-write-name-dma sidx txt-addr txt-pos txt-cap
-              if gt-u32 nend txt-cap then QpackDecodeResult hcnt txt-pos ric base qpack-err-buf-too-small 0 0 0
+              nend <- static-write-name-dma sidx txt-addr txt-pos txt-cap
+              if gt-u32 nend txt-cap then DecodeResult hcnt txt-pos ric base err-buf-too-small 0 0 0
                 else do
-                  vr <- qpack-decode-string in-addr ir.qi-next in-len 8 txt-addr nend txt-cap
-                  if ne-u8 vr.qs-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
+                  vr <- decode-string in-addr ir.qi-next in-len 8 txt-addr nend txt-cap
+                  if ne-u8 vr.qs-err ok then DecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
                     else do
                       let vend = wrapping-add-u32 nend vr.qs-out-len
-                      let kh = qpack-static-known-header sidx
+                      let kh = static-known-header sidx
                       let hp = HeaderPair kh never-bit 0 txt-pos (wrapping-sub-u32 nend txt-pos) nend vr.qs-out-len
-                      _ <- qpack-pair-store pairs-addr hcnt hp
+                      _ <- pair-store pairs-addr hcnt hp
                       decode-section-loop t ric base in-addr vr.qs-next in-len txt-addr vend txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
           else do
             ar <- resolve-dyn-rel t ric base ir.qi-val
-            if ne-u8 ar.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
+            if ne-u8 ar.qi-err ok then DecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
               else do
-                nr <- qpack-table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
-                if ne-u8 nr.qe-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
+                nr <- table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
+                if ne-u8 nr.qe-err ok then DecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
                   else do
-                    vr <- qpack-decode-string in-addr ir.qi-next in-len 8 txt-addr nr.qe-written txt-cap
-                    if ne-u8 vr.qs-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
+                    vr <- decode-string in-addr ir.qi-next in-len 8 txt-addr nr.qe-written txt-cap
+                    if ne-u8 vr.qs-err ok then DecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
                       else do
                         let nlen = wrapping-sub-u32 nr.qe-written txt-pos
                         let vend = wrapping-add-u32 nr.qe-written vr.qs-out-len
                         kh <- known-header-match-dma (wrapping-add-i64 txt-addr (u32-to-i64 txt-pos)) nlen
                         let hp = HeaderPair kh never-bit 0 txt-pos nlen nr.qe-written vr.qs-out-len
-                        _ <- qpack-pair-store pairs-addr hcnt hp
+                        _ <- pair-store pairs-addr hcnt hp
                         decode-section-loop t ric base in-addr vr.qs-next in-len txt-addr vend txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
       else if ne-u8 (bit-and-u8 b0 32) 0 then do
         -- 0 0 1 N H NameLen(3+) + Name + Value(8) : Literal With Literal Name
         let never-bit = if ne-u8 (bit-and-u8 b0 16) 0 then 1 else 0
-        nr <- qpack-decode-string in-addr pos in-len 4 txt-addr txt-pos txt-cap
-        if ne-u8 nr.qs-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base nr.qs-err 0 0 0
+        nr <- decode-string in-addr pos in-len 4 txt-addr txt-pos txt-cap
+        if ne-u8 nr.qs-err ok then DecodeResult hcnt txt-pos ric base nr.qs-err 0 0 0
           else do
             let nend = wrapping-add-u32 txt-pos nr.qs-out-len
-            vr <- qpack-decode-string in-addr nr.qs-next in-len 8 txt-addr nend txt-cap
-            if ne-u8 vr.qs-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
+            vr <- decode-string in-addr nr.qs-next in-len 8 txt-addr nend txt-cap
+            if ne-u8 vr.qs-err ok then DecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
               else do
                 let vend = wrapping-add-u32 nend vr.qs-out-len
                 kh <- known-header-match-dma (wrapping-add-i64 txt-addr (u32-to-i64 txt-pos)) nr.qs-out-len
                 let hp = HeaderPair kh never-bit 0 txt-pos nr.qs-out-len nend vr.qs-out-len
-                _ <- qpack-pair-store pairs-addr hcnt hp
+                _ <- pair-store pairs-addr hcnt hp
                 decode-section-loop t ric base in-addr vr.qs-next in-len txt-addr vend txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
       else if ne-u8 (bit-and-u8 b0 16) 0 then do
         -- 0 0 0 1 Index(4+) : Indexed Field Line With Post-Base Index
-        ir <- qpack-decode-int in-addr pos in-len 4
-        if ne-u8 ir.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
+        ir <- decode-int in-addr pos in-len 4
+        if ne-u8 ir.qi-err ok then DecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
           else do
             ar <- resolve-dyn-post-base t ric base ir.qi-val
-            if ne-u8 ar.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
+            if ne-u8 ar.qi-err ok then DecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
               else do
-                nr <- qpack-table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
-                if ne-u8 nr.qe-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
+                nr <- table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
+                if ne-u8 nr.qe-err ok then DecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
                   else do
-                    vr <- qpack-table-copy-val-abs t ar.qi-val txt-addr nr.qe-written txt-cap
-                    if ne-u8 vr.qe-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base vr.qe-err 0 0 0
+                    vr <- table-copy-val-abs t ar.qi-val txt-addr nr.qe-written txt-cap
+                    if ne-u8 vr.qe-err ok then DecodeResult hcnt txt-pos ric base vr.qe-err 0 0 0
                       else do
                         let nlen = wrapping-sub-u32 nr.qe-written txt-pos
                         let vlen = wrapping-sub-u32 vr.qe-written nr.qe-written
                         kh <- known-header-match-dma (wrapping-add-i64 txt-addr (u32-to-i64 txt-pos)) nlen
                         let hp = HeaderPair kh 0 0 txt-pos nlen nr.qe-written vlen
-                        _ <- qpack-pair-store pairs-addr hcnt hp
+                        _ <- pair-store pairs-addr hcnt hp
                         decode-section-loop t ric base in-addr ir.qi-next in-len txt-addr vr.qe-written txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
       else do
         -- 0 0 0 0 N NameIdx(3+) + Value(8) : Literal With Post-Base Name Ref
         let never-bit = if ne-u8 (bit-and-u8 b0 8) 0 then 1 else 0
-        ir <- qpack-decode-int in-addr pos in-len 3
-        if ne-u8 ir.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
+        ir <- decode-int in-addr pos in-len 3
+        if ne-u8 ir.qi-err ok then DecodeResult hcnt txt-pos ric base ir.qi-err 0 0 0
           else do
             ar <- resolve-dyn-post-base t ric base ir.qi-val
-            if ne-u8 ar.qi-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
+            if ne-u8 ar.qi-err ok then DecodeResult hcnt txt-pos ric base ar.qi-err 0 0 0
               else do
-                nr <- qpack-table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
-                if ne-u8 nr.qe-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
+                nr <- table-copy-name-abs t ar.qi-val txt-addr txt-pos txt-cap
+                if ne-u8 nr.qe-err ok then DecodeResult hcnt txt-pos ric base nr.qe-err 0 0 0
                   else do
-                    vr <- qpack-decode-string in-addr ir.qi-next in-len 8 txt-addr nr.qe-written txt-cap
-                    if ne-u8 vr.qs-err qpack-ok then QpackDecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
+                    vr <- decode-string in-addr ir.qi-next in-len 8 txt-addr nr.qe-written txt-cap
+                    if ne-u8 vr.qs-err ok then DecodeResult hcnt txt-pos ric base vr.qs-err 0 0 0
                       else do
                         let nlen = wrapping-sub-u32 nr.qe-written txt-pos
                         let vend = wrapping-add-u32 nr.qe-written vr.qs-out-len
                         kh <- known-header-match-dma (wrapping-add-i64 txt-addr (u32-to-i64 txt-pos)) nlen
                         let hp = HeaderPair kh never-bit 0 txt-pos nlen nr.qe-written vr.qs-out-len
-                        _ <- qpack-pair-store pairs-addr hcnt hp
+                        _ <- pair-store pairs-addr hcnt hp
                         decode-section-loop t ric base in-addr vr.qs-next in-len txt-addr vend txt-cap pairs-addr (wrapping-add-u32 hcnt 1) pairs-cap
 
 -- | Decode a complete RFC 9204 encoded field section against `table` (supporting both
 -- `max_table_cap == 0` Zero-HOL and bounded dynamic table with relative & post-base indexing).
 -- Returns `qpack-err-blocked` if `Required Insert Count > table.insert-count`.
 #[no-alloc]
-qpack-decode-section: QpackDynamicTable -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] QpackDecodeResult
-qpack-decode-section t in-addr in-len txt-addr txt-cap pairs-addr pairs-cap = do
-  max-cap <- qpack-table-max-cap t
-  ins <- qpack-table-insert-count t
-  pr <- qpack-decode-prefix in-addr 0 in-len max-cap ins
-  if ne-u8 pr.qp-err qpack-ok then
-      QpackDecodeResult 0 0 0 0 pr.qp-err 0 0 0
-    else if both (ne-u64 pr.qp-req-insert-count 0) (eq-u64 max-cap 0) then
-      QpackDecodeResult 0 0 pr.qp-req-insert-count pr.qp-base qpack-err-decompression-failed 0 0 0
-    else if gt-u64 pr.qp-req-insert-count ins then
-      QpackDecodeResult 0 0 pr.qp-req-insert-count pr.qp-base qpack-err-blocked 0 0 0
+decode-section: DynamicTable -> I64 -> U32 -> I64 -> U32 -> I64 -> U32 -> [MVar] DecodeResult
+decode-section t in-addr in-len txt-addr txt-cap pairs-addr pairs-cap = do
+  max-cap <- table-max-cap t
+  ins <- table-insert-count t
+  pr <- decode-prefix in-addr 0 in-len max-cap ins
+  if ne-u8 pr.err ok then
+      DecodeResult 0 0 0 0 pr.err 0 0 0
+    else if both (ne-u64 pr.req-insert-count 0) (eq-u64 max-cap 0) then
+      DecodeResult 0 0 pr.req-insert-count pr.base err-decompression-failed 0 0 0
+    else if gt-u64 pr.req-insert-count ins then
+      DecodeResult 0 0 pr.req-insert-count pr.base err-blocked 0 0 0
     else
-      decode-section-loop t pr.qp-req-insert-count pr.qp-base in-addr pr.qp-next in-len txt-addr 0 txt-cap pairs-addr 0 pairs-cap
+      decode-section-loop t pr.req-insert-count pr.base in-addr pr.next in-len txt-addr 0 txt-cap pairs-addr 0 pairs-cap

@@ -25,7 +25,7 @@ export mt-ok, mt-err-full, mt-err-frozen, mt-err-invalid
 export mt-status-found, mt-status-not-found, mt-status-tombstone, mt-status-invalid
 
 -- Unboxed POD handle, lookup result, and ordered iterator
-export LsmMemTable (..), LsmMemLookup (..), LsmMemIter (..)
+export Table (..), Lookup (..), Iter (..)
 export memtable-invalid, memtable-is-valid
 export memtable-new, memtable-new-seeded, memtable-destroy, memtable-reset
 
@@ -196,14 +196,14 @@ mt-status-invalid = 3
 
 -- | 8-byte POD handle to a 4 KiB-aligned DMA-backed ordered MemTable.
 #[repr(C, value)]
-data LsmMemTable = {
+data Table = {
   -- | Base address of the 4 KiB-aligned DMA slab (`0` = invalid).
   mt-slab-addr: I64,
 
 }
 -- | 32-byte POD result of a zero-allocation snapshot MemTable point lookup.
 #[repr(C, value)]
-data LsmMemLookup = {
+data Lookup = {
   -- | Lookup status (`mt-status-found`, `mt-status-not-found`, `mt-status-tombstone`, `mt-status-invalid`).
   ml-status: U32,
   -- | Byte length of the matched value (`0` for tombstones or misses).
@@ -220,7 +220,7 @@ data LsmMemLookup = {
 }
 -- | 16-byte POD ordered range-scan cursor over an `LsmMemTable`.
 #[repr(C, value)]
-data LsmMemIter = {
+data Iter = {
   -- | Base address of the owning MemTable DMA slab (`0` = invalid).
   mi-slab-addr: I64,
   -- | Byte offset of the current skiplist node inside the DMA slab (`mt-invalid-off` when exhausted).
@@ -377,13 +377,13 @@ cmp-node-target slab off key-addr key-len target-seq = do
 -- | Construct an invalid sentinel `LsmMemTable`.
 #[inline(always)]
 #[no-alloc]
-memtable-invalid: Unit -> LsmMemTable
-memtable-invalid _ = LsmMemTable 0
+memtable-invalid: Unit -> Table
+memtable-invalid _ = Table 0
 
 -- | Return `True` iff `mt` points to a live DMA slab.
 #[inline(always)]
 #[no-alloc]
-memtable-is-valid: LsmMemTable -> [MVar] Bool
+memtable-is-valid: Table -> [MVar] Bool
 memtable-is-valid mt =
   if eq-i64 mt.mt-slab-addr 0 then na-false
   else eq-u32 (raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 28)) 0
@@ -402,7 +402,7 @@ init-head-links slab lvl =
 -- | Allocate a 4 KiB-aligned DMA-backed ordered `LsmMemTable` with byte
 -- capacity `cap-bytes` (rounded up to 4 KiB, minimum `16384` bytes) and
 -- deterministic skiplist PRNG `seed`.
-memtable-new-seeded: U32 -> U64 -> [IO, MVar] LsmMemTable
+memtable-new-seeded: U32 -> U64 -> [IO, MVar] Table
 memtable-new-seeded cap-bytes seed = do
   let want = if lt-u32 cap-bytes mt-min-slab-bytes then mt-min-slab-bytes else cap-bytes
   let aligned-u64 = bit-and-u64 (wrapping-add-u64 (u32-to-u64 want) 4095) (bit-not-u64 4095)
@@ -426,15 +426,15 @@ memtable-new-seeded cap-bytes seed = do
       _ <- raw-store-u64 (wrapping-add-i64 slab 56) s
       _ <- raw-store-u64 (wrapping-add-i64 slab 160) s
       _ <- init-head-links slab 0
-      LsmMemTable slab
+      Table slab
 
 -- | Allocate a 4 KiB-aligned DMA-backed ordered `LsmMemTable` with byte
 -- capacity `cap-bytes` and default deterministic PRNG seed.
-memtable-new: U32 -> [IO, MVar] LsmMemTable
+memtable-new: U32 -> [IO, MVar] Table
 memtable-new cap-bytes = memtable-new-seeded cap-bytes 0x534B49504C495354
 
 -- | Unmap the DMA slab backing `mt`. Idempotent and safe on invalid handles.
-memtable-destroy: LsmMemTable -> [IO, MVar] Unit
+memtable-destroy: Table -> [IO, MVar] Unit
 memtable-destroy mt =
   let slab = mt.mt-slab-addr in
   if eq-i64 slab 0 then ()
@@ -448,7 +448,7 @@ memtable-destroy mt =
 -- | Reset `mt` to an empty mutable MemTable in O(1) without releasing its
 -- DMA slab (`#[no-alloc]`). Ideal for recycling flushed immutable MemTables.
 #[no-alloc]
-memtable-reset: LsmMemTable -> [MVar] Unit
+memtable-reset: Table -> [MVar] Unit
 memtable-reset mt =
   let slab = mt.mt-slab-addr in
   if not (memtable-is-valid mt) then ()
@@ -468,7 +468,7 @@ memtable-reset mt =
 -- Subsequent writes to a frozen MemTable return `mt-err-frozen`.
 #[inline(always)]
 #[no-alloc]
-memtable-freeze: LsmMemTable -> [MVar] Unit
+memtable-freeze: Table -> [MVar] Unit
 memtable-freeze mt =
   if memtable-is-valid mt then
     raw-store-u32 (wrapping-add-i64 mt.mt-slab-addr 24) 1
@@ -477,7 +477,7 @@ memtable-freeze mt =
 -- | Return `True` iff `mt` has been frozen into immutable state (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-is-frozen: LsmMemTable -> [MVar] Bool
+memtable-is-frozen: Table -> [MVar] Bool
 memtable-is-frozen mt =
   if not (memtable-is-valid mt) then na-false
   else ne-u32 (raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 24)) 0
@@ -485,42 +485,42 @@ memtable-is-frozen mt =
 -- | Return the approximate byte size of entries stored in `mt` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-approx-bytes: LsmMemTable -> [MVar] U64
+memtable-approx-bytes: Table -> [MVar] U64
 memtable-approx-bytes mt =
   if memtable-is-valid mt then raw-load-u64 (wrapping-add-i64 mt.mt-slab-addr 32) else 0
 
 -- | Return the current DMA arena bump cursor offset in bytes (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-arena-used: LsmMemTable -> [MVar] U32
+memtable-arena-used: Table -> [MVar] U32
 memtable-arena-used mt =
   if memtable-is-valid mt then raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 12) else 0
 
 -- | Return total byte capacity of `mt`'s DMA slab (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-capacity: LsmMemTable -> [MVar] U32
+memtable-capacity: Table -> [MVar] U32
 memtable-capacity mt =
   if memtable-is-valid mt then raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 8) else 0
 
 -- | Return total number of versioned entries stored in `mt` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-count: LsmMemTable -> [MVar] U32
+memtable-count: Table -> [MVar] U32
 memtable-count mt =
   if memtable-is-valid mt then raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 16) else 0
 
 -- | Return the smallest MVCC `seq-no` inserted into `mt` (`0` if empty, `#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-min-seq: LsmMemTable -> [MVar] U64
+memtable-min-seq: Table -> [MVar] U64
 memtable-min-seq mt =
   if memtable-is-valid mt then raw-load-u64 (wrapping-add-i64 mt.mt-slab-addr 48) else 0
 
 -- | Return the highest MVCC `seq-no` inserted into `mt` (`0` if empty, `#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-max-seq: LsmMemTable -> [MVar] U64
+memtable-max-seq: Table -> [MVar] U64
 memtable-max-seq mt =
   if memtable-is-valid mt then raw-load-u64 (wrapping-add-i64 mt.mt-slab-addr 40) else 0
 
@@ -603,7 +603,7 @@ init-new-levels slab lvl height =
 -- `(key ASC, seq-no DESC)` order with zero heap allocation (`#[no-alloc]`).
 -- Returns `mt-ok` (`0`), `mt-err-full` (`1`), `mt-err-frozen` (`2`), or `mt-err-invalid` (`3`).
 #[no-alloc]
-memtable-insert-raw: LsmMemTable -> I64 -> U32 -> I64 -> U32 -> U64 -> U8 -> [MVar] U32
+memtable-insert-raw: Table -> I64 -> U32 -> I64 -> U32 -> U64 -> U8 -> [MVar] U32
 memtable-insert-raw mt key-addr key-len val-addr val-len seq-no is-tombstone =
   if not (memtable-is-valid mt) then mt-err-invalid
   else if memtable-is-frozen mt then mt-err-frozen
@@ -664,14 +664,14 @@ memtable-insert-raw mt key-addr key-len val-addr val-len seq-no is-tombstone =
 -- | Insert a live `(key, value, seq-no)` entry into `mt` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-put-raw: LsmMemTable -> I64 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
+memtable-put-raw: Table -> I64 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
 memtable-put-raw mt key-addr key-len val-addr val-len seq-no =
   memtable-insert-raw mt key-addr key-len val-addr val-len seq-no 0
 
 -- | Insert a deletion tombstone `(key, seq-no)` into `mt` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-delete-raw: LsmMemTable -> I64 -> U32 -> U64 -> [MVar] U32
+memtable-delete-raw: Table -> I64 -> U32 -> U64 -> [MVar] U32
 memtable-delete-raw mt key-addr key-len seq-no =
   memtable-insert-raw mt key-addr key-len 0 0 seq-no 1
 
@@ -690,32 +690,32 @@ seek-ge-loop slab cur lvl key-addr key-len target-seq = do
 -- (`seq-no <= read-seq`, highest sequence number wins) with zero heap
 -- allocations (`#[no-alloc]`).
 #[no-alloc]
-memtable-get-raw: LsmMemTable -> I64 -> U32 -> U64 -> [MVar] LsmMemLookup
+memtable-get-raw: Table -> I64 -> U32 -> U64 -> [MVar] Lookup
 memtable-get-raw mt key-addr key-len read-seq =
-  if not (memtable-is-valid mt) then LsmMemLookup mt-status-invalid 0 0 0 0 0
+  if not (memtable-is-valid mt) then Lookup mt-status-invalid 0 0 0 0 0
   else do
     let slab = mt.mt-slab-addr
     cur-max-lvl <- raw-load-u32 (wrapping-add-i64 slab 20)
     let top-lvl = if gt-u32 cur-max-lvl 0 then wrapping-sub-u32 cur-max-lvl 1 else 0
     cand <- seek-ge-loop slab mt-invalid-off top-lvl key-addr key-len read-seq
     case eq-u32 cand mt-invalid-off of
-      True -> LsmMemLookup mt-status-not-found 0 0 0 0 0
+      True -> Lookup mt-status-not-found 0 0 0 0 0
       False -> do
         cand-kaddr <- node-key-addr slab cand
         cand-klen <- node-key-len slab cand
         ck <- cmp-bytes-dma cand-kaddr cand-klen key-addr key-len
         case ne-i32 ck 0 of
-          True -> LsmMemLookup mt-status-not-found 0 0 0 0 0
+          True -> Lookup mt-status-not-found 0 0 0 0 0
           False -> do
             rtomb <- node-tomb slab cand
             let tomb = u8-to-u32 rtomb
             seq <- node-seq slab cand
             case ne-u32 tomb 0 of
-              True -> LsmMemLookup mt-status-tombstone 0 0 seq 1 0
+              True -> Lookup mt-status-tombstone 0 0 seq 1 0
               False -> do
                 vlen <- node-val-len slab cand
                 vaddr <- node-val-addr slab cand
-                LsmMemLookup mt-status-found vlen vaddr seq 0 0
+                Lookup mt-status-found vlen vaddr seq 0 0
 
 -- =========================================================================
 -- 5. Zero-Allocation Range Scan Iterator (`LsmMemIter`)
@@ -724,13 +724,13 @@ memtable-get-raw mt key-addr key-len read-seq =
 -- | Construct an invalid/exhausted `LsmMemIter`.
 #[inline(always)]
 #[no-alloc]
-memtable-iter-invalid: Unit -> LsmMemIter
-memtable-iter-invalid _ = LsmMemIter 0 mt-invalid-off 0
+memtable-iter-invalid: Unit -> Iter
+memtable-iter-invalid _ = Iter 0 mt-invalid-off 0
 
 -- | Return `True` iff `it` points to a valid MemTable entry (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-valid: LsmMemIter -> Bool
+memtable-iter-valid: Iter -> Bool
 memtable-iter-valid it =
   na-and (ne-u32 it.mi-valid 0) (ne-u32 it.mi-node-off mt-invalid-off)
 
@@ -738,20 +738,20 @@ memtable-iter-valid it =
 -- in `mt` (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-first: LsmMemTable -> [MVar] LsmMemIter
+memtable-iter-first: Table -> [MVar] Iter
 memtable-iter-first mt =
   if not (memtable-is-valid mt) then memtable-iter-invalid ()
   else do
     let slab = mt.mt-slab-addr
     first <- get-forward slab mt-invalid-off 0
     case eq-u32 first mt-invalid-off of
-      True -> LsmMemIter slab mt-invalid-off 0
-      False -> LsmMemIter slab first 1
+      True -> Iter slab mt-invalid-off 0
+      False -> Iter slab first 1
 
 -- | Position a range-scan iterator at the first entry `>= (key, read-seq)`
 -- in `(key ASC, seq DESC)` order in O(log N) time (`#[no-alloc]`).
 #[no-alloc]
-memtable-iter-seek-raw: LsmMemTable -> I64 -> U32 -> U64 -> [MVar] LsmMemIter
+memtable-iter-seek-raw: Table -> I64 -> U32 -> U64 -> [MVar] Iter
 memtable-iter-seek-raw mt key-addr key-len read-seq =
   if not (memtable-is-valid mt) then memtable-iter-invalid ()
   else do
@@ -760,59 +760,59 @@ memtable-iter-seek-raw mt key-addr key-len read-seq =
     let top-lvl = if gt-u32 cur-max-lvl 0 then wrapping-sub-u32 cur-max-lvl 1 else 0
     cand <- seek-ge-loop slab mt-invalid-off top-lvl key-addr key-len read-seq
     case eq-u32 cand mt-invalid-off of
-      True -> LsmMemIter slab mt-invalid-off 0
-      False -> LsmMemIter slab cand 1
+      True -> Iter slab mt-invalid-off 0
+      False -> Iter slab cand 1
 
 -- | Advance `it` to the next entry in sorted `(key ASC, seq DESC)` order (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-next: LsmMemIter -> [MVar] LsmMemIter
+memtable-iter-next: Iter -> [MVar] Iter
 memtable-iter-next it =
-  if not (memtable-iter-valid it) then LsmMemIter it.mi-slab-addr mt-invalid-off 0
+  if not (memtable-iter-valid it) then Iter it.mi-slab-addr mt-invalid-off 0
   else do
     nxt <- get-forward it.mi-slab-addr it.mi-node-off 0
     case eq-u32 nxt mt-invalid-off of
-      True -> LsmMemIter it.mi-slab-addr mt-invalid-off 0
-      False -> LsmMemIter it.mi-slab-addr nxt 1
+      True -> Iter it.mi-slab-addr mt-invalid-off 0
+      False -> Iter it.mi-slab-addr nxt 1
 
 -- | Return the raw DMA pointer to the current entry's key bytes (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-key-addr: LsmMemIter -> [MVar] I64
+memtable-iter-key-addr: Iter -> [MVar] I64
 memtable-iter-key-addr it =
   if memtable-iter-valid it then node-key-addr it.mi-slab-addr it.mi-node-off else 0
 
 -- | Return the byte length of the current entry's key (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-key-len: LsmMemIter -> [MVar] U32
+memtable-iter-key-len: Iter -> [MVar] U32
 memtable-iter-key-len it =
   if memtable-iter-valid it then node-key-len it.mi-slab-addr it.mi-node-off else 0
 
 -- | Return the raw DMA pointer to the current entry's value bytes (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-val-addr: LsmMemIter -> [MVar] I64
+memtable-iter-val-addr: Iter -> [MVar] I64
 memtable-iter-val-addr it =
   if memtable-iter-valid it then node-val-addr it.mi-slab-addr it.mi-node-off else 0
 
 -- | Return the byte length of the current entry's value (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-val-len: LsmMemIter -> [MVar] U32
+memtable-iter-val-len: Iter -> [MVar] U32
 memtable-iter-val-len it =
   if memtable-iter-valid it then node-val-len it.mi-slab-addr it.mi-node-off else 0
 
 -- | Return the 64-bit MVCC sequence number of the current entry (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-seq: LsmMemIter -> [MVar] U64
+memtable-iter-seq: Iter -> [MVar] U64
 memtable-iter-seq it =
   if memtable-iter-valid it then node-seq it.mi-slab-addr it.mi-node-off else 0
 
 -- | Return the tombstone flag (`0` = live, `1` = tombstone) of the current entry (`#[no-alloc]`).
 #[inline(always)]
 #[no-alloc]
-memtable-iter-is-tombstone: LsmMemIter -> [MVar] U8
+memtable-iter-is-tombstone: Iter -> [MVar] U8
 memtable-iter-is-tombstone it =
   if memtable-iter-valid it then node-tomb it.mi-slab-addr it.mi-node-off else 0

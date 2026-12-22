@@ -5212,7 +5212,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         }
                         return C::Global(uid, Vec::new());
                     }
-                    if g.as_str() == "effect/channel.channel-new" {
+                    if g.as_str() == "effect/channel.new" {
                         let unit_name = format!("$stdlibChannelNewUnique${:?}", v[0]);
                         let uid = GlobalId::from_interned(unit_name.into());
                         let mut extra = cx.extra_fns.borrow_mut();

@@ -2,53 +2,58 @@
 -- starts with its element count. The other members follow in schema order.
 -- A value needs a comma only after a list count or another list element;
 -- record fields supply their own comma and suppress it for their value.
+import data/mutable/var as var
+import data/bytes-builder as bytes-builder
 import data/bool
-import data/bytes-builder
+import data/bytes-builder (BytesBuilder, push-u8, push-bytes, push-i64-dec, finish)
 import data/mutable (run-mut)
-import data/mutable/var
+import data/mutable/var (Var, read, write, modify)
 import data/result (Result, Ok, Err)
 import data/serde
 import data/string
 import effect/throw (Throw, throw, try-result)
 import relation/eq
-import text/json/value
+import text/json/value (
+  error-message, quote, lex-start, LexEnd, LexToken, LexFailure, JsonLexeme, lexeme-tag, lexeme-string,
+  lexeme-int64, LexTag, JsonLexNull, JsonLexTrue, JsonLexFalse, JsonLexArrayStart, JsonLexArrayEnd,
+  JsonLexObjectStart, JsonLexObjectEnd, JsonLexColon, JsonLexComma, lex-read)
 
-export encode-json, decode-json-with, decode-json, json-sink, json-source
+export encode, decode-with, decode, sink, source
 
 prefix: BytesBuilder %1 -> Bool -> BytesBuilder
-prefix b comma = if comma then bb-push-u8 b 44 else b
+prefix b comma = if comma then push-u8 b 44 else b
 
 literal: forall (r: Region). Var r (BytesBuilder, Bool) -> Bytes -> [Mut r] Unit
-literal out bytes = var-modify out (\state -> case state of
-  (b, comma) -> (bb-push-bytes (prefix b comma) bytes, True))
+literal out bytes = modify out (\state -> case state of
+  (b, comma) -> (push-bytes (prefix b comma) bytes, True))
 
 number: forall (r: Region). Var r (BytesBuilder, Bool) -> I64 -> [Mut r] Unit
-number out n = var-modify out (\state -> case state of
-  (b, comma) -> (bb-push-i64-dec (prefix b comma) n, True))
+number out n = modify out (\state -> case state of
+  (b, comma) -> (push-i64-dec (prefix b comma) n, True))
 
 begin-list: forall (r: Region). Var r (BytesBuilder, Bool) -> I64 -> [Mut r] Unit
-begin-list out n = var-modify out (\state -> case state of
-  (b, comma) -> (bb-push-i64-dec (bb-push-u8 (prefix b comma) 91) n, True))
+begin-list out n = modify out (\state -> case state of
+  (b, comma) -> (push-i64-dec (push-u8 (prefix b comma) 91) n, True))
 
 begin-record: forall (r: Region). Var r (BytesBuilder, Bool) -> I64 -> [Mut r] Unit
-begin-record out tag = var-modify out (\state -> case state of
-  (b, comma) -> (bb-push-i64-dec (bb-push-bytes (prefix b comma) (to-bytes "{\"$tag\":")) tag, True))
+begin-record out tag = modify out (\state -> case state of
+  (b, comma) -> (push-i64-dec (push-bytes (prefix b comma) (to-bytes "{\"$tag\":")) tag, True))
 
 field: forall (r: Region). Var r (BytesBuilder, Bool) -> String -> [Mut r] Unit
-field out name = var-modify out (\state -> case state of
-  (b, _) -> (bb-push-u8 (bb-push-bytes (bb-push-u8 b 44) (json-quote name False)) 58, False))
+field out name = modify out (\state -> case state of
+  (b, _) -> (push-u8 (push-bytes (push-u8 b 44) (quote name False)) 58, False))
 
 close: forall (r: Region). Var r (BytesBuilder, Bool) -> U8 -> [Mut r] Unit
-close out byte = var-modify out (\state -> case state of
-  (b, _) -> (bb-push-u8 b byte, True))
+close out byte = modify out (\state -> case state of
+  (b, _) -> (push-u8 b byte, True))
 
-json-sink: forall (r: Region). Var r (BytesBuilder, Bool) -> SerSink r String
-json-sink out = SerSink {
+sink: forall (r: Region). Var r (BytesBuilder, Bool) -> SerSink r String
+sink out = SerSink {
   ser-error = \message -> throw message,
   ser-unit = \_ -> literal out (to-bytes "null"),
   ser-bool = \x -> literal out (to-bytes (if x then "true" else "false")),
   ser-i64 = \x -> number out x,
-  ser-string = \s -> literal out (json-quote s False),
+  ser-string = \s -> literal out (quote s False),
   ser-list-begin = \x -> begin-list out x,
   ser-list-end = \_ -> close out 93,
   ser-record-begin = \x -> begin-record out x,
@@ -56,28 +61,28 @@ json-sink out = SerSink {
   ser-record-end = \_ -> close out 125,
 }
 
-encode-json: forall a. Serialize a => a -> Result String Bytes
-encode-json value = run-mut (try-result (do
-  out <- var-new (bb-new (), False)
-  serialize-into (json-sink out) value
-  state <- var-read out
+encode: forall a. Serialize a => a -> Result String Bytes
+encode value = run-mut (try-result (do
+  out <- var/new (bytes-builder/new (), False)
+  serialize-into (sink out) value
+  state <- read out
   case state of
-    (b, _) -> pure (bb-finish b)))
+    (b, _) -> pure (finish b)))
 
 next-token: forall (r: Region). Bytes -> Var r Nat -> [Mut r, Throw String] JsonLexeme
 next-token bytes pos = do
-  at <- var-read pos
-  case json-lex-read json-lex-start bytes at 0 True of
-    JsonLexToken token end -> do
-      var-write pos end
+  at <- read pos
+  case lex-read lex-start bytes at 0 True of
+    LexToken token end -> do
+      write pos end
       pure token
-    JsonLexFailure err _ -> throw (json-error-message err)
+    LexFailure err _ -> throw (error-message err)
     _ -> throw "unexpected end of JSON"
 
-expect: forall (r: Region). Bytes -> Var r Nat -> JsonLexTag -> [Mut r, Throw String] Unit
+expect: forall (r: Region). Bytes -> Var r Nat -> LexTag -> [Mut r, Throw String] Unit
 expect bytes pos expected = do
   token <- next-token bytes pos
-  case (expected, json-lexeme-tag token) of
+  case (expected, lexeme-tag token) of
     (JsonLexNull, JsonLexNull) -> pure ()
     (JsonLexArrayStart, JsonLexArrayStart) -> pure ()
     (JsonLexArrayEnd, JsonLexArrayEnd) -> pure ()
@@ -90,49 +95,49 @@ expect bytes pos expected = do
 read-number: forall (r: Region). Bytes -> Var r Nat -> [Mut r, Throw String] I64
 read-number bytes pos = do
   token <- next-token bytes pos
-  case json-lexeme-int64 bytes token of
+  case lexeme-int64 bytes token of
     Ok n -> pure n
-    Err err -> throw (json-error-message err)
+    Err err -> throw (error-message err)
 
 read-text: forall (r: Region). Bytes -> Var r Nat -> [Mut r, Throw String] String
 read-text bytes pos = do
   token <- next-token bytes pos
-  case json-lexeme-string bytes token of
+  case lexeme-string bytes token of
     Ok text -> pure text
-    Err err -> throw (json-error-message err)
+    Err err -> throw (error-message err)
 
 read-field: forall (r: Region). Bytes -> Var r Nat -> Var r Bool -> String -> [Mut r, Throw String] Bool
 read-field bytes pos comma name = do
-  at <- var-read pos
+  at <- read pos
   token <- next-token bytes pos
-  case json-lexeme-tag token of
+  case lexeme-tag token of
     JsonLexComma -> do
       actual <- read-text bytes pos
       if actual == name then (do
         expect bytes pos JsonLexColon
-        var-write comma False
+        write comma False
         pure True) else (do
-        var-write pos at
+        write pos at
         pure False)
     JsonLexObjectEnd -> do
-      var-write pos at
+      write pos at
       pure False
     _ -> throw "expected JSON member"
 
 before-value: forall (r: Region). Bytes -> Var r Nat -> Var r Bool -> [Mut r, Throw String] Unit
 before-value bytes pos comma = do
-  needed <- var-swap comma True
+  needed <- var/swap comma True
   if needed then expect bytes pos JsonLexComma else pure ()
 
-json-source: forall (r: Region). Bytes -> Var r Nat -> Var r Bool -> DeSource r String
-json-source bytes pos comma = DeSource {
+source: forall (r: Region). Bytes -> Var r Nat -> Var r Bool -> DeSource r String
+source bytes pos comma = DeSource {
   de-unit = \_ -> (do
     before-value bytes pos comma
     expect bytes pos JsonLexNull),
   de-bool = \_ -> (do
     before-value bytes pos comma
     token <- next-token bytes pos
-    case json-lexeme-tag token of
+    case lexeme-tag token of
       JsonLexTrue -> pure True
       JsonLexFalse -> pure False
       _ -> throw "expected JSON boolean"),
@@ -160,15 +165,15 @@ json-source bytes pos comma = DeSource {
   de-attachment = \_ -> throw "unregistered trace payload",
 }
 
-decode-json: forall a. Deserialize a => Bytes -> Result String a
-decode-json bytes = decode-json-with empty-registry bytes
+decode: forall a. Deserialize a => Bytes -> Result String a
+decode bytes = decode-with empty-registry bytes
 
-decode-json-with: forall a. Deserialize a => TypeRegistry -> Bytes -> Result String a
-decode-json-with registry bytes = run-mut (try-result (do
-  pos <- var-new (0: Nat)
-  comma <- var-new False
-  value <- deserialize-from (with-registry registry (json-source bytes pos comma))
-  end <- var-read pos
-  case json-lex-read json-lex-start bytes end 0 True of
-    JsonLexEnd _ -> pure value
+decode-with: forall a. Deserialize a => TypeRegistry -> Bytes -> Result String a
+decode-with registry bytes = run-mut (try-result (do
+  pos <- var/new (0: Nat)
+  comma <- var/new False
+  value <- deserialize-from (with-registry registry (source bytes pos comma))
+  end <- read pos
+  case lex-read lex-start bytes end 0 True of
+    LexEnd _ -> pure value
     _ -> throw "trailing JSON input"))

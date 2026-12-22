@@ -46,28 +46,28 @@ import data/core
 import data/nat
 import data/option
 
-export VsrNode, R0, R1, R2
+export Node, R0, R1, R2
 export CrashState, FreshAllUp, R0Down, R1Down, HealedAllUp
-export VsrState (..), vsr-init, vsr-invariants
-export vsr-step-propose, vsr-step-prepare-recv, vsr-step-commit-primary
-export vsr-step-commit-backup, vsr-step-start-vc, vsr-step-start-view
-export vsr-step-install-start-view, vsr-step-crash, vsr-step-heal
+export State (..), init, invariants
+export step-propose, step-prepare-recv, step-commit-primary
+export step-commit-backup, step-start-vc, step-start-view
+export step-install-start-view, step-crash, step-heal
 export AbsLogState (..), abs-log-init, abs-log-commit1, abs-log-commit2
-export vsr-view, vsr-measure
-export vsr-any-in-vc, vsr-quorum-normal-max-view, vsr-quorum-committed1
+export view, measure
+export any-in-vc, quorum-normal-max-view, quorum-committed1
 
 -- =========================================================================
 -- 1. Cluster and Fault Vocabulary
 -- =========================================================================
 
 -- | Replica identifier in the 3-node VSR cluster (`R0`, `R1`, `R2`).
-data VsrNode
+data Node
   -- | Replica 0 (primary of view 0).
-  | R0: VsrNode
+  | R0: Node
   -- | Replica 1 (primary of view 1).
-  | R1: VsrNode
+  | R1: Node
   -- | Replica 2 (primary of view 2).
-  | R2: VsrNode
+  | R2: Node
 
 -- | Primary crash/partition lifecycle (at most 1 replica down so quorum = 2 holds).
 data CrashState
@@ -81,7 +81,7 @@ data CrashState
   | HealedAllUp: CrashState
 
 -- | Return `True` iff `node` is currently up under `cs`.
-node-is-up: VsrNode -> CrashState -> Bool
+node-is-up: Node -> CrashState -> Bool
 node-is-up n cs = case cs of
   FreshAllUp -> True
   HealedAllUp -> True
@@ -110,7 +110,7 @@ crash-rank cs = case cs of
   HealedAllUp -> 0
 
 -- | Primary replica assigned to view `v` (`0 -> R0`, `1 -> R1`, `2 -> R2`).
-primary-of: Nat -> VsrNode
+primary-of: Nat -> Node
 primary-of v =
   if v == 0 then R0
   else if v == 1 then R1
@@ -149,7 +149,7 @@ b2n: Bool -> Nat
 b2n b = if b then 1 else 0
 
 -- | Structural equality on `VsrNode`.
-node-eq: VsrNode -> VsrNode -> Bool
+node-eq: Node -> Node -> Bool
 node-eq a b = case (a, b) of
   (R0, R0) -> True
   (R1, R1) -> True
@@ -161,7 +161,7 @@ node-eq a b = case (a, b) of
 -- =========================================================================
 
 -- | Concrete 3-replica VSR cluster state for Formal Model M12 `VsrMachine`.
-data VsrState = {
+data State = {
   -- | Current view of `R0` (`0..2`, monotonically non-decreasing).
   r0-view: InRange 0 2 Nat,
   -- | Highest `Normal` view of `R0` (`0..2`).
@@ -212,8 +212,8 @@ data VsrState = {
 
 }
 -- | Initial state of M12 `VsrMachine`: all 3 replicas `Normal` in view `0`, empty logs.
-vsr-init: VsrState
-vsr-init = VsrState {
+init: State
+init = State {
   r0-view = 0, r0-nview = 0, r0-vc = False, r0-s1 = 0, r0-s2 = 0, r0-commit = 0,
   r1-view = 0, r1-nview = 0, r1-vc = False, r1-s1 = 0, r1-s2 = 0, r1-commit = 0,
   r2-view = 0, r2-nview = 0, r2-vc = False, r2-s1 = 0, r2-s2 = 0, r2-commit = 0,
@@ -221,42 +221,42 @@ vsr-init = VsrState {
 }
 
 -- | Read replica `n`'s current view.
-get-view: VsrNode -> VsrState -> InRange 0 2 Nat
+get-view: Node -> State -> InRange 0 2 Nat
 get-view n s = case n of
   R0 -> s.r0-view
   R1 -> s.r1-view
   R2 -> s.r2-view
 
 -- | Read replica `n`'s `normal-view`.
-get-nview: VsrNode -> VsrState -> InRange 0 2 Nat
+get-nview: Node -> State -> InRange 0 2 Nat
 get-nview n s = case n of
   R0 -> s.r0-nview
   R1 -> s.r1-nview
   R2 -> s.r2-nview
 
 -- | Read replica `n`'s view-change flag.
-get-vc: VsrNode -> VsrState -> Bool
+get-vc: Node -> State -> Bool
 get-vc n s = case n of
   R0 -> s.r0-vc
   R1 -> s.r1-vc
   R2 -> s.r2-vc
 
 -- | Read replica `n`'s log slot 1.
-get-s1: VsrNode -> VsrState -> InRange 0 2 Nat
+get-s1: Node -> State -> InRange 0 2 Nat
 get-s1 n s = case n of
   R0 -> s.r0-s1
   R1 -> s.r1-s1
   R2 -> s.r2-s1
 
 -- | Read replica `n`'s log slot 2.
-get-s2: VsrNode -> VsrState -> InRange 0 2 Nat
+get-s2: Node -> State -> InRange 0 2 Nat
 get-s2 n s = case n of
   R0 -> s.r0-s2
   R1 -> s.r1-s2
   R2 -> s.r2-s2
 
 -- | Read replica `n`'s commit index.
-get-commit: VsrNode -> VsrState -> InRange 0 2 Nat
+get-commit: Node -> State -> InRange 0 2 Nat
 get-commit n s = case n of
   R0 -> s.r0-commit
   R1 -> s.r1-commit
@@ -264,7 +264,7 @@ get-commit n s = case n of
 
 -- | Single-allocation state update for replica `n` + ghost monitors (Agreement,
 -- Quorum Safety, View Monotonicity, and commit history).
-update-node: VsrNode -> InRange 0 2 Nat -> InRange 0 2 Nat -> Bool -> InRange 0 2 Nat -> InRange 0 2 Nat -> InRange 0 2 Nat -> Bool -> Bool -> VsrState -> VsrState
+update-node: Node -> InRange 0 2 Nat -> InRange 0 2 Nat -> Bool -> InRange 0 2 Nat -> InRange 0 2 Nat -> InRange 0 2 Nat -> Bool -> Bool -> State -> State
 update-node n v nv vc s1 s2 c req extra-ok s =
   let mono-ok = v >= get-view n s in
   let bad1 = c >= 1 && s.hist-c1 /= 0 && s.hist-c1 /= s1 in
@@ -273,19 +273,19 @@ update-node n v nv vc s1 s2 c req extra-ok s =
   let hc2 = if c >= 2 && s.hist-c2 == 0 then s2 else s.hist-c2 in
   let ok = s.safety-ok && mono-ok && extra-ok && not bad1 && not bad2 in
   case n of
-    R0 -> VsrState {
+    R0 -> State {
       r0-view = v, r0-nview = nv, r0-vc = vc, r0-s1 = s1, r0-s2 = s2, r0-commit = c,
       r1-view = s.r1-view, r1-nview = s.r1-nview, r1-vc = s.r1-vc, r1-s1 = s.r1-s1, r1-s2 = s.r1-s2, r1-commit = s.r1-commit,
       r2-view = s.r2-view, r2-nview = s.r2-nview, r2-vc = s.r2-vc, r2-s1 = s.r2-s1, r2-s2 = s.r2-s2, r2-commit = s.r2-commit,
       crashed = s.crashed, req-active = req, hist-c1 = hc1, hist-c2 = hc2, safety-ok = ok
     }
-    R1 -> VsrState {
+    R1 -> State {
       r0-view = s.r0-view, r0-nview = s.r0-nview, r0-vc = s.r0-vc, r0-s1 = s.r0-s1, r0-s2 = s.r0-s2, r0-commit = s.r0-commit,
       r1-view = v, r1-nview = nv, r1-vc = vc, r1-s1 = s1, r1-s2 = s2, r1-commit = c,
       r2-view = s.r2-view, r2-nview = s.r2-nview, r2-vc = s.r2-vc, r2-s1 = s.r2-s1, r2-s2 = s.r2-s2, r2-commit = s.r2-commit,
       crashed = s.crashed, req-active = req, hist-c1 = hc1, hist-c2 = hc2, safety-ok = ok
     }
-    R2 -> VsrState {
+    R2 -> State {
       r0-view = s.r0-view, r0-nview = s.r0-nview, r0-vc = s.r0-vc, r0-s1 = s.r0-s1, r0-s2 = s.r0-s2, r0-commit = s.r0-commit,
       r1-view = s.r1-view, r1-nview = s.r1-nview, r1-vc = s.r1-vc, r1-s1 = s.r1-s1, r1-s2 = s.r1-s2, r1-commit = s.r1-commit,
       r2-view = v, r2-nview = nv, r2-vc = vc, r2-s1 = s1, r2-s2 = s2, r2-commit = c,
@@ -293,8 +293,8 @@ update-node n v nv vc s1 s2 c req extra-ok s =
     }
 
 -- | Update `crashed` lifecycle field inside `VsrState`.
-set-crash: CrashState -> VsrState -> VsrState
-set-crash cs s = VsrState {
+set-crash: CrashState -> State -> State
+set-crash cs s = State {
   r0-view = s.r0-view, r0-nview = s.r0-nview, r0-vc = s.r0-vc, r0-s1 = s.r0-s1, r0-s2 = s.r0-s2, r0-commit = s.r0-commit,
   r1-view = s.r1-view, r1-nview = s.r1-nview, r1-vc = s.r1-vc, r1-s1 = s.r1-s1, r1-s2 = s.r1-s2, r1-commit = s.r1-commit,
   r2-view = s.r2-view, r2-nview = s.r2-nview, r2-vc = s.r2-vc, r2-s1 = s.r2-s1, r2-s2 = s.r2-s2, r2-commit = s.r2-commit,
@@ -302,16 +302,16 @@ set-crash cs s = VsrState {
 }
 
 -- | Highest view currently observed across all 3 replicas.
-max-view: VsrState -> Nat
+max-view: State -> Nat
 max-view s = max-nat s.r0-view (max-nat s.r1-view s.r2-view)
 
 -- | Highest commit index across all 3 replicas.
-max-commit: VsrState -> Nat
+max-commit: State -> Nat
 max-commit s = max-nat s.r0-commit (max-nat s.r1-commit s.r2-commit)
 
 -- | True iff at least 2 (a quorum) of up replicas are `Normal` in `max-view s`.
-vsr-quorum-normal-max-view: VsrState -> Bool
-vsr-quorum-normal-max-view s =
+quorum-normal-max-view: State -> Bool
+quorum-normal-max-view s =
   let mv = max-view s in
   let n0 = b2n (node-is-up R0 s.crashed && s.r0-view == mv && not s.r0-vc) in
   let n1 = b2n (node-is-up R1 s.crashed && s.r1-view == mv && not s.r1-vc) in
@@ -319,12 +319,12 @@ vsr-quorum-normal-max-view s =
   n0 + n1 + n2 >= 2
 
 -- | True iff at least 2 (a quorum) of replicas have committed index 1.
-vsr-quorum-committed1: VsrState -> Bool
-vsr-quorum-committed1 s =
+quorum-committed1: State -> Bool
+quorum-committed1 s =
   b2n (s.r0-commit >= 1) + b2n (s.r1-commit >= 1) + b2n (s.r2-commit >= 1) >= 2
 
 -- | True iff all 3 replicas are up, `Normal` in view `v`, and committed index 1.
-vsr-all-committed1-in-view: InRange 0 2 Nat -> VsrState -> Bool
+vsr-all-committed1-in-view: InRange 0 2 Nat -> State -> Bool
 vsr-all-committed1-in-view v s =
   all-replicas-up s.crashed
     && s.r0-view == v && not s.r0-vc && s.r0-commit >= 1
@@ -337,8 +337,8 @@ vsr-all-committed1-in-view v s =
 
 -- | Normal Operation (Primary `Prepare`): up `Normal` primary of `max-view s`
 -- appends its view-distinct command (`op 1`, or `op 2` once `op 1` committed).
-vsr-step-propose: VsrState -> Option VsrState
-vsr-step-propose s =
+step-propose: State -> Option State
+step-propose s =
   let v = clamp-in2 (max-view s) in
   let p = primary-of v in
   if not (node-is-up p s.crashed) || get-view p s /= v || get-vc p s then None
@@ -354,8 +354,8 @@ vsr-step-propose s =
 
 -- | Normal Operation (Backup receives `Prepare` in same view `v`):
 -- backup `b` appends `len(b) + 1` from primary `p` and applies piggybacked `p.commit`.
-vsr-step-prepare-recv: VsrNode -> VsrState -> Option VsrState
-vsr-step-prepare-recv b s =
+step-prepare-recv: Node -> State -> Option State
+step-prepare-recv b s =
   if get-vc b s || not (node-is-up b s.crashed) then None
   else
     let v = get-view b s in
@@ -375,8 +375,8 @@ vsr-step-prepare-recv b s =
 -- | Normal Operation (Primary quorum `PrepareOk` -> `Commit`):
 -- once primary `p` and at least one backup in `max-view s` have prepared `commit + 1`,
 -- primary advances `commit-num` by 1.
-vsr-step-commit-primary: VsrState -> Option VsrState
-vsr-step-commit-primary s =
+step-commit-primary: State -> Option State
+step-commit-primary s =
   let v = clamp-in2 (max-view s) in
   let p = primary-of v in
   if get-vc p s || get-view p s /= v || not (node-is-up p s.crashed) then None
@@ -396,8 +396,8 @@ vsr-step-commit-primary s =
 
 -- | Normal Operation (Backup receives `Commit` in same view `v`):
 -- backup `b` advances `commit-num` by 1 up to `min(p.commit, len(b))`.
-vsr-step-commit-backup: VsrNode -> VsrState -> Option VsrState
-vsr-step-commit-backup b s =
+step-commit-backup: Node -> State -> Option State
+step-commit-backup b s =
   if get-vc b s || not (node-is-up b s.crashed) then None
   else
     let v = get-view b s in
@@ -414,8 +414,8 @@ vsr-step-commit-backup b s =
 -- | View Change Step 1 (`StartViewChange`):
 -- an up replica `n` advances `view` by 1 (`0 -> 1` or `1 -> 2`) and enters
 -- `ViewChange`, keeping `normal-view` unchanged.
-vsr-step-start-vc: VsrNode -> VsrState -> Option VsrState
-vsr-step-start-vc n s =
+step-start-vc: Node -> State -> Option State
+step-start-vc n s =
   let v = get-view n s in
   if v >= 2 || not (node-is-up n s.crashed) then None
   else
@@ -432,8 +432,8 @@ vsr-step-start-vc n s =
 -- new primary `p = primary(v)` collects `DoViewChange(v)` from itself and peer
 -- `q /= p` (quorum = 2), selects highest `(normal-view, log-len)`, adopts
 -- `max(commit)`, checks Quorum Safety, and transitions to `Normal` in `v`.
-vsr-step-start-view: VsrNode -> VsrState -> Option VsrState
-vsr-step-start-view q s =
+step-start-view: Node -> State -> Option State
+step-start-view q s =
   if not (get-vc q s) || not (node-is-up q s.crashed) then None
   else
     let v = get-view q s in
@@ -457,8 +457,8 @@ vsr-step-start-view q s =
 -- | View Change Step 3 (Backup installs `StartView(mv)` from `Normal` primary):
 -- overwrites uncommitted suffix with `p`'s authoritative log, transitions to
 -- `Normal` in `mv`, and adopts `max(b.commit, p.commit)`.
-vsr-step-install-start-view: VsrNode -> VsrState -> Option VsrState
-vsr-step-install-start-view b s =
+step-install-start-view: Node -> State -> Option State
+step-install-start-view b s =
   let mv = max-view s in
   if mv == 0 || not (node-is-up b s.crashed) then None
   else
@@ -477,8 +477,8 @@ vsr-step-install-start-view b s =
 
 -- | Fault Injection: crash/partition the active view's primary (`R0` in view 0
 -- or `R1` in view 1) while preserving `quorum_up` (at most 1 replica down).
-vsr-step-crash: VsrState -> Option VsrState
-vsr-step-crash s =
+step-crash: State -> Option State
+step-crash s =
   if not s.req-active || s.hist-c2 /= 0 then None
   else case s.crashed of
     FreshAllUp ->
@@ -491,7 +491,7 @@ vsr-step-crash s =
         )) in
       let r1-crash-ok = (
         mv == 1 && not s.r1-vc && s.r1-view == 1 && s.r1-s1 /= 0 && s.r1-s2 == 0
-          && vsr-quorum-normal-max-view s && s.r2-commit == 0) in
+          && quorum-normal-max-view s && s.r2-commit == 0) in
       if r0-crash-ok then
         Some (set-crash R0Down s)
       else if r1-crash-ok then
@@ -502,14 +502,14 @@ vsr-step-crash s =
 -- | Fault Recovery: heal crashed/partitioned primary back to `HealedAllUp`
 -- once the surviving quorum has established a `Normal` higher view and
 -- committed `op 1`, so the recovered replica rejoins via `StartView`.
-vsr-step-heal: VsrState -> Option VsrState
-vsr-step-heal s = case s.crashed of
+step-heal: State -> Option State
+step-heal s = case s.crashed of
   R0Down ->
-    if max-view s >= 1 && vsr-quorum-normal-max-view s && vsr-quorum-committed1 s then
+    if max-view s >= 1 && quorum-normal-max-view s && quorum-committed1 s then
       Some (set-crash HealedAllUp s)
     else None
   R1Down ->
-    if max-view s >= 2 && vsr-quorum-normal-max-view s && vsr-quorum-committed1 s then
+    if max-view s >= 2 && quorum-normal-max-view s && quorum-committed1 s then
       Some (set-crash HealedAllUp s)
     else None
   _ -> None
@@ -524,8 +524,8 @@ vsr-step-heal s = case s.crashed of
 --      and committed prefixes match across all pairs and ghost commit history.
 --   3. **Quorum Safety**: every new view primary preserves every value
 --      committed in any earlier view (`safety-ok`).
-vsr-invariants: VsrState -> Bool
-vsr-invariants s =
+invariants: State -> Bool
+invariants s =
   let l0 = log-len s.r0-s1 s.r0-s2 in
   let l1 = log-len s.r1-s1 s.r1-s2 in
   let l2 = log-len s.r2-s1 s.r2-s2 in
@@ -547,18 +547,18 @@ vsr-invariants s =
   s.safety-ok && ok0 && ok1 && ok2 && a01 && a02 && a12
 
 -- | True iff at least one replica is currently in `ViewChange`.
-vsr-any-in-vc: VsrState -> Bool
-vsr-any-in-vc s = s.r0-vc || s.r1-vc || s.r2-vc
+any-in-vc: State -> Bool
+any-in-vc s = s.r0-vc || s.r1-vc || s.r2-vc
 
 -- | True iff at least one replica has committed `(idx == 1, val)`.
-any-committed1: Nat -> VsrState -> Bool
+any-committed1: Nat -> State -> Bool
 any-committed1 v s =
   (s.r0-commit >= 1 && s.r0-s1 == v)
     || (s.r1-commit >= 1 && s.r1-s1 == v)
     || (s.r2-commit >= 1 && s.r2-s1 == v)
 
 -- | True iff at least one replica has committed `(idx == 2, val)`.
-any-committed2: Nat -> VsrState -> Bool
+any-committed2: Nat -> State -> Bool
 any-committed2 v s =
   (s.r0-commit >= 2 && s.r0-s2 == v)
     || (s.r1-commit >= 2 && s.r1-s2 == v)
@@ -604,9 +604,9 @@ machine AbstractReplicatedLog
 -- | Abstraction projection mapping concrete 3-replica VSR state onto the
 -- globally committed prefix of `AbstractReplicatedLog`.
 #[refines(AbstractReplicatedLog)]
-#[measure(vsr-measure)]
-vsr-view: VsrState -> AbsLogState
-vsr-view s = AbsLogState {
+#[measure(measure)]
+view: State -> AbsLogState
+view s = AbsLogState {
   abs-c1 = s.hist-c1,
   abs-c2 = s.hist-c2
 }
@@ -617,8 +617,8 @@ sub-from2 x = if x <= 2 then 2 - x else 0
 
 -- | Strictly decreasing stuttering measure for every concrete step that leaves
 -- `vsr-view` unchanged.
-vsr-measure: VsrState -> Nat
-vsr-measure s =
+measure: State -> Nat
+measure s =
   let view-rem = sub-from2 s.r0-view + sub-from2 s.r1-view + sub-from2 s.r2-view in
   let vc-rem = b2n s.r0-vc + b2n s.r1-vc + b2n s.r2-vc in
   let log-rem = sub-from2 (log-len s.r0-s1 s.r0-s2) + sub-from2 (log-len s.r1-s1 s.r1-s2) + sub-from2 (log-len s.r2-s1 s.r2-s2) in
@@ -631,61 +631,61 @@ vsr-measure s =
 
 -- | Formal Model M12: 3-replica Viewstamped Replication Revisited state machine.
 machine VsrMachine
-  state = VsrState
-  init = vsr-init
+  state = State
+  init = init
   actions = [
-    vsr-step-propose,
-    vsr-step-prepare-recv,
-    vsr-step-commit-primary,
-    vsr-step-commit-backup,
-    vsr-step-start-vc,
-    vsr-step-start-view,
-    vsr-step-install-start-view,
-    vsr-step-crash,
-    vsr-step-heal
+    step-propose,
+    step-prepare-recv,
+    step-commit-primary,
+    step-commit-backup,
+    step-start-vc,
+    step-start-view,
+    step-install-start-view,
+    step-crash,
+    step-heal
   ]
-  fair = [vsr-step-propose, vsr-step-commit-primary, vsr-step-heal]
+  fair = [step-propose, step-commit-primary, step-heal]
   fair_each = [
-    vsr-step-prepare-recv,
-    vsr-step-commit-backup,
-    vsr-step-start-vc,
-    vsr-step-start-view,
-    vsr-step-install-start-view
+    step-prepare-recv,
+    step-commit-backup,
+    step-start-vc,
+    step-start-view,
+    step-install-start-view
   ]
   max_states = 65536
 
 -- | Safety contract: Agreement, Log Matching / Commit Prefix, and Quorum Safety.
 #[invariant(VsrMachine)]
-vsrSafety: VsrState -> Bool
-vsrSafety = (\s -> vsr-invariants s)
+vsrSafety: State -> Bool
+vsrSafety = (\s -> invariants s)
 -- | Stability contract (Prefix Stability): once any command (`ValA` or `ValB`)
 -- is committed at index 1 or index 2, it remains committed at that index forever.
 -- `stable (P)`: once `P` holds it survives every fair step.
 #[stable(VsrMachine)]
-prefixStability: VsrState -> Bool
+prefixStability: State -> Bool
 prefixStability = (\s -> (s.hist-c1 == 0 || any-committed1 s.hist-c1 s) && (s.hist-c2 == 0 || (max-commit s >= 2 && any-committed2 s.hist-c2 s)))
 -- | Stability contract (View Monotonicity): replica views never decrease and
 -- `normal-view <= view` holds persistently across every fair execution.
 -- `stable (P)`: once `P` holds it survives every fair step.
 #[stable(VsrMachine)]
-viewMonotonic: VsrState -> Bool
+viewMonotonic: State -> Bool
 viewMonotonic = (\s -> s.safety-ok && s.r0-nview <= s.r0-view && s.r1-nview <= s.r1-view && s.r2-nview <= s.r2-view)
 -- | Stability contract (Quorum Stabilization): under fairness, the cluster
 -- eventually settles into a `Normal` quorum in `max-view` and remains stable.
 -- `stable (P)`: once `P` holds it survives every fair step.
 #[stable(VsrMachine)]
-quorumNormalStable: VsrState -> Bool
-quorumNormalStable = (\s -> vsr-quorum-normal-max-view s)
+quorumNormalStable: State -> Bool
+quorumNormalStable = (\s -> quorum-normal-max-view s)
 -- | Liveness contract: under `fair_each` view-change delivery, any view change
 -- eventually converges to a `Normal` quorum in the highest view.
 -- `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(VsrMachine, to = (\s -> vsr-quorum-normal-max-view s), fair = [vsr-step-heal], fair_each = [vsr-step-start-vc, vsr-step-start-view, vsr-step-install-start-view])]
-viewChangeConverges: VsrState -> Bool
-viewChangeConverges = (\s -> vsr-any-in-vc s)
+#[liveness(VsrMachine, to = (\s -> quorum-normal-max-view s), fair = [step-heal], fair_each = [step-start-vc, step-start-view, step-install-start-view])]
+viewChangeConverges: State -> Bool
+viewChangeConverges = (\s -> any-in-vc s)
 -- | Liveness contract: under `fair_each` replication and view-change progress,
 -- any proposed operation eventually commits across a quorum (`>= 2` replicas).
 -- `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(VsrMachine, to = (\s -> vsr-quorum-committed1 s), fair = [vsr-step-propose, vsr-step-commit-primary, vsr-step-heal], fair_each = [vsr-step-prepare-recv, vsr-step-commit-backup, vsr-step-start-vc, vsr-step-start-view, vsr-step-install-start-view])]
-proposedOpCommits: VsrState -> Bool
+#[liveness(VsrMachine, to = (\s -> quorum-committed1 s), fair = [step-propose, step-commit-primary, step-heal], fair_each = [step-prepare-recv, step-commit-backup, step-start-vc, step-start-view, step-install-start-view])]
+proposedOpCommits: State -> Bool
 proposedOpCommits = (\s -> s.req-active)
 -- Checked stuttering refinement proving `VsrMachine` implements `AbstractReplicatedLog`.

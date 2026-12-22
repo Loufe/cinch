@@ -5,45 +5,45 @@
 -- from multiple tasks always returns the unique canonical ID that resolves
 -- back to an equal value.
 
-import data/concurrent/hash-map (ConcurrentHashMap, cmap-new, cmap-get, cmap-insert, cmap-get-or-insert, cmap-size)
+import data/concurrent/hash-map (HashMap, cmap-new, cmap-get, cmap-insert, cmap-get-or-insert, cmap-size)
 import data/hash (Hash)
 import data/machine (wrapping-u64-to-i64)
 import data/nat (from-i64)
 import data/option (Option, Some, None)
-import effect/concurrent/atomic (AtomicU64, MemoryOrder, Relaxed, atomic-u64-new, atomic-u64-fetch-add)
+import effect/concurrent/atomic (AtomicU64, MemoryOrder, Relaxed, u64-new, u64-fetch-add)
 import relation/eq (Eq)
 
-export ConcurrentInterner
-export interner-new, interner-intern, interner-resolve, interner-len
+export Interner
+export new, intern, interner-resolve, len
 
 -- | A concurrent bidirectional value interner.
-data ConcurrentInterner a
-  | MkConcurrentInterner: ConcurrentHashMap a Nat -> ConcurrentHashMap Nat a -> AtomicU64 -> ConcurrentInterner a
+data Interner a
+  | MkConcurrentInterner: HashMap a Nat -> HashMap Nat a -> AtomicU64 -> Interner a
 
 -- | Create an empty `ConcurrentInterner`.
-interner-new: forall a. [MVar] ConcurrentInterner a
-interner-new = do
+new: forall a. [MVar] Interner a
+new = do
   fwd <- cmap-new
   rev <- cmap-new
-  seq <- atomic-u64-new 0
+  seq <- u64-new 0
   MkConcurrentInterner fwd rev seq
 
 -- | Intern `value`, returning its canonical `Nat` ID.
-interner-intern: forall a. (h: Hash a, eq: Eq a) => ConcurrentInterner a -> a -> [MVar] Nat
-interner-intern (MkConcurrentInterner fwd rev seq) value =
+intern: forall a. (h: Hash a, eq: Eq a) => Interner a -> a -> [MVar] Nat
+intern (MkConcurrentInterner fwd rev seq) value =
   cmap-get-or-insert fwd value (do
-    tick <- atomic-u64-fetch-add seq 1 Relaxed
+    tick <- u64-fetch-add seq 1 Relaxed
     let raw-i64 = wrapping-u64-to-i64 tick
     let raw-id = if 0 <= raw-i64 then from-i64 raw-i64 else 0
     _ <- cmap-insert rev raw-id value
     raw-id)
 
 -- | Resolve an interned `Nat` ID back to its stored value.
-interner-resolve: forall a. ConcurrentInterner a -> Nat -> [MVar] Option a
+interner-resolve: forall a. Interner a -> Nat -> [MVar] Option a
 interner-resolve (MkConcurrentInterner fwd rev seq) id =
   cmap-get rev id
 
 -- | Approximate number of distinct interned values.
-interner-len: forall a. ConcurrentInterner a -> [MVar] Nat
-interner-len (MkConcurrentInterner fwd rev seq) =
+len: forall a. Interner a -> [MVar] Nat
+len (MkConcurrentInterner fwd rev seq) =
   cmap-size fwd

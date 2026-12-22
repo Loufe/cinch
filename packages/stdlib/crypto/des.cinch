@@ -15,29 +15,29 @@ import data/bytes hiding (set)
 import data/machine
 import data/nat hiding (sub, add)
 import data/result
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import text/show (nat-to-string)
 
-export DesCipher, des-cipher, triple-des-cipher, des-block-size
-export DesError, DesInvalidKeySize, DesInvalidInputSize, DesInvalidIvSize, des-error-message
-export des-encrypt-block, des-decrypt-block, des-encrypt-ecb, des-decrypt-ecb
-export des-cbc-encrypt, des-cbc-decrypt, des-ctr-xor
+export Cipher, cipher, triple-cipher, block-size
+export Error, InvalidKeySize, InvalidInputSize, InvalidIvSize, error-message
+export encrypt-block, decrypt-block, encrypt-ecb, decrypt-ecb
+export cbc-encrypt, cbc-decrypt, ctr-xor
 
 -- | A rejected key, input or initialization vector.
-data DesError
+data Error
   -- | DES keys are 8 bytes and Triple DES keys 24; the length given.
-  | DesInvalidKeySize: Nat -> DesError
+  | InvalidKeySize: Nat -> Error
   -- | Block modes need a whole number of 8-byte blocks (a single-block call exactly one); the length given.
-  | DesInvalidInputSize: Nat -> DesError
+  | InvalidInputSize: Nat -> Error
   -- | Initialization vectors and counters are 8 bytes; the length given.
-  | DesInvalidIvSize: Nat -> DesError
+  | InvalidIvSize: Nat -> Error
 
 -- | Render an error.
-des-error-message: DesError -> String
-des-error-message error = case error of
-  DesInvalidKeySize n -> concat "des: invalid key size " (nat-to-string n)
-  DesInvalidInputSize n -> concat "des: input is not a whole number of blocks: " (nat-to-string n)
-  DesInvalidIvSize n -> concat "des: invalid IV size " (nat-to-string n)
+error-message: Error -> String
+error-message error = case error of
+  InvalidKeySize n -> concat "des: invalid key size " (nat-to-string n)
+  InvalidInputSize n -> concat "des: input is not a whole number of blocks: " (nat-to-string n)
+  InvalidIvSize n -> concat "des: invalid IV size " (nat-to-string n)
 
 -- | Sixteen 48-bit DES round subkeys packed in the low 48 bits of each U64.
 data DesSchedule
@@ -45,25 +45,25 @@ data DesSchedule
   | DesSchedule: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> DesSchedule
 
 -- | A keyed cipher: one schedule for DES, three for Triple DES (applied encrypt, decrypt, encrypt).
-data DesCipher
+data Cipher
   -- | Single DES.
-  | SingleDes: DesSchedule -> DesCipher
+  | SingleDes: DesSchedule -> Cipher
   -- | Triple DES with its three schedules in key order.
-  | TripleDes: DesSchedule -> DesSchedule -> DesSchedule -> DesCipher
+  | TripleDes: DesSchedule -> DesSchedule -> DesSchedule -> Cipher
 
 -- | The block size in bytes.
-des-block-size: Nat
-des-block-size = 8
+block-size: Nat
+block-size = 8
 
 -- | Key DES with an 8-byte key (parity bits are ignored).
-des-cipher: Bytes -> Result DesError DesCipher
-des-cipher key = if len key == 8 then Ok (SingleDes (schedule key 0)) else Err (DesInvalidKeySize (len key))
+cipher: Bytes -> Result Error Cipher
+cipher key = if len key == 8 then Ok (SingleDes (schedule key 0)) else Err (InvalidKeySize (len key))
 
 -- | Key Triple DES with a 24-byte key: three DES keys in order.
-triple-des-cipher: Bytes -> Result DesError DesCipher
-triple-des-cipher key =
+triple-cipher: Bytes -> Result Error Cipher
+triple-cipher key =
   if len key == 24 then Ok (TripleDes (schedule key 0) (schedule key 8) (schedule key 16))
-  else Err (DesInvalidKeySize (len key))
+  else Err (InvalidKeySize (len key))
 
 -- | Rotate a 28-bit key half left by n bits.
 rot28: U64 -> U32 -> U64
@@ -197,24 +197,24 @@ rounds s is-forward block = case s of
     else des-apply k15 k14 k13 k12 k11 k10 k9 k8 k7 k6 k5 k4 k3 k2 k1 k0 block
 
 -- | Encrypt one block word.
-forward: DesCipher -> U64 -> U64
+forward: Cipher -> U64 -> U64
 forward c block = case c of
   SingleDes s -> rounds s True block
   TripleDes a b z -> rounds z True (rounds b False (rounds a True block))
 
 -- | Decrypt one block word.
-backward: DesCipher -> U64 -> U64
+backward: Cipher -> U64 -> U64
 backward c block = case c of
   SingleDes s -> rounds s False block
   TripleDes a b z -> rounds a False (rounds b True (rounds z False block))
 
 -- | Encrypt exactly one 8-byte block.
-des-encrypt-block: DesCipher -> Bytes -> Result DesError Bytes
-des-encrypt-block c input = if len input == 8 then Ok (word-bytes (forward c (load input 0))) else Err (DesInvalidInputSize (len input))
+encrypt-block: Cipher -> Bytes -> Result Error Bytes
+encrypt-block c input = if len input == 8 then Ok (word-bytes (forward c (load input 0))) else Err (InvalidInputSize (len input))
 
 -- | Decrypt exactly one 8-byte block.
-des-decrypt-block: DesCipher -> Bytes -> Result DesError Bytes
-des-decrypt-block c input = if len input == 8 then Ok (word-bytes (backward c (load input 0))) else Err (DesInvalidInputSize (len input))
+decrypt-block: Cipher -> Bytes -> Result Error Bytes
+decrypt-block c input = if len input == 8 then Ok (word-bytes (backward c (load input 0))) else Err (InvalidInputSize (len input))
 
 -- | A word as 8 fresh bytes.
 word-bytes: U64 -> Bytes
@@ -224,25 +224,25 @@ word-bytes w = do
   out
 
 -- | Encrypt each block independently.
-des-encrypt-ecb: DesCipher -> Bytes -> Result DesError Bytes
-des-encrypt-ecb c input = whole input (do
+encrypt-ecb: Cipher -> Bytes -> Result Error Bytes
+encrypt-ecb c input = whole input (do
   let out = new (len input)
   ecb c True input out 0
   out)
 
 -- | Decrypt each block independently.
-des-decrypt-ecb: DesCipher -> Bytes -> Result DesError Bytes
-des-decrypt-ecb c input = whole input (do
+decrypt-ecb: Cipher -> Bytes -> Result Error Bytes
+decrypt-ecb c input = whole input (do
   let out = new (len input)
   ecb c False input out 0
   out)
 
 -- | The result when the input is a whole number of blocks.
-whole: Bytes -> Bytes -> Result DesError Bytes
-whole input out = if rem (len input) 8 == 0 then Ok out else Err (DesInvalidInputSize (len input))
+whole: Bytes -> Bytes -> Result Error Bytes
+whole input out = if rem (len input) 8 == 0 then Ok out else Err (InvalidInputSize (len input))
 
 -- | Transform blocks independently from an offset.
-ecb: DesCipher -> Bool -> Bytes -> Bytes -> Nat -> Unit
+ecb: Cipher -> Bool -> Bytes -> Bytes -> Nat -> Unit
 ecb c enc input out at =
   if at + 8 > len input then ()
   else do
@@ -251,16 +251,16 @@ ecb c enc input out at =
     ecb c enc input out (at + 8)
 
 -- | CBC encryption: each plaintext block is XORed with the previous ciphertext block (the IV first).
-des-cbc-encrypt: DesCipher -> Bytes -> Bytes -> Result DesError Bytes
-des-cbc-encrypt c iv input =
-  if len iv /= 8 then Err (DesInvalidIvSize (len iv))
+cbc-encrypt: Cipher -> Bytes -> Bytes -> Result Error Bytes
+cbc-encrypt c iv input =
+  if len iv /= 8 then Err (InvalidIvSize (len iv))
   else whole input (do
     let out = new (len input)
     cbc-enc c input out 0 (load iv 0)
     out)
 
 -- | CBC encryption from an offset with the chaining word.
-cbc-enc: DesCipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
+cbc-enc: Cipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
 cbc-enc c input out at chain =
   if at + 8 > len input then ()
   else do
@@ -269,16 +269,16 @@ cbc-enc c input out at chain =
     cbc-enc c input out (at + 8) e
 
 -- | CBC decryption.
-des-cbc-decrypt: DesCipher -> Bytes -> Bytes -> Result DesError Bytes
-des-cbc-decrypt c iv input =
-  if len iv /= 8 then Err (DesInvalidIvSize (len iv))
+cbc-decrypt: Cipher -> Bytes -> Bytes -> Result Error Bytes
+cbc-decrypt c iv input =
+  if len iv /= 8 then Err (InvalidIvSize (len iv))
   else whole input (do
     let out = new (len input)
     cbc-dec c input out 0 (load iv 0)
     out)
 
 -- | CBC decryption from an offset with the chaining word.
-cbc-dec: DesCipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
+cbc-dec: Cipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
 cbc-dec c input out at chain =
   if at + 8 > len input then ()
   else do
@@ -288,16 +288,16 @@ cbc-dec c input out at chain =
 
 -- | CTR mode: XOR the input (any length) with encryptions of the counter block, which increments as a
 -- big-endian 64-bit integer. Encryption and decryption are the same operation.
-des-ctr-xor: DesCipher -> Bytes -> Bytes -> Result DesError Bytes
-des-ctr-xor c iv input =
-  if len iv /= 8 then Err (DesInvalidIvSize (len iv))
+ctr-xor: Cipher -> Bytes -> Bytes -> Result Error Bytes
+ctr-xor c iv input =
+  if len iv /= 8 then Err (InvalidIvSize (len iv))
   else do
     let out = new (len input)
     ctr c input out 0 (swap-bytes-u64 (load iv 0))
     Ok out
 
 -- | CTR from an offset; the counter is held as its big-endian value.
-ctr: DesCipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
+ctr: Cipher -> Bytes -> Bytes -> Nat -> U64 -> Unit
 ctr c input out at counter =
   with (add = WrappingAddU64) in
   if at >= len input then ()

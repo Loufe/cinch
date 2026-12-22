@@ -7,6 +7,7 @@
 -- syntax-island fragments (`parse-island-cst-with`), and standalone type-name
 -- strings (`parse-type-cst-with` via `sym-mode-type-name`).
 
+import postgres/parser/lexer as lexer
 import algebra/semigroup ((<>))
 import data/bool
 import data/list
@@ -14,30 +15,33 @@ import data/machine
 import data/nat
 import data/option hiding (map)
 import data/result (Result, Ok, Err)
-import data/string hiding (is-empty, from-int, length, from-i64, concat)
+import data/string hiding (sb-is-empty, from-int, length, from-i64, concat)
 import postgres/parser/keywords (sym-eof, sym-mode-type-name)
-import postgres/parser/lexer
-import postgres/parser/lookahead (apply-lookahead)
+import postgres/parser/lexer (
+  ParseError, IdentPayload, KeywordPayload, IntPayload, FloatPayload, StrPayload, BitPayload,
+  HexPayload, OpPayload, ParamPayload, HolePayload, PunctPayload, EofPayload, lex-sql,
+  lex-island-parts)
+import postgres/parser/lookahead (apply)
 import postgres/parser/tables
 import relation/eq ((==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
-export PgCst, CstToken, CstRule, cst-span
+export PgCst, Token, Rule, cst-span
 export parse-tokens-with, parse-sql-cst-with, parse-sql-cst
 export parse-island-cst-with, parse-type-cst-with
 
 -- | Lossless PostgreSQL 19 parse tree node (`CstToken` leaf or `CstRule` nonterminal reduction).
 data PgCst
   -- | Shifted terminal token with payload and byte span.
-  | CstToken PgToken
+  | Token lexer/Token
   -- | Reduced grammar production (`rule-id`, `lhs-nt`, `nt-name`, `span`, left-to-right `children`).
-  | CstRule U16 U16 String PgSpan (List PgCst)
+  | Rule U16 U16 String lexer/Span (List PgCst)
 
 -- | Extract the byte span covered by a `PgCst` node.
-cst-span: PgCst -> PgSpan
+cst-span: PgCst -> lexer/Span
 cst-span node = case node of
-  CstToken tok -> tok.span
-  CstRule _ _ _ sp _ -> sp
+  Token tok -> tok.span
+  Rule _ _ _ sp _ -> sp
 
 -- | Pop `count` `(state, PgCst)` frames from the LR stack, accumulating left-to-right `children`.
 pop-frames:
@@ -55,14 +59,14 @@ pop-frames count st-stack val-stack acc-children =
       _ -> None
 
 -- | Compute span covering `children` (or empty span at `fallback-off` for epsilon reductions).
-span-of-children: List PgCst -> I64 -> PgSpan
+span-of-children: List PgCst -> I64 -> lexer/Span
 span-of-children children fallback-off = case children of
-  Nil -> PgSpan { start = fallback-off, end = fallback-off }
+  Nil -> lexer/Span { start = fallback-off, end = fallback-off }
   Cons first rest ->
     let
       s0 = (cst-span first).start
       end-off = last-end rest (cst-span first).end
-    in PgSpan { start = s0, end = end-off }
+    in lexer/Span { start = s0, end = end-off }
 
 -- | Tail-recursively compute the `.end` offset of the last child in `xs`.
 last-end: List PgCst -> I64 -> I64
@@ -71,7 +75,7 @@ last-end xs cur = case xs of
   Cons c rest -> last-end rest (cst-span c).end
 
 -- | Render a concise diagnostic token description on syntax error.
-describe-tok: PgToken -> String
+describe-tok: lexer/Token -> String
 describe-tok tok =
   if tok.sym == sym-eof then "end of input"
   else case tok.payload of
@@ -90,10 +94,10 @@ describe-tok tok =
     EofPayload -> "end of input"
 
 -- | Current lookahead token at head of stream (synthesizing `sym-eof` if stream exhausted).
-head-tok: List PgToken -> PgToken
+head-tok: List lexer/Token -> lexer/Token
 head-tok toks = case toks of
   Cons t _ -> t
-  Nil -> PgToken { sym = sym-eof, payload = EofPayload, span = PgSpan { start = 0, end = 0 } }
+  Nil -> lexer/Token { sym = sym-eof, payload = EofPayload, span = lexer/Span { start = 0, end = 0 } }
 
 -- | Execute the O(1) Bison LALR(1) automaton to completion.
 #[diverges]
@@ -101,97 +105,97 @@ lr-run:
   PgParserTables ->
   List U16 ->
   List PgCst ->
-  List PgToken ->
-  Result PgParseError PgCst
+  List lexer/Token ->
+  Result ParseError PgCst
 lr-run tbl st-stack val-stack toks =
   case st-stack of
-    Nil -> Err (PgParseError { message = "internal LR stack underflow", offset = 0 })
+    Nil -> Err (ParseError { message = "internal LR stack underflow", offset = 0 })
     Cons cur-state _ ->
       let la = head-tok toks in
       case query-step tbl cur-state la.sym of
-        StepAccept ->
+        Accept ->
           case val-stack of
             Cons top (Cons root _) ->
               case top of
-                CstToken t | t.sym == sym-eof -> Ok root
+                Token t | t.sym == sym-eof -> Ok root
                 _ -> Ok top
             Cons root _ -> Ok root
-            Nil -> Err (PgParseError { message = "empty parse stack on accept", offset = la.span.start })
-        StepError ->
-          Err (PgParseError {
+            Nil -> Err (ParseError { message = "empty parse stack on accept", offset = la.span.start })
+        Error ->
+          Err (ParseError {
             message = "syntax error at or near " <> describe-tok la,
             offset = la.span.start,
           })
-        StepShift next-state ->
+        Shift next-state ->
           let rest-toks = case toks of { Cons _ tl -> tl; Nil -> Nil } in
-          lr-run tbl (next-state : st-stack) (CstToken la : val-stack) rest-toks
-        StepReduce rule-id ->
+          lr-run tbl (next-state : st-stack) (Token la : val-stack) rest-toks
+        Reduce rule-id ->
           let
             rinfo = query-rule tbl rule-id
             pop-n = from-i64 (u16-to-i64 rinfo.rhs-len)
           in case pop-frames pop-n st-stack val-stack Nil of
             None ->
-              Err (PgParseError { message = "LR reduction stack underflow", offset = la.span.start })
+              Err (ParseError { message = "LR reduction stack underflow", offset = la.span.start })
             Some (st-after-pop, val-after-pop, children) ->
               case st-after-pop of
                 Nil ->
-                  Err (PgParseError { message = "empty LR state stack after pop", offset = la.span.start })
+                  Err (ParseError { message = "empty LR state stack after pop", offset = la.span.start })
                 Cons top-st _ ->
                   let
                     goto-st = query-goto tbl top-st rinfo.lhs-nt
                     nt-nm = query-nt-name tbl rinfo.lhs-nt
                     node-sp = span-of-children children la.span.start
-                    node = CstRule rule-id rinfo.lhs-nt nt-nm node-sp children
+                    node = Rule rule-id rinfo.lhs-nt nt-nm node-sp children
                   in lr-run tbl (goto-st : st-after-pop) (node : val-after-pop) toks
 
 -- | Parse a lookahead-filtered `PgToken` stream using pre-built `PgParserTables`.
 #[diverges]
-parse-tokens-with: PgParserTables -> List PgToken -> Result PgParseError PgCst
+parse-tokens-with: PgParserTables -> List lexer/Token -> Result ParseError PgCst
 parse-tokens-with tbl filtered-toks =
   lr-run tbl [0] Nil filtered-toks
 
 -- | Lex, lookahead-filter, and parse a PostgreSQL 19 SQL string using pre-built `PgParserTables`.
 #[diverges]
-parse-sql-cst-with: PgParserTables -> String -> Result PgParseError PgCst
+parse-sql-cst-with: PgParserTables -> String -> Result ParseError PgCst
 parse-sql-cst-with tbl sql =
   case lex-sql tbl.keywords sql of
     Err e -> Err e
     Ok raw-toks ->
-      case apply-lookahead raw-toks of
+      case apply raw-toks of
         Err e -> Err e
         Ok toks -> parse-tokens-with tbl toks
 
 -- | Convenience entry point decoding `PgParserTables` and parsing `sql` into a `PgCst`.
 #[diverges]
-parse-sql-cst: String -> Result PgParseError PgCst
-parse-sql-cst sql = parse-sql-cst-with (build-parser-tables ()) sql
+parse-sql-cst: String -> Result ParseError PgCst
+parse-sql-cst sql = parse-sql-cst-with (build-parser ()) sql
 
 -- | Lex, lookahead-filter, and parse `sql!{ ... ${expr} ... }` literal fragments into a `PgCst`.
 #[diverges]
-parse-island-cst-with: PgParserTables -> List String -> Result PgParseError PgCst
+parse-island-cst-with: PgParserTables -> List String -> Result ParseError PgCst
 parse-island-cst-with tbl parts =
   case lex-island-parts tbl.keywords parts of
     Err e -> Err e
     Ok raw-toks ->
-      case apply-lookahead raw-toks of
+      case apply raw-toks of
         Err e -> Err e
         Ok toks -> parse-tokens-with tbl toks
 
 -- | Parse a standalone PostgreSQL 19 SQL type name (e.g. `"timestamp(3) with time zone[]"`, `"numeric(10, 2)"`)
 -- by injecting `sym-mode-type-name` ahead of the lexed tokens (`RAW_PARSE_TYPE_NAME` in `parser.c:60`).
 #[diverges]
-parse-type-cst-with: PgParserTables -> String -> Result PgParseError PgCst
+parse-type-cst-with: PgParserTables -> String -> Result ParseError PgCst
 parse-type-cst-with tbl type-sql =
   case lex-sql tbl.keywords type-sql of
     Err e -> Err e
     Ok raw-toks ->
-      case apply-lookahead raw-toks of
+      case apply raw-toks of
         Err e -> Err e
         Ok toks ->
           let
-            mode-tok = PgToken {
+            mode-tok = lexer/Token {
               sym = sym-mode-type-name,
               payload = PunctPayload "<MODE_TYPE_NAME>",
-              span = PgSpan { start = 0, end = 0 },
+              span = lexer/Span { start = 0, end = 0 },
             }
           in parse-tokens-with tbl (mode-tok : toks)

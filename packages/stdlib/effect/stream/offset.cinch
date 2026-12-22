@@ -1,14 +1,15 @@
 -- | Positional writers and sequential views beginning at an arbitrary byte offset.
 -- A positional callback returns its advanced sink even when a write fails.
+import effect/stream as stream
 import data/bytes
 import data/machine
 import data/option hiding (from-list)
 import data/result hiding (from, map)
-import effect/stream
+import effect/stream (ByteWriter, StreamError, InvalidCount)
 
 export ByteWriterAt, writer-at, stream-write-at
-export OffsetWriter, offset-writer, offset-position, offset-outer
-export offset-seek-start, offset-seek-current, offset-write-at, offset-write, offset-stream-writer
+export Writer, writer, position, outer
+export seek-start, seek-current, write-at, write, stream-writer
 
 -- | A sink addressed by absolute offset, with explicit continuation state.
 data ByteWriterAt
@@ -27,27 +28,27 @@ stream-write-at sink at bytes =
     WriteAt step -> case step at bytes of
       (Err error, next) -> (Err error, next)
       (Ok n, next) -> if le-u64 n blen then (Ok n, next)
-        else (Err (StreamInvalidCount blen n), next)
+        else (Err (InvalidCount blen n), next)
 
 -- | A base offset and relative sequential cursor over a positional sink.
-data OffsetWriter
-  | Offset: ByteWriterAt -> U64 -> U64 -> OffsetWriter
+data Writer
+  | Offset: ByteWriterAt -> U64 -> U64 -> Writer
 
 -- | Start a sequential writer at relative position zero.
-offset-writer: ByteWriterAt -> U64 -> OffsetWriter
-offset-writer sink base = Offset sink base 0
+writer: ByteWriterAt -> U64 -> Writer
+writer sink base = Offset sink base 0
 
 -- | Current position relative to the base.
-offset-position: OffsetWriter -> U64
-offset-position writer = case writer of Offset sink base pos -> pos
+position: Writer -> U64
+position writer = case writer of Offset sink base pos -> pos
 
 -- | Recover the latest sink continuation and its original base offset.
-offset-outer: OffsetWriter -> (ByteWriterAt, U64)
-offset-outer writer = case writer of Offset sink base pos -> (sink, base)
+outer: Writer -> (ByteWriterAt, U64)
+outer writer = case writer of Offset sink base pos -> (sink, base)
 
 -- | Set an absolute position within the view.
-offset-seek-start: OffsetWriter -> U64 -> OffsetWriter
-offset-seek-start writer pos = case writer of Offset sink base previous -> Offset sink base pos
+seek-start: Writer -> U64 -> Writer
+seek-start writer pos = case writer of Offset sink base previous -> Offset sink base pos
 
 -- | Checked addition of a signed 64-bit delta to an unsigned 64-bit position.
 checked-add-u64-i64: U64 -> I64 -> Option U64
@@ -56,31 +57,31 @@ checked-add-u64-i64 pos delta =
   else checked-sub-u64 pos (wrapping-neg-u64 (wrapping-i64-to-u64 delta))
 
 -- | Move the cursor by a signed distance. Underflow or overflow returns None.
-offset-seek-current: OffsetWriter -> I64 -> Option OffsetWriter
-offset-seek-current writer delta = case checked-add-u64-i64 (offset-position writer) delta of
-  Some next -> Some (offset-seek-start writer next)
+seek-current: Writer -> I64 -> Option Writer
+seek-current writer delta = case checked-add-u64-i64 (position writer) delta of
+  Some next -> Some (seek-start writer next)
   None -> None
 
 -- | Write at a relative offset, preserving the cursor and retaining the advanced sink.
-offset-write-at: OffsetWriter -> U64 -> Bytes -> [IO] (Result StreamError U64, OffsetWriter)
-offset-write-at writer at bytes = case writer of
+write-at: Writer -> U64 -> Bytes -> [IO] (Result StreamError U64, Writer)
+write-at writer at bytes = case writer of
   Offset sink base pos -> case checked-add-u64 base at of
-    None -> (Err (StreamInvalidCount base at), writer)
+    None -> (Err (InvalidCount base at), writer)
     Some abs -> case stream-write-at sink abs bytes of
       (result, next) -> (result, Offset next base pos)
 
 -- | Advance the cursor by the accepted count. On an error the cursor stays at
 -- the last confirmed position while the sink continues from its returned state.
-offset-write: OffsetWriter -> Bytes -> [IO] (Result StreamError U64, OffsetWriter)
-offset-write writer bytes =
-  let pos = offset-position writer in case offset-write-at writer pos bytes of
+write: Writer -> Bytes -> [IO] (Result StreamError U64, Writer)
+write writer bytes =
+  let pos = position writer in case write-at writer pos bytes of
     (Err error, next) -> (Err error, next)
     (Ok n, next) -> case checked-add-u64 pos n of
-      None -> (Err (StreamInvalidCount pos n), next)
-      Some next-pos -> (Ok n, offset-seek-start next next-pos)
+      None -> (Err (InvalidCount pos n), next)
+      Some next-pos -> (Ok n, seek-start next next-pos)
 
 -- | Adapt an offset writer to generic streaming and full-write retry operations.
 #[diverges]
-offset-stream-writer: OffsetWriter -> ByteWriter
-offset-stream-writer writer = stream-writer (\bytes -> case offset-write writer bytes of
-  (result, next) -> (result, offset-stream-writer next))
+stream-writer: Writer -> ByteWriter
+stream-writer writer = stream/writer (\bytes -> case write writer bytes of
+  (result, next) -> (result, stream-writer next))

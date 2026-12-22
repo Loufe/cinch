@@ -11,33 +11,33 @@
 import data/string as string
 import data/bool as bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat
 import data/result hiding (map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
 import data/wide
 
 export MimeHeader, mime-header, header-add, header-set, header-get, header-values, header-delete, header-keys, header-entries
 export canonical-header-key, trim-bytes
-export TextProtoError, UnexpectedEnd, MalformedHeader, MalformedCode, UnexpectedCode, text-proto-error-message
+export Error, UnexpectedEnd, MalformedHeader, MalformedCode, UnexpectedCode, error-message
 export read-line, read-continued-line, read-mime-header, read-code-line, read-response, read-dot-bytes, dot-encode, render-header
 
 -- | A malformed or truncated protocol element; offsets locate the offending line.
-data TextProtoError
+data Error
   -- | The input ended before a complete element at this offset.
-  | UnexpectedEnd: Nat -> TextProtoError
+  | UnexpectedEnd: Nat -> Error
   -- | A header line at this offset is not a valid "Key: value" line or begins with whitespace.
-  | MalformedHeader: Nat -> TextProtoError
+  | MalformedHeader: Nat -> Error
   -- | A status line at this offset does not begin with a three-digit code.
-  | MalformedCode: Nat -> TextProtoError
+  | MalformedCode: Nat -> Error
   -- | The status code (second) does not have the expected leading digits (first).
-  | UnexpectedCode: Nat -> Nat -> TextProtoError
+  | UnexpectedCode: Nat -> Nat -> Error
 
 -- | Render a text protocol error.
-text-proto-error-message: TextProtoError -> String
-text-proto-error-message error = case error of
+error-message: Error -> String
+error-message error = case error of
   UnexpectedEnd at -> string/concat "unexpected end of input at offset " (nat-to-string at)
   MalformedHeader at -> string/concat "malformed MIME header line at offset " (nat-to-string at)
   MalformedCode at -> string/concat "malformed status line at offset " (nat-to-string at)
@@ -296,37 +296,37 @@ find-lf: Bytes -> Nat -> Option Nat
 find-lf input i = if i < len input then (if get input i == 10 then Some i else find-lf input (i + 1)) else None
 
 -- | Read one line without its line ending (LF or CRLF); returns the line and the offset after the LF.
-read-line: Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+read-line: Bytes -> Nat -> Result Error (Bytes, Nat)
 read-line input start = case find-lf input start of
   None -> Err (UnexpectedEnd start)
   Some lf -> let end = if lf > start && at input (minus lf 1) == 13 then minus lf 1 else lf in Ok (slice input start end, lf + 1)
 
 -- | Read a line and any continuation lines (beginning with space or tab), joined by single spaces,
 -- with surrounding whitespace removed.
-read-continued-line: Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+read-continued-line: Bytes -> Nat -> Result Error (Bytes, Nat)
 read-continued-line input start = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> continue-line input (Cons (trim-blanks line) Nil) next
 
 -- | Absorb continuation lines.
 #[diverges]
-continue-line: Bytes -> List Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+continue-line: Bytes -> List Bytes -> Nat -> Result Error (Bytes, Nat)
 continue-line input parts at-offset =
   if at-offset < len input && (at input at-offset == 32 || at input at-offset == 9) then
     case read-line input at-offset of
       Err error -> Err error
       Ok (line, next) -> continue-line input (Cons (trim-blanks line) parts) next
-  else Ok (bytes-join (reverse parts) (from-u8s [32]), at-offset)
+  else Ok (build/join (reverse parts) (from-u8s [32]), at-offset)
 
 -- | Read header lines up to and including the blank line that ends them.
-read-mime-header: Bytes -> Nat -> Result TextProtoError (MimeHeader, Nat)
+read-mime-header: Bytes -> Nat -> Result Error (MimeHeader, Nat)
 read-mime-header input start =
   if start < len input && (at input start == 32 || at input start == 9) then Err (MalformedHeader start)
   else header-lines input start mime-header
 
 -- | Accumulate fields until a blank line.
 #[diverges]
-header-lines: Bytes -> Nat -> MimeHeader -> Result TextProtoError (MimeHeader, Nat)
+header-lines: Bytes -> Nat -> MimeHeader -> Result Error (MimeHeader, Nat)
 header-lines input start header = case read-continued-line input start of
   Err error -> Err error
   Ok (line, next) ->
@@ -375,7 +375,7 @@ code-matches expected code =
 
 -- | Read a single status line "ddd message" and check its code against an expected prefix (0 accepts any);
 -- a continuation line "ddd-message" is malformed here. Returns the code, message and next offset.
-read-code-line: Bytes -> Nat -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+read-code-line: Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
 read-code-line input start expected = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> case code-of line of
@@ -387,7 +387,7 @@ read-code-line input start expected = case read-line input start of
 
 -- | Read a possibly multi-line response: lines "ddd-text" continue it, and a line "ddd text" with the same
 -- code ends it; other lines inside are kept verbatim. Message lines are joined with LF.
-read-response: Bytes -> Nat -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+read-response: Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
 read-response input start expected = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> case code-of line of
@@ -398,7 +398,7 @@ read-response input start expected = case read-line input start of
 
 -- | Continue a multi-line response until its final line.
 #[diverges]
-response-lines: Bytes -> Nat -> Nat -> List Bytes -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+response-lines: Bytes -> Nat -> Nat -> List Bytes -> Nat -> Result Error (Nat, Bytes, Nat)
 response-lines input start code parts expected = case read-line input start of
   Err error -> Err error
   Ok (line, next) -> case code-of line of
@@ -408,9 +408,9 @@ response-lines input start code parts expected = case read-line input start of
     None -> response-lines input next code (Cons line parts) expected
 
 -- | Join message lines and check the code.
-finish-response: Nat -> List Bytes -> Nat -> Nat -> Result TextProtoError (Nat, Bytes, Nat)
+finish-response: Nat -> List Bytes -> Nat -> Nat -> Result Error (Nat, Bytes, Nat)
 finish-response code parts next expected =
-  if code-matches expected code then Ok (code, bytes-join (reverse parts) (from-u8s [10]), next)
+  if code-matches expected code then Ok (code, build/join (reverse parts) (from-u8s [10]), next)
   else Err (UnexpectedCode expected code)
 
 -- | The dot decoder's state between bytes.
@@ -428,12 +428,12 @@ data DotReadState
 
 -- | Decode a dot-encoded body up to the terminating ".\r\n" or ".\n": a leading dot is removed from each
 -- line, CRLF becomes LF, and a CR not followed by LF is kept. Returns the body and the offset after the terminator.
-read-dot-bytes: Bytes -> Nat -> Result TextProtoError (Bytes, Nat)
+read-dot-bytes: Bytes -> Nat -> Result Error (Bytes, Nat)
 read-dot-bytes input start = dot-read input start ReadLineStart Nil
 
 -- | Run the decoder one byte at a time; emitted bytes accumulate most recent first.
 #[diverges]
-dot-read: Bytes -> Nat -> DotReadState -> List Nat -> Result TextProtoError (Bytes, Nat)
+dot-read: Bytes -> Nat -> DotReadState -> List Nat -> Result Error (Bytes, Nat)
 dot-read input i state out =
   if i >= len input then Err (UnexpectedEnd i)
   else
@@ -446,7 +446,7 @@ dot-read input i state out =
       ReadData -> data-byte input i c out
 
 -- | Handle a byte in the data state: hold a CR, end a line at LF, or emit.
-data-byte: Bytes -> Nat -> Nat -> List Nat -> Result TextProtoError (Bytes, Nat)
+data-byte: Bytes -> Nat -> Nat -> List Nat -> Result Error (Bytes, Nat)
 data-byte input i c out =
   if c == 13 then dot-read input (i + 1) ReadCR out
   else if c == 10 then dot-read input (i + 1) ReadLineStart (Cons 10 out)
@@ -507,7 +507,7 @@ dot-close result = case result of
 
 -- | Render header fields as "Key: value\r\n" lines in order, followed by the blank line.
 render-header: MimeHeader -> Bytes
-render-header header = case header of Header fields -> bytes-concat (reverse (Cons (from-u8s [13, 10]) (render-fields fields Nil)))
+render-header header = case header of Header fields -> build/concat (reverse (Cons (from-u8s [13, 10]) (render-fields fields Nil)))
 
 -- | Render each field's values.
 render-fields: List (Bytes, List Bytes) -> List Bytes -> List Bytes

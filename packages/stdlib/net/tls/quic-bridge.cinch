@@ -12,33 +12,34 @@
 --   * Rotating 2-generation DMA Bloom filter (`AntiReplayFilter`) rejecting
 --     duplicate 0-RTT ticket nonces in O(1) with zero heap allocations (`#[no-alloc]`).
 
+import crypto/tls as tls
 import crypto/aes
 import crypto/chacha20-poly1305
-import crypto/kdf
-import crypto/tls
+import crypto/kdf as kdf
+import crypto/tls (CipherSuite, Aes128GcmSha256, Aes256GcmSha384, hkdf-expand-label)
 import data/bool
 import data/bytes
-import data/bytes/build
+import data/bytes/build as build
 import data/list
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
 import engine/types
 import prim/atomic
 
 -- RFC 9001 QUIC key schedule & header protection
-export quic-v1-initial-salt
-export QuicPacketKeys (..)
-export quic-derive-initial-secrets, quic-derive-packet-keys, quic-derive-packet-keys-for-suite
-export quic-update-secret
-export quic-header-protect-mask-aes128, quic-header-protect-mask-chacha20
+export v1-initial-salt
+export PacketKeys (..)
+export derive-initial-secrets, derive-packet-keys, derive-packet-keys-for-suite
+export update-secret
+export header-protect-mask-aes128, header-protect-mask-chacha20
 
 -- RFC 9000 / RFC 9221 QUIC variable-length integers & transport parameters
-export quic-varint-encode, quic-varint-decode
-export QuicTransportParams (..), quic-transport-params-default
-export quic-transport-params-encode, quic-transport-params-decode
+export varint-encode, varint-decode
+export TransportParams (..), transport-params-default
+export transport-params-encode, transport-params-decode
 
 -- Zero-alloc 2-generation rotating DMA 0-RTT anti-replay Bloom filter
 export AntiReplayFilter (..)
@@ -51,8 +52,8 @@ export anti-replay-inserts, anti-replay-rejects
 -- =========================================================================
 
 -- | RFC 9001 §5.2 QUIC v1 Initial Salt (`0x38762cf7f55934b34d179ae6a4c80cadccbb7f0a`).
-quic-v1-initial-salt: Bytes
-quic-v1-initial-salt =
+v1-initial-salt: Bytes
+v1-initial-salt =
   from-u8s [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3,
     0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
@@ -60,54 +61,54 @@ quic-v1-initial-salt =
   ]
 
 -- | Packet protection keys derived from a QUIC traffic secret.
-data QuicPacketKeys = {
-  qpk-key: Bytes,
-  qpk-iv: Bytes,
-  qpk-hp: Bytes,
+data PacketKeys = {
+  key: Bytes,
+  iv: Bytes,
+  hp: Bytes,
 
 }
-expand-or-empty: TlsCipherSuite -> Bytes -> String -> Nat -> Bytes
+expand-or-empty: CipherSuite -> Bytes -> String -> Nat -> Bytes
 expand-or-empty suite secret label out-len =
-  case tls-hkdf-expand-label suite secret label (new 0) out-len of
+  case hkdf-expand-label suite secret label (new 0) out-len of
     Ok out -> out
     Err _ -> new 0
 
 -- | Derive `(client_initial_secret, server_initial_secret)` from a client
 -- Destination Connection ID (`DCID`) per RFC 9001 §5.2.
-quic-derive-initial-secrets: Bytes -> (Bytes, Bytes)
-quic-derive-initial-secrets dcid =
-  let initial-secret = tls-hkdf-extract TlsAes128GcmSha256 quic-v1-initial-salt dcid in
-  let client-in = expand-or-empty TlsAes128GcmSha256 initial-secret "client in" 32 in
-  let server-in = expand-or-empty TlsAes128GcmSha256 initial-secret "server in" 32 in
+derive-initial-secrets: Bytes -> (Bytes, Bytes)
+derive-initial-secrets dcid =
+  let initial-secret = tls/hkdf-extract Aes128GcmSha256 v1-initial-salt dcid in
+  let client-in = expand-or-empty Aes128GcmSha256 initial-secret "client in" 32 in
+  let server-in = expand-or-empty Aes128GcmSha256 initial-secret "server in" 32 in
   (client-in, server-in)
 
 -- | Derive AES-128-GCM QUIC packet protection keys (`"quic key"` 16B,
 -- `"quic iv"` 12B, `"quic hp"` 16B) from a 32-byte traffic secret (RFC 9001 §5.1).
-quic-derive-packet-keys: Bytes -> QuicPacketKeys
-quic-derive-packet-keys secret =
-  let k = expand-or-empty TlsAes128GcmSha256 secret "quic key" 16 in
-  let iv = expand-or-empty TlsAes128GcmSha256 secret "quic iv" 12 in
-  let hp = expand-or-empty TlsAes128GcmSha256 secret "quic hp" 16 in
-  QuicPacketKeys { qpk-key = k, qpk-iv = iv, qpk-hp = hp }
+derive-packet-keys: Bytes -> PacketKeys
+derive-packet-keys secret =
+  let k = expand-or-empty Aes128GcmSha256 secret "quic key" 16 in
+  let iv = expand-or-empty Aes128GcmSha256 secret "quic iv" 12 in
+  let hp = expand-or-empty Aes128GcmSha256 secret "quic hp" 16 in
+  PacketKeys { key = k, iv = iv, hp = hp }
 
 -- | Derive QUIC packet protection keys for any RFC 8446 TLS 1.3 cipher suite.
-quic-derive-packet-keys-for-suite: TlsCipherSuite -> Bytes -> Result TlsError QuicPacketKeys
-quic-derive-packet-keys-for-suite suite secret =
-  let klen = (case suite of TlsAes128GcmSha256 -> 16; _ -> 32) in
+derive-packet-keys-for-suite: CipherSuite -> Bytes -> Result tls/Error PacketKeys
+derive-packet-keys-for-suite suite secret =
+  let klen = (case suite of Aes128GcmSha256 -> 16; _ -> 32) in
   let empty = new 0 in
-  case tls-hkdf-expand-label suite secret "quic key" empty klen of
+  case hkdf-expand-label suite secret "quic key" empty klen of
     Err e -> Err e
-    Ok k -> case tls-hkdf-expand-label suite secret "quic iv" empty 12 of
+    Ok k -> case hkdf-expand-label suite secret "quic iv" empty 12 of
       Err e -> Err e
-      Ok iv -> case tls-hkdf-expand-label suite secret "quic hp" empty klen of
+      Ok iv -> case hkdf-expand-label suite secret "quic hp" empty klen of
         Err e -> Err e
-        Ok hp -> Ok (QuicPacketKeys { qpk-key = k, qpk-iv = iv, qpk-hp = hp })
+        Ok hp -> Ok (PacketKeys { key = k, iv = iv, hp = hp })
 
 -- | Advance a QUIC 1-RTT traffic secret via `"quic ku"` (RFC 9001 §6.1).
-quic-update-secret: TlsCipherSuite -> Bytes -> Result TlsError Bytes
-quic-update-secret suite secret =
-  let hlen = (case suite of TlsAes256GcmSha384 -> 48; _ -> 32) in
-  tls-hkdf-expand-label suite secret "quic ku" (new 0) hlen
+update-secret: CipherSuite -> Bytes -> Result tls/Error Bytes
+update-secret suite secret =
+  let hlen = (case suite of Aes256GcmSha384 -> 48; _ -> 32) in
+  hkdf-expand-label suite secret "quic ku" (new 0) hlen
 
 -- =========================================================================
 -- 2. RFC 9001 §5.4.3 / §5.4.4 Header Protection Masks
@@ -123,19 +124,19 @@ take-prefix src n =
 
 -- | Compute the 5-byte AES-128-ECB header protection mask over a 16-byte sample
 -- (`AES-ECB(hp_key, sample)[0..5]`, per RFC 9001 §5.4.3).
-quic-header-protect-mask-aes128: Bytes -> Bytes -> Bytes
-quic-header-protect-mask-aes128 hp-key sample =
+header-protect-mask-aes128: Bytes -> Bytes -> Bytes
+header-protect-mask-aes128 hp-key sample =
   if len hp-key /= 16 || len sample /= 16 then new 0
-  else case aes-key hp-key of
+  else case key hp-key of
     Err _ -> new 0
-    Ok ak -> case aes-encrypt-block ak sample of
+    Ok ak -> case encrypt-block ak sample of
       Err _ -> new 0
       Ok enc -> take-prefix enc 5
 
 -- | Compute the 5-byte ChaCha20 header protection mask over a 16-byte sample
 -- (RFC 9001 §5.4.4: `counter = le32(sample[0..4])`, `nonce = sample[4..16]`).
-quic-header-protect-mask-chacha20: Bytes -> Bytes -> Bytes
-quic-header-protect-mask-chacha20 hp-key sample =
+header-protect-mask-chacha20: Bytes -> Bytes -> Bytes
+header-protect-mask-chacha20 hp-key sample =
   if len hp-key /= 32 || len sample /= 16 then new 0
   else
     let counter = u32-to-nat (load-le32 sample 0) in
@@ -150,8 +151,8 @@ quic-header-protect-mask-chacha20 hp-key sample =
 -- =========================================================================
 
 -- | Encode a QUIC variable-length integer (`0 <= v < 2^62`, RFC 9000 §16).
-quic-varint-encode: U64 -> Result String Bytes
-quic-varint-encode v =
+varint-encode: U64 -> Result String Bytes
+varint-encode v =
   if lt-u64 v 64 then
     Ok (from-u8s [wrapping-u64-to-u8 v])
   else if lt-u64 v 16384 then
@@ -177,8 +178,8 @@ quic-varint-encode v =
   else Err "QUIC varint exceeds 2^62 - 1"
 
 -- | Decode a QUIC variable-length integer at `pos`, returning `(value, next-pos)`.
-quic-varint-decode: Bytes -> Nat -> Result String (U64, Nat)
-quic-varint-decode buf pos =
+varint-decode: Bytes -> Nat -> Result String (U64, Nat)
+varint-decode buf pos =
   if pos >= len buf then Err "truncated QUIC varint"
   else
     let first = get-u8 buf pos in
@@ -214,7 +215,7 @@ quic-varint-decode buf pos =
         Ok (bit-or-u64 hi lo, pos + 8)
 
 -- | RFC 9000 §18.2 + RFC 9221 QUIC transport parameters.
-data QuicTransportParams = {
+data TransportParams = {
   tp-max-idle-timeout: U64,
   tp-max-udp-payload-size: U64,
   tp-initial-max-data: U64,
@@ -230,8 +231,8 @@ data QuicTransportParams = {
 
 }
 -- | RFC 9000 §18.2 default transport parameters (with RFC 9221 datagrams disabled = 0).
-quic-transport-params-default: QuicTransportParams
-quic-transport-params-default = QuicTransportParams {
+transport-params-default: TransportParams
+transport-params-default = TransportParams {
   tp-max-idle-timeout = 30000,
   tp-max-udp-payload-size = 65527,
   tp-initial-max-data = 1048576,
@@ -247,7 +248,7 @@ quic-transport-params-default = QuicTransportParams {
 }
 
 encode-varint-or-empty: U64 -> Bytes
-encode-varint-or-empty v = case quic-varint-encode v of
+encode-varint-or-empty v = case varint-encode v of
   Ok b -> b
   Err _ -> new 0
 
@@ -256,12 +257,12 @@ encode-tp-u64 id val =
   let id-b = encode-varint-or-empty id in
   let val-b = encode-varint-or-empty val in
   let len-b = encode-varint-or-empty (wrapping-i64-to-u64 (to-i64 (len val-b))) in
-  bytes-concat [id-b, len-b, val-b]
+  build/concat [id-b, len-b, val-b]
 
 -- | Encode `QuicTransportParams` into the wire TLS `quic_transport_parameters`
 -- extension body (RFC 9000 §18 + RFC 9221 §3).
-quic-transport-params-encode: QuicTransportParams -> Bytes
-quic-transport-params-encode tp =
+transport-params-encode: TransportParams -> Bytes
+transport-params-encode tp =
   let base = [
     encode-tp-u64 0x01 tp.tp-max-idle-timeout,
     encode-tp-u64 0x03 tp.tp-max-udp-payload-size,
@@ -276,8 +277,8 @@ quic-transport-params-encode tp =
     encode-tp-u64 0x0e tp.tp-active-connection-id-limit
   ] in
   if gt-u64 tp.tp-max-datagram-frame-size 0 then
-    bytes-concat [bytes-concat base, encode-tp-u64 0x20 tp.tp-max-datagram-frame-size]
-  else bytes-concat base
+    build/concat [build/concat base, encode-tp-u64 0x20 tp.tp-max-datagram-frame-size]
+  else build/concat base
 
 u64-in-list: U64 -> List U64 -> Bool
 u64-in-list x xs = case xs of
@@ -286,16 +287,16 @@ u64-in-list x xs = case xs of
 
 decode-varint-exact: Bytes -> Nat -> Nat -> Result String U64
 decode-varint-exact buf start end =
-  case quic-varint-decode buf start of
+  case varint-decode buf start of
     Err e -> Err e
     Ok (v, next) ->
       if next /= end then Err "QUIC transport parameter value trailing bytes"
       else Ok v
 
-set-tp-field: QuicTransportParams -> U64 -> U64 -> Result String QuicTransportParams
+set-tp-field: TransportParams -> U64 -> U64 -> Result String TransportParams
 set-tp-field tp id val =
   if eq-u64 id 0x01 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = val,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -311,7 +312,7 @@ set-tp-field tp id val =
     })
   else if eq-u64 id 0x03 then
     if lt-u64 val 1200 then Err "max_udp_payload_size < 1200"
-    else Ok (QuicTransportParams {
+    else Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = val,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -326,7 +327,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x04 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = val,
@@ -341,7 +342,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x05 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -356,7 +357,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x06 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -371,7 +372,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x07 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -386,7 +387,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x08 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -401,7 +402,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x09 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -417,7 +418,7 @@ set-tp-field tp id val =
     })
   else if eq-u64 id 0x0a then
     if gt-u64 val 20 then Err "ack_delay_exponent > 20"
-    else Ok (QuicTransportParams {
+    else Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -433,7 +434,7 @@ set-tp-field tp id val =
     })
   else if eq-u64 id 0x0b then
     if ge-u64 val 16384 then Err "max_ack_delay >= 2^14"
-    else Ok (QuicTransportParams {
+    else Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -449,7 +450,7 @@ set-tp-field tp id val =
     })
   else if eq-u64 id 0x0e then
     if lt-u64 val 2 then Err "active_connection_id_limit < 2"
-    else Ok (QuicTransportParams {
+    else Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -464,7 +465,7 @@ set-tp-field tp id val =
       tp-max-datagram-frame-size = tp.tp-max-datagram-frame-size
     })
   else if eq-u64 id 0x20 then
-    Ok (QuicTransportParams {
+    Ok (TransportParams {
       tp-max-idle-timeout = tp.tp-max-idle-timeout,
       tp-max-udp-payload-size = tp.tp-max-udp-payload-size,
       tp-initial-max-data = tp.tp-initial-max-data,
@@ -487,14 +488,14 @@ is-known-varint-tp id =
     || eq-u64 id 0x0a || eq-u64 id 0x0b || eq-u64 id 0x0e || eq-u64 id 0x20
 
 #[diverges]
-decode-tp-loop: Bytes -> Nat -> QuicTransportParams -> List U64 -> Result String QuicTransportParams
+decode-tp-loop: Bytes -> Nat -> TransportParams -> List U64 -> Result String TransportParams
 decode-tp-loop buf pos acc seen =
   if pos >= len buf then Ok acc
-  else case quic-varint-decode buf pos of
+  else case varint-decode buf pos of
     Err e -> Err e
     Ok (id, p1) ->
       if u64-in-list id seen then Err "duplicate QUIC transport parameter"
-      else case quic-varint-decode buf p1 of
+      else case varint-decode buf p1 of
         Err e -> Err e
         Ok (vlen-u64, p2) ->
           if gt-u64 vlen-u64 65535 then Err "QUIC transport parameter value too long"
@@ -513,9 +514,9 @@ decode-tp-loop buf pos acc seen =
 
 -- | Decode a wire `quic_transport_parameters` buffer (RFC 9000 §18 + RFC 9221 §3).
 -- Rejects duplicate parameters and out-of-range values; ignores unknown extension IDs.
-quic-transport-params-decode: Bytes -> Result String QuicTransportParams
-quic-transport-params-decode buf =
-  let base = QuicTransportParams {
+transport-params-decode: Bytes -> Result String TransportParams
+transport-params-decode buf =
+  let base = TransportParams {
     tp-max-idle-timeout = 0,
     tp-max-udp-payload-size = 65527,
     tp-initial-max-data = 0,

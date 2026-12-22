@@ -1,6 +1,7 @@
 -- Definition-site nominal contracts. These private type facts grant no
 -- source names; only the interface's export table builds a source scope.
 
+import data/hash-map as hash-map
 import data/list as list
 import cinch/ast as ast
 import data/string as string
@@ -16,7 +17,7 @@ import data/machine (eq-u8, wrapping-u8-to-i64, wrapping-shl-i64, wrapping-sub-i
 import data/char (from-code)
 import data/string (slice-bytes, get-u8-at, byte-length-i64, byte-length, from-bytes)
 import text/scan (string-starts-with, string-split-on)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import data/list (elem, all, reverse)
 
 export GlobalSymbol (..)
@@ -616,11 +617,11 @@ kernel-type-name name = case name of
 nonempty: Json -> Bool
 nonempty doc = case doc of JStr value -> byte-length value > 0; other -> False
 indexed-name: String -> HashMap String () -> Bool
-indexed-name name seen = case hash-map-lookup name seen of Some _ -> True; None -> False
+indexed-name name seen = case hash-map/lookup name seen of Some _ -> True; None -> False
 constructor-index: Json -> HashMap String () -> Nat -> Option (HashMap String (), Nat)
 constructor-index rows seen count = case rows of
   JArr (JStr name) rest | byte-length name > 0 && not (indexed-name name seen) ->
-    constructor-index rest (hash-map-insert name () seen) (count + 1)
+    constructor-index rest (hash-map/insert name () seen) (count + 1)
   JArrEnd -> Some (seen, count)
   other -> None
 valid-parameters: Json -> Json -> list/List String -> Bool
@@ -653,7 +654,7 @@ usage-rows-valid rows constructors seen remaining = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
     remaining > 0 && usage-keys row [] && indexed-name identity constructors && not (indexed-name identity seen)
     && nonempty (field "result" row) && usage-strings (field "fields" row)
-    && usage-rows-valid rest constructors (hash-map-insert identity () seen) (saturating-sub remaining 1)
+    && usage-rows-valid rest constructors (hash-map/insert identity () seen) (saturating-sub remaining 1)
   JArrEnd -> remaining == 0
   other -> False
 -- | Keep field syntax nonempty; its carrier grammar is checked independently after kind admission.
@@ -671,10 +672,10 @@ valid-nominal-body: Json -> Bool
 valid-nominal-body row = let kind = text (field "kind" row) in
   let usage = present "usage" row in
   if kind == "data" then null-field "refinement" row &&
-    (case constructor-index (field "constructors" row) hash-map-empty 0 of
+    (case constructor-index (field "constructors" row) empty 0 of
       None -> False
       Some (constructors, count) -> not usage ||
-        (count > 0 && usage-contract-keys row [] && usage-rows-valid (field "usage" row) constructors hash-map-empty count))
+        (count > 0 && usage-contract-keys row [] && usage-rows-valid (field "usage" row) constructors empty count))
   else not usage && (if kind == "refinement" then null-field "constructors" row && valid-refinement-row row
     else null-field "refinement" row && (kind == "opaque" || kind == "signature" || kind == "effect") && null-field "constructors" row)
 valid-nominal-entry: String -> Json -> Bool
@@ -685,7 +686,7 @@ valid-nominals: Json -> HashMap String () -> Bool
 valid-nominals rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
     not (indexed-name identity seen) && valid-nominal-entry identity row
-    && valid-nominals rest (hash-map-insert identity () seen)
+    && valid-nominals rest (hash-map/insert identity () seen)
   JArrEnd -> True
   other -> False
 -- | Validate a standalone defining contract with the same rules as occurrence-resolved nominal rows.
@@ -694,7 +695,7 @@ nominal-entry-valid row = valid-nominal-entry (text (field "identity" row)) row
 resolved-entry-valid: Json -> Bool
 resolved-entry-valid metadata = present "resolved" metadata && (case field "resolved" metadata of
   JNull -> True
-  row -> nonempty (field "scheme" row) && valid-nominals (field "nominals" row) hash-map-empty && valid-measures (field "measures" row) [])
+  row -> nonempty (field "scheme" row) && valid-nominals (field "nominals" row) empty && valid-measures (field "measures" row) [])
 resolved-nominals: Json -> Json
 resolved-nominals metadata = case field "resolved" metadata of JNull -> JArrEnd; row -> append-rows (field "nominals" row) (measure-nominals (field "measures" row))
 append-rows: Json -> Json -> Json
@@ -707,7 +708,7 @@ valid-measures: Json -> list/List String -> Bool
 valid-measures rows seen = case rows of
   JArr row rest -> let identity = text (field "identity" row) in
     byte-length identity > 0 && not (elem identity seen) && nonempty (field "scheme" (field "resolved" row))
-    && valid-nominals (field "nominals" (field "resolved" row)) hash-map-empty
+    && valid-nominals (field "nominals" (field "resolved" row)) empty
     && (case field "measures" (field "resolved" row) of JNull -> True; JArrEnd -> True; other -> False)
     && present "total_body" row && (case field "total_body" row of JNull -> False; other -> True)
     && valid-measures rest (identity : seen)

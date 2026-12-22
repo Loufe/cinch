@@ -20,21 +20,21 @@ import data/machine
 import data/nat hiding (rem)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import data/wide
 
-export Base64Error, InvalidBase64Character, InvalidBase64Length, InvalidBase64Padding
-export base64-encode, base64-decode
-export base64-url-encode, base64-url-decode, base64-decode-lenient
+export Error, InvalidBase64Character, InvalidBase64Length, InvalidBase64Padding
+export encode, decode
+export url-encode, url-decode, decode-lenient
 
 -- | Named decode failures (total over every input, never a fault).
-data Base64Error
+data Error
   -- | A scalar value outside the alphabet the decoder accepts.
-  | InvalidBase64Character: Char -> Base64Error
+  | InvalidBase64Character: Char -> Error
   -- | The scalar count is not a multiple of 4.
-  | InvalidBase64Length: Nat -> Base64Error
+  | InvalidBase64Length: Nat -> Error
   -- | `=` appears before the last group or as a third pad.
-  | InvalidBase64Padding: Base64Error
+  | InvalidBase64Padding: Error
 
 -- -----------------------------------------------------------------
 -- Private linear buffer write primitives (`%1` unique ownership).
@@ -156,12 +156,12 @@ drop-bytes-lin b = drop-bytes-raw b
 -- -----------------------------------------------------------------
 
 -- | Encode raw bytes using the standard RFC 4648 alphabet with `=` padding.
-base64-encode: Bytes -> String
-base64-encode b = encode-with 0 b
+encode: Bytes -> String
+encode b = encode-with 0 b
 
 -- | Encode raw bytes using the URL-safe RFC 4648 alphabet (`-`/`_`) with `=` padding.
-base64-url-encode: Bytes -> String
-base64-url-encode b = encode-with 1 b
+url-encode: Bytes -> String
+url-encode b = encode-with 1 b
 
 -- | Allocate exact output storage once, fill linearly, and seal as UTF-8 `String`.
 encode-with: U8 -> Bytes -> String
@@ -272,12 +272,12 @@ encode-tail3 mode inb ni ii out no oi =
 -- -----------------------------------------------------------------
 
 -- | Decode standard Base64 text strictly.
-base64-decode: String -> Result Base64Error Bytes
-base64-decode s = decode-strict False s
+decode: String -> Result Error Bytes
+decode s = decode-strict False s
 
 -- | Decode URL-safe Base64 text strictly (also accepting standard `+`/`/`).
-base64-url-decode: String -> Result Base64Error Bytes
-base64-url-decode s = decode-strict True s
+url-decode: String -> Result Error Bytes
+url-decode s = decode-strict True s
 
 -- | Decode one ASCII byte to its 6-bit value (0..63), or 255 if outside alphabet.
 decode-ascii-val: Bool -> U8 -> U8
@@ -343,7 +343,7 @@ i64-to-nat: I64 -> Nat
 i64-to-nat x = if 0 <= x then from-i64 x else 0
 
 -- | Strict decode dispatcher: SIMD fast path for ASCII multiples of 4, exact UTF-8 fallback on error.
-decode-strict: Bool -> String -> Result Base64Error Bytes
+decode-strict: Bool -> String -> Result Error Bytes
 decode-strict url s =
   let raw = to-bytes s in
   let blen = len-i64 raw in
@@ -361,7 +361,7 @@ decode-strict url s =
 
 -- | Tight 16-byte SIMD strict decode loop threading `out` linearly (`%1`).
 #[diverges]
-decode-fast16-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Base64Error Bytes
+decode-fast16-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Error Bytes
 decode-fast16-strict url s raw blen data-end pads ii out oi =
   if 0 <= ii && wrapping-add-i64 ii 16 <= data-end then
     let v = load-u128-safe raw ii in
@@ -377,7 +377,7 @@ decode-fast16-strict url s raw blen data-end pads ii out oi =
 
 -- | Decode remaining full 4-byte groups and optional final padded group linearly.
 #[diverges]
-decode-tail4-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Base64Error Bytes
+decode-tail4-strict: Bool -> String -> Bytes -> I64 -> I64 -> I64 -> I64 -> Bytes %1 -> I64 -> Result Error Bytes
 decode-tail4-strict url s raw blen data-end pads ii out oi =
   if 0 <= ii && wrapping-add-i64 ii 4 <= data-end then
     let v0 = decode-ascii-val url (get-u8-safe raw ii) in
@@ -417,7 +417,7 @@ decode-tail4-strict url s raw blen data-end pads ii out oi =
       Ok (put-u8-lin out oi b0)
 
 -- | Cold exact UTF-8 scalar diagnostic path (O(1) stack, exact precedence of length, padding, char).
-decode-slow-error: Bool -> String -> Bytes -> Result Base64Error Bytes
+decode-slow-error: Bool -> String -> Bytes -> Result Error Bytes
 decode-slow-error url s raw =
   let slen = string/length s in
   if nat/rem slen 4 /= 0 then Err (InvalidBase64Length slen)
@@ -450,7 +450,7 @@ scalar-valid url c =
 
 -- | Tail-recursively walk 4-scalar groups to report the exact first padding or character error.
 #[diverges]
-scan-utf8-error: Bool -> Bytes -> Nat -> Result Base64Error Bytes
+scan-utf8-error: Bool -> Bytes -> Nat -> Result Error Bytes
 scan-utf8-error url raw pos =
   if pos >= bytes/len raw then Err InvalidBase64Padding
   else case next-scalar raw pos of
@@ -484,8 +484,8 @@ scan-utf8-error url raw pos =
 -- -----------------------------------------------------------------
 
 -- | Decode standard Base64 ignoring all non-alphabet scalars, never failing.
-base64-decode-lenient: String -> Bytes
-base64-decode-lenient s =
+decode-lenient: String -> Bytes
+decode-lenient s =
   let raw = to-bytes s in
   let blen = len-i64 raw in
   if eq-i64 blen 0 then new 0

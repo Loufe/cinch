@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import data/bytes as bytes
@@ -34,18 +35,18 @@ import data/array-list (ArrayList, arraylist-empty)
 import data/list (is-empty)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains, string-split-on)
-import data/string (compare, byte-length, utf8-first, to-bytes, slice, from-i64, Builder, with-capacity, push-str, push-ascii, push-i64, push-line, push-line-strs, push-builder, finish, join)
+import data/string (compare, byte-length, utf8-first, to-bytes, slice, from-i64, Builder, sb-with-capacity, sb-push-str, sb-push-ascii, sb-push-i64, sb-push-line, sb-push-line-strs, sb-push-builder, sb-finish, join)
 import data/list (foldl, elem, lookup, map, find, drop, take, any, all, reverse)
 import data/option (is-some)
 import data/bytes (get)
 import prim/machine (ge-i64, lt-i64, wrapping-add-i64, wrapping-i64-to-u64, wrapping-u64-to-i64, wrapping-mul-u64, bit-xor-u64)
 import text/lex/token (Span)
-import data/array
+import data/array as array
 import cinch/borrow (any-borrowed)
 import cinch/ownership (term-uses-id)
 import cinch/document
 import cinch/target (TargetProfile, host-profile, selection-arch)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-is-empty)
+import data/hash-map (HashMap)
 
 export WorkerBinding (..), worker-binding, ArmPlan, BindingIndex (..), CallableBindings (..), CaseDispatch, ChainDispatch, DataIndex (..), ForeignBindings (..), GlobalOutput (..), HeaderDispatch, ImmediateDispatch, InlinePlan (..), NoArm, NoInline, ProgramInfo (..), RuntimeContext (..), TagArm
 export TargetCaps (..), UnfoldShape (..), WordArm, WorkerQueue (..), Writer (..), WwKeep, WwParam, WwUnboxed, active-niche-layout, allocate-loop-arguments, arg-word-classes, argument-words, arguments, arity, arm-plan, array-symbol, assemble-ir-module, base
@@ -99,14 +100,14 @@ includes-unpacked = any (\d -> case core-data-layout d of UnpackedRecord _ -> Tr
 
 index-data-rows: list/List CoreData -> (HashMap String (CoreData, Option (list/List UType)), HashMap String (String, Nat, CoreConstructor), HashMap String (String, Nat, Nat, list/List ValueField))
 index-data-rows rows = case rows of
-  [] -> (hash-map-empty, hash-map-empty, hash-map-empty)
+  [] -> (hash-map/empty, hash-map/empty, hash-map/empty)
   d : rest -> case index-data-rows rest of
     (types, constructors, vlayouts) ->
       let owner = core-data-name d in
       let next-vlayouts = case core-data-layout d of
-            ValueData repr sz al fs -> hash-map-insert owner (repr, sz, al, fs) vlayouts
+            ValueData repr sz al fs -> hash-map/insert owner (repr, sz, al, fs) vlayouts
             other -> vlayouts in
-      (hash-map-insert owner (d, inline-tag-fields d) types, index-constructors owner 0 (core-data-constructors d) constructors, next-vlayouts)
+      (hash-map/insert owner (d, inline-tag-fields d) types, index-constructors owner 0 (core-data-constructors d) constructors, next-vlayouts)
 -- Tag width and slot count belong to the declaration. Representation
 -- depends on the worker, so retain the field types for that later check.
 -- Repeated concrete names (including recursive fields) need just one check.
@@ -114,7 +115,7 @@ inline-tag-fields: CoreData -> Option (list/List UType)
 inline-tag-fields d = case core-data-layout d of
   UniformData -> case core-data-constructors d of
     [] -> None
-    ctors -> collect-tag-fields ctors 0 hash-map-empty []
+    ctors -> collect-tag-fields ctors 0 hash-map/empty []
   _ -> None
 
 collect-tag-fields: list/List CoreConstructor -> Nat -> HashMap String Bool -> list/List UType -> Option (list/List UType)
@@ -129,15 +130,15 @@ collect-tag-fields ctors tag seen fields = case ctors of
 add-tag-field: (HashMap String Bool, list/List UType) -> UType -> (HashMap String Bool, list/List UType)
 add-tag-field acc ty = case acc of
   (seen, fields) -> case ty of
-    UCon name KType -> (case hash-map-lookup name seen of
+    UCon name KType -> (case hash-map/lookup name seen of
       Some _ -> acc
-      None -> (hash-map-insert name True seen, ty : fields))
+      None -> (hash-map/insert name True seen, ty : fields))
     _ -> (seen, ty : fields)
 
 index-constructors: String -> Nat -> list/List CoreConstructor -> HashMap String (String, Nat, CoreConstructor) -> HashMap String (String, Nat, CoreConstructor)
 index-constructors owner tag constructors index = case constructors of
   [] -> index
-  c : rest -> hash-map-insert (c.constructor-name) (owner, tag, c) (index-constructors owner (tag + 1) rest index)
+  c : rest -> hash-map/insert (c.constructor-name) (owner, tag, c) (index-constructors owner (tag + 1) rest index)
 
 data TargetCaps = {
   caps-arch: String,
@@ -198,7 +199,7 @@ data WorkerQueue = {
   call-sites: (Nat, String, list/List String),
 }
 empty-queue: WorkerQueue
-empty-queue = WorkerQueue arraylist-empty hash-map-empty False "" 13 False (0, "", [])
+empty-queue = WorkerQueue arraylist-empty hash-map/empty False "" 13 False (0, "", [])
 
 data RuntimeContext = {
   info: ProgramInfo,
@@ -252,8 +253,8 @@ line-block cur text =
 
 sb-push-nat: Builder %1 -> Nat -> Builder
 sb-push-nat sb n =
-  if n <= 9223372036854775807 then push-i64 sb (to-i64 n)
-  else push-str sb (nat-to-string n)
+  if n <= 9223372036854775807 then sb-push-i64 sb (to-i64 n)
+  else sb-push-str sb (nat-to-string n)
 
 cat: list/List String -> String
 cat xs = concat-all xs
@@ -262,37 +263,37 @@ line w text = case runtime-source-header text w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
     let next-blk = line-block blk text
         next-ptrs = if next-blk == blk then ptrs else []
-        next-bounds = if text == "}" || text == "entry:" then hash-map-empty else bounds
-    in Writer next globals (push-line code text) errors layouts datas next-blk next-ptrs next-bounds
+        next-bounds = if text == "}" || text == "entry:" then hash-map/empty else bounds
+    in Writer next globals (sb-push-line code text) errors layouts datas next-blk next-ptrs next-bounds
 -- Zero-allocation direct-to-StringBuilder emitters for LLVM IR lines.
 line-label: Writer -> String -> Writer
 line-label w lbl = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-ascii (push-str code lbl) 58) 10) errors layouts datas lbl [] bounds
+    Writer next globals (sb-push-ascii (sb-push-ascii (sb-push-str code lbl) 58) 10) errors layouts datas lbl [] bounds
 insn2: Writer -> String -> String -> Writer
 insn2 w a b = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str code a) b) 10) errors layouts datas blk ptrs bounds
+    Writer next globals (sb-push-ascii (sb-push-str (sb-push-str code a) b) 10) errors layouts datas blk ptrs bounds
 insn3: Writer -> String -> String -> String -> Writer
 insn3 w a b c = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str code a) b) c) 10) errors layouts datas blk ptrs bounds
+    Writer next globals (sb-push-ascii (sb-push-str (sb-push-str (sb-push-str code a) b) c) 10) errors layouts datas blk ptrs bounds
 insn4: Writer -> String -> String -> String -> String -> Writer
 insn4 w a b c d = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str (push-str code a) b) c) d) 10) errors layouts datas blk ptrs bounds
+    Writer next globals (sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str code a) b) c) d) 10) errors layouts datas blk ptrs bounds
 insn5: Writer -> String -> String -> String -> String -> String -> Writer
 insn5 w a b c d e = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str (push-str (push-str code a) b) c) d) e) 10) errors layouts datas blk ptrs bounds
+    Writer next globals (sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str (sb-push-str code a) b) c) d) e) 10) errors layouts datas blk ptrs bounds
 insn6: Writer -> String -> String -> String -> String -> String -> String -> Writer
 insn6 w a b c d e f = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-ascii (push-str (push-str (push-str (push-str (push-str (push-str code a) b) c) d) e) f) 10) errors layouts datas blk ptrs bounds
+    Writer next globals (sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str (sb-push-str (sb-push-str code a) b) c) d) e) f) 10) errors layouts datas blk ptrs bounds
 insn-parts: Writer -> list/List String -> Writer
 insn-parts w xs = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals (push-line-strs code xs) errors layouts datas blk ptrs bounds
+    Writer next globals (sb-push-line-strs code xs) errors layouts datas blk ptrs bounds
 -- Block-local `inttoptr` deduplication cache.
 inttoptr-word: Writer -> String -> (Writer, String)
 inttoptr-word w word = case w of
@@ -301,7 +302,7 @@ inttoptr-word w word = case w of
       Some ptr -> (w, ptr)
       None ->
         let ptr = string/concat "%ptr" (nat-to-string next)
-            code1 = push-ascii (push-str (push-str (push-str (push-str (push-str code "  ") ptr) " = inttoptr i64 ") word) " to ptr") 10
+            code1 = sb-push-ascii (sb-push-str (sb-push-str (sb-push-str (sb-push-str (sb-push-str code "  ") ptr) " = inttoptr i64 ") word) " to ptr") 10
         in (Writer (next + 1) globals code1 errors layouts datas blk ((word, ptr) : ptrs) bounds, ptr)
 -- Function-local known-immediate `Int`/`Nat` value bounds.
 parse-imm-digits: Bytes -> Nat -> Int -> Option Int
@@ -322,7 +323,7 @@ parse-signed-word text =
        else parse-imm-digits bs 0 0
      else None
 imm-word-bound: Writer -> String -> Option (Int, Int)
-imm-word-bound w word = case hash-map-lookup word (w.imm-bounds) of
+imm-word-bound w word = case hash-map/lookup word (w.imm-bounds) of
   Some b -> Some b
   None -> case parse-signed-word word of
     Some raw ->
@@ -335,51 +336,51 @@ lookup-imm-bound = imm-word-bound
 record-imm-bound: String -> Int -> Int -> Writer -> Writer
 record-imm-bound word lo hi w = case w of
   Writer next globals code errors layouts datas blk ptrs bounds ->
-    Writer next globals code errors layouts datas blk ptrs (hash-map-insert word (lo, hi) bounds)
+    Writer next globals code errors layouts datas blk ptrs (hash-map/insert word (lo, hi) bounds)
 emit-lines: Writer -> list/List String -> Writer
 emit-lines = foldl line
 global: Writer -> String -> Writer
 global w text = case runtime-source-header text w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
-    Writer next (GlobalOutput (push-line output text) defined shared source-trace) code errors layouts context blk ptrs bounds
+    Writer next (GlobalOutput (sb-push-line output text) defined shared source-trace) code errors layouts context blk ptrs bounds
 global-parts: Writer -> list/List String -> Writer
 global-parts w parts = case w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
-    Writer next (GlobalOutput (push-line-strs output parts) defined shared source-trace) code errors layouts context blk ptrs bounds
+    Writer next (GlobalOutput (sb-push-line-strs output parts) defined shared source-trace) code errors layouts context blk ptrs bounds
 shared-global: Writer -> String -> String -> Writer
 shared-global w key text = case w of
   Writer next (GlobalOutput output defined shared source-trace) code errors layouts context blk ptrs bounds ->
-    case hash-map-lookup key defined of
+    case hash-map/lookup key defined of
       Some written -> w
-      None -> Writer next (GlobalOutput output (hash-map-insert key 1 defined) ((key, text) : shared) source-trace) code errors layouts context blk ptrs bounds
+      None -> Writer next (GlobalOutput output (hash-map/insert key 1 defined) ((key, text) : shared) source-trace) code errors layouts context blk ptrs bounds
 add-shared-lines-sb: list/List (String, String) -> Builder %1 -> Builder
 add-shared-lines-sb rows sb = case rows of
   [] -> sb
-  (key, text) : rest -> add-shared-lines-sb rest (push-line sb text)
+  (key, text) : rest -> add-shared-lines-sb rest (sb-push-line sb text)
 render-globals: GlobalOutput -> String
 render-globals globals = case globals of
   GlobalOutput output defined shared source-trace ->
     case shared of
-      [] -> finish output
+      [] -> sb-finish output
       other ->
-        let sb0 = add-shared-lines-sb (reverse shared) (with-capacity 4096) in
-        finish (push-builder sb0 output)
+        let sb0 = add-shared-lines-sb (reverse shared) (sb-with-capacity 4096) in
+        sb-finish (sb-push-builder sb0 output)
 nat-to-i64-clamped: Nat -> I64
 nat-to-i64-clamped n = if n <= 4611686018427387903 then to-i64 n else 65536
 assemble-ir-module: String -> String -> String -> String -> String -> Builder %1 -> String -> String
 assemble-ir-module header decls par globals apply code suffix =
-  case string/len code of
+  case string/sb-len code of
     (code-n, code1) ->
       let extra = byte-length header + byte-length decls + byte-length par + byte-length globals + byte-length apply + byte-length suffix
           cap = wrapping-add-i64 code-n (nat-to-i64-clamped extra)
-          sb0 = with-capacity cap
-          sb1 = push-str sb0 header
-          sb2 = push-str sb1 decls
-          sb3 = push-str sb2 par
-          sb4 = push-str sb3 globals
-          sb5 = push-str sb4 apply
-          sb6 = push-builder sb5 code1
-      in finish (push-str sb6 suffix)
+          sb0 = sb-with-capacity cap
+          sb1 = sb-push-str sb0 header
+          sb2 = sb-push-str sb1 decls
+          sb3 = sb-push-str sb2 par
+          sb4 = sb-push-str sb3 globals
+          sb5 = sb-push-str sb4 apply
+          sb6 = sb-push-builder sb5 code1
+      in sb-finish (sb-push-str sb6 suffix)
 -- Names come from three places, by what a name has to be unique in.
 --
 -- A local or a label is unique in its function. `fresh` numbers those
@@ -439,7 +440,7 @@ program-returns-unique: ProgramInfo -> HashMap String Bool
 program-returns-unique info = case program-ownership info of
   OwnershipPlan borrows frame-borrows consumed arenas concurrent ret-uniq -> ret-uniq
 program-has-view-proxies: ProgramInfo -> Bool
-program-has-view-proxies info = case hash-map-lookup "#has-view-proxies" (program-returns-unique info) of
+program-has-view-proxies info = case hash-map/lookup "#has-view-proxies" (program-returns-unique info) of
   Some True -> True
   other -> False
 exposed-worker: String -> list/List String -> Bool
@@ -456,7 +457,7 @@ worker-linkage w name = case writer-program w of
       in if is-materialized-import then "internal " else ""
     Some names -> if exposed-worker name names then "" else "internal "
 data-declaration: String -> ProgramInfo -> Option CoreData
-data-declaration name info = case hash-map-lookup name (info.index-of.types) of
+data-declaration name info = case hash-map/lookup name (info.index-of.types) of
   Some (d, _) -> Some d
   None -> None
 #[diverges]
@@ -503,8 +504,8 @@ type-value-size-align context raw-ty =
             Some code | is-val-class code -> Some (val-class-size code, val-class-align code)
             other -> None)
       other -> case type-head ty of
-        UCon name KType -> (if hash-map-is-empty (context.info.index-of.value-layouts) then None
-          else case hash-map-lookup name (context.info.index-of.value-layouts) of
+        UCon name KType -> (if hash-map/is-empty (context.info.index-of.value-layouts) then None
+          else case hash-map/lookup name (context.info.index-of.value-layouts) of
             Some (repr, sz, al, fs) -> Some (sz, al)
             None -> None)
         other -> None
@@ -909,7 +910,7 @@ erased-decision-fields fields = case fields of
 -- | Match constructor parameters while erasing runtime identities and preserving
 -- the representation-bearing type and machine-width arguments.
 constructor: String -> ProgramInfo -> Option (String, Nat, CoreConstructor)
-constructor name info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> hash-map-lookup name constructors
+constructor name info = case info.index-of of DataIndex datas types constructors unpacked vlayouts -> hash-map/lookup name constructors
 -- Preserve first-definition lookup order for both source workers and
 -- dictionary fields. The index never determines emitted worker order.
 worker-definition: String -> Writer -> Option CoreDefinition
@@ -918,7 +919,7 @@ worker-definition name w = case worker-binding name w of
   None -> None
 worker-binding: String -> Writer -> Option WorkerBinding
 worker-binding name w = case writer-program w of
-  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions borrows origins) versions provider exposed effects groups reclaim wasm32 reduction source-request -> hash-map-lookup name definitions
+  ProgramInfo datas descriptions instances (BindingIndex callable foreigns hints definitions borrows origins) versions provider exposed effects groups reclaim wasm32 reduction source-request -> hash-map/lookup name definitions
 join: list/List String -> String
 join words = string/join words ", "
 argument-words: list/List String -> list/List String
@@ -1712,7 +1713,7 @@ tail-move-call live locals roots w term =
               Some classes ->
                 -- A direct local is never flattened by the worker wrapper.
                 -- Deferred constructors are excluded by move-scope-safe.
-                  let (mask, has-borrow) = (case hash-map-lookup (d.name) (program-borrow-modes (writer-program w)) of
+                  let (mask, has-borrow) = (case hash-map/lookup (d.name) (program-borrow-modes (writer-program w)) of
                         Some m | length-nat m == arity && any-borrowed m -> (m, True)
                         other -> ([], False)) in
                   Some (tail-move-call-args locals roots (args <> live) args mask has-borrow 0)

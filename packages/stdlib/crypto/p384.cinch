@@ -25,14 +25,14 @@ import data/bytes/word
 import data/machine
 import data/nat hiding (mul, sub, add)
 import data/result
-import data/string hiding (clear, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, slice)
 import data/wide
 
-export P384Error, P384InvalidPrivateKey, P384InvalidPublicKey, P384InvalidScalar, p384-error-message
-export P384PrivateKey (..), P384PublicKey (..), p384-private-key, p384-private-key-bytes, p384-public-key-of
-export p384-public-key, p384-public-key-bytes, p384-public-key-compressed, p384-public-key-coordinates, p384-ecdh
-export P384Scalar (..), p384-scalar, p384-scalar-reduce, p384-scalar-bytes, p384-scalar-is-zero, p384-scalar-mul, p384-scalar-add, p384-scalar-inverse
-export p384-private-scalar, P384Point (..), p384-public-point, p384-base-mult, p384-base-mult-x-scalar, p384-point-mult, p384-shamir-mult, p384-point-add, p384-point-is-identity, p384-point-x-scalar, p384-point-x-equals-scalar
+export Error, InvalidPrivateKey, InvalidPublicKey, InvalidScalar, error-message
+export PrivateKey (..), PublicKey (..), private-key, private-key-bytes, p384-public-key-of
+export public-key, public-key-bytes, public-key-compressed, public-key-coordinates, ecdh
+export Scalar (..), scalar, scalar-reduce, scalar-bytes, scalar-is-zero, scalar-mul, scalar-add, scalar-inverse
+export private-scalar, P384Point (..), public-point, p384-base-mult, base-mult-x-scalar, p384-point-mult, p384-shamir-mult, p384-point-add, point-is-identity, point-x-scalar, point-x-equals-scalar
 
 -- | Local CPU capability signature for x86_64 BMI2 (`mulx`) dispatch.
 signature Bmi2
@@ -77,86 +77,86 @@ named instance ScMul: Mul Sc
 -- ---------------------------------------------------------------------
 
 -- | A rejected key or scalar.
-data P384Error
+data Error
   -- | A private key must be 48 bytes encoding a value in [1, n - 1].
-  | P384InvalidPrivateKey: P384Error
+  | InvalidPrivateKey: Error
   -- | A public key must be a SEC 1 encoding of a point on the curve.
-  | P384InvalidPublicKey: P384Error
+  | InvalidPublicKey: Error
   -- | A scalar must be 48 bytes encoding a value below n.
-  | P384InvalidScalar: P384Error
+  | InvalidScalar: Error
 
 -- | Render an error.
-p384-error-message: P384Error -> String
-p384-error-message e = case e of
-  P384InvalidPrivateKey -> "p384: invalid private key"
-  P384InvalidPublicKey -> "p384: invalid public key"
-  P384InvalidScalar -> "p384: invalid scalar"
+error-message: Error -> String
+error-message e = case e of
+  InvalidPrivateKey -> "p384: invalid private key"
+  InvalidPublicKey -> "p384: invalid public key"
+  InvalidScalar -> "p384: invalid scalar"
 
 -- | A private key: its scalar and 48-byte encoding.
-data P384PrivateKey
+data PrivateKey
   -- | Scalar, then bytes.
-  | P384PrivateKey: Sc -> Bytes -> P384PrivateKey
+  | PrivateKey: Sc -> Bytes -> PrivateKey
 
 -- | A public key: an affine point (x and y in Montgomery form).
-data P384PublicKey
+data PublicKey
   -- | x, then y.
-  | P384PublicKey: Fe -> Fe -> P384PublicKey
+  | PublicKey: Fe -> Fe -> PublicKey
 
 -- | Parse a 48-byte big-endian private key in [1, n - 1].
-p384-private-key: Bytes -> Result P384Error P384PrivateKey
-p384-private-key b =
-  if bool/not (len b == 48) then Err P384InvalidPrivateKey
+private-key: Bytes -> Result Error PrivateKey
+private-key b =
+  if bool/not (len b == 48) then Err InvalidPrivateKey
   else case raw-triple b 0 of
-    (w0, w1, w2) -> if n-below w0 w1 w2 && bool/not (is-zero3 w0 w1 w2) then Ok (P384PrivateKey (sc-to-mont (Sc w0 w1 w2)) (copy b)) else Err P384InvalidPrivateKey
+    (w0, w1, w2) -> if n-below w0 w1 w2 && bool/not (is-zero3 w0 w1 w2) then Ok (PrivateKey (sc-to-mont (Sc w0 w1 w2)) (copy b)) else Err InvalidPrivateKey
 
 -- | The private key's 48 bytes.
-p384-private-key-bytes: P384PrivateKey -> Bytes
-p384-private-key-bytes k = case k of P384PrivateKey s b -> copy b
+private-key-bytes: PrivateKey -> Bytes
+private-key-bytes k = case k of PrivateKey s b -> copy b
 
 -- | The private key's scalar.
-p384-private-scalar: P384PrivateKey -> P384Scalar
-p384-private-scalar k = case k of P384PrivateKey s b -> P384Scalar s
+private-scalar: PrivateKey -> Scalar
+private-scalar k = case k of PrivateKey s b -> Scalar s
 
 -- | The public key d * G.
-p384-public-key-of: P384PrivateKey -> P384PublicKey
+p384-public-key-of: PrivateKey -> PublicKey
 p384-public-key-of k = case k of
-  P384PrivateKey s b -> case base-mult-affine b of
-    Some (x, y) -> P384PublicKey x y
-    None -> P384PublicKey fe-zero fe-zero
+  PrivateKey s b -> case base-mult-affine b of
+    Some (x, y) -> PublicKey x y
+    None -> PublicKey fe-zero fe-zero
 
 -- | Parse a SEC 1 public key: 0x04 || x || y (97 bytes) or 0x02/0x03 || x (49 bytes); the point must be on the curve.
-p384-public-key: Bytes -> Result P384Error P384PublicKey
-p384-public-key b =
+public-key: Bytes -> Result Error PublicKey
+public-key b =
   if len b == 97 && at b 0 == 4 then
     (case (field-element b 1, field-element b 49) of
-      (Some x, Some y) -> if on-curve x y then Ok (P384PublicKey x y) else Err P384InvalidPublicKey
-      other -> Err P384InvalidPublicKey)
+      (Some x, Some y) -> if on-curve x y then Ok (PublicKey x y) else Err InvalidPublicKey
+      other -> Err InvalidPublicKey)
   else if len b == 49 && (at b 0 == 2 || at b 0 == 3) then
     (case field-element b 1 of
-      None -> Err P384InvalidPublicKey
-      Some x -> case decompress x (at b 0 == 3) of Some y -> Ok (P384PublicKey x y); None -> Err P384InvalidPublicKey)
-  else Err P384InvalidPublicKey
+      None -> Err InvalidPublicKey
+      Some x -> case decompress x (at b 0 == 3) of Some y -> Ok (PublicKey x y); None -> Err InvalidPublicKey)
+  else Err InvalidPublicKey
 
 -- | The uncompressed encoding (97 bytes).
-p384-public-key-bytes: P384PublicKey -> Bytes
-p384-public-key-bytes k = case k of P384PublicKey x y -> concat3 (one 4) (fe-to-bytes x) (fe-to-bytes y)
+public-key-bytes: PublicKey -> Bytes
+public-key-bytes k = case k of PublicKey x y -> concat3 (one 4) (fe-to-bytes x) (fe-to-bytes y)
 
 -- | The compressed encoding (49 bytes).
-p384-public-key-compressed: P384PublicKey -> Bytes
-p384-public-key-compressed k = case k of
-  P384PublicKey x y -> let yb = fe-to-bytes y in concat3 (one (if rem (at yb 47) 2 == 1 then (3: Nat) else 2)) (fe-to-bytes x) (new 0)
+public-key-compressed: PublicKey -> Bytes
+public-key-compressed k = case k of
+  PublicKey x y -> let yb = fe-to-bytes y in concat3 (one (if rem (at yb 47) 2 == 1 then (3: Nat) else 2)) (fe-to-bytes x) (new 0)
 
 -- | The affine coordinates as 48-byte big-endian values.
-p384-public-key-coordinates: P384PublicKey -> (Bytes, Bytes)
-p384-public-key-coordinates k = case k of P384PublicKey x y -> (fe-to-bytes x, fe-to-bytes y)
+public-key-coordinates: PublicKey -> (Bytes, Bytes)
+public-key-coordinates k = case k of PublicKey x y -> (fe-to-bytes x, fe-to-bytes y)
 
 -- | ECDH: the x-coordinate (48 bytes) of the private scalar times the peer's point.
-p384-ecdh: P384PrivateKey -> P384PublicKey -> Result P384Error Bytes
-p384-ecdh k peer = case k of
-  P384PrivateKey s b -> case peer of
-    P384PublicKey x y -> case point-mult-affine b (Point x y fe-one) of
+ecdh: PrivateKey -> PublicKey -> Result Error Bytes
+ecdh k peer = case k of
+  PrivateKey s b -> case peer of
+    PublicKey x y -> case point-mult-affine b (Point x y fe-one) of
       Some (sx, sy) -> Ok (fe-to-bytes sx)
-      None -> Err P384InvalidPublicKey
+      None -> Err InvalidPublicKey
 
 -- | Whether (x, y) satisfies y^2 = x^3 - 3x + b.
 on-curve: Fe -> Fe -> Bool
@@ -185,40 +185,40 @@ decompress x odd =
 -- ---------------------------------------------------------------------
 
 -- | A scalar modulo n.
-data P384Scalar
+data Scalar
   -- | The Montgomery-form value.
-  | P384Scalar: Sc -> P384Scalar
+  | Scalar: Sc -> Scalar
 
 -- | Parse a 48-byte big-endian scalar below n.
-p384-scalar: Bytes -> Result P384Error P384Scalar
-p384-scalar b = if bool/not (len b == 48) then Err P384InvalidScalar else case raw-triple b 0 of
-  (w0, w1, w2) -> if n-below w0 w1 w2 then Ok (P384Scalar (sc-to-mont (Sc w0 w1 w2))) else Err P384InvalidScalar
+scalar: Bytes -> Result Error Scalar
+scalar b = if bool/not (len b == 48) then Err InvalidScalar else case raw-triple b 0 of
+  (w0, w1, w2) -> if n-below w0 w1 w2 then Ok (Scalar (sc-to-mont (Sc w0 w1 w2))) else Err InvalidScalar
 
 -- | Interpret up to the first 48 bytes as a big-endian integer and reduce it modulo n (shorter inputs are left-padded).
-p384-scalar-reduce: Bytes -> P384Scalar
-p384-scalar-reduce b =
+scalar-reduce: Bytes -> Scalar
+scalar-reduce b =
   let padded = left-pad (if len b > 48 then slice b 0 48 else b) 48 in
-  case raw-triple padded 0 of (w0, w1, w2) -> P384Scalar (sc-to-mont (n-reduce w0 w1 w2))
+  case raw-triple padded 0 of (w0, w1, w2) -> Scalar (sc-to-mont (n-reduce w0 w1 w2))
 
 -- | The scalar's 48-byte big-endian encoding.
-p384-scalar-bytes: P384Scalar -> Bytes
-p384-scalar-bytes s = case s of P384Scalar v -> sc-to-bytes v
+scalar-bytes: Scalar -> Bytes
+scalar-bytes s = case s of Scalar v -> sc-to-bytes v
 
 -- | Whether the scalar is zero.
-p384-scalar-is-zero: P384Scalar -> Bool
-p384-scalar-is-zero s = case s of P384Scalar v -> case v of Sc w0 w1 w2 -> is-zero3 w0 w1 w2
+scalar-is-zero: Scalar -> Bool
+scalar-is-zero s = case s of Scalar v -> case v of Sc w0 w1 w2 -> is-zero3 w0 w1 w2
 
 -- | Product modulo n.
-p384-scalar-mul: P384Scalar -> P384Scalar -> P384Scalar
-p384-scalar-mul a b = with (mul = ScMul) in case a of P384Scalar x -> case b of P384Scalar y -> P384Scalar (x * y)
+scalar-mul: Scalar -> Scalar -> Scalar
+scalar-mul a b = with (mul = ScMul) in case a of Scalar x -> case b of Scalar y -> Scalar (x * y)
 
 -- | Sum modulo n.
-p384-scalar-add: P384Scalar -> P384Scalar -> P384Scalar
-p384-scalar-add a b = with (add = ScAdd) in case a of P384Scalar x -> case b of P384Scalar y -> P384Scalar (x + y)
+scalar-add: Scalar -> Scalar -> Scalar
+scalar-add a b = with (add = ScAdd) in case a of Scalar x -> case b of Scalar y -> Scalar (x + y)
 
 -- | Inverse modulo n (zero maps to zero).
-p384-scalar-inverse: P384Scalar -> P384Scalar
-p384-scalar-inverse a = case a of P384Scalar x -> P384Scalar (sc-inv x)
+scalar-inverse: Scalar -> Scalar
+scalar-inverse a = case a of Scalar x -> Scalar (sc-inv x)
 
 -- | A curve point (Jacobian).
 data P384Point
@@ -226,56 +226,56 @@ data P384Point
   | P384Point: Point -> P384Point
 
 -- | A public key's point.
-p384-public-point: P384PublicKey -> P384Point
-p384-public-point k = case k of P384PublicKey x y -> P384Point (Point x y fe-one)
+public-point: PublicKey -> P384Point
+public-point k = case k of PublicKey x y -> P384Point (Point x y fe-one)
 
 -- | s * G.
-p384-base-mult: P384Scalar -> P384Point
-p384-base-mult s = case s of P384Scalar v -> P384Point (base-mult (sc-to-bytes v))
+p384-base-mult: Scalar -> P384Point
+p384-base-mult s = case s of Scalar v -> P384Point (base-mult (sc-to-bytes v))
 
 -- | s * P.
-p384-point-mult: P384Scalar -> P384Point -> P384Point
-p384-point-mult s p = case s of P384Scalar v -> case p of P384Point q -> P384Point (point-mult (sc-to-bytes v) q)
+p384-point-mult: Scalar -> P384Point -> P384Point
+p384-point-mult s p = case s of Scalar v -> case p of P384Point q -> P384Point (point-mult (sc-to-bytes v) q)
 
 -- | P + Q.
 p384-point-add: P384Point -> P384Point -> P384Point
 p384-point-add a b = case a of P384Point p -> case b of P384Point q -> P384Point (point-add p q)
 
 -- | Whether a point is the identity.
-p384-point-is-identity: P384Point -> Bool
-p384-point-is-identity p = case p of P384Point q -> case q of Point x y z -> fe-is-zero z
+point-is-identity: P384Point -> Bool
+point-is-identity p = case p of P384Point q -> case q of Point x y z -> fe-is-zero z
 
 -- | The affine x-coordinate reduced modulo n (None for the identity).
-p384-point-x-scalar: P384Point -> Option P384Scalar
-p384-point-x-scalar p = case p of
+point-x-scalar: P384Point -> Option Scalar
+point-x-scalar p = case p of
   P384Point q -> case affine q of
-    Some (x, y) -> (case fe-from-mont x of Fe w0 w1 w2 -> Some (P384Scalar (sc-to-mont (n-reduce w0 w1 w2))))
+    Some (x, y) -> (case fe-from-mont x of Fe w0 w1 w2 -> Some (Scalar (sc-to-mont (n-reduce w0 w1 w2))))
     None -> None
 
 -- | The affine x-coordinate of s * G reduced modulo n (None for the identity).
-p384-base-mult-x-scalar: P384Scalar -> Option P384Scalar
-p384-base-mult-x-scalar s = case s of
-  P384Scalar v -> case base-mult-affine (sc-to-bytes v) of
-    Some (x, y) -> (case fe-from-mont x of Fe w0 w1 w2 -> Some (P384Scalar (sc-to-mont (n-reduce w0 w1 w2))))
+base-mult-x-scalar: Scalar -> Option Scalar
+base-mult-x-scalar s = case s of
+  Scalar v -> case base-mult-affine (sc-to-bytes v) of
+    Some (x, y) -> (case fe-from-mont x of Fe w0 w1 w2 -> Some (Scalar (sc-to-mont (n-reduce w0 w1 w2))))
     None -> None
 
 -- | Joint multi-scalar multiplication u1 * G + u2 * Q for public ECDSA verification (Shamir's trick).
-p384-shamir-mult: P384Scalar -> P384Scalar -> P384Point -> P384Point
+p384-shamir-mult: Scalar -> Scalar -> P384Point -> P384Point
 p384-shamir-mult u1 u2 q = case u1 of
-  P384Scalar v1 -> case u2 of
-    P384Scalar v2 -> case q of
+  Scalar v1 -> case u2 of
+    Scalar v2 -> case q of
       P384Point qp -> P384Point (shamir-mult (sc-to-bytes v1) (sc-to-bytes v2) qp)
 
 -- | Check whether a Jacobian point's affine x-coordinate mod n equals r without field inversion.
-p384-point-x-equals-scalar: P384Point -> P384Scalar -> Bool
-p384-point-x-equals-scalar p r =
+point-x-equals-scalar: P384Point -> Scalar -> Bool
+point-x-equals-scalar p r =
   with (mul = FeMul) in with (mul = ScMul) in
   case p of
     P384Point q -> case q of
       Point x y z ->
         if fe-is-zero z then False
         else case r of
-          P384Scalar rv -> case rv * sc-raw-one of
+          Scalar rv -> case rv * sc-raw-one of
             Sc rw0 rw1 rw2 ->
               let
                 z2 = fe-sq z
@@ -1968,7 +1968,7 @@ left-pad b n = if len b >= n then b else concat3 (new (n - len b)) b (new 0)
 
 -- | A big-endian 64-bit word.
 be64: Bytes -> Nat -> U64
-be64 b o = if o + 8 <= len b then swap-bytes-u64 (bytes-read-le64 b (to-i64 o)) else 0
+be64 b o = if o + 8 <= len b then swap-bytes-u64 (read-le64 b (to-i64 o)) else 0
 
 -- | 48 big-endian bytes at an offset as low, middle, and high 128-bit words.
 raw-triple: Bytes -> Nat -> (U128, U128, U128)
@@ -1982,12 +1982,12 @@ triple-bytes: U128 -> U128 -> U128 -> Bytes
 triple-bytes w0 w1 w2 =
   let
     out = new 48
-    a = bytes-write-le64 out 0 (swap-bytes-u64 (high64 w2))
-    b = bytes-write-le64 out 8 (swap-bytes-u64 (low64 w2))
-    c = bytes-write-le64 out 16 (swap-bytes-u64 (high64 w1))
-    d = bytes-write-le64 out 24 (swap-bytes-u64 (low64 w1))
-    e = bytes-write-le64 out 32 (swap-bytes-u64 (high64 w0))
-    f = bytes-write-le64 out 40 (swap-bytes-u64 (low64 w0))
+    a = write-le64 out 0 (swap-bytes-u64 (high64 w2))
+    b = write-le64 out 8 (swap-bytes-u64 (low64 w2))
+    c = write-le64 out 16 (swap-bytes-u64 (high64 w1))
+    d = write-le64 out 24 (swap-bytes-u64 (low64 w1))
+    e = write-le64 out 32 (swap-bytes-u64 (high64 w0))
+    f = write-le64 out 40 (swap-bytes-u64 (low64 w0))
   in out
 
 -- | Whether all three 128-bit words are zero.

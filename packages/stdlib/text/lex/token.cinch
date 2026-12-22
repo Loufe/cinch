@@ -13,19 +13,19 @@ import data/list
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 
-export Span (..), span-start, span-end, line, span-col
+export Span (..), span-start, span-end, span-line, span-col
 export Token, TVar, TCon, TOp, TInt, TFloat, TStr, TChar, TWord, TPunct, TAttr, TInnerAttr
 export TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF
 export LToken, mk-ltoken, lt-span, lt-virtual, lt-token
-export LexErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString,
+export ErrorKind, TabInIndentation, UnterminatedComment, UnterminatedString,
   UnterminatedChar, BadEscape, MalformedUnicodeEscape, NonScalarEscape, MalformedNumber, UnexpectedChar, MalformedTick,
   LayoutTooShallow, MismatchedDelimiter, UnclosedDelimiter, InWithoutLet,
   InCrossesDelimiter, RefusedAttr, RefusedPrim, RefusedTickName, HeaderWhere
-export LexError (..), lex-error-span, lex-error-kind, lex-error-message
-export Lexed, LexedTokens, LexedFail
-export eq-token, token-kind-name, token-spelling, render-token
+export Error (..), error-span, error-kind, error-message
+export Lexed, Tokens, Fail
+export eq, kind-name, spelling, render
 
 
 -- | Clamp a `Nat` to `U64` (saturating at `max-bound-u64`).
@@ -51,8 +51,8 @@ span-end: Span -> U64
 span-end s = case s of
   Span a b l c -> b
 
-line: Span -> U64
-line s = case s of
+span-line: Span -> U64
+span-line s = case s of
   Span a b l c -> l
 
 span-col: Span -> U64
@@ -146,8 +146,8 @@ bytes-eq x y i =
 
 -- Token equality over the kind and its spelling: `Text.Parse`'s
 -- token matchers compare with this.
-eq-token: Token -> Token -> Bool
-eq-token a b = case a of
+eq: Token -> Token -> Bool
+eq a b = case a of
   TVar x -> case b of
     TVar y -> string/compare x y == 0
     _ -> False
@@ -209,8 +209,8 @@ eq-token a b = case a of
     TEOF -> True
     _ -> False
 
-token-kind-name: Token -> String
-token-kind-name t = case t of
+kind-name: Token -> String
+kind-name t = case t of
   TVar _ -> "var"
   TCon _ -> "con"
   TOp _ -> "op"
@@ -232,8 +232,8 @@ token-kind-name t = case t of
   TTickType _ -> "typename"
   TEOF -> "eof"
 
-token-spelling: Token -> String
-token-spelling t = case t of
+spelling: Token -> String
+spelling t = case t of
   TVar s -> s
   TCon s -> s
   TOp s -> s
@@ -262,14 +262,14 @@ token-spelling t = case t of
 -- is always one line of the rendering (the drift tests split on
 -- lines); a `TChar` renders its scalar's UTF-8 text (the compiler
 -- records the decoded char).
-render-token: LToken -> String
-render-token t = case t of
+render: LToken -> String
+render t = case t of
   LTok s v k ->
-    let base = string/concat (token-kind-name k)
+    let base = string/concat (kind-name k)
           (string/concat (":")
             (string/concat (render-spelling k)
               (string/concat ("@")
-                (string/concat (from-u64 (line s))
+                (string/concat (from-u64 (span-line s))
                   (string/concat (":") (from-u64 (span-col s))))))) in
     if v then string/concat base ("!v") else base
 
@@ -278,7 +278,7 @@ render-spelling k = case k of
   TChar n -> case from-u32 n of
     None -> empty
     Some c -> render-escaped (to-bytes (char-string c)) 0
-  _ -> render-escaped (to-bytes (token-spelling k)) 0
+  _ -> render-escaped (to-bytes (spelling k)) 0
 
 -- One piece per character: the two-character escape, or the character's own
 -- text. The pieces accumulate reversed and flatten once, so a long literal
@@ -298,8 +298,8 @@ render-pieces b i acc =
         None -> acc
         Some p -> case p of
           (c, w) ->
-            let piece = if eq c '\n' then "\\n"
-                  else if eq c '\\' then "\\\\"
+            let piece = if char/eq c '\n' then "\\n"
+                  else if char/eq c '\\' then "\\\\"
                   else char-string c in
             render-pieces b (wrapping-add-u64 i (nat-to-u64-clamped w)) (Cons piece acc)
 
@@ -310,42 +310,42 @@ render-pieces b i acc =
 -- Every rejection this module can produce. The layout kinds carry
 -- the columns the compiler's diagnostics name; the refusal kinds are
 -- the named unproductions of the module header.
-data LexErrorKind
-  | TabInIndentation: LexErrorKind
-  | UnterminatedComment: LexErrorKind
-  | UnterminatedString: LexErrorKind
-  | UnterminatedChar: LexErrorKind
-  | BadEscape: LexErrorKind
-  | MalformedUnicodeEscape: LexErrorKind
-  | NonScalarEscape: LexErrorKind
-  | MalformedNumber: LexErrorKind
-  | UnexpectedChar: LexErrorKind
-  | MalformedTick: LexErrorKind
-  | LayoutTooShallow: U64 -> LexErrorKind
-  | MismatchedDelimiter: LexErrorKind
-  | UnclosedDelimiter: LexErrorKind
-  | InWithoutLet: LexErrorKind
-  | InCrossesDelimiter: LexErrorKind
-  | RefusedAttr: LexErrorKind
-  | RefusedPrim: LexErrorKind
-  | RefusedTickName: LexErrorKind
+data ErrorKind
+  | TabInIndentation: ErrorKind
+  | UnterminatedComment: ErrorKind
+  | UnterminatedString: ErrorKind
+  | UnterminatedChar: ErrorKind
+  | BadEscape: ErrorKind
+  | MalformedUnicodeEscape: ErrorKind
+  | NonScalarEscape: ErrorKind
+  | MalformedNumber: ErrorKind
+  | UnexpectedChar: ErrorKind
+  | MalformedTick: ErrorKind
+  | LayoutTooShallow: U64 -> ErrorKind
+  | MismatchedDelimiter: ErrorKind
+  | UnclosedDelimiter: ErrorKind
+  | InWithoutLet: ErrorKind
+  | InCrossesDelimiter: ErrorKind
+  | RefusedAttr: ErrorKind
+  | RefusedPrim: ErrorKind
+  | RefusedTickName: ErrorKind
   -- A `where` on a declaration or handler header: the column of the
   -- header whose body it was meant to open.
-  | HeaderWhere: U64 -> LexErrorKind
+  | HeaderWhere: U64 -> ErrorKind
 
-data LexError
-  | LexError: Span -> LexErrorKind -> LexError
+data Error
+  | Error: Span -> ErrorKind -> Error
 
-lex-error-span: LexError -> Span
-lex-error-span e = case e of
-  LexError s k -> s
+error-span: Error -> Span
+error-span e = case e of
+  Error s k -> s
 
-lex-error-kind: LexError -> LexErrorKind
-lex-error-kind e = case e of
-  LexError s k -> k
+error-kind: Error -> ErrorKind
+error-kind e = case e of
+  Error s k -> k
 
-lex-error-message: LexErrorKind -> String
-lex-error-message k = case k of
+error-message: ErrorKind -> String
+error-message k = case k of
   TabInIndentation -> "tabs are rejected in indentation"
   UnterminatedComment -> "unterminated block comment"
   UnterminatedString -> "unterminated string literal"
@@ -369,5 +369,5 @@ lex-error-message k = case k of
   HeaderWhere col -> "`where` is only a function-local block; a declaration or handler header opens its body by indentation or `{ ... }`"
 
 data Lexed
-  | LexedTokens: List LToken -> Lexed
-  | LexedFail: Span -> LexErrorKind -> Lexed
+  | Tokens: List LToken -> Lexed
+  | Fail: Span -> ErrorKind -> Lexed

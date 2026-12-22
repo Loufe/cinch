@@ -6,9 +6,9 @@ import data/bytes hiding (len)
 import data/machine
 import data/nat
 import data/option hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import engine/types
-import net/http/types
+import net/http/types (hdr-path, hdr-authorization, header-pair-make)
 import net/http/qpack/static-table
 import net/http/qpack/codec
 import prim/atomic
@@ -86,9 +86,9 @@ dma-eq-hex actual actual-len tmp-hex hex-str = do
 
 check-pair: I64 -> I64 -> U32 -> String -> String -> [MVar] Bool
 check-pair pairs txt idx exp-name exp-val = do
-  hp <- qpack-pair-load pairs idx
-  n <- dma-to-str (wrapping-add-i64 txt (u32-to-i64 hp.hp-name-off)) hp.hp-name-len
-  v <- dma-to-str (wrapping-add-i64 txt (u32-to-i64 hp.hp-val-off)) hp.hp-val-len
+  hp <- pair-load pairs idx
+  n <- dma-to-str (wrapping-add-i64 txt (u32-to-i64 hp.name-off)) hp.name-len
+  v <- dma-to-str (wrapping-add-i64 txt (u32-to-i64 hp.val-off)) hp.val-len
   str-eq n exp-name && str-eq v exp-val
 
 -- Test RFC 7541 Appendix C.4 Huffman vectors + full 256-byte round-trip!
@@ -100,37 +100,37 @@ test-huffman base = do
   let tmp = wrapping-add-i64 base 3072
   -- "www.example.com" -> f1e3c2e5f23a6ba0ab90f4ff
   l1 <- put-str src "www.example.com"
-  e1 <- qpack-huffman-encode src l1 enc 0 256
-  d1 <- qpack-huffman-decode enc 0 e1.qe-written dec 0 256
+  e1 <- huffman-encode src l1 enc 0 256
+  d1 <- huffman-decode enc 0 e1.qe-written dec 0 256
   h1-ok <- dma-eq-hex enc e1.qe-written tmp "f1e3c2e5f23a6ba0ab90f4ff"
   s1 <- dma-to-str dec d1.qs-out-len
-  if ne-u8 e1.qe-err qpack-ok || not h1-ok then 201
-    else if ne-u8 d1.qs-err qpack-ok || not (str-eq s1 "www.example.com") then 202
+  if ne-u8 e1.qe-err ok || not h1-ok then 201
+    else if ne-u8 d1.qs-err ok || not (str-eq s1 "www.example.com") then 202
     else do
       -- "no-cache" -> a8eb10649cbf
       l2 <- put-str src "no-cache"
-      e2 <- qpack-huffman-encode src l2 enc 0 256
-      d2 <- qpack-huffman-decode enc 0 e2.qe-written dec 0 256
+      e2 <- huffman-encode src l2 enc 0 256
+      d2 <- huffman-decode enc 0 e2.qe-written dec 0 256
       h2-ok <- dma-eq-hex enc e2.qe-written tmp "a8eb10649cbf"
       s2 <- dma-to-str dec d2.qs-out-len
-      if ne-u8 e2.qe-err qpack-ok || not h2-ok then 203
-        else if ne-u8 d2.qs-err qpack-ok || not (str-eq s2 "no-cache") then 204
+      if ne-u8 e2.qe-err ok || not h2-ok then 203
+        else if ne-u8 d2.qs-err ok || not (str-eq s2 "no-cache") then 204
         else do
           -- "custom-key" -> 25a849e95ba97d7f
           l3 <- put-str src "custom-key"
-          e3 <- qpack-huffman-encode src l3 enc 0 256
-          d3 <- qpack-huffman-decode enc 0 e3.qe-written dec 0 256
+          e3 <- huffman-encode src l3 enc 0 256
+          d3 <- huffman-decode enc 0 e3.qe-written dec 0 256
           h3-ok <- dma-eq-hex enc e3.qe-written tmp "25a849e95ba97d7f"
           s3 <- dma-to-str dec d3.qs-out-len
-          if ne-u8 e3.qe-err qpack-ok || not h3-ok then 205
-            else if ne-u8 d3.qs-err qpack-ok || not (str-eq s3 "custom-key") then 206
+          if ne-u8 e3.qe-err ok || not h3-ok then 205
+            else if ne-u8 d3.qs-err ok || not (str-eq s3 "custom-key") then 206
             else do
               -- All 256 byte values 0..255 round-trip!
               _ <- fill-bytes256 src 0
-              e4 <- qpack-huffman-encode src 256 enc 0 1024
-              d4 <- qpack-huffman-decode enc 0 e4.qe-written dec 0 512
+              e4 <- huffman-encode src 256 enc 0 1024
+              d4 <- huffman-decode enc 0 e4.qe-written dec 0 512
               eq256 <- dma-eq-loop src dec 0 256
-              if ne-u8 e4.qe-err qpack-ok || ne-u8 d4.qs-err qpack-ok || ne-u32 d4.qs-out-len 256 then 207
+              if ne-u8 e4.qe-err ok || ne-u8 d4.qs-err ok || ne-u32 d4.qs-out-len 256 then 207
                 else if not eq256 then 208
                 else 0
 
@@ -146,14 +146,14 @@ fill-bytes256 dst i =
 -- S=1, delta=2 -> base=6.
 test-prefix-wraparound: I64 -> [MVar] Int
 test-prefix-wraparound buf = do
-  er <- qpack-encode-prefix buf 0 32 100 9 6
+  er <- encode-prefix buf 0 32 100 9 6
   b0 <- raw-load-u8 buf
   b1 <- raw-load-u8 (wrapping-add-i64 buf 1)
-  if ne-u8 er.qe-err qpack-ok || ne-u32 er.qe-written 2 then 220
+  if ne-u8 er.qe-err ok || ne-u32 er.qe-written 2 then 220
     else if ne-u8 b0 4 || ne-u8 b1 130 then 221
     else do
-      dr <- qpack-decode-prefix buf 0 2 100 10
-      if ne-u8 dr.qp-err qpack-ok || ne-u64 dr.qp-req-insert-count 9 || ne-u64 dr.qp-base 6 then 222
+      dr <- decode-prefix buf 0 2 100 10
+      if ne-u8 dr.err ok || ne-u64 dr.req-insert-count 9 || ne-u64 dr.base 6 then 222
         else 0
 
 -- Test RFC 9204 Appendix B.1..B.5 exact wire bytes!
@@ -171,33 +171,33 @@ test-appendix-b base = do
   -- =====================================================================
   n0-len <- put-str src ":path"
   v0-len <- put-str (wrapping-add-i64 src 32) "/index.html"
-  _ <- qpack-pair-store pairs 0 (header-pair-make hdr-path 0 n0-len 32 v0-len)
-  b1-enc <- qpack-encode-section-zero-hol pairs 1 src qpack-huff-never wire 256
+  _ <- pair-store pairs 0 (header-pair-make hdr-path 0 n0-len 32 v0-len)
+  b1-enc <- encode-section-zero-hol pairs 1 src huff-never wire 256
   b1-hex <- dma-eq-hex wire b1-enc.qe-written tmp "0000510b2f696e6465782e68746d6c"
-  if ne-u8 b1-enc.qe-err qpack-ok then 10
+  if ne-u8 b1-enc.qe-err ok then 10
     else if not b1-hex then 11
     else do
-      b1-dec <- qpack-decode-section-zero-hol wire b1-enc.qe-written txt 512 pairs 16
+      b1-dec <- decode-section-zero-hol wire b1-enc.qe-written txt 512 pairs 16
       b1-pair <- check-pair pairs txt 0 ":path" "/index.html"
-      if ne-u8 b1-dec.qd-err qpack-ok || ne-u32 b1-dec.qd-header-count 1 then 12
+      if ne-u8 b1-dec.qd-err ok || ne-u32 b1-dec.qd-header-count 1 then 12
         else if not b1-pair then 13
         else do
           -- Also test Zero-HOL N=1 sensitivity protection for Authorization / Cookie / Set-Cookie
           na <- put-str src "authorization"
           va <- put-str (wrapping-add-i64 src 32) "Bearer s3cr3t"
-          _ <- qpack-pair-store pairs 0 (header-pair-make hdr-authorization 0 na 32 va)
-          ns-enc <- qpack-encode-section-zero-hol pairs 1 src qpack-huff-never wire 256
+          _ <- pair-store pairs 0 (header-pair-make hdr-authorization 0 na 32 va)
+          ns-enc <- encode-section-zero-hol pairs 1 src huff-never wire 256
           -- Byte 2 must have 01 N=1 T=1 prefix: (b2 & 0xF0) == 0x70 (112)
           b2 <- raw-load-u8 (wrapping-add-i64 wire 2)
-          ns-dec <- qpack-decode-section-zero-hol wire ns-enc.qe-written txt 512 pairs 16
-          hp-auth <- qpack-pair-load pairs 0
+          ns-dec <- decode-section-zero-hol wire ns-enc.qe-written txt 512 pairs 16
+          hp-auth <- pair-load pairs 0
           ns-pair <- check-pair pairs txt 0 "authorization" "Bearer s3cr3t"
-          if ne-u8 ns-enc.qe-err qpack-ok || ne-u8 (bit-and-u8 b2 240) 112 then 14
-            else if ne-u8 ns-dec.qd-err qpack-ok || ne-u8 hp-auth.hp-pad0 1 then 15
+          if ne-u8 ns-enc.qe-err ok || ne-u8 (bit-and-u8 b2 240) 112 then 14
+            else if ne-u8 ns-dec.qd-err ok || ne-u8 hp-auth.pad0 1 then 15
             else if not ns-pair then 16
             else 0
 
-test-appendix-b-dynamic: QpackDynamicTable -> I64 -> [MVar] Int
+test-appendix-b-dynamic: DynamicTable -> I64 -> [MVar] Int
 test-appendix-b-dynamic tbl base = do
   let wire = base
   let txt = wrapping-add-i64 base 1024
@@ -210,46 +210,46 @@ test-appendix-b-dynamic tbl base = do
   -- Encoder stream exact bytes:
   --   3fbd01 + c00f7777772e6578616d706c652e636f6d + c10c2f73616d706c652f70617468
   -- =====================================================================
-  r0 <- qpack-enc-set-capacity wire 0 256 220
+  r0 <- enc-set-capacity wire 0 256 220
   l-host <- put-str src "www.example.com"
-  r1 <- qpack-enc-insert-name-ref wire r0.qe-written 256 1 0 qpack-huff-never src l-host
+  r1 <- enc-insert-name-ref wire r0.qe-written 256 1 0 huff-never src l-host
   l-path <- put-str (wrapping-add-i64 src 64) "/sample/path"
-  r2 <- qpack-enc-insert-name-ref wire r1.qe-written 256 1 1 qpack-huff-never (wrapping-add-i64 src 64) l-path
+  r2 <- enc-insert-name-ref wire r1.qe-written 256 1 1 huff-never (wrapping-add-i64 src 64) l-path
   r2-hex <- dma-eq-hex wire r2.qe-written tmp "3fbd01c00f7777772e6578616d706c652e636f6dc10c2f73616d706c652f70617468"
-  if ne-u8 r0.qe-err qpack-ok || ne-u8 r1.qe-err qpack-ok || ne-u8 r2.qe-err qpack-ok then 20
+  if ne-u8 r0.qe-err ok || ne-u8 r1.qe-err ok || ne-u8 r2.qe-err ok then 20
     else if not r2-hex then 21
     else do
-      p2 <- qpack-process-encoder-stream tbl wire 0 r2.qe-written
-      cap2 <- qpack-table-capacity tbl
-      sz2 <- qpack-table-size tbl
-      ic2 <- qpack-table-insert-count tbl
-      if ne-u8 p2.qe-err qpack-ok || ne-u64 cap2 220
+      p2 <- process-encoder-stream tbl wire 0 r2.qe-written
+      cap2 <- table-capacity tbl
+      sz2 <- table-size tbl
+      ic2 <- table-insert-count tbl
+      if ne-u8 p2.qe-err ok || ne-u64 cap2 220
         | ne-u64 sz2 106 || ne-u64 ic2 2 then 22
         else do
           -- Stream 4: 0381 10 11 (RIC=2, Base=0, Post-Base 0 & 1)
-          s0 <- qpack-encode-prefix wire 0 256 220 2 0
-          s1 <- qpack-encode-indexed-post-base wire s0.qe-written 256 0
-          s2 <- qpack-encode-indexed-post-base wire s1.qe-written 256 1
+          s0 <- encode-prefix wire 0 256 220 2 0
+          s1 <- encode-indexed-post-base wire s0.qe-written 256 0
+          s2 <- encode-indexed-post-base wire s1.qe-written 256 1
           s2-hex <- dma-eq-hex wire s2.qe-written tmp "03811011"
-          if ne-u8 s2.qe-err qpack-ok || not s2-hex then 23
+          if ne-u8 s2.qe-err ok || not s2-hex then 23
             else do
-              d2 <- qpack-decode-section tbl wire s2.qe-written txt 512 pairs 16
+              d2 <- decode-section tbl wire s2.qe-written txt 512 pairs 16
               cp2-0 <- check-pair pairs txt 0 ":authority" "www.example.com"
               cp2-1 <- check-pair pairs txt 1 ":path" "/sample/path"
-              if ne-u8 d2.qd-err qpack-ok || ne-u32 d2.qd-header-count 2
+              if ne-u8 d2.qd-err ok || ne-u32 d2.qd-header-count 2
                 | ne-u64 d2.qd-req-insert-count 2 || ne-u64 d2.qd-base 0 then 24
                 else if not cp2-0 then 25
                 else if not cp2-1 then 26
                 else do
                   -- Decoder stream: 84 (Section Acknowledgment stream=4)
-                  ack-e <- qpack-dec-section-ack wire 0 32 4
-                  ack-d <- qpack-decode-decoder-inst wire 0 ack-e.qe-written
-                  ack-a <- qpack-table-ack-ric tbl d2.qd-req-insert-count
+                  ack-e <- dec-section-ack wire 0 32 4
+                  ack-d <- decode-decoder-inst wire 0 ack-e.qe-written
+                  ack-a <- table-ack-ric tbl d2.qd-req-insert-count
                   ack-hex <- dma-eq-hex wire ack-e.qe-written tmp "84"
-                  krc2 <- qpack-table-known-received tbl
-                  if ne-u8 ack-e.qe-err qpack-ok || not ack-hex then 27
-                    else if ne-u8 ack-d.qdi-err qpack-ok || ne-u8 ack-d.qdi-kind qpack-dinst-section-ack
-                      | ne-u64 ack-d.qdi-val 4 || ne-u8 ack-a qpack-ok
+                  krc2 <- table-known-received tbl
+                  if ne-u8 ack-e.qe-err ok || not ack-hex then 27
+                    else if ne-u8 ack-d.err ok || ne-u8 ack-d.kind dinst-section-ack
+                      | ne-u64 ack-d.val 4 || ne-u8 ack-a ok
                       | ne-u64 krc2 2 then 28
                     else do
                       -- =============================================================
@@ -259,72 +259,72 @@ test-appendix-b-dynamic tbl base = do
                       -- =============================================================
                       lk <- put-str src "custom-key"
                       lv <- put-str (wrapping-add-i64 src 64) "custom-value"
-                      b3-e <- qpack-enc-insert-literal wire 0 256 qpack-huff-never src lk qpack-huff-never (wrapping-add-i64 src 64) lv
+                      b3-e <- enc-insert-literal wire 0 256 huff-never src lk huff-never (wrapping-add-i64 src 64) lv
                       b3-hex <- dma-eq-hex wire b3-e.qe-written tmp "4a637573746f6d2d6b65790c637573746f6d2d76616c7565"
-                      if ne-u8 b3-e.qe-err qpack-ok | not b3-hex then 30
+                      if ne-u8 b3-e.qe-err ok | not b3-hex then 30
                         else do
-                          b3-p <- qpack-process-encoder-stream tbl wire 0 b3-e.qe-written
-                          sz3 <- qpack-table-size tbl
-                          ic3 <- qpack-table-insert-count tbl
-                          if ne-u8 b3-p.qe-err qpack-ok || ne-u64 sz3 160 | ne-u64 ic3 3 then 31
+                          b3-p <- process-encoder-stream tbl wire 0 b3-e.qe-written
+                          sz3 <- table-size tbl
+                          ic3 <- table-insert-count tbl
+                          if ne-u8 b3-p.qe-err ok || ne-u64 sz3 160 | ne-u64 ic3 3 then 31
                             else do
-                              inc-e <- qpack-dec-insert-count-inc wire 0 32 1
-                              inc-d <- qpack-decode-decoder-inst wire 0 inc-e.qe-written
-                              inc-a <- qpack-apply-decoder-inst tbl inc-d
+                              inc-e <- dec-insert-count-inc wire 0 32 1
+                              inc-d <- decode-decoder-inst wire 0 inc-e.qe-written
+                              inc-a <- apply-decoder-inst tbl inc-d
                               inc-hex <- dma-eq-hex wire inc-e.qe-written tmp "01"
-                              krc3 <- qpack-table-known-received tbl
-                              if ne-u8 inc-e.qe-err qpack-ok || not inc-hex then 32
-                                else if ne-u8 inc-d.qdi-err qpack-ok || ne-u8 inc-d.qdi-kind qpack-dinst-insert-inc
-                                  | ne-u64 inc-d.qdi-val 1 || ne-u8 inc-a qpack-ok
+                              krc3 <- table-known-received tbl
+                              if ne-u8 inc-e.qe-err ok || not inc-hex then 32
+                                else if ne-u8 inc-d.err ok || ne-u8 inc-d.kind dinst-insert-inc
+                                  | ne-u64 inc-d.val 1 || ne-u8 inc-a ok
                                   | ne-u64 krc3 3 then 33
                                 else do
                                   -- Also verify Literal Field Line With Post-Base Name Reference (0000Nxxx, §4.5.5)!
                                   -- With RIC=3, Base=2, post-base 0 -> abs=2 ("custom-key"), val="pb-val", N=1
                                   lpv <- put-str src "pb-val"
-                                  pb0 <- qpack-encode-prefix wire 0 256 220 3 2
-                                  pb1 <- qpack-encode-literal-post-base-ref wire pb0.qe-written 256 1 0 qpack-huff-never src lpv
-                                  pb-dec <- qpack-decode-section tbl wire pb1.qe-written txt 512 pairs 16
-                                  hp-pb <- qpack-pair-load pairs 0
+                                  pb0 <- encode-prefix wire 0 256 220 3 2
+                                  pb1 <- encode-literal-post-base-ref wire pb0.qe-written 256 1 0 huff-never src lpv
+                                  pb-dec <- decode-section tbl wire pb1.qe-written txt 512 pairs 16
+                                  hp-pb <- pair-load pairs 0
                                   pb-pair <- check-pair pairs txt 0 "custom-key" "pb-val"
-                                  if ne-u8 pb1.qe-err qpack-ok || ne-u8 pb-dec.qd-err qpack-ok
-                                    | ne-u32 pb-dec.qd-header-count 1 || ne-u8 hp-pb.hp-pad0 1
+                                  if ne-u8 pb1.qe-err ok || ne-u8 pb-dec.qd-err ok
+                                    | ne-u32 pb-dec.qd-header-count 1 || ne-u8 hp-pb.pad0 1
                                     | not pb-pair then 34
                                     else do
                                       -- =====================================================
                                       -- B.4: Duplicate (02) + Stream 8 (0500 80 c1 81) + Cancel (48)
                                       -- =====================================================
-                                      dup-e <- qpack-enc-duplicate wire 0 32 2
+                                      dup-e <- enc-duplicate wire 0 32 2
                                       dup-hex <- dma-eq-hex wire dup-e.qe-written tmp "02"
-                                      if ne-u8 dup-e.qe-err qpack-ok || not dup-hex then 40
+                                      if ne-u8 dup-e.qe-err ok || not dup-hex then 40
                                         else do
-                                          dup-p <- qpack-process-encoder-stream tbl wire 0 dup-e.qe-written
-                                          sz4 <- qpack-table-size tbl
-                                          ic4 <- qpack-table-insert-count tbl
-                                          if ne-u8 dup-p.qe-err qpack-ok || ne-u64 sz4 217 | ne-u64 ic4 4 then 41
+                                          dup-p <- process-encoder-stream tbl wire 0 dup-e.qe-written
+                                          sz4 <- table-size tbl
+                                          ic4 <- table-insert-count tbl
+                                          if ne-u8 dup-p.qe-err ok || ne-u64 sz4 217 | ne-u64 ic4 4 then 41
                                             else do
-                                              t0 <- qpack-encode-prefix wire 0 256 220 4 4
-                                              t1 <- qpack-encode-indexed-dynamic wire t0.qe-written 256 0
-                                              t2 <- qpack-encode-indexed-static wire t1.qe-written 256 1
-                                              t3 <- qpack-encode-indexed-dynamic wire t2.qe-written 256 1
+                                              t0 <- encode-prefix wire 0 256 220 4 4
+                                              t1 <- encode-indexed-dynamic wire t0.qe-written 256 0
+                                              t2 <- encode-indexed-static wire t1.qe-written 256 1
+                                              t3 <- encode-indexed-dynamic wire t2.qe-written 256 1
                                               t3-hex <- dma-eq-hex wire t3.qe-written tmp "050080c181"
-                                              if ne-u8 t3.qe-err qpack-ok || not t3-hex then 42
+                                              if ne-u8 t3.qe-err ok || not t3-hex then 42
                                                 else do
-                                                  d4 <- qpack-decode-section tbl wire t3.qe-written txt 512 pairs 16
+                                                  d4 <- decode-section tbl wire t3.qe-written txt 512 pairs 16
                                                   cp4-0 <- check-pair pairs txt 0 ":authority" "www.example.com"
                                                   cp4-1 <- check-pair pairs txt 1 ":path" "/"
                                                   cp4-2 <- check-pair pairs txt 2 "custom-key" "custom-value"
-                                                  if ne-u8 d4.qd-err qpack-ok || ne-u32 d4.qd-header-count 3
+                                                  if ne-u8 d4.qd-err ok || ne-u32 d4.qd-header-count 3
                                                     | ne-u64 d4.qd-req-insert-count 4 || ne-u64 d4.qd-base 4 then 43
                                                     else if not cp4-0 then 44
                                                     else if not cp4-1 then 45
                                                     else if not cp4-2 then 46
                                                     else do
-                                                      can-e <- qpack-dec-stream-cancel wire 0 32 8
-                                                      can-d <- qpack-decode-decoder-inst wire 0 can-e.qe-written
+                                                      can-e <- dec-stream-cancel wire 0 32 8
+                                                      can-d <- decode-decoder-inst wire 0 can-e.qe-written
                                                       can-hex <- dma-eq-hex wire can-e.qe-written tmp "48"
-                                                      if ne-u8 can-e.qe-err qpack-ok || not can-hex then 47
-                                                        else if ne-u8 can-d.qdi-err qpack-ok || ne-u8 can-d.qdi-kind qpack-dinst-stream-cancel
-                                                          | ne-u64 can-d.qdi-val 8 then 48
+                                                      if ne-u8 can-e.qe-err ok || not can-hex then 47
+                                                        else if ne-u8 can-d.err ok || ne-u8 can-d.kind dinst-stream-cancel
+                                                          | ne-u64 can-d.val 8 then 48
                                                         else do
                                                           -- ===========================================
                                                           -- B.5: Dynamic Name Ref Insert + Eviction!
@@ -332,25 +332,25 @@ test-appendix-b-dynamic tbl base = do
                                                           -- Evicts abs=0, Size=215, InsertCount=5, Dropped=1
                                                           -- ===========================================
                                                           lv2 <- put-str src "custom-value2"
-                                                          b5-e <- qpack-enc-insert-name-ref wire 0 256 0 1 qpack-huff-never src lv2
+                                                          b5-e <- enc-insert-name-ref wire 0 256 0 1 huff-never src lv2
                                                           b5-hex <- dma-eq-hex wire b5-e.qe-written tmp "810d637573746f6d2d76616c756532"
-                                                          if ne-u8 b5-e.qe-err qpack-ok | not b5-hex then 50
+                                                          if ne-u8 b5-e.qe-err ok | not b5-hex then 50
                                                             else do
-                                                              b5-p <- qpack-process-encoder-stream tbl wire 0 b5-e.qe-written
-                                                              dc5 <- qpack-table-dropped-count tbl
-                                                              ic5 <- qpack-table-insert-count tbl
-                                                              sz5 <- qpack-table-size tbl
-                                                              if ne-u8 b5-p.qe-err qpack-ok
+                                                              b5-p <- process-encoder-stream tbl wire 0 b5-e.qe-written
+                                                              dc5 <- table-dropped-count tbl
+                                                              ic5 <- table-insert-count tbl
+                                                              sz5 <- table-size tbl
+                                                              if ne-u8 b5-p.qe-err ok
                                                                 | ne-u64 dc5 1
                                                                 | ne-u64 ic5 5
                                                                 | ne-u64 sz5 215 then 51
                                                                 else do
                                                                   -- Verify newly inserted entry abs=4 decodes as custom-key=custom-value2
-                                                                  u0 <- qpack-encode-prefix wire 0 256 220 5 5
-                                                                  u1 <- qpack-encode-indexed-dynamic wire u0.qe-written 256 0
-                                                                  d5 <- qpack-decode-section tbl wire u1.qe-written txt 512 pairs 16
+                                                                  u0 <- encode-prefix wire 0 256 220 5 5
+                                                                  u1 <- encode-indexed-dynamic wire u0.qe-written 256 0
+                                                                  d5 <- decode-section tbl wire u1.qe-written txt 512 pairs 16
                                                                   cp5 <- check-pair pairs txt 0 "custom-key" "custom-value2"
-                                                                  if ne-u8 d5.qd-err qpack-ok || ne-u32 d5.qd-header-count 1 then 52
+                                                                  if ne-u8 d5.qd-err ok || ne-u32 d5.qd-header-count 1 then 52
                                                                     else if not cp5 then 53
                                                                     else 0
 
@@ -379,13 +379,13 @@ main = do
                   _ <- engine-dma-free dma-u64 8192
                   r3
                 False -> do
-                  tbl-opt <- qpack-table-new 220
+                  tbl-opt <- table-new 220
                   case tbl-opt of
                     None -> do
                       _ <- engine-dma-free dma-u64 8192
                       2
                     Some tbl -> do
                       r4 <- test-appendix-b-dynamic tbl base
-                      _ <- qpack-table-destroy tbl
+                      _ <- table-destroy tbl
                       _ <- engine-dma-free dma-u64 8192
                       r4

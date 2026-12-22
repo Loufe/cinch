@@ -2107,7 +2107,7 @@ mod tests {
         let native = table("data/non-zero");
         let declarations = rows(&native, "declarations");
         let bindings = rows(&native, "bindings");
-        for expected in ["data/non-zero.non-zero", "data/non-zero.non-zero-nat"] {
+        for expected in ["data/non-zero.non-zero", "data/non-zero.nat"] {
             assert!(declarations.iter().any(|row| matches!(parts(row), Ok(("DFun", [J::Str(identity), _])) if raw(identity).as_deref() == Ok(expected))),
                 "missing actual checked decision body {expected}: {native:?}");
             assert!(bindings.iter().any(|row| matches!(row, J::Obj(fields) if fields.get("identity") == Some(&J::from(expected)))),
@@ -2150,7 +2150,7 @@ mod tests {
         for plugin in ["default-mutators", "swap-non-comm", "rebracket-non-assoc", "duplicate-non-idempotent", "flip-comparison", "flip-boolean-branch"] {
             assert!(bindings.iter().any(|b| matches!(b, J::Obj(fields) if fields["identity"] == J::from(format!("effect/test/mutate.{plugin}")) && fields["mutator"] == J::Bool(true))), "{plugin} must carry its actual checked body and scheme");
         }
-        assert!(bindings.iter().any(|b| matches!(b, J::Obj(fields) if fields["identity"] == J::from("effect/test/mutate.mutate-values"))));
+        assert!(bindings.iter().any(|b| matches!(b, J::Obj(fields) if fields["identity"] == J::from("effect/test/mutate.values"))));
         let local = iface("main");
         assert!(!local.exports.values.iter().any(|v| v.name == "helper"));
         assert!(!local.exports.types.iter().any(|t| t.name == "Hidden"));

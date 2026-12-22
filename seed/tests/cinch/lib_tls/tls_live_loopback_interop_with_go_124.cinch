@@ -1,7 +1,13 @@
 -- | Live loopback TCP interop between Effect.Tls and Go 1.24 crypto/tls in both directions.
+import crypto/tls as crypto-tls
+import effect/tls as effect-tls
 import data/string as string
-import crypto/tls
-import crypto/x509
+import crypto/tls (
+  CipherSuite, Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256, Curve, X25519, P256, P384,
+  X25519MlKem768, load-x509-key-pair, config-default, config-strict, config-with-server-name,
+  config-with-roots, config-with-certificate, config-with-cipher-suites, config-with-curves,
+  config-with-alpn, state-server-name, state-negotiated-protocol, state-handshake-complete)
+import crypto/x509 (CertPool, cert-pool-new, cert-pool-append-pem)
 import data/bool
 import data/bytes
 import data/int
@@ -10,10 +16,10 @@ import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import effect/io
-import effect/net
-import effect/tls
+import effect/net (connect)
+import effect/tls (dial, connection-state)
 
 -- | Load a root CA `CertPool` from PEM text.
 pool-of: String -> CertPool
@@ -24,57 +30,57 @@ text: Bytes -> String
 text b = case from-bytes b of Some s -> s; None -> ""
 
 -- | Run one live Cinch TLS 1.3 Client -> Go 1.24 TLS 1.3 Server loopback exchange.
-run-cinch-client-with: forall (r: Region). TlsConfig -> U64 -> String -> List TlsCipherSuite -> List TlsCurve -> List String -> String -> String -> [IO r] Bool
+run-cinch-client-with: forall (r: Region). crypto-tls/Config -> U64 -> String -> List CipherSuite -> List Curve -> List String -> String -> String -> [IO r] Bool
 run-cinch-client-with base-cfg port ca-pem suites curves alpn want-alpn want-suite =
-  let cfg = (tls-config-with-alpn alpn
-    (tls-config-with-curves curves
-      (tls-config-with-cipher-suites suites
-        (tls-config-with-roots (pool-of ca-pem)
-          (tls-config-with-server-name "server.test" base-cfg))))) in
-  case tls-dial "127.0.0.1" port cfg of
+  let cfg = (config-with-alpn alpn
+    (config-with-curves curves
+      (config-with-cipher-suites suites
+        (config-with-roots (pool-of ca-pem)
+          (config-with-server-name "server.test" base-cfg))))) in
+  case dial "127.0.0.1" port cfg of
     Err _ -> False
     Ok conn0 ->
-      let st = tls-connection-state conn0 in
-      if not (tls-state-handshake-complete st && tls-state-negotiated-protocol st == want-alpn) then False
-      else case tls-write conn0 (to-bytes "HELLO-FROM-CINCH") of
+      let st = connection-state conn0 in
+      if not (state-handshake-complete st && state-negotiated-protocol st == want-alpn) then False
+      else case effect-tls/write conn0 (to-bytes "HELLO-FROM-CINCH") of
         Err _ -> False
         Ok (nw, conn1) ->
           if ne-u64 nw 16 then False
-          else case tls-read conn1 4096 of
+          else case effect-tls/read conn1 4096 of
             Err _ -> False
             Ok (reply, conn2) ->
               let want = string/concat "GO-SRV-ACK:HELLO-FROM-CINCH|sni=server.test|alpn=" (string/concat want-alpn (string/concat "|suite=" want-suite)) in
               let ok-msg = text reply == want in
-              case tls-close conn2 of
+              case effect-tls/close conn2 of
                 Ok _ -> ok-msg
                 Err _ -> False
 
 -- | Run one live Cinch TLS 1.3 Client -> Go 1.24 Server exchange using `tls-config-default`.
-run-cinch-client: forall (r: Region). U64 -> String -> List TlsCipherSuite -> List TlsCurve -> List String -> String -> String -> [IO r] Bool
+run-cinch-client: forall (r: Region). U64 -> String -> List CipherSuite -> List Curve -> List String -> String -> String -> [IO r] Bool
 run-cinch-client port ca-pem suites curves alpn want-alpn want-suite =
-  run-cinch-client-with tls-config-default port ca-pem suites curves alpn want-alpn want-suite
+  run-cinch-client-with config-default port ca-pem suites curves alpn want-alpn want-suite
 
 -- | Run one live Go 1.24 TLS 1.3 Client -> Cinch TLS 1.3 Server loopback exchange.
-run-cinch-server: forall (r: Region). U64 -> String -> String -> List TlsCipherSuite -> List TlsCurve -> List String -> String -> String -> [IO r] Bool
+run-cinch-server: forall (r: Region). U64 -> String -> String -> List CipherSuite -> List Curve -> List String -> String -> String -> [IO r] Bool
 run-cinch-server port chain-pem key-pem suites curves alpn want-sni want-alpn =
-  case tls-load-x509-key-pair (to-bytes chain-pem) (to-bytes key-pem) of
+  case load-x509-key-pair (to-bytes chain-pem) (to-bytes key-pem) of
     Err _ -> False
     Ok cert ->
-      let cfg = (tls-config-with-alpn alpn
-        (tls-config-with-curves curves
-          (tls-config-with-cipher-suites suites
-            (tls-config-with-certificate cert tls-config-default)))) in
-      case tls-accept cfg (\() -> case net-connect "127.0.0.1" port of Ok s -> Ok (Some s); Err e -> Err e) of
+      let cfg = (config-with-alpn alpn
+        (config-with-curves curves
+          (config-with-cipher-suites suites
+            (config-with-certificate cert config-default)))) in
+      case effect-tls/accept cfg (\() -> case connect "127.0.0.1" port of Ok s -> Ok (Some s); Err e -> Err e) of
         Ok (Some conn0) ->
-          let st = tls-connection-state conn0 in
-          if not (tls-state-handshake-complete st && tls-state-server-name st == want-sni && tls-state-negotiated-protocol st == want-alpn) then False
-          else case tls-read conn0 4096 of
+          let st = connection-state conn0 in
+          if not (state-handshake-complete st && state-server-name st == want-sni && state-negotiated-protocol st == want-alpn) then False
+          else case effect-tls/read conn0 4096 of
             Err _ -> False
             Ok (msg, conn1) ->
               let reply = string/concat "CINCH-SRV-ACK:" (text msg) in
-              case tls-write conn1 (to-bytes reply) of
+              case effect-tls/write conn1 (to-bytes reply) of
                 Err _ -> False
-                Ok (_, conn2) -> case tls-close conn2 of
+                Ok (_, conn2) -> case effect-tls/close conn2 of
                   Ok _ -> text msg == "HELLO-FROM-GO-CLIENT"
                   Err _ -> False
         _ -> False
@@ -88,16 +94,16 @@ first-fail xs i = case xs of
 -- | Run all 9 live TCP loopback interop scenarios under `IO r` (including X25519MLKEM768 & P-384).
 main: [IO r] Int
 main = do
-  r0 <- run-cinch-client {{_n_p1}} {{_n_ca1_pem}} [TlsAes128GcmSha256] [CurveX25519] ["h2", "http/1.1"] "h2" "TLS_AES_128_GCM_SHA256"
-  r1 <- run-cinch-client {{_n_p2}} {{_n_ca2_pem}} [TlsAes256GcmSha384] [CurveP256] ["h2", "http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384"
-  r2 <- run-cinch-client {{_n_p3}} {{_n_ca3_pem}} [TlsChacha20Poly1305Sha256] [CurveX25519] Nil "" "TLS_CHACHA20_POLY1305_SHA256"
-  r3 <- run-cinch-server {{_n_cp1}} {{_n_c1_chain_pem}} {{_n_c1_key_pem}} [TlsAes128GcmSha256] [CurveX25519MlKem768, CurveX25519, CurveP256] ["h2", "http/1.1"] "server.test" "h2"
-  r4 <- run-cinch-server {{_n_cp2}} {{_n_c2_chain_pem}} {{_n_c2_key_pem}} [TlsAes256GcmSha384] [CurveP256] ["http/1.1"] "ecdsa.live.test" "http/1.1"
-  r5 <- run-cinch-server {{_n_cp3}} {{_n_c3_chain_pem}} {{_n_c3_key_pem}} [TlsChacha20Poly1305Sha256] [CurveX25519] Nil "rsa.live.test" ""
+  r0 <- run-cinch-client {{_n_p1}} {{_n_ca1_pem}} [Aes128GcmSha256] [X25519] ["h2", "http/1.1"] "h2" "TLS_AES_128_GCM_SHA256"
+  r1 <- run-cinch-client {{_n_p2}} {{_n_ca2_pem}} [Aes256GcmSha384] [P256] ["h2", "http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384"
+  r2 <- run-cinch-client {{_n_p3}} {{_n_ca3_pem}} [Chacha20Poly1305Sha256] [X25519] Nil "" "TLS_CHACHA20_POLY1305_SHA256"
+  r3 <- run-cinch-server {{_n_cp1}} {{_n_c1_chain_pem}} {{_n_c1_key_pem}} [Aes128GcmSha256] [X25519MlKem768, X25519, P256] ["h2", "http/1.1"] "server.test" "h2"
+  r4 <- run-cinch-server {{_n_cp2}} {{_n_c2_chain_pem}} {{_n_c2_key_pem}} [Aes256GcmSha384] [P256] ["http/1.1"] "ecdsa.live.test" "http/1.1"
+  r5 <- run-cinch-server {{_n_cp3}} {{_n_c3_chain_pem}} {{_n_c3_key_pem}} [Chacha20Poly1305Sha256] [X25519] Nil "rsa.live.test" ""
   -- 6: Cinch strict client (no 256-bit ECC!) -> Go 1.24 server over X25519MLKEM768 + P-384 chain!
-  r6 <- run-cinch-client-with tls-config-strict {{_n_p4}} {{_n_ca4_pem}} [TlsAes256GcmSha384] [CurveX25519MlKem768] ["h2"] "h2" "TLS_AES_256_GCM_SHA384"
+  r6 <- run-cinch-client-with config-strict {{_n_p4}} {{_n_ca4_pem}} [Aes256GcmSha384] [X25519MlKem768] ["h2"] "h2" "TLS_AES_256_GCM_SHA384"
   -- 7: Cinch strict client -> Go 1.24 server over P-384 ECDHE + P-384 chain!
-  r7 <- run-cinch-client-with tls-config-strict {{_n_p5}} {{_n_ca5_pem}} [TlsAes256GcmSha384] [CurveP384] ["http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384"
+  r7 <- run-cinch-client-with config-strict {{_n_p5}} {{_n_ca5_pem}} [Aes256GcmSha384] [P384] ["http/1.1"] "http/1.1" "TLS_AES_256_GCM_SHA384"
   -- 8: Go 1.24 X25519MLKEM768-only client -> Cinch X25519MLKEM768-only server + P-384 chain!
-  r8 <- run-cinch-server {{_n_cp4}} {{_n_c4_chain_pem}} {{_n_c4_key_pem}} [TlsAes256GcmSha384] [CurveX25519MlKem768] ["h2"] "pqc.live.test" "h2"
+  r8 <- run-cinch-server {{_n_cp4}} {{_n_c4_chain_pem}} {{_n_c4_key_pem}} [Aes256GcmSha384] [X25519MlKem768] ["h2"] "pqc.live.test" "h2"
   first-fail [r0, r1, r2, r3, r4, r5, r6, r7, r8] 0

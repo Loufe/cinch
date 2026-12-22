@@ -6,15 +6,16 @@
 -- and `ReplProbe.cinch`, then invoke `<compiler> run <probe>` with
 -- `cwd = root` and `CINCH_STORE = runtime-store`.
 
+import data/path as path
 import algebra/semigroup ((<>))
 import cinch/type/syntax (UApp, UCon, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URefine, URow, USigma, UType, UVia, UForall, UBound, URigid, UIndex, UTuple)
 import data/bool (not)
 import data/list (List, elem, map, reverse)
 import data/option (Option, None, Some)
-import data/path (path-from-string, path-join, path-to-string)
+import data/path (from-string, to-string)
 import data/string (from-bytes, join, to-bytes)
-import effect/fs (FileKind, FileIsDirectory, FileMeta, file-meta-kind, fs-list, fs-metadata, fs-read, fs-write)
-import effect/process (command, process-run)
+import effect/fs (FileKind, IsDirectory, FileMeta, file-meta-kind, list, metadata, read, write)
+import effect/process (command, run)
 import text/scan (string-drop, string-ends-with, string-lines, string-split-on, string-starts-with, string-strip)
 import text/show (nat-to-string)
 
@@ -92,7 +93,7 @@ skip-dir-name nm =
 
 #[diverges]
 copy-cinch-tree: String -> String -> [IO] Unit
-copy-cinch-tree src-dir dst-dir = case fs-list (path-from-string src-dir) of
+copy-cinch-tree src-dir dst-dir = case list (from-string src-dir) of
   Err _ -> ()
   Ok names -> copy-entries src-dir dst-dir names
 
@@ -104,9 +105,9 @@ copy-one-dir src-dir dst-dir sp dp rest = do
   copy-entries src-dir dst-dir rest
 
 copy-one-file: String -> String -> [IO] Unit
-copy-one-file sp dp = case fs-read (path-from-string sp) of
+copy-one-file sp dp = case read (from-string sp) of
   Err _ -> ()
-  Ok bs -> case fs-write (path-from-string dp) bs of
+  Ok bs -> case write (from-string dp) bs of
     _ -> ()
 
 #[diverges]
@@ -119,7 +120,7 @@ copy-one-file-and-continue src-dir dst-dir sp dp rest = do
 copy-entry-meta: String -> String -> String -> String -> String -> FileMeta -> List String -> [IO] Unit
 copy-entry-meta src-dir dst-dir nm sp dp fmeta rest =
   case file-meta-kind fmeta of
-    FileIsDirectory ->
+    IsDirectory ->
       if skip-dir-name nm then copy-entries src-dir dst-dir rest
       else copy-one-dir src-dir dst-dir sp dp rest
     _ ->
@@ -130,9 +131,9 @@ copy-entry-meta src-dir dst-dir nm sp dp fmeta rest =
 #[diverges]
 copy-entry: String -> String -> String -> List String -> [IO] Unit
 copy-entry src-dir dst-dir nm rest =
-  let sp = path-to-string (path-join (path-from-string src-dir) (path-from-string nm))
-      dp = path-to-string (path-join (path-from-string dst-dir) (path-from-string nm))
-  in case fs-metadata (path-from-string sp) of
+  let sp = to-string (path/join (from-string src-dir) (from-string nm))
+      dp = to-string (path/join (from-string dst-dir) (from-string nm))
+  in case metadata (from-string sp) of
     Err _ -> copy-entries src-dir dst-dir rest
     Ok fmeta -> copy-entry-meta src-dir dst-dir nm sp dp fmeta rest
 
@@ -176,8 +177,8 @@ write-extra-files: String -> List (String, String) -> [IO] Unit
 write-extra-files ws extras = case extras of
   [] -> ()
   (rel, src) : rest -> do
-    let dst = path-to-string (path-join (path-from-string ws) (path-from-string rel))
-    _ <- case fs-write (path-from-string dst) (to-bytes src) of _ -> ()
+    let dst = to-string (path/join (from-string ws) (from-string rel))
+    _ <- case write (from-string dst) (to-bytes src) of _ -> ()
     write-extra-files ws rest
 
 -- | Run a runtime-backed probe using `<compiler> run <probe>` with `cwd = root`.
@@ -195,7 +196,7 @@ run-runtime-probe:
   [IO] Option String
 run-runtime-probe compiler root runtime-store seq session-src entries extra-files expr scheme mode =
   do
-    ws <- case process-run (command (path-from-string "mktemp") ["-d", "/tmp/cinch-repl-probe-XXXXXX"]) "" of
+    ws <- case run (command (from-string "mktemp") ["-d", "/tmp/cinch-repl-probe-XXXXXX"]) "" of
       Ok (0, bs) -> case from-bytes bs of
         Some s -> string-strip s
         None -> "/tmp/cinch-repl-probe-" <> nat-to-string seq
@@ -203,8 +204,8 @@ run-runtime-probe compiler root runtime-store seq session-src entries extra-file
     let probe-store = ws <> "/store"
         _ = ensure-dir ws
         _ = ensure-dir probe-store
-        session-path = path-to-string (path-join (path-from-string ws) (path-from-string "ReplSession.cinch"))
-        probe-path = path-to-string (path-join (path-from-string ws) (path-from-string "ReplProbe.cinch"))
+        session-path = to-string (path/join (from-string ws) (from-string "ReplSession.cinch"))
+        probe-path = to-string (path/join (from-string ws) (from-string "ReplProbe.cinch"))
         base-imports = collect-session-imports entries [] []
         has-show = elem "  import text/show" base-imports
         extra-show = if has-show then [] else ["  import text/show"]
@@ -217,9 +218,9 @@ run-runtime-probe compiler root runtime-store seq session-src entries extra-file
           <> "\n"
     _ <- copy-cinch-tree root ws
     _ <- write-extra-files ws extra-files
-    _ <- case fs-write (path-from-string session-path) (to-bytes session-src) of _ -> ()
-    _ <- case fs-write (path-from-string probe-path) (to-bytes probe-src) of _ -> ()
-    let sh-cmd = command (path-from-string "/bin/sh")
+    _ <- case write (from-string session-path) (to-bytes session-src) of _ -> ()
+    _ <- case write (from-string probe-path) (to-bytes probe-src) of _ -> ()
+    let sh-cmd = command (from-string "/bin/sh")
           [ "-c"
           , "cd \"$1\" && CINCH_STORE=\"$2\" \"$3\" run \"$4\""
           , "_"
@@ -228,8 +229,8 @@ run-runtime-probe compiler root runtime-store seq session-src entries extra-file
           , compiler
           , probe-path
           ]
-    res <- process-run sh-cmd ""
-    _ <- case process-run (command (path-from-string "rm") ["-rf", ws]) "" of _ -> ()
+    res <- run sh-cmd ""
+    _ <- case run (command (from-string "rm") ["-rf", ws]) "" of _ -> ()
     case res of
       Ok (code, out-bs) ->
         if code == 0 then

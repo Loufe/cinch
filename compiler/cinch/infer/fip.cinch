@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import data/list as list
 import data/bool as bool
 import cinch/export-type (defining-name)
@@ -14,7 +15,7 @@ import text/show (int-to-string)
 import text/scan (string-starts-with)
 import data/nat (to-int)
 import data/list (any, elem, foldl, length-nat)
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/hash-map (HashMap, empty)
 import algebra/semigroup
 
 export CallArgKind (..), check-in-place-clauses, compute-in-place-reused-params, core-allocating-prim, core-cow-callback-index, core-cow-inplace-callee, core-zero-alloc-callee, decl-is-in-place, decl-is-in-place-or-no-alloc, decl-is-no-alloc, eval-bounded-clauses, is-elided-ctor-in-datas
@@ -38,7 +39,7 @@ data ArgEnv = {
 }
 
 empty-arg-env: ArgEnv
-empty-arg-env = ArgEnv [] [] [] hash-map-empty hash-map-empty
+empty-arg-env = ArgEnv [] [] [] empty empty
 
 add-unique-ids: list/List Nat -> list/List Nat -> list/List Nat
 add-unique-ids xs acc = case xs of
@@ -110,9 +111,9 @@ core-zero-alloc-callee name =
     || elem defined
       [ "data/bool.not", "data/bytes.compare", "data/string.compare"
       , "data/nat.to-int", "data/nat.from-int", "data/nat.sub", "data/nat.cmp"
-      , "data/array.array-length", "data/array.array-get"
+      , "data/array.length", "data/array.get"
       , "data/array-list.arraylist-length", "data/array-list.arraylist-is-empty", "data/array-list.arraylist-get"
-      , "data/vector.vector-length", "data/vector.vector-is-empty", "data/vector.vector-get"
+      , "data/vector.length", "data/vector.is-empty", "data/vector.get"
       ]
     -- Every container declares its own private slot primitives.
     || (string-starts-with "data/" home && elem member ["slots-len", "slots-read", "slots-write", "slots-take", "slots-prefetch"])
@@ -124,7 +125,7 @@ core-zero-alloc-callee name =
 core-cow-inplace-callee: String -> Bool
 core-cow-inplace-callee name =
   elem (defining-name name)
-    [ "data/array.array-set", "data/array-list.arraylist-set", "data/array-list.arraylist-swap", "data/vector.vector-set" ]
+    [ "data/array.set", "data/array-list.arraylist-set", "data/array-list.arraylist-swap", "data/vector.set" ]
     || (case core-cow-callback-index name of
       Some _ -> True
       None -> False)
@@ -136,8 +137,8 @@ core-cow-inplace-callee name =
 core-cow-callback-index: String -> Option Nat
 core-cow-callback-index name =
   let defined = defining-name name in
-  if elem defined ["data/array/edit.array-update-at", "data/array-list.arraylist-update-at", "data/vector.vector-update-at"] then Some 2
-  else if elem defined ["data/array-list.arraylist-with-mut", "data/mutable/bytes.bytes-with-mut"] then Some 1
+  if elem defined ["data/array/edit.update-at", "data/array-list.arraylist-update-at", "data/vector.update-at"] then Some 2
+  else if elem defined ["data/array-list.arraylist-with-mut", "data/mutable/bytes.with-mut"] then Some 1
   else None
 
 core-allocating-prim: String -> Bool
@@ -233,11 +234,11 @@ classify-core-arg env arg arg-idx all-args =
           in-sib = uses-in-other-args id arg-idx all-args 0
       in
       if in-before || in-later || in-sib then ArgAliased name
-      else case hash-map-lookup id env.ae-param-info of
+      else case hash-map/lookup id env.ae-param-info of
         Some (pidx, is-lin) -> ArgParam pidx name is-lin
         None ->
           if elem id env.ae-unique-locals then ArgUniqueLocal name
-          else case hash-map-lookup id env.ae-var-roots of
+          else case hash-map/lookup id env.ae-var-roots of
             Some pidx -> ArgParam pidx name False
             None -> ArgSharedOrBorrowed name
     other ->
@@ -249,7 +250,7 @@ classify-core-arg env arg arg-idx all-args =
 
 arg-root-of: ArgEnv -> CoreTerm -> Option Nat
 arg-root-of env arg = case arg of
-  CLocal _ _ id _ _ -> hash-map-lookup id env.ae-var-roots
+  CLocal _ _ id _ _ -> hash-map/lookup id env.ae-var-roots
   other -> None
 
 insert-nat-unique: Nat -> list/List Nat -> list/List Nat
@@ -313,9 +314,9 @@ collect-clause-pat-credits datas pats body acc = case pats of
 bind-pat-root: CorePattern -> Nat -> HashMap Nat Nat -> HashMap Nat Nat
 bind-pat-root pat root-idx roots = case pat of
   CPVar sp ty id name ->
-    hash-map-insert id root-idx roots
+    hash-map/insert id root-idx roots
   CPAs sp ty id name inner ->
-    bind-pat-root inner root-idx (hash-map-insert id root-idx roots)
+    bind-pat-root inner root-idx (hash-map/insert id root-idx roots)
   CPConstructor sp ty cname actuals rty fields ->
     bind-pat-field-roots fields root-idx roots
   CPTuple sp ty fields ->
@@ -347,7 +348,7 @@ collect-direct-reused-term: list/List CoreData -> CoreTerm -> HashMap Nat Nat ->
 collect-direct-reused-term datas term roots acc = case term of
   CCase sp ty scrut alts ->
     let scrut-root = (case scrut of
-          CLocal _ _ sid _ _ -> hash-map-lookup sid roots
+          CLocal _ _ sid _ _ -> hash-map/lookup sid roots
           other -> None)
         acc1 = collect-direct-reused-term datas scrut roots acc
     in collect-direct-reused-alts datas scrut-root alts roots acc1
@@ -369,7 +370,7 @@ collect-direct-reused-app datas term roots acc =
     (CUse _ _ (GlobalSymbol callee) role _, first : _) ->
       if role /= "constructor" && core-cow-inplace-callee callee then
         case first of
-          CLocal _ _ cid _ _ -> (case hash-map-lookup cid roots of
+          CLocal _ _ cid _ _ -> (case hash-map/lookup cid roots of
             Some r -> insert-nat-unique r acc
             None -> acc)
           other -> acc
@@ -377,7 +378,7 @@ collect-direct-reused-app datas term roots acc =
     (CQualifiedUse _ _ (GlobalSymbol callee) role _ _, first : _) ->
       if role /= "constructor" && core-cow-inplace-callee callee then
         case first of
-          CLocal _ _ cid _ _ -> (case hash-map-lookup cid roots of
+          CLocal _ _ cid _ _ -> (case hash-map/lookup cid roots of
             Some r -> insert-nat-unique r acc
             None -> acc)
           other -> acc
@@ -403,7 +404,7 @@ collect-callee-reused-args reused idx args roots acc = case args of
     let acc1 =
           if elem idx reused then
             case first of
-              CLocal _ _ cid _ _ -> (case hash-map-lookup cid roots of
+              CLocal _ _ cid _ _ -> (case hash-map/lookup cid roots of
                 Some r -> insert-nat-unique r acc
                 None -> acc)
               other -> acc
@@ -415,7 +416,7 @@ propagate-reused-term: String -> list/List Decl -> list/List (String, list/List 
 propagate-reused-term self-name ds table term roots acc = case term of
   CCase sp ty scrut alts ->
     let scrut-root = (case scrut of
-          CLocal _ _ sid _ _ -> hash-map-lookup sid roots
+          CLocal _ _ sid _ _ -> hash-map/lookup sid roots
           other -> None)
         acc1 = propagate-reused-term self-name ds table scrut roots acc
     in propagate-reused-alts self-name ds table scrut-root alts roots acc1
@@ -467,7 +468,7 @@ init-reused-params ds datas defs acc = case defs of
     if decl-is-in-place name ds then
       let direct = foldl (\cur cl -> case cl of
             CoreClause csp ps body ->
-              let (roots, cur1) = clause-head-param-roots 0 datas ps body hash-map-empty cur
+              let (roots, cur1) = clause-head-param-roots 0 datas ps body empty cur
               in collect-direct-reused-term datas body roots cur1) [] clauses
       in init-reused-params ds datas rest (reused-table-insert name direct acc)
     else init-reused-params ds datas rest acc
@@ -480,7 +481,7 @@ step-reused-params ds datas defs table changed = case defs of
       let prev = (case lookup-reused-params name table of Some xs -> xs; None -> []) in
       let next = foldl (\cur cl -> case cl of
             CoreClause csp ps body ->
-              let (roots, cur1) = clause-head-param-roots 0 datas ps body hash-map-empty cur
+              let (roots, cur1) = clause-head-param-roots 0 datas ps body empty cur
               in propagate-reused-term name ds table body roots cur1) prev clauses in
       let grew = length-nat next > length-nat prev in
       step-reused-params ds datas rest (reused-table-insert name next table) (changed || grew)
@@ -745,11 +746,11 @@ init-param-env-from-pats idx flags pats env = case pats of
         env1 = (case p of
           CPVar sp ty id name ->
             ArgEnv env.ae-used-before env.ae-later-used env.ae-unique-locals
-              (hash-map-insert id (idx, is-lin) env.ae-param-info)
+              (hash-map/insert id (idx, is-lin) env.ae-param-info)
               roots1
           CPAs sp ty id name inner ->
             ArgEnv env.ae-used-before env.ae-later-used env.ae-unique-locals
-              (hash-map-insert id (idx, is-lin) env.ae-param-info)
+              (hash-map/insert id (idx, is-lin) env.ae-param-info)
               roots1
           other ->
             ArgEnv env.ae-used-before env.ae-later-used env.ae-unique-locals
@@ -863,7 +864,7 @@ check-in-place-term def-name ds datas reused-map env term credits st = case term
   CCase sp ty scrut alts ->
     let (scrut-id, scrut-root, c1, env1, s1) = (case scrut of
       CLocal lsp lty sid sname sact ->
-        (Some sid, hash-map-lookup sid env.ae-var-roots, credits, env, st)
+        (Some sid, hash-map/lookup sid env.ae-var-roots, credits, env, st)
       other ->
         let alt-ids = collect-local-uses alts env.ae-later-used in
         let env-sc = ArgEnv env.ae-used-before alt-ids env.ae-unique-locals env.ae-param-info env.ae-var-roots in

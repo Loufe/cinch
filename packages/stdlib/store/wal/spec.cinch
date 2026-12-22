@@ -34,42 +34,42 @@ import data/core
 import data/nat
 import data/option
 
-export WalPhase, WalRunning, WalCrashed
-export wal-is-running, wal-is-crashed
-export WalModelState (..), wal-model-init, wal-model-invariants
-export wal-step-append, wal-step-write-cache, wal-step-fsync, wal-step-ack
-export wal-step-rotate, wal-step-crash-clean, wal-step-crash-torn-sector, wal-step-recover
+export Phase, Running, Crashed
+export is-running, is-crashed
+export ModelState (..), model-init, model-invariants
+export step-append, step-write-cache, step-fsync, step-ack
+export step-rotate, step-crash-clean, step-crash-torn-sector, step-recover
 export AbsWalState (..), abs-wal-init
 export abs-wal-append, abs-wal-commit, abs-wal-crash, abs-wal-recover
-export wal-view, wal-stutter-measure
+export view, stutter-measure
 
 -- =========================================================================
 -- 1. Concrete M10 WAL State & Phase Predicates
 -- =========================================================================
 
 -- | Operational phase of the WAL node (`WalRunning` or `WalCrashed`).
-data WalPhase
+data Phase
   -- | Normal operation accepting appends, group commits, rotations, or crashes.
-  | WalRunning: WalPhase
+  | Running: Phase
   -- | Power lost; volatile RAM & write cache wiped, awaiting `wal-step-recover`.
-  | WalCrashed: WalPhase
+  | Crashed: Phase
 
 -- | True when the WAL node is in `WalRunning`.
-wal-is-running: WalPhase -> Bool
-wal-is-running ph = case ph of
-  WalRunning -> True
-  WalCrashed -> False
+is-running: Phase -> Bool
+is-running ph = case ph of
+  Running -> True
+  Crashed -> False
 
 -- | True when the WAL node is in `WalCrashed`.
-wal-is-crashed: WalPhase -> Bool
-wal-is-crashed ph = case ph of
-  WalRunning -> False
-  WalCrashed -> True
+is-crashed: Phase -> Bool
+is-crashed ph = case ph of
+  Running -> False
+  Crashed -> True
 
 -- | Finite concrete state of M10 `WalMachine` (`MAX_LSN = 3`, segments `0..1`).
-data WalModelState = {
+data ModelState = {
   -- | Running vs. crashed recovery phase.
-  phase: WalPhase,
+  phase: Phase,
   -- | Highest LSN acknowledged to clients (only advances `<= durable-lsn`).
   acked-lsn: InRange 0 3 Nat,
   -- | Highest contiguous valid LSN persisted via `fsync` on disk.
@@ -89,9 +89,9 @@ data WalModelState = {
 
 }
 -- | Initial empty WAL state: running on segment `0`, all LSNs `0`, no torn tail.
-wal-model-init: WalModelState
-wal-model-init = WalModelState {
-  phase = WalRunning,
+model-init: ModelState
+model-init = ModelState {
+  phase = Running,
   acked-lsn = 0,
   durable-lsn = 0,
   written-lsn = 0,
@@ -108,12 +108,12 @@ wal-model-init = WalModelState {
 
 -- | Stage a new WAL record in the 4 KiB-aligned RAM group-commit batch buffer
 -- (`appended-lsn + 1`). Does not yet touch disk or advance `durable-lsn`.
-wal-step-append: WalModelState -> Option WalModelState
-wal-step-append s =
+step-append: ModelState -> Option ModelState
+step-append s =
   let a = s.appended-lsn in
-  if wal-is-running s.phase && a < 3 then
-    Some (WalModelState {
-      phase = WalRunning,
+  if is-running s.phase && a < 3 then
+    Some (ModelState {
+      phase = Running,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.written-lsn,
@@ -127,11 +127,11 @@ wal-step-append s =
 
 -- | Issue ONE 4 KiB-aligned `pwrite` of the staged batch into disk's volatile
 -- write cache (`written-lsn := appended-lsn`). Still un-fsynced!
-wal-step-write-cache: WalModelState -> Option WalModelState
-wal-step-write-cache s =
-  if wal-is-running s.phase && s.written-lsn < s.appended-lsn then
-    Some (WalModelState {
-      phase = WalRunning,
+step-write-cache: ModelState -> Option ModelState
+step-write-cache s =
+  if is-running s.phase && s.written-lsn < s.appended-lsn then
+    Some (ModelState {
+      phase = Running,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.appended-lsn,
@@ -145,11 +145,11 @@ wal-step-write-cache s =
 
 -- | Issue `fsync`/`fdatasync`, atomically promoting all written blocks in
 -- volatile disk cache to durable storage (`durable-lsn := written-lsn`).
-wal-step-fsync: WalModelState -> Option WalModelState
-wal-step-fsync s =
-  if wal-is-running s.phase && s.durable-lsn < s.written-lsn then
-    Some (WalModelState {
-      phase = WalRunning,
+step-fsync: ModelState -> Option ModelState
+step-fsync s =
+  if is-running s.phase && s.durable-lsn < s.written-lsn then
+    Some (ModelState {
+      phase = Running,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.written-lsn,
       written-lsn = s.written-lsn,
@@ -164,11 +164,11 @@ wal-step-fsync s =
 -- | Acknowledge committed LSNs to clients (`acked-lsn := durable-lsn`).
 -- Strictly gated on `acked-lsn < durable-lsn` so clients NEVER receive an ACK
 -- prior to `fsync` completion.
-wal-step-ack: WalModelState -> Option WalModelState
-wal-step-ack s =
-  if wal-is-running s.phase && s.acked-lsn < s.durable-lsn then
-    Some (WalModelState {
-      phase = WalRunning,
+step-ack: ModelState -> Option ModelState
+step-ack s =
+  if is-running s.phase && s.acked-lsn < s.durable-lsn then
+    Some (ModelState {
+      phase = Running,
       acked-lsn = s.durable-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.written-lsn,
@@ -182,11 +182,11 @@ wal-step-ack s =
 
 -- | Rotate WAL from segment `0` to segment `1` once `durable-lsn >= 2` and no
 -- uncommitted writes are pending, chaining `(durable-lsn + 1, durable-crc)`.
-wal-step-rotate: WalModelState -> Option WalModelState
-wal-step-rotate s =
-  if wal-is-running s.phase && s.segment-id == 0 && s.durable-lsn >= 2 && s.appended-lsn == s.durable-lsn && s.written-lsn == s.durable-lsn then
-    Some (WalModelState {
-      phase = WalRunning,
+step-rotate: ModelState -> Option ModelState
+step-rotate s =
+  if is-running s.phase && s.segment-id == 0 && s.durable-lsn >= 2 && s.appended-lsn == s.durable-lsn && s.written-lsn == s.durable-lsn then
+    Some (ModelState {
+      phase = Running,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.written-lsn,
@@ -201,11 +201,11 @@ wal-step-rotate s =
 -- | Clean power-loss crash (`crash_clean`): wipes volatile RAM batch buffer
 -- and un-fsynced disk write cache (`appended-lsn := durable-lsn`,
 -- `written-lsn := durable-lsn`), preserving `durable-lsn` and `acked-lsn`.
-wal-step-crash-clean: WalModelState -> Option WalModelState
-wal-step-crash-clean s =
-  if wal-is-running s.phase then
-    Some (WalModelState {
-      phase = WalCrashed,
+step-crash-clean: ModelState -> Option ModelState
+step-crash-clean s =
+  if is-running s.phase then
+    Some (ModelState {
+      phase = Crashed,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.durable-lsn,
@@ -222,11 +222,11 @@ wal-step-crash-clean s =
 -- power fails mid-sector, leaving a torn 512B/4 KiB tail block past
 -- `durable-lsn` (`torn-tail = True`) while all earlier immutable `fsync`ed
 -- blocks (`<= durable-lsn`) remain untouched.
-wal-step-crash-torn-sector: WalModelState -> Option WalModelState
-wal-step-crash-torn-sector s =
-  if wal-is-running s.phase && s.written-lsn > s.durable-lsn then
-    Some (WalModelState {
-      phase = WalCrashed,
+step-crash-torn-sector: ModelState -> Option ModelState
+step-crash-torn-sector s =
+  if is-running s.phase && s.written-lsn > s.durable-lsn then
+    Some (ModelState {
+      phase = Crashed,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.durable-lsn,
@@ -242,13 +242,13 @@ wal-step-crash-torn-sector s =
 -- hash-chained CRC32C 4 KiB blocks, cleanly discards any `torn-tail` sector
 -- (`torn-tail := False`), verifies zero LSN gaps and full preservation of all
 -- acknowledged LSNs, and returns to `WalRunning`.
-wal-step-recover: WalModelState -> Option WalModelState
-wal-step-recover s =
-  if wal-is-crashed s.phase then
+step-recover: ModelState -> Option ModelState
+step-recover s =
+  if is-crashed s.phase then
     let lost-ack = s.acked-lsn > s.durable-lsn in
     let has-gap = s.written-lsn /= s.durable-lsn || s.appended-lsn /= s.durable-lsn in
-    Some (WalModelState {
-      phase = WalRunning,
+    Some (ModelState {
+      phase = Running,
       acked-lsn = s.acked-lsn,
       durable-lsn = s.durable-lsn,
       written-lsn = s.durable-lsn,
@@ -274,12 +274,12 @@ wal-step-recover s =
 --   4. **Crash Wipe Consistency**: in `WalCrashed`, volatile RAM and write
 --      cache match `durable-lsn` (`written-lsn == durable-lsn` and
 --      `appended-lsn == durable-lsn`).
-wal-model-invariants: WalModelState -> Bool
-wal-model-invariants s =
+model-invariants: ModelState -> Bool
+model-invariants s =
   let durability-ok = s.acked-lsn <= s.durable-lsn in
   let prefix-ok = s.durable-lsn <= s.written-lsn && s.written-lsn <= s.appended-lsn && s.appended-lsn <= 3 in
-  let torn-ok = not s.torn-corrupted-acked && (if wal-is-running s.phase then not s.torn-tail else True) in
-  let crash-ok = if wal-is-crashed s.phase then s.written-lsn == s.durable-lsn && s.appended-lsn == s.durable-lsn else True in
+  let torn-ok = not s.torn-corrupted-acked && (if is-running s.phase then not s.torn-tail else True) in
+  let crash-ok = if is-crashed s.phase then s.written-lsn == s.durable-lsn && s.appended-lsn == s.durable-lsn else True in
   durability-ok && prefix-ok && torn-ok && crash-ok && not s.gap-detected
 
 -- =========================================================================
@@ -344,12 +344,12 @@ machine AbstractDurableLog
 
 -- | Abstraction projection mapping concrete `WalModelState` onto `AbsWalState`.
 #[refines(AbstractDurableLog)]
-#[measure(wal-stutter-measure)]
-wal-view: WalModelState -> AbsWalState
-wal-view s = AbsWalState {
+#[measure(stutter-measure)]
+view: ModelState -> AbsWalState
+view s = AbsWalState {
   abs-durable = s.durable-lsn,
   abs-staged = s.appended-lsn,
-  abs-online = wal-is-running s.phase
+  abs-online = is-running s.phase
 }
 
 -- | Strictly decreasing stuttering measure for concrete internal steps that
@@ -357,8 +357,8 @@ wal-view s = AbsWalState {
 --   * `wal-step-write-cache`: strictly decreases `appended-lsn - written-lsn`
 --   * `wal-step-ack`: strictly decreases `durable-lsn - acked-lsn`
 --   * `wal-step-rotate`: strictly decreases `1 - segment-id`
-wal-stutter-measure: WalModelState -> Nat
-wal-stutter-measure s =
+stutter-measure: ModelState -> Nat
+stutter-measure s =
   let a = s.appended-lsn in
   let w = s.written-lsn in
   let d = s.durable-lsn in
@@ -374,24 +374,24 @@ wal-stutter-measure s =
 -- =========================================================================
 
 machine WalMachine
-  state = WalModelState
-  init = wal-model-init
-  actions = [wal-step-append, wal-step-write-cache, wal-step-fsync, wal-step-ack, wal-step-rotate, wal-step-crash-clean, wal-step-crash-torn-sector, wal-step-recover]
-  fair = [wal-step-write-cache, wal-step-fsync, wal-step-ack, wal-step-recover]
+  state = ModelState
+  init = model-init
+  actions = [step-append, step-write-cache, step-fsync, step-ack, step-rotate, step-crash-clean, step-crash-torn-sector, step-recover]
+  fair = [step-write-cache, step-fsync, step-ack, step-recover]
   max_states = 65536
 
 #[invariant(WalMachine)]
-walDurabilityAndSafety: WalModelState -> Bool
-walDurabilityAndSafety = (\s -> wal-model-invariants s)
+walDurabilityAndSafety: ModelState -> Bool
+walDurabilityAndSafety = (\s -> model-invariants s)
 -- | `deadlock_free (True)`: every reachable state has an enabled action.
 #[deadlock-free(WalMachine)]
-walDeadlockFree: WalModelState -> Bool
+walDeadlockFree: ModelState -> Bool
 walDeadlockFree = (\s -> True)
 -- | `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(WalMachine, to = (\s -> s.appended-lsn == s.durable-lsn && wal-is-running s.phase))]
-stagedEventuallyResolves: WalModelState -> Bool
+#[liveness(WalMachine, to = (\s -> s.appended-lsn == s.durable-lsn && is-running s.phase))]
+stagedEventuallyResolves: ModelState -> Bool
 stagedEventuallyResolves = (\s -> s.appended-lsn > s.durable-lsn)
 -- | `leads_to (P) ~> (Q)`: from every `P` state a fair execution reaches `Q`.
-#[liveness(WalMachine, to = (\s -> wal-is-running s.phase && not s.torn-tail))]
-crashedEventuallyRecovers: WalModelState -> Bool
-crashedEventuallyRecovers = (\s -> wal-is-crashed s.phase)
+#[liveness(WalMachine, to = (\s -> is-running s.phase && not s.torn-tail))]
+crashedEventuallyRecovers: ModelState -> Bool
+crashedEventuallyRecovers = (\s -> is-crashed s.phase)

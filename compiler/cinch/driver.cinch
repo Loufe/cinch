@@ -11,19 +11,24 @@
 -- delegates to `Text.Args`.
 
 
+import text/args as args
+import effect/process as process
+import effect/fs as fs
 import algebra/semigroup
 import cinch/report
 import data/bytes
 import data/list
 import data/nat
 import data/option hiding (from-list, map)
-import data/path
+import data/path (Path, from-string, to-string)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
-import effect/fs
-import effect/process
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/fs (read, write)
+import effect/process (
+  command, Child, Stream, Stdout, Stderr, child-write-stdin, child-close-stdin, child-read, child-wait,
+  child-close)
 import effect/sequencing (ResultSequencing)
-import text/args (ArgSpec, ValueSpec, Required, OptVal, Args, opt-name, opt-value, args-options, args-values, parse-args, render-args-error)
+import text/args (ArgSpec, ValueSpec, Required, OptVal, Args, opt-name, opt-value, options, parse, render-error)
 import text/lex/token (Span)
 
 -- The three paths the driver is handed: the IR module to link, the
@@ -83,15 +88,15 @@ last-option key opts = foldl (\acc o -> if opt-name o == key then opt-value o el
 -- The argument words, parsed via `Text.Args` into the three paths,
 -- or the named refusal.
 driver-args: List String -> Result Diagnostic DriverArgs
-driver-args argv = case parse-args driver-specs argv of
-  Err e -> Err (diagnostic (render-args-error e))
-  Ok parsed -> case args-values parsed of
+driver-args argv = case parse driver-specs argv of
+  Err e -> Err (diagnostic (render-error e))
+  Ok parsed -> case args/values parsed of
     extra : _ -> Err (diagnostic ("unknown argument: " <> extra))
     [] ->
-      let opts = args-options parsed in
+      let opts = options parsed in
       case (last-option "input" opts, last-option "output" opts, last-option "report" opts) of
         (Some is, Some os, Some rs) ->
-          Ok (DriverArgs { input = path-from-string is, output = path-from-string os, report = path-from-string rs })
+          Ok (DriverArgs { input = from-string is, output = from-string os, report = from-string rs })
         (None, _, _) -> Err (diagnostic "missing --input")
         (_, None, _) -> Err (diagnostic "missing --output")
         (_, _, None) -> Err (diagnostic "missing --report")
@@ -99,7 +104,7 @@ driver-args argv = case parse-args driver-specs argv of
 -- ------------------------------------------------------- the argv reader
 
 read-argv: [IO] Result Diagnostic (List String)
-read-argv = case process-args of
+read-argv = case process/args of
   Ok words -> Ok words
   Err _ -> Err (diagnostic "could not read process arguments")
 
@@ -108,7 +113,7 @@ read-argv = case process-args of
 -- Drain one of a child's output pipes to its end, counting the bytes
 -- (the child must not block on a full pipe the caller never reads).
 #[diverges]
-drain: (seq: ResultSequencing ProcessError) => Child -> Stream -> Nat -> [IO] Result ProcessError Nat
+drain: (seq: ResultSequencing process/Error) => Child -> Stream -> Nat -> [IO] Result process/Error Nat
 drain c s acc = do
   b <- child-read c s 4096
   if len b == 0 then Ok acc else drain c s (acc + len b)
@@ -117,11 +122,11 @@ drain c s acc = do
 -- for the link and report the exit code. `clang -x ir - -o OUT` reads
 -- the module from stdin (the `-` input), which is why the module is read
 -- by this program first rather than left for clang to open.
-spawn-clang: (seq: ResultSequencing ProcessError) => Bytes -> Path -> [IO] Result ProcessError U64
+spawn-clang: (seq: ResultSequencing process/Error) => Bytes -> Path -> [IO] Result process/Error U64
 spawn-clang ir output = do
-  let args = ["-x", "ir", "-", "-o", path-to-string output]
-  let cmd = command (path-from-string "clang") args
-  c <- process-spawn None cmd
+  let args = ["-x", "ir", "-", "-o", to-string output]
+  let cmd = command (from-string "clang") args
+  c <- process/spawn None cmd
   _ <- child-write-stdin c ir
   _ <- child-close-stdin c
   _ <- drain c Stdout 0
@@ -132,9 +137,9 @@ spawn-clang ir output = do
 
 -- Run the executable clang produced and report its exit code (the
 -- artifact's behaviour, from the artifact's own mouth).
-run-artifact: (seq: ResultSequencing ProcessError) => Path -> [IO] Result ProcessError U64
+run-artifact: (seq: ResultSequencing process/Error) => Path -> [IO] Result process/Error U64
 run-artifact exe = do
-  c <- process-spawn None (command exe [])
+  c <- process/spawn None (command exe [])
   _ <- child-close-stdin c
   _ <- drain c Stdout 0
   _ <- drain c Stderr 0
@@ -151,23 +156,23 @@ render-report clang-code artifact-code =
     , "artifact-exit: ", from-u64 artifact-code, "\n"
     ]
 
-write-report: Path -> U64 -> U64 -> [IO] Result FsError Unit
+write-report: Path -> U64 -> U64 -> [IO] Result fs/Error Unit
 write-report report clang-code artifact-code =
-  fs-write report (to-bytes (render-report clang-code artifact-code))
+  write report (to-bytes (render-report clang-code artifact-code))
 
 -- Link without running. The report contains only the actual linker exit.
 link-only-and-report: Path -> Path -> Path -> [IO] Int
-link-only-and-report input output report = case fs-read input of
+link-only-and-report input output report = case read input of
   Err _ -> exit-read-failed
   Ok ir -> case spawn-clang ir output of
     Err _ -> exit-spawn-failed
-    Ok code -> case fs-write report (to-bytes ("clang-exit: " <> from-u64 code <> "\n")) of
+    Ok code -> case write report (to-bytes ("clang-exit: " <> from-u64 code <> "\n")) of
       Err _ -> exit-report-failed
       Ok _ -> if code == 0 then exit-ok else exit-clang-failed
 
 -- Read, link, run and report both exit codes for the original ladder.
 link-and-report: Path -> Path -> Path -> [IO] Int
-link-and-report input output report = case fs-read input of
+link-and-report input output report = case read input of
   Err _ -> exit-read-failed
   Ok ir -> case spawn-clang ir output of
     Err _ -> exit-spawn-failed

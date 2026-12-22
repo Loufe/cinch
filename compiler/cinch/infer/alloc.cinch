@@ -1,4 +1,5 @@
 
+import data/hash-map as hash-map
 import cinch/ast as ast
 import data/list as list
 import data/bool as bool
@@ -41,8 +42,8 @@ import cinch/document
 import text/lex/token (Span)
 import text/parse (Parsed)
 import algebra/semigroup
-import data/array
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/array as array
+import data/hash-map (HashMap)
 import cinch/target (TargetProfile)
 import cinch/soa/table (index-by)
 import cinch/elaboration (BindingTable, CheckedBinding, ConstructorFamilies, EnvCache, MkBodyContext, MkCheckedBodies, MkErasedBinding, MkLocalBinding, MkProofBinding, MkRefinedLocal, binding-table-extend, binding-table-slots)
@@ -745,8 +746,8 @@ index-imported-foreign owner rows indexed = case rows of
     (case (field "symbol" row, field "kind" row) of
       (JStr local, JStr direction) | (direction == "import") || direction == "intrinsic" ->
         let identity = concat-all [owner, ".", local] in
-        let matches = (case hash-map-lookup identity prior of Some found -> found; None -> []) in
-        hash-map-insert identity (row : matches) prior
+        let matches = (case hash-map/lookup identity prior of Some found -> found; None -> []) in
+        hash-map/insert identity (row : matches) prior
       other -> prior)
   other -> indexed
 index-foreign-declarations: list/List Decl -> HashMap String (list/List Json) -> HashMap String (list/List Json)
@@ -1052,16 +1053,16 @@ data DataGraph = {
   into: HashMap String (list/List String),
 }
 data-neighbors: String -> HashMap String (list/List String) -> list/List String
-data-neighbors name edges = case hash-map-lookup name edges of Some found -> found; None -> []
+data-neighbors name edges = case hash-map/lookup name edges of Some found -> found; None -> []
 -- Every name a chain of edges leads to from the pending ones, the pending
 -- ones included.
 #[diverges]
 data-reached: HashMap String (list/List String) -> list/List String -> HashMap String Bool -> HashMap String Bool
 data-reached edges pending seen = case pending of
   [] -> seen
-  first : rest -> (case hash-map-lookup first seen of
+  first : rest -> (case hash-map/lookup first seen of
     Some found -> data-reached edges rest seen
-    None -> data-reached edges (data-push (data-neighbors first edges) rest) (hash-map-insert first True seen))
+    None -> data-reached edges (data-push (data-neighbors first edges) rest) (hash-map/insert first True seen))
 data-push: list/List String -> list/List String -> list/List String
 data-push names pending = foldl (\acc name -> name : acc) pending names
 -- The group a name belongs to, by mutual reachability: `b` is reachable
@@ -1076,14 +1077,14 @@ data-push names pending = foldl (\acc name -> name : acc) pending names
 data-group: DataGraph -> String -> list/List String
 data-group graph name = case graph of
   DataGraph all candidates out into ->
-    data-group-members name (data-reached out [name] hash-map-empty) (data-reached into [name] hash-map-empty) candidates
+    data-group-members name (data-reached out [name] hash-map/empty) (data-reached into [name] hash-map/empty) candidates
 data-group-members: String -> HashMap String Bool -> HashMap String Bool -> list/List String -> list/List String
 data-group-members name below above candidates = case candidates of
   [] -> [name]
   first : rest ->
     let more = data-group-members name below above rest in
     if elem first more then more
-    else (case (hash-map-lookup first below, hash-map-lookup first above) of
+    else (case (hash-map/lookup first below, hash-map/lookup first above) of
       (Some down, Some up) -> first : more
       other -> more)
 
@@ -1110,7 +1111,7 @@ ctor-data-references cs = concat-map (\pair -> case pair of (name, ty) -> struct
 -- can be declared twice and its edges are the union. The declarations
 -- ride along for the one other question `register` asks of the module.
 data-graph: list/List Decl -> DataGraph
-data-graph ds = data-graph-from ds ds [] hash-map-empty hash-map-empty
+data-graph ds = data-graph-from ds ds [] hash-map/empty hash-map/empty
 data-graph-from: list/List Decl -> list/List Decl -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> DataGraph
 data-graph-from all ds names out into = case ds of
   [] -> DataGraph all (reverse names) out into
@@ -1121,11 +1122,11 @@ data-graph-from all ds names out into = case ds of
     other -> data-graph-from all rest names out into)
 data-graph-declared: list/List Decl -> String -> list/List String -> list/List Decl -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String) -> DataGraph
 data-graph-declared all name references rest names out into =
-  data-graph-from all rest (name : names) (hash-map-insert name (references <> data-neighbors name out) out) (data-graph-into name references into)
+  data-graph-from all rest (name : names) (hash-map/insert name (references <> data-neighbors name out) out) (data-graph-into name references into)
 data-graph-into: String -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String)
 data-graph-into from references into = case references of
   [] -> into
-  referenced : rest -> data-graph-into from rest (hash-map-insert referenced (from : data-neighbors referenced into) into)
+  referenced : rest -> data-graph-into from rest (hash-map/insert referenced (from : data-neighbors referenced into) into)
 checked-prefix-body-context: list/List CheckedBinding -> Option BodyBindings
 checked-prefix-body-context env = case env of
   [] -> Some empty-body-bindings
@@ -1169,8 +1170,8 @@ binding-names: list/List CheckedBinding -> HashMap String Nat
 binding-names env = binding-positions env 0
 binding-positions: list/List CheckedBinding -> Nat -> HashMap String Nat
 binding-positions env position = case env of
-  [] -> hash-map-empty
-  b : rest -> hash-map-insert (checked-name b) position (binding-positions rest (position + 1))
+  [] -> hash-map/empty
+  b : rest -> hash-map/insert (checked-name b) position (binding-positions rest (position + 1))
 -- The projections of a whole environment, folded once at the seal.
 env-cache: list/List CheckedBinding -> EnvCache
 env-cache env = EnvCache (env-inventory env) (env-guarded-bindings env) (env-givens env) (env-proof-core-scope env)
@@ -1179,7 +1180,7 @@ env-body-bindings env = case env of [] -> []; (MkBodyBinding binding) : rest -> 
 add-families: list/List (String, list/List String) -> HashMap String (list/List String) -> ConstructorFamilies
 add-families rows table = case rows of
   [] -> ConstructorFamilies table
-  (name, constructors) : rest -> add-families rest (hash-map-insert name constructors table)
+  (name, constructors) : rest -> add-families rest (hash-map/insert name constructors table)
 
 families-of: list/List Decl -> list/List (String, list/List String)
 families-of ds = collect-families-of ds ds
@@ -1202,13 +1203,13 @@ extend-external-families: list/List Decl -> HashMap String (list/List String) ->
 extend-external-families ds table = case ds of
   [] -> table
   (DDataInstance _ name _ cs) : rest ->
-    let next = case hash-map-lookup name table of
-          Some existing -> hash-map-insert name (existing <> ctor-names cs) table
+    let next = case hash-map/lookup name table of
+          Some existing -> hash-map/insert name (existing <> ctor-names cs) table
           None -> table in
     extend-external-families rest next
   DExtend _ name cs : rest ->
-    let current = case hash-map-lookup name table of Some existing -> existing; None -> [] in
-    extend-external-families rest (hash-map-insert name (current <> ctor-names cs) table)
+    let current = case hash-map/lookup name table of Some existing -> existing; None -> [] in
+    extend-external-families rest (hash-map/insert name (current <> ctor-names cs) table)
   _ : rest -> extend-external-families rest table
 ctor-names: list/List (String, TypeExpr) -> list/List String
 ctor-names cs = map (\pair -> case pair of (name, ty) -> name) cs
@@ -1219,10 +1220,10 @@ external-ctor-names rows = case rows of JArr (JStr name) rest -> (interface-glob
 collect-external-families: Json -> (HashMap String (), HashMap String (list/List String)) -> (HashMap String (), HashMap String (list/List String))
 collect-external-families rows state = case (rows, state) of
   (JArr row rest, (seen, indexed)) -> (case (field "identity" row, field "kind" row) of
-    (JStr identity, JStr category) | (category == "data") -> (case hash-map-lookup identity seen of
+    (JStr identity, JStr category) | (category == "data") -> (case hash-map/lookup identity seen of
       Some prior -> collect-external-families rest state
-      None -> collect-external-families rest (hash-map-insert identity () seen,
-        hash-map-insert (interface-global identity) (external-ctor-names (field "constructors" row)) indexed))
+      None -> collect-external-families rest (hash-map/insert identity () seen,
+        hash-map/insert (interface-global identity) (external-ctor-names (field "constructors" row)) indexed))
     other -> collect-external-families rest state)
   other -> state
 collect-imported-families: list/List Decl -> (HashMap String (), HashMap String (list/List String)) -> HashMap String (list/List String)
@@ -1232,7 +1233,7 @@ collect-imported-families declarations state = case declarations of
     collect-imported-families rest (collect-external-families (resolved-nominals metadata) state)
   other : rest -> collect-imported-families rest state
 imported-families: list/List Decl -> HashMap String (list/List String)
-imported-families declarations = collect-imported-families declarations (hash-map-empty, hash-map-empty)
+imported-families declarations = collect-imported-families declarations (hash-map/empty, hash-map/empty)
 
 bind-value-parameters: list/List Quant -> list/List (Nat, UType) -> list/List CheckedBinding -> Store -> (list/List CheckedBinding, Store)
 bind-value-parameters params pairs env st = case params of

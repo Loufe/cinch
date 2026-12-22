@@ -2,6 +2,7 @@
 -- integrity verification, and SLSA Build L1 in-toto DSSE provenance
 -- verification matching `seed/src/pkg.rs`.
 
+import data/path as path
 import data/bytes as bytes
 import data/bool as bool
 import algebra/semigroup ((<>))
@@ -13,9 +14,9 @@ import data/char (code, from-code)
 import data/list (List, append, length-nat, map, reverse)
 import data/nat (from-int, saturating-sub)
 import data/option (Option, None, Some)
-import data/path (path-from-string, path-join, path-to-string)
+import data/path (from-string, to-string)
 import data/string (pack, from-bytes, to-bytes, unpack)
-import effect/fs (fs-read, fs-write)
+import effect/fs (read, write)
 import text/parse (Parsed)
 import text/scan (string-contains, string-strip)
 import text/show (nat-to-string)
@@ -112,12 +113,12 @@ lock-entries-to-json xs = case xs of
 
 lock-path-of: String -> String
 lock-path-of project =
-  path-to-string (path-join (path-from-string project) (path-from-string ".cinchlock"))
+  to-string (path/join (from-string project) (from-string ".cinchlock"))
 
 read-lock-entries: String -> [IO] Result String (List LockEntry)
 read-lock-entries project =
   let lp = lock-path-of project in
-  case fs-read (path-from-string lp) of
+  case read (from-string lp) of
     Err _ -> Err ("missing lockfile `" <> lp <> "`")
     Ok bs -> case parse-json lp bs of
       Parsed doc [] -> case jget "packages" doc of
@@ -130,7 +131,7 @@ write-lock-entries project entries =
   let lp = lock-path-of project
       doc = JObj "packages" (lock-entries-to-json entries) (JObj "schema" (JNum 1) JObjEnd)
       bs = ordered-json-bytes doc
-  in case fs-write (path-from-string lp) bs of
+  in case write (from-string lp) bs of
     Err _ -> Err ("cannot write `" <> lp <> "`")
     Ok () -> Ok ()
 
@@ -269,8 +270,8 @@ write-slsa-provenance source-dir name version package-id =
                    (JObj "payloadType" (JStr "application/vnd.in-toto+json")
                      (JObj "signatures" JArrEnd JObjEnd))
       env-bs = ordered-json-bytes envelope
-      prov-path = path-to-string (path-join (path-from-string source-dir) (path-from-string "provenance.jsonl"))
-  in case fs-write (path-from-string prov-path) env-bs of
+      prov-path = to-string (path/join (from-string source-dir) (from-string "provenance.jsonl"))
+  in case write (from-string prov-path) env-bs of
     Err _ -> Err ("cannot write provenance `" <> prov-path <> "`")
     Ok () -> Ok (prov-path, "sha256:" <> sha256-hex env-bs)
 
@@ -285,16 +286,16 @@ read-files-list: String -> List String -> List (String, Bytes) -> [IO] Result St
 read-files-list dir rels acc = case rels of
   [] -> Ok acc
   rel : rest ->
-    let full = path-to-string (path-join (path-from-string dir) (path-from-string rel)) in
-    case fs-read (path-from-string full) of
+    let full = to-string (path/join (from-string dir) (from-string rel)) in
+    case read (from-string full) of
       Err _ -> Err ("missing package file `" <> full <> "`")
       Ok bs -> read-files-list dir rest ((rel, bs) : acc)
 
 verify-one-entry: String -> LockEntry -> [IO] Result String Unit
 verify-one-entry project e =
-  let src-dir = path-to-string (path-join (path-from-string project) (path-from-string e.le-source-dir))
-      mpath = path-to-string (path-join (path-from-string src-dir) (path-from-string "package.toml"))
-  in case fs-read (path-from-string mpath) of
+  let src-dir = to-string (path/join (from-string project) (from-string e.le-source-dir))
+      mpath = to-string (path/join (from-string src-dir) (from-string "package.toml"))
+  in case read (from-string mpath) of
     Err _ -> Err ("cannot read `" <> mpath <> "`")
     Ok mbs -> case from-bytes mbs of
       None -> Err ("invalid UTF-8 in `" <> mpath <> "`")
@@ -336,8 +337,8 @@ verify-lock project = do
 verify-one-slsa: String -> LockEntry -> [IO] Result String String
 verify-one-slsa project e = case (e.le-prov-path, e.le-prov-digest) of
   (Some pp, Some pd) ->
-    let full = path-to-string (path-join (path-from-string project) (path-from-string pp)) in
-    case fs-read (path-from-string full) of
+    let full = to-string (path/join (from-string project) (from-string pp)) in
+    case read (from-string full) of
       Err _ -> Err ("cannot read provenance `" <> full <> "`")
       Ok pbs ->
         let actual-digest = "sha256:" <> sha256-hex pbs in

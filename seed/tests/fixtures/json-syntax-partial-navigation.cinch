@@ -1,84 +1,88 @@
 -- | One-pass partial grammar snapshots retain complete children, entered slots and exact refusal context.
+import text/json/value as value
 import data/bool as bool
 import data/bytes as bytes
-import text/json/value
+import text/json/value (
+  syntactic-offset, syntactic-pointer, error-syntactic, error-offset, error-path, number-text,
+  InvalidKind, ScanResult, scan-document, scan-value, scan-error, complete, refusal, Value, value-kind,
+  value-number, value-string, array-length, array-get, object-lookup, valid)
 
 -- | Observe an exact parser refusal independently from its original diagnostic spelling.
-error-at: JsonScanResult -> Nat -> String -> Bool
-error-at scan offset pointer = case json-scan-error scan of
+error-at: ScanResult -> Nat -> String -> Bool
+error-at scan offset pointer = case scan-error scan of
   None -> False
-  Some error -> json-error-offset error == offset && json-error-path error == pointer && (case json-error-syntactic error of None -> False; Some info -> json-syntactic-offset info == offset && json-syntactic-pointer info == pointer)
+  Some error -> error-offset error == offset && error-path error == pointer && (case error-syntactic error of None -> False; Some info -> syntactic-offset info == offset && syntactic-pointer info == pointer)
 
 -- | Require an entered incomplete child without exposing it as a validated scalar.
-incomplete: JsonValue -> Bool
-incomplete value = bool/not (json-value-complete value) && (case json-value-refusal value of None -> False; Some cause -> True)
+incomplete: Value -> Bool
+incomplete value = bool/not (complete value) && (case refusal value of None -> False; Some cause -> True)
 
 -- | Complete child values remain independent from a later enclosing grammar failure.
-number-one: JsonValue -> Bool
-number-one value = json-value-complete value && (case json-value-refusal value of None -> True; Some cause -> False) && (case json-value-number value of None -> False; Some number -> json-number-text number == "1")
+number-one: Value -> Bool
+number-one value = complete value && (case refusal value of None -> True; Some cause -> False) && (case value-number value of None -> False; Some number -> number-text number == "1")
 
 -- | Empty source retains a non-value slot and its original source owner.
 empty: Unit -> Bool
-empty unit = let scan = json-scan-document (bytes/new 0) in error-at scan 0 "" && incomplete (json-scan-value scan) && (case json-value-kind (json-scan-value scan) of JsonInvalidKind -> True; other -> False)
+empty unit = let scan = scan-document (bytes/new 0) in error-at scan 0 "" && incomplete (scan-value scan) && (case value-kind (scan-value scan) of InvalidKind -> True; other -> False)
 
 -- | Opening an array creates its first entered slot before an end-of-input refusal.
 array-open: Unit -> Bool
 array-open unit =
-  let scan = json-scan-document (to-bytes "[") in let root = json-scan-value scan in
-  error-at scan 1 "" && incomplete root && (case json-array-length root of None -> False; Some count -> count == 1)
-    && (case json-array-get root 0 of None -> False; Some value -> incomplete value)
+  let scan = scan-document (to-bytes "[") in let root = scan-value scan in
+  error-at scan 1 "" && incomplete root && (case array-length root of None -> False; Some count -> count == 1)
+    && (case array-get root 0 of None -> False; Some value -> incomplete value)
 
 -- | A comma retains a complete first number and a separately entered following slot.
 array-next: Unit -> Bool
 array-next unit =
-  let scan = json-scan-document (to-bytes "[1,") in let root = json-scan-value scan in
-  error-at scan 3 "" && (case json-array-length root of None -> False; Some count -> count == 2)
-    && (case json-array-get root 0 of None -> False; Some value -> number-one value)
-    && (case json-array-get root 1 of None -> False; Some value -> incomplete value)
+  let scan = scan-document (to-bytes "[1,") in let root = scan-value scan in
+  error-at scan 3 "" && (case array-length root of None -> False; Some count -> count == 2)
+    && (case array-get root 0 of None -> False; Some value -> number-one value)
+    && (case array-get root 1 of None -> False; Some value -> incomplete value)
 
 -- | Completed object names select a value slot even when its token has not arrived.
 member-next: Unit -> Bool
 member-next unit =
-  let scan = json-scan-document (to-bytes "{\"a\":1,\"b\":") in let root = json-scan-value scan in
-  error-at scan 11 "/b" && (case json-object-lookup root "a" of None -> False; Some value -> number-one value)
-    && (case json-object-lookup root "b" of None -> False; Some value -> incomplete value)
+  let scan = scan-document (to-bytes "{\"a\":1,\"b\":") in let root = scan-value scan in
+  error-at scan 11 "/b" && (case object-lookup root "a" of None -> False; Some value -> number-one value)
+    && (case object-lookup root "b" of None -> False; Some value -> incomplete value)
 
 -- | A completed key retains an entered slot before a missing colon is reported.
 colon: Unit -> Bool
 colon unit =
-  let scan = json-scan-document (to-bytes "{\"a\"") in
-  error-at scan 4 "/a" && (case json-object-lookup (json-scan-value scan) "a" of None -> False; Some value -> incomplete value)
+  let scan = scan-document (to-bytes "{\"a\"") in
+  error-at scan 4 "/a" && (case object-lookup (scan-value scan) "a" of None -> False; Some value -> incomplete value)
 
 -- | Nested arrays retain a speculative next slot while syntax position remains at their containing member.
 nested: Unit -> Bool
 nested unit =
-  let scan = json-scan-document (to-bytes "{\"a\":[1,2") in
-  error-at scan 9 "/a" && (case json-object-lookup (json-scan-value scan) "a" of
+  let scan = scan-document (to-bytes "{\"a\":[1,2") in
+  error-at scan 9 "/a" && (case object-lookup (scan-value scan) "a" of
     None -> False
-    Some value -> incomplete value && (case json-array-length value of None -> False; Some count -> count == 3) && (case json-array-get value 0 of None -> False; Some first -> number-one first))
+    Some value -> incomplete value && (case array-length value of None -> False; Some count -> count == 3) && (case array-get value 0 of None -> False; Some first -> number-one first))
 
 -- | Trailing garbage does not make the already completed root value incomplete.
 trailing: Unit -> Bool
-trailing unit = let scan = json-scan-document (to-bytes "1x") in error-at scan 1 "" && number-one (json-scan-value scan)
+trailing unit = let scan = scan-document (to-bytes "1x") in error-at scan 1 "" && number-one (scan-value scan)
 
 -- | Incomplete scalar categories never manufacture valid number or string payloads.
 scalar: Unit -> Bool
 scalar unit =
-  let number = json-scan-document (to-bytes "1e") in let text = json-scan-document (to-bytes "\"abc") in
-  error-at number 0 "" && incomplete (json-scan-value number) && (case json-value-number (json-scan-value number) of None -> True; Some value -> False)
-    && error-at text 0 "" && incomplete (json-scan-value text) && (case json-value-string (json-scan-value text) of None -> True; Some value -> False)
+  let number = scan-document (to-bytes "1e") in let text = scan-document (to-bytes "\"abc") in
+  error-at number 0 "" && incomplete (scan-value number) && (case value-number (scan-value number) of None -> True; Some value -> False)
+    && error-at text 0 "" && incomplete (scan-value text) && (case value-string (scan-value text) of None -> True; Some value -> False)
 
 -- | Strict document construction continues to reject every incomplete input.
 strict: Unit -> Bool
-strict unit = (case json-document (to-bytes "[1,") of Err error -> True; Ok document -> False) && bool/not (json-valid (to-bytes "{\"a\":1,\"b\":"))
+strict unit = (case value/document (to-bytes "[1,") of Err error -> True; Ok document -> False) && bool/not (valid (to-bytes "{\"a\":1,\"b\":"))
 
 -- | Partial navigation snapshots caller bytes before retaining any views.
 ownership: Unit -> Bool
 ownership unit =
-  let input = to-bytes "[1," in let scan = json-scan-document input in
+  let input = to-bytes "[1," in let scan = scan-document input in
   if bytes/len input == 3 then
     let changed = bytes/set input 1 57 in
-    case json-array-get (json-scan-value scan) 0 of None -> False; Some value -> number-one value
+    case array-get (scan-value scan) 0 of None -> False; Some value -> number-one value
   else False
 
 -- | Report the first original navigation or ownership disagreement.

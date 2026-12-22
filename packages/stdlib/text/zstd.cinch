@@ -28,62 +28,62 @@ import data/list as list
 import algebra/arithmetic
 import data/bool
 import data/bytes hiding (load-le64, store-le32, load-le32, set-u8, get-u8, len)
-import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-u8, bb-push-u16-le, bb-push-u32-le, bb-push-bytes, bb-push-bytes-slice, bb-finish)
+import data/bytes-builder (BytesBuilder, with-capacity, push-u8, push-u16-le, push-u32-le, push-bytes, push-bytes-slice, finish)
 import data/core
 import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat hiding (rem, add)
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import text/xx-hash
 
-export ZstdError, ZstdInvalidMagic, ZstdCorruptHeader, ZstdCorruptBlock
-export ZstdCorruptLiterals, ZstdCorruptHuffman, ZstdCorruptFse, ZstdCorruptSequences
-export ZstdChecksumMismatch, ZstdSizeMismatch, ZstdOutputLimitExceeded
-export ZstdTruncated, ZstdDictionaryRequired
-export zstd-error-message
-export ZstdOptions (..), zstd-default-options
-export zstd-compress, zstd-compress-level, zstd-compress-with
-export zstd-decompress, zstd-decompress-limit, zstd-frame-content-size
+export Error, InvalidMagic, CorruptHeader, CorruptBlock
+export CorruptLiterals, CorruptHuffman, CorruptFse, CorruptSequences
+export ChecksumMismatch, SizeMismatch, OutputLimitExceeded
+export Truncated, DictionaryRequired
+export error-message
+export Options (..), default-options
+export compress, compress-level, compress-with
+export decompress, decompress-limit, frame-content-size
 
-data ZstdError
-  | ZstdInvalidMagic: ZstdError
-  | ZstdCorruptHeader: String -> ZstdError
-  | ZstdCorruptBlock: String -> ZstdError
-  | ZstdCorruptLiterals: String -> ZstdError
-  | ZstdCorruptHuffman: String -> ZstdError
-  | ZstdCorruptFse: String -> ZstdError
-  | ZstdCorruptSequences: String -> ZstdError
-  | ZstdChecksumMismatch: ZstdError
-  | ZstdSizeMismatch: ZstdError
-  | ZstdOutputLimitExceeded: ZstdError
-  | ZstdTruncated: ZstdError
-  | ZstdDictionaryRequired: ZstdError
+data Error
+  | InvalidMagic: Error
+  | CorruptHeader: String -> Error
+  | CorruptBlock: String -> Error
+  | CorruptLiterals: String -> Error
+  | CorruptHuffman: String -> Error
+  | CorruptFse: String -> Error
+  | CorruptSequences: String -> Error
+  | ChecksumMismatch: Error
+  | SizeMismatch: Error
+  | OutputLimitExceeded: Error
+  | Truncated: Error
+  | DictionaryRequired: Error
 
-zstd-error-message: ZstdError -> String
-zstd-error-message e = case e of
-  ZstdInvalidMagic -> "zstd: invalid frame magic"
-  ZstdCorruptHeader msg -> string/concat "zstd: corrupt header: " msg
-  ZstdCorruptBlock msg -> string/concat "zstd: corrupt block: " msg
-  ZstdCorruptLiterals msg -> string/concat "zstd: corrupt literals: " msg
-  ZstdCorruptHuffman msg -> string/concat "zstd: corrupt huffman table: " msg
-  ZstdCorruptFse msg -> string/concat "zstd: corrupt FSE table: " msg
-  ZstdCorruptSequences msg -> string/concat "zstd: corrupt sequences: " msg
-  ZstdChecksumMismatch -> "zstd: content XXH64 checksum mismatch"
-  ZstdSizeMismatch -> "zstd: decoded content size mismatch"
-  ZstdOutputLimitExceeded -> "zstd: decompressed output exceeds limit"
-  ZstdTruncated -> "zstd: unexpected end of input"
-  ZstdDictionaryRequired -> "zstd: frame requires an external dictionary"
+error-message: Error -> String
+error-message e = case e of
+  InvalidMagic -> "zstd: invalid frame magic"
+  CorruptHeader msg -> string/concat "zstd: corrupt header: " msg
+  CorruptBlock msg -> string/concat "zstd: corrupt block: " msg
+  CorruptLiterals msg -> string/concat "zstd: corrupt literals: " msg
+  CorruptHuffman msg -> string/concat "zstd: corrupt huffman table: " msg
+  CorruptFse msg -> string/concat "zstd: corrupt FSE table: " msg
+  CorruptSequences msg -> string/concat "zstd: corrupt sequences: " msg
+  ChecksumMismatch -> "zstd: content XXH64 checksum mismatch"
+  SizeMismatch -> "zstd: decoded content size mismatch"
+  OutputLimitExceeded -> "zstd: decompressed output exceeds limit"
+  Truncated -> "zstd: unexpected end of input"
+  DictionaryRequired -> "zstd: frame requires an external dictionary"
 
-data ZstdOptions = {
+data Options = {
   level: Nat,
   content-checksum: Bool,
   write-content-size: Bool,
 
 }
-zstd-default-options: ZstdOptions
-zstd-default-options = ZstdOptions {
+default-options: Options
+default-options = Options {
   level = 3,
   content-checksum = True,
   write-content-size = True
@@ -256,12 +256,12 @@ data RevBits = {
   bits-left: I64,
 
 }
-init-rev-bits: Bytes -> I64 -> I64 -> Result ZstdError RevBits
+init-rev-bits: Bytes -> I64 -> I64 -> Result Error RevBits
 init-rev-bits buf start end =
-  if le-i64 end start then Err ZstdTruncated
+  if le-i64 end start then Err Truncated
   else
     let last-b = get-u8 buf (wrapping-sub-i64 end 1) in
-    if eq-u8 last-b 0 then Err (ZstdCorruptFse "reverse bitstream final byte is 0 (missing sentinel bit)")
+    if eq-u8 last-b 0 then Err (CorruptFse "reverse bitstream final byte is 0 (missing sentinel bit)")
     else
       let pad-bits = u32-to-i64 (leading-zeros-u8 last-b) in
       let byte-len = wrapping-sub-i64 end start in
@@ -446,10 +446,10 @@ fse-place-copies sym rem tbl-syms pos step mask high-thresh =
     fse-place-copies sym (wrapping-sub-i64 rem 1) tbl-syms next-pos step mask high-thresh
 
 #[diverges]
-fse-spread-pos: Bytes -> I64 -> I64 -> Bytes -> I64 -> I64 -> I64 -> I64 -> Result ZstdError Unit
+fse-spread-pos: Bytes -> I64 -> I64 -> Bytes -> I64 -> I64 -> I64 -> I64 -> Result Error Unit
 fse-spread-pos probs sym num-syms tbl-syms pos step mask high-thresh =
   if ge-i64 sym num-syms then
-    if eq-i64 pos 0 then Ok () else Err (ZstdCorruptFse "FSE spread did not wrap cleanly to 0")
+    if eq-i64 pos 0 then Ok () else Err (CorruptFse "FSE spread did not wrap cleanly to 0")
   else
     let p = get-i32-tbl probs sym in
     if gt-i64 p 0 then
@@ -470,9 +470,9 @@ fse-fill-transitions s table-size acc-log tbl-syms sym-next entries _ =
     let _ = store-le32 entries (wrapping-shl-i64 s 2) (fse-pack sym nb-bits base) in
     fse-fill-transitions (wrapping-add-i64 s 1) table-size acc-log tbl-syms sym-next entries 0
 
-build-fse-decode-table: I64 -> Bytes -> I64 -> Result ZstdError FseTable
+build-fse-decode-table: I64 -> Bytes -> I64 -> Result Error FseTable
 build-fse-decode-table acc-log probs num-syms =
-  if lt-i64 acc-log 0 || gt-i64 acc-log 9 then Err (ZstdCorruptFse "invalid FSE accuracyLog")
+  if lt-i64 acc-log 0 || gt-i64 acc-log 9 then Err (CorruptFse "invalid FSE accuracyLog")
   else
     let table-size = wrapping-shl-i64 1 (wrapping-i64-to-u32 acc-log) in
     let ts-nat = if 0 <= table-size then (from-i64 table-size: Nat) else 0 in
@@ -578,13 +578,13 @@ fse-read-zeros fb probs sym max-sym =
   else (fb1, sym1)
 
 #[diverges]
-fse-read-probs-loop: FwdBits -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool -> Result ZstdError (FwdBits, I64)
+fse-read-probs-loop: FwdBits -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> Bool -> Result Error (FwdBits, I64)
 fse-read-probs-loop fb probs sym max-sym rem thresh bc prev-zero =
   if le-i64 rem 1 || gt-i64 sym max-sym then
     if eq-i64 rem 1 then Ok (fb, sym)
-    else Err (ZstdCorruptFse "FSE probabilities did not sum to tableSize")
+    else Err (CorruptFse "FSE probabilities did not sum to tableSize")
   else if gt-i64 (wrapping-add-i64 fb.start (wrapping-shr-i64 fb.bit-pos 3)) fb.end then
-    Err ZstdTruncated
+    Err Truncated
   else if prev-zero then
     case fse-read-zeros fb probs sym max-sym of
       (fb1, sym1) -> fse-read-probs-loop fb1 probs sym1 max-sym rem thresh bc False
@@ -608,13 +608,13 @@ fse-read-probs-loop fb probs sym max-sym rem thresh bc prev-zero =
         fse-read-probs-loop fb1 probs (wrapping-add-i64 sym 1) max-sym rem1 thresh1 bc1 (eq-i64 prob 0)
 
 -- | Read an FSE_Compressed_Mode header from `buf[pos..end)`, returning `(FseTable, next-pos)`.
-read-fse-table: Bytes -> I64 -> I64 -> I64 -> I64 -> Result ZstdError (FseTable, I64)
+read-fse-table: Bytes -> I64 -> I64 -> I64 -> I64 -> Result Error (FseTable, I64)
 read-fse-table buf pos end max-sym max-log =
-  if ge-i64 pos end then Err ZstdTruncated
+  if ge-i64 pos end then Err Truncated
   else
     let fb0 = FwdBits { buf = buf, start = pos, end = end, bit-pos = 0 } in
     let acc-log = wrapping-add-i64 (fwd-peek fb0 4) 5 in
-    if gt-i64 acc-log max-log then Err (ZstdCorruptFse "FSE accuracyLog exceeds maximum")
+    if gt-i64 acc-log max-log then Err (CorruptFse "FSE accuracyLog exceeds maximum")
     else
       let fb1 = fwd-advance fb0 4 in
       let table-size = wrapping-shl-i64 1 (wrapping-i64-to-u32 acc-log) in
@@ -624,7 +624,7 @@ read-fse-table buf pos end max-sym max-log =
         Ok (fb-end, num-syms) ->
           let consumed = fwd-bytes-consumed fb-end in
           let next-pos = wrapping-add-i64 pos consumed in
-          if gt-i64 next-pos end then Err ZstdTruncated
+          if gt-i64 next-pos end then Err Truncated
           else
             case build-fse-decode-table acc-log probs num-syms of
               Err e -> Err e
@@ -641,9 +641,9 @@ data HuffTable = {
 
 }
 -- | Decode FSE-compressed Huffman weights using 2 interleaved FSE states.
-huff-fse-weight-loop: FseTable -> I64 -> I64 -> RevBits -> Bytes -> I64 -> Result ZstdError I64
+huff-fse-weight-loop: FseTable -> I64 -> I64 -> RevBits -> Bytes -> I64 -> Result Error I64
 huff-fse-weight-loop ft st1 st2 rb weights count =
-  if ge-i64 count 255 then Err (ZstdCorruptHuffman "too many Huffman weights")
+  if ge-i64 count 255 then Err (CorruptHuffman "too many Huffman weights")
   else
     let e1 = fse-entry ft st1 in
     let _ = set-u8 weights count (wrapping-i64-to-u8 (fse-sym e1)) in
@@ -671,7 +671,7 @@ huff-fse-weight-loop ft st1 st2 rb weights count =
                 let nst2 = wrapping-add-i64 (fse-base e2) (wrapping-u64-to-i64 b2) in
                 huff-fse-weight-loop ft nst1 nst2 rb2 weights (wrapping-add-i64 count 2)
 
-read-huff-weights-fse: Bytes -> I64 -> I64 -> Bytes -> Result ZstdError I64
+read-huff-weights-fse: Bytes -> I64 -> I64 -> Bytes -> Result Error I64
 read-huff-weights-fse buf start end weights =
   case read-fse-table buf start end 12 6 of
     Err e -> Err e
@@ -746,21 +746,21 @@ populate-huff-table weights sym num-syms max-bits rank-idx entries =
     populate-huff-table weights (wrapping-add-i64 sym 1) num-syms max-bits rank-idx entries
 
 -- | Build `HuffTable` from `weights[0..num-weights)` (deducing last symbol weight).
-build-huff-table-from-weights: Bytes -> I64 -> Result ZstdError HuffTable
+build-huff-table-from-weights: Bytes -> I64 -> Result Error HuffTable
 build-huff-table-from-weights weights num-weights =
-  if le-i64 num-weights 0 || gt-i64 num-weights 255 then Err (ZstdCorruptHuffman "invalid weight count")
+  if le-i64 num-weights 0 || gt-i64 num-weights 255 then Err (CorruptHuffman "invalid weight count")
   else
     let wsum = sum-huff-weights weights 0 num-weights 0 in
-    if le-i64 wsum 0 then Err (ZstdCorruptHuffman "zero weight sum")
+    if le-i64 wsum 0 then Err (CorruptHuffman "zero weight sum")
     else
       let max-bits = wrapping-add-i64 (high-bit-i64 wsum) 1 in
-      if gt-i64 max-bits 11 then Err (ZstdCorruptHuffman "Huffman maxBits > 11")
+      if gt-i64 max-bits 11 then Err (CorruptHuffman "Huffman maxBits > 11")
       else
         let total-pow = wrapping-shl-i64 1 (wrapping-i64-to-u32 max-bits) in
         let left = wrapping-sub-i64 total-pow wsum in
         -- `left` MUST be a power of 2
         if le-i64 left 0 || ne-i64 (bit-and-i64 left (wrapping-sub-i64 left 1)) 0 then
-          Err (ZstdCorruptHuffman "non-power-of-two Huffman remainder")
+          Err (CorruptHuffman "non-power-of-two Huffman remainder")
         else
           let last-w = wrapping-add-i64 (high-bit-i64 left) 1 in
           let _ = set-u8 weights num-weights (wrapping-i64-to-u8 last-w) in
@@ -774,9 +774,9 @@ build-huff-table-from-weights weights num-weights =
           Ok (HuffTable { max-bits = max-bits, entries = entries })
 
 -- | Read a Huffman Tree Description from `buf[pos..end)`, returning `(HuffTable, next-pos)`.
-read-huff-table: Bytes -> I64 -> I64 -> Result ZstdError (HuffTable, I64)
+read-huff-table: Bytes -> I64 -> I64 -> Result Error (HuffTable, I64)
 read-huff-table buf pos end =
-  if ge-i64 pos end then Err ZstdTruncated
+  if ge-i64 pos end then Err Truncated
   else
     let hdr = u8-to-i64 (get-u8 buf pos) in
     let p1 = wrapping-add-i64 pos 1 in
@@ -784,7 +784,7 @@ read-huff-table buf pos end =
     if ge-i64 hdr 128 then
       let num-w = wrapping-sub-i64 hdr 127 in
       let nbytes = wrapping-shr-i64 (wrapping-add-i64 num-w 1) 1 in
-      if gt-i64 (wrapping-add-i64 p1 nbytes) end then Err ZstdTruncated
+      if gt-i64 (wrapping-add-i64 p1 nbytes) end then Err Truncated
       else
         let _ = read-huff-weights-direct buf p1 0 num-w weights in
         case build-huff-table-from-weights weights num-w of
@@ -792,7 +792,7 @@ read-huff-table buf pos end =
           Ok ht -> Ok (ht, wrapping-add-i64 p1 nbytes)
     else
       let comp-end = wrapping-add-i64 p1 hdr in
-      if gt-i64 comp-end end then Err ZstdTruncated
+      if gt-i64 comp-end end then Err Truncated
       else
         case read-huff-weights-fse buf p1 comp-end weights of
           Err e -> Err e
@@ -852,12 +852,12 @@ huff-decode-fast4 entries shift-mb src slim-n slim start bits-left out op end-op
   else (op, bits-left)
 
 -- | Tail Huffman decoder for final bytes (< 64 bits left or < 4 bytes left).
-huff-decode-tail: HuffTable -> Bytes -> I64 -> I64 -> Bytes -> I64 -> I64 -> Result ZstdError I64
+huff-decode-tail: HuffTable -> Bytes -> I64 -> I64 -> Bytes -> I64 -> I64 -> Result Error I64
 huff-decode-tail ht src start bits-left out op end-op =
   if ge-i64 op end-op then
     if eq-i64 bits-left 0 then Ok op
-    else Err (ZstdCorruptHuffman "trailing bits in Huffman stream")
-  else if le-i64 bits-left 0 then Err ZstdTruncated
+    else Err (CorruptHuffman "trailing bits in Huffman stream")
+  else if le-i64 bits-left 0 then Err Truncated
   else
     let lo = wrapping-sub-i64 bits-left ht.max-bits in
     let bits = (
@@ -869,13 +869,13 @@ huff-decode-tail ht src start bits-left out op end-op =
     let packed = load-le32 ht.entries (wrapping-shl-i64 bits 2) in
     let sym = wrapping-u32-to-u8 (bit-and-u32 packed 255) in
     let nb = u32-to-i64 (wrapping-shr-u32 packed 8) in
-    if le-i64 nb 0 then Err (ZstdCorruptHuffman "invalid 0-bit Huffman entry")
+    if le-i64 nb 0 then Err (CorruptHuffman "invalid 0-bit Huffman entry")
     else
       let _ = set-u8 out op sym in
       huff-decode-tail ht src start (wrapping-sub-i64 bits-left nb) out (wrapping-add-i64 op 1) end-op
 
 -- | Decode one Huffman-compressed reverse bitstream into `out[op..end-op)`.
-huff-decode-stream: HuffTable -> RevBits -> Bytes -> I64 -> I64 -> Result ZstdError I64
+huff-decode-stream: HuffTable -> RevBits -> Bytes -> I64 -> I64 -> Result Error I64
 huff-decode-stream ht rb out op end-op =
   let entries = ht.entries in
   let src = rb.buf in
@@ -890,7 +890,7 @@ huff-decode-stream ht rb out op end-op =
   else
     huff-decode-tail ht src rb.start rb.bits-left out op end-op
 
-decode-huff-single: HuffTable -> Bytes -> I64 -> I64 -> I64 -> Result ZstdError Bytes
+decode-huff-single: HuffTable -> Bytes -> I64 -> I64 -> I64 -> Result Error Bytes
 decode-huff-single ht src start end regen-size =
   case init-rev-bits src start end of
     Err e -> Err e
@@ -900,9 +900,9 @@ decode-huff-single ht src start end regen-size =
         Err e -> Err e
         Ok _ -> Ok out
 
-decode-huff-quad: HuffTable -> Bytes -> I64 -> I64 -> I64 -> Result ZstdError Bytes
+decode-huff-quad: HuffTable -> Bytes -> I64 -> I64 -> I64 -> Result Error Bytes
 decode-huff-quad ht src start end regen-size =
-  if gt-i64 (wrapping-add-i64 start 6) end then Err ZstdTruncated
+  if gt-i64 (wrapping-add-i64 start 6) end then Err Truncated
   else
     let sz1 = load-le16 src start in
     let sz2 = load-le16 src (wrapping-add-i64 start 2) in
@@ -911,7 +911,7 @@ decode-huff-quad ht src start end regen-size =
     let p2 = wrapping-add-i64 p1 sz1 in
     let p3 = wrapping-add-i64 p2 sz2 in
     let p4 = wrapping-add-i64 p3 sz3 in
-    if gt-i64 p4 end then Err ZstdTruncated
+    if gt-i64 p4 end then Err Truncated
     else
       let seg = wrapping-shr-i64 (wrapping-add-i64 regen-size 3) 2 in
       let out = new (if 0 <= regen-size then (from-i64 regen-size: Nat) else 0) in
@@ -940,9 +940,9 @@ decode-huff-quad ht src start end regen-size =
 -- RFC 8878 §3.1.1.3.1 Literals Section Decoder (all 4 types)
 -- ---------------------------------------------------------------------------
 
-decode-literals-section: Bytes -> I64 -> I64 -> Option HuffTable -> Result ZstdError (Bytes, Option HuffTable, I64)
+decode-literals-section: Bytes -> I64 -> I64 -> Option HuffTable -> Result Error (Bytes, Option HuffTable, I64)
 decode-literals-section src pos end prev-ht =
-  if ge-i64 pos end then Err ZstdTruncated
+  if ge-i64 pos end then Err Truncated
   else
     let b0 = u8-to-i64 (get-u8 src pos) in
     let ltype = bit-and-i64 b0 3 in
@@ -953,10 +953,10 @@ decode-literals-section src pos end prev-ht =
         if eq-i64 sfmt 0 || eq-i64 sfmt 2 then
           Ok (wrapping-shr-i64 b0 3, wrapping-add-i64 pos 1)
         else if eq-i64 sfmt 1 then
-          if gt-i64 (wrapping-add-i64 pos 2) end then Err ZstdTruncated
+          if gt-i64 (wrapping-add-i64 pos 2) end then Err Truncated
           else Ok (wrapping-shr-i64 (load-le16 src pos) 4, wrapping-add-i64 pos 2)
         else
-          if gt-i64 (wrapping-add-i64 pos 3) end then Err ZstdTruncated
+          if gt-i64 (wrapping-add-i64 pos 3) end then Err Truncated
           else Ok (wrapping-shr-i64 (load-le24 src pos) 4, wrapping-add-i64 pos 3)
       ) in
       case hdr-res of
@@ -964,10 +964,10 @@ decode-literals-section src pos end prev-ht =
         Ok (regen-size, body-pos) ->
           if eq-i64 ltype 0 then
             let next-pos = wrapping-add-i64 body-pos regen-size in
-            if gt-i64 next-pos end then Err ZstdTruncated
+            if gt-i64 next-pos end then Err Truncated
             else Ok (slice-i64 src body-pos regen-size, prev-ht, next-pos)
           else
-            if ge-i64 body-pos end then Err ZstdTruncated
+            if ge-i64 body-pos end then Err Truncated
             else
               let fill-b = get-u8 src body-pos in
               let out = new (if 0 <= regen-size then (from-i64 regen-size: Nat) else 0) in
@@ -977,21 +977,21 @@ decode-literals-section src pos end prev-ht =
       -- Compressed (2) or Treeless (3) Huffman Literals
       let hdr-res = (
         if eq-i64 sfmt 0 || eq-i64 sfmt 1 then
-          if gt-i64 (wrapping-add-i64 pos 3) end then Err ZstdTruncated
+          if gt-i64 (wrapping-add-i64 pos 3) end then Err Truncated
           else
             let w = load-le24 src pos in
             let regen = bit-and-i64 (wrapping-shr-i64 w 4) 1023 in
             let comp = bit-and-i64 (wrapping-shr-i64 w 14) 1023 in
             Ok (regen, comp, eq-i64 sfmt 0, wrapping-add-i64 pos 3)
         else if eq-i64 sfmt 2 then
-          if gt-i64 (wrapping-add-i64 pos 4) end then Err ZstdTruncated
+          if gt-i64 (wrapping-add-i64 pos 4) end then Err Truncated
           else
             let w = u32-to-i64 (load-le32 src pos) in
             let regen = bit-and-i64 (wrapping-shr-i64 w 4) 16383 in
             let comp = bit-and-i64 (wrapping-shr-i64 w 18) 16383 in
             Ok (regen, comp, False, wrapping-add-i64 pos 4)
         else
-          if gt-i64 (wrapping-add-i64 pos 5) end then Err ZstdTruncated
+          if gt-i64 (wrapping-add-i64 pos 5) end then Err Truncated
           else
             let w0 = u32-to-i64 (load-le32 src pos) in
             let b4 = u8-to-i64 (get-u8 src (wrapping-add-i64 pos 4)) in
@@ -1004,13 +1004,13 @@ decode-literals-section src pos end prev-ht =
         Err e -> Err e
         Ok (regen-size, comp-size, single-stream, body-pos) ->
           let sec-end = wrapping-add-i64 body-pos comp-size in
-          if gt-i64 sec-end end then Err ZstdTruncated
+          if gt-i64 sec-end end then Err Truncated
           else
             let ht-res = (
               if eq-i64 ltype 2 then read-huff-table src body-pos sec-end
               else case prev-ht of
                 Some ht -> Ok (ht, body-pos)
-                None -> Err (ZstdCorruptHuffman "treeless literals without previous Huffman table")
+                None -> Err (CorruptHuffman "treeless literals without previous Huffman table")
             ) in
             case ht-res of
               Err e -> Err e
@@ -1100,18 +1100,18 @@ init-block-decode-state = BlockDecodeState {
   rep3 = 8
 }
 
-select-seq-table: Bytes -> I64 -> I64 -> I64 -> FseTable -> Option FseTable -> I64 -> I64 -> Result ZstdError (FseTable, I64)
+select-seq-table: Bytes -> I64 -> I64 -> I64 -> FseTable -> Option FseTable -> I64 -> I64 -> Result Error (FseTable, I64)
 select-seq-table src pos end mode predef prev max-sym max-log =
   if eq-i64 mode 0 then Ok (predef, pos)
   else if eq-i64 mode 1 then
-    if ge-i64 pos end then Err ZstdTruncated
+    if ge-i64 pos end then Err Truncated
     else Ok (fse-rle-table (u8-to-i64 (get-u8 src pos)), wrapping-add-i64 pos 1)
   else if eq-i64 mode 2 then
     read-fse-table src pos end max-sym max-log
   else
     case prev of
       Some t -> Ok (t, pos)
-      None -> Err (ZstdCorruptFse "repeat FSE mode without prior table")
+      None -> Err (CorruptFse "repeat FSE mode without prior table")
 
 -- | Execute sequences directly into a growable `Bytes` output buffer (prefix holds prior frame output).
 data OutBuf = {
@@ -1120,10 +1120,10 @@ data OutBuf = {
   cap: I64,
 
 }
-outbuf-ensure: OutBuf -> I64 -> I64 -> Result ZstdError OutBuf
+outbuf-ensure: OutBuf -> I64 -> I64 -> Result Error OutBuf
 outbuf-ensure ob need max-out =
   let target-len = wrapping-add-i64 ob.len need in
-  if gt-i64 target-len max-out then Err ZstdOutputLimitExceeded
+  if gt-i64 target-len max-out then Err OutputLimitExceeded
   else if le-i64 target-len ob.cap then Ok ob
   else
     let doubled = wrapping-shl-i64 ob.cap 1 in
@@ -1158,11 +1158,11 @@ rev-read-val buf start avail nb =
         rev-extract-bits buf start lo nb
 
 -- | Zero-allocation sequence execution loop (unboxed bit cursor + unboxed output buffer + inline 64-bit loads).
-exec-sequences-fast: I64 -> I64 -> FseTable -> FseTable -> FseTable -> I64 -> I64 -> I64 -> Bytes -> I64 -> I64 -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> Bytes -> I64 -> I64 -> I64 -> Result ZstdError (OutBuf, I64, I64, I64)
+exec-sequences-fast: I64 -> I64 -> FseTable -> FseTable -> FseTable -> I64 -> I64 -> I64 -> Bytes -> I64 -> I64 -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> Bytes -> I64 -> I64 -> I64 -> Result Error (OutBuf, I64, I64, I64)
 exec-sequences-fast seq-idx num-seqs ll-t of-t ml-t ll-st of-st ml-st seq-src seq-start bits-left lits lit-pos lit-len rep1 rep2 rep3 ob-buf ob-len ob-cap max-out =
   if ge-i64 seq-idx num-seqs then
     let rem-lits = wrapping-sub-i64 lit-len lit-pos in
-    if lt-i64 rem-lits 0 then Err (ZstdCorruptSequences "literal underflow")
+    if lt-i64 rem-lits 0 then Err (CorruptSequences "literal underflow")
     else
       let ob = OutBuf { buf = ob-buf, len = ob-len, cap = ob-cap } in
       case outbuf-ensure ob rem-lits max-out of
@@ -1217,15 +1217,15 @@ exec-sequences-fast seq-idx num-seqs ll-t of-t ml-t ll-st of-st ml-st seq-src se
       else
         if eq-i64 of-val 1 then rep3 else rep2
     ) in
-    if gt-i64 (wrapping-add-i64 lit-pos ll) lit-len then Err (ZstdCorruptSequences "literal length exceeds literals")
-    else if le-i64 actual-off 0 then Err (ZstdCorruptSequences "zero or negative offset")
+    if gt-i64 (wrapping-add-i64 lit-pos ll) lit-len then Err (CorruptSequences "literal length exceeds literals")
+    else if le-i64 actual-off 0 then Err (CorruptSequences "zero or negative offset")
     else
       let need-len = wrapping-add-i64 ob-len (wrapping-add-i64 ll ml) in
-      if gt-i64 need-len max-out then Err ZstdOutputLimitExceeded
+      if gt-i64 need-len max-out then Err OutputLimitExceeded
       else if le-i64 need-len ob-cap then
         let _ = if gt-i64 ll 0 then copy-range-i64 ob-buf ob-len lits lit-pos ll else () in
         let op1 = wrapping-add-i64 ob-len ll in
-        if gt-i64 actual-off op1 then Err (ZstdCorruptSequences "match offset exceeds output")
+        if gt-i64 actual-off op1 then Err (CorruptSequences "match offset exceeds output")
         else
           let _ = copy-match-fast ob-buf op1 actual-off ml in
           let op2 = wrapping-add-i64 op1 ml in
@@ -1252,7 +1252,7 @@ exec-sequences-fast seq-idx num-seqs ll-t of-t ml-t ll-st of-st ml-st seq-src se
           Ok ob1 ->
             let _ = if gt-i64 ll 0 then copy-range-i64 ob1.buf ob1.len lits lit-pos ll else () in
             let op1 = wrapping-add-i64 ob1.len ll in
-            if gt-i64 actual-off op1 then Err (ZstdCorruptSequences "match offset exceeds output")
+            if gt-i64 actual-off op1 then Err (CorruptSequences "match offset exceeds output")
             else
               let _ = copy-match-fast ob1.buf op1 actual-off ml in
               let op2 = wrapping-add-i64 op1 ml in
@@ -1274,28 +1274,28 @@ exec-sequences-fast seq-idx num-seqs ll-t of-t ml-t ll-st of-st ml-st seq-src se
                 let nof-st = wrapping-add-i64 (fse-base eof) (wrapping-u64-to-i64 obits) in
                 exec-sequences-fast next-idx num-seqs ll-t of-t ml-t nll-st nof-st nml-st seq-src seq-start bl6 lits (wrapping-add-i64 lit-pos ll) lit-len nr1 nr2 nr3 ob1.buf op2 ob1.cap max-out
 
-exec-sequences-loop: I64 -> I64 -> FseTable -> FseTable -> FseTable -> I64 -> I64 -> I64 -> RevBits -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> OutBuf -> I64 -> Result ZstdError (OutBuf, I64, I64, I64)
+exec-sequences-loop: I64 -> I64 -> FseTable -> FseTable -> FseTable -> I64 -> I64 -> I64 -> RevBits -> Bytes -> I64 -> I64 -> I64 -> I64 -> I64 -> OutBuf -> I64 -> Result Error (OutBuf, I64, I64, I64)
 exec-sequences-loop seq-idx num-seqs ll-t of-t ml-t ll-st of-st ml-st rb lits lit-pos lit-len rep1 rep2 rep3 ob max-out =
   exec-sequences-fast seq-idx num-seqs ll-t of-t ml-t ll-st of-st ml-st rb.buf rb.start rb.bits-left lits lit-pos lit-len rep1 rep2 rep3 ob.buf ob.len ob.cap max-out
 
-decode-compressed-block: Bytes -> I64 -> I64 -> BlockDecodeState -> OutBuf -> I64 -> Result ZstdError (OutBuf, BlockDecodeState)
+decode-compressed-block: Bytes -> I64 -> I64 -> BlockDecodeState -> OutBuf -> I64 -> Result Error (OutBuf, BlockDecodeState)
 decode-compressed-block src pos end bst ob max-out =
   case decode-literals-section src pos end bst.huff-table of
     Err e -> Err e
     Ok (lits, next-ht, seq-pos) ->
-      if ge-i64 seq-pos end then Err ZstdTruncated
+      if ge-i64 seq-pos end then Err Truncated
       else
         let b0 = u8-to-i64 (get-u8 src seq-pos) in
         let sc-res = (
           if eq-i64 b0 0 then Ok (0, wrapping-add-i64 seq-pos 1)
           else if lt-i64 b0 128 then Ok (b0, wrapping-add-i64 seq-pos 1)
           else if lt-i64 b0 255 then
-            if gt-i64 (wrapping-add-i64 seq-pos 2) end then Err ZstdTruncated
+            if gt-i64 (wrapping-add-i64 seq-pos 2) end then Err Truncated
             else
               let b1 = u8-to-i64 (get-u8 src (wrapping-add-i64 seq-pos 1)) in
               Ok (wrapping-add-i64 (wrapping-shl-i64 (wrapping-sub-i64 b0 128) 8) b1, wrapping-add-i64 seq-pos 2)
           else
-            if gt-i64 (wrapping-add-i64 seq-pos 3) end then Err ZstdTruncated
+            if gt-i64 (wrapping-add-i64 seq-pos 3) end then Err Truncated
             else Ok (wrapping-add-i64 (load-le16 src (wrapping-add-i64 seq-pos 1)) 0x7F00, wrapping-add-i64 seq-pos 3)
         ) in
         case sc-res of
@@ -1315,10 +1315,10 @@ decode-compressed-block src pos end bst ob max-out =
                     rep1 = bst.rep1, rep2 = bst.rep2, rep3 = bst.rep3
                   } in
                   Ok (ob2, bst1)
-            else if ge-i64 mode-pos end then Err ZstdTruncated
+            else if ge-i64 mode-pos end then Err Truncated
             else
               let modes = u8-to-i64 (get-u8 src mode-pos) in
-              if ne-i64 (bit-and-i64 modes 3) 0 then Err (ZstdCorruptSequences "non-zero reserved bits in sequence modes")
+              if ne-i64 (bit-and-i64 modes 3) 0 then Err (CorruptSequences "non-zero reserved bits in sequence modes")
               else
                 let ll-mode = bit-and-i64 (wrapping-shr-i64 modes 6) 3 in
                 let of-mode = bit-and-i64 (wrapping-shr-i64 modes 4) 3 in
@@ -1365,12 +1365,12 @@ data FrameHeader = {
   header-end: I64,
 
 }
-parse-frame-header: Bytes -> I64 -> I64 -> Result ZstdError FrameHeader
+parse-frame-header: Bytes -> I64 -> I64 -> Result Error FrameHeader
 parse-frame-header src pos total =
-  if gt-i64 (wrapping-add-i64 pos 5) total then Err ZstdTruncated
+  if gt-i64 (wrapping-add-i64 pos 5) total then Err Truncated
   else
     let fhd = u8-to-i64 (get-u8 src (wrapping-add-i64 pos 4)) in
-    if ne-i64 (bit-and-i64 fhd 8) 0 then Err (ZstdCorruptHeader "reserved bit set in FHD")
+    if ne-i64 (bit-and-i64 fhd 8) 0 then Err (CorruptHeader "reserved bit set in FHD")
     else
       let fcs-flag = bit-and-i64 (wrapping-shr-i64 fhd 6) 3 in
       let single-seg = ne-i64 (bit-and-i64 fhd 32) 0 in
@@ -1379,23 +1379,23 @@ parse-frame-header src pos total =
       let p1 = if single-seg then wrapping-add-i64 pos 5 else wrapping-add-i64 pos 6 in
       let dict-bytes = if eq-i64 dict-flag 0 then 0 else if eq-i64 dict-flag 1 then 1 else if eq-i64 dict-flag 2 then 2 else 4 in
       let p2 = wrapping-add-i64 p1 dict-bytes in
-      if gt-i64 p2 total then Err ZstdTruncated
-      else if gt-i64 dict-bytes 0 then Err ZstdDictionaryRequired
+      if gt-i64 p2 total then Err Truncated
+      else if gt-i64 dict-bytes 0 then Err DictionaryRequired
       else
         let fcs-res = (
           if eq-i64 fcs-flag 0 then
             if single-seg then
-              if gt-i64 (wrapping-add-i64 p2 1) total then Err ZstdTruncated
+              if gt-i64 (wrapping-add-i64 p2 1) total then Err Truncated
               else Ok (Some (u8-to-i64 (get-u8 src p2)), wrapping-add-i64 p2 1)
             else Ok (None, p2)
           else if eq-i64 fcs-flag 1 then
-            if gt-i64 (wrapping-add-i64 p2 2) total then Err ZstdTruncated
+            if gt-i64 (wrapping-add-i64 p2 2) total then Err Truncated
             else Ok (Some (wrapping-add-i64 (load-le16 src p2) 256), wrapping-add-i64 p2 2)
           else if eq-i64 fcs-flag 2 then
-            if gt-i64 (wrapping-add-i64 p2 4) total then Err ZstdTruncated
+            if gt-i64 (wrapping-add-i64 p2 4) total then Err Truncated
             else Ok (Some (u32-to-i64 (load-le32 src p2)), wrapping-add-i64 p2 4)
           else
-            if gt-i64 (wrapping-add-i64 p2 8) total then Err ZstdTruncated
+            if gt-i64 (wrapping-add-i64 p2 8) total then Err Truncated
             else Ok (Some (wrapping-u64-to-i64 (load-le64 src p2)), wrapping-add-i64 p2 8)
         ) in
         case fcs-res of
@@ -1403,22 +1403,22 @@ parse-frame-header src pos total =
           Ok (fcs-opt, hend) -> Ok (FrameHeader { fcs = fcs-opt, has-checksum = has-cksum, header-end = hend })
 
 -- | Inspect the declared Frame Content Size of a Zstd frame without decompressing.
-zstd-frame-content-size: Bytes -> Result ZstdError (Option Nat)
-zstd-frame-content-size src =
+frame-content-size: Bytes -> Result Error (Option Nat)
+frame-content-size src =
   let total = len-i64 src in
-  if lt-i64 total 5 then Err ZstdTruncated
-  else if ne-u32 (load-le32 src 0) zstd-magic then Err ZstdInvalidMagic
+  if lt-i64 total 5 then Err Truncated
+  else if ne-u32 (load-le32 src 0) zstd-magic then Err InvalidMagic
   else
     case parse-frame-header src 0 total of
       Err e -> Err e
       Ok fh -> case fh.fcs of
         None -> Ok None
-        Some sz -> if 0 <= sz then Ok (Some (from-i64 sz)) else Err (ZstdCorruptHeader "negative FCS")
+        Some sz -> if 0 <= sz then Ok (Some (from-i64 sz)) else Err (CorruptHeader "negative FCS")
 
 #[diverges]
-decode-blocks-loop: Bytes -> I64 -> I64 -> BlockDecodeState -> OutBuf -> I64 -> Result ZstdError (OutBuf, I64)
+decode-blocks-loop: Bytes -> I64 -> I64 -> BlockDecodeState -> OutBuf -> I64 -> Result Error (OutBuf, I64)
 decode-blocks-loop src pos total bst ob max-out =
-  if gt-i64 (wrapping-add-i64 pos 3) total then Err ZstdTruncated
+  if gt-i64 (wrapping-add-i64 pos 3) total then Err Truncated
   else
     let bh = wrapping-i64-to-u32 (load-le24 src pos) in
     let last-blk = zstd-block-hdr-last bh in
@@ -1429,7 +1429,7 @@ decode-blocks-loop src pos total bst ob max-out =
       if eq-i64 btype 0 then
         -- Raw block
         let next-pos = wrapping-add-i64 body-pos bsize in
-        if gt-i64 next-pos total then Err ZstdTruncated
+        if gt-i64 next-pos total then Err Truncated
         else
           case outbuf-ensure ob bsize max-out of
             Err e -> Err e
@@ -1438,7 +1438,7 @@ decode-blocks-loop src pos total bst ob max-out =
               Ok (OutBuf { buf = ob1.buf, len = wrapping-add-i64 ob1.len bsize, cap = ob1.cap }, bst, next-pos)
       else if eq-i64 btype 1 then
         -- RLE block
-        if ge-i64 body-pos total then Err ZstdTruncated
+        if ge-i64 body-pos total then Err Truncated
         else
           let b = get-u8 src body-pos in
           case outbuf-ensure ob bsize max-out of
@@ -1449,12 +1449,12 @@ decode-blocks-loop src pos total bst ob max-out =
       else if eq-i64 btype 2 then
         -- Compressed block
         let next-pos = wrapping-add-i64 body-pos bsize in
-        if gt-i64 next-pos total then Err ZstdTruncated
+        if gt-i64 next-pos total then Err Truncated
         else
           case decode-compressed-block src body-pos next-pos bst ob max-out of
             Err e -> Err e
             Ok (ob1, bst1) -> Ok (ob1, bst1, next-pos)
-      else Err (ZstdCorruptBlock "reserved block type 3")
+      else Err (CorruptBlock "reserved block type 3")
     ) in
     case step-res of
       Err e -> Err e
@@ -1462,20 +1462,20 @@ decode-blocks-loop src pos total bst ob max-out =
         if last-blk then Ok (ob1, next-pos)
         else decode-blocks-loop src next-pos total bst1 ob1 max-out
 
-decode-one-zstd-frame: Bytes -> I64 -> I64 -> I64 -> Result ZstdError (Bytes, I64)
+decode-one-zstd-frame: Bytes -> I64 -> I64 -> I64 -> Result Error (Bytes, I64)
 decode-one-zstd-frame src pos total max-out =
-  if gt-i64 (wrapping-add-i64 pos 4) total then Err ZstdTruncated
+  if gt-i64 (wrapping-add-i64 pos 4) total then Err Truncated
   else
     let magic = load-le32 src pos in
     if ge-u32 magic 0x184D2A50 && le-u32 magic 0x184D2A5F then
       -- Skippable frame
-      if gt-i64 (wrapping-add-i64 pos 8) total then Err ZstdTruncated
+      if gt-i64 (wrapping-add-i64 pos 8) total then Err Truncated
       else
         let sk-len = u32-to-i64 (load-le32 src (wrapping-add-i64 pos 4)) in
         let next-pos = wrapping-add-i64 (wrapping-add-i64 pos 8) sk-len in
-        if gt-i64 next-pos total then Err ZstdTruncated
+        if gt-i64 next-pos total then Err Truncated
         else Ok (new 0, next-pos)
-    else if ne-u32 magic zstd-magic then Err ZstdInvalidMagic
+    else if ne-u32 magic zstd-magic then Err InvalidMagic
     else
       case parse-frame-header src pos total of
         Err e -> Err e
@@ -1485,7 +1485,7 @@ decode-one-zstd-frame src pos total max-out =
               if gt-i64 sz max-out then -1
               else if lt-i64 sz 64 then 64 else sz
             None -> if gt-i64 4096 max-out then max-out else 4096) in
-          if lt-i64 init-cap 0 then Err ZstdOutputLimitExceeded
+          if lt-i64 init-cap 0 then Err OutputLimitExceeded
           else
             let ob0 = OutBuf { buf = new (if 0 <= init-cap then (from-i64 init-cap: Nat) else 0), len = 0, cap = init-cap } in
             case decode-blocks-loop src fh.header-end total init-block-decode-state ob0 max-out of
@@ -1495,13 +1495,13 @@ decode-one-zstd-frame src pos total max-out =
                 let size-ok = (case fh.fcs of
                   None -> True
                   Some want -> eq-i64 ob-end.len want) in
-                if not size-ok then Err ZstdSizeMismatch
+                if not size-ok then Err SizeMismatch
                 else if fh.has-checksum then
-                  if gt-i64 (wrapping-add-i64 after-blks 4) total then Err ZstdTruncated
+                  if gt-i64 (wrapping-add-i64 after-blks 4) total then Err Truncated
                   else
                     let got-ck = wrapping-u64-to-u32 (xxh64 plain) in
                     let want-ck = load-le32 src after-blks in
-                    if ne-u32 got-ck want-ck then Err ZstdChecksumMismatch
+                    if ne-u32 got-ck want-ck then Err ChecksumMismatch
                     else Ok (plain, wrapping-add-i64 after-blks 4)
                 else Ok (plain, after-blks)
 
@@ -1509,17 +1509,17 @@ concat-chunks-loop: BytesBuilder %1 -> list/List Bytes -> BytesBuilder
 concat-chunks-loop bb xs = case xs of
   list/Nil -> bb
   list/Cons b rest ->
-    let bb1 = bb-push-bytes bb b in
+    let bb1 = push-bytes bb b in
     concat-chunks-loop bb1 rest
 
 concat-chunks: list/List Bytes -> Bytes
 concat-chunks xs = case xs of
   list/Nil -> new 0
   list/Cons b list/Nil -> b
-  _ -> bb-finish (concat-chunks-loop (bb-with-capacity 256) xs)
+  _ -> finish (concat-chunks-loop (with-capacity 256) xs)
 
 #[diverges]
-decode-zstd-frames: Bytes -> I64 -> I64 -> I64 -> list/List Bytes -> Result ZstdError Bytes
+decode-zstd-frames: Bytes -> I64 -> I64 -> I64 -> list/List Bytes -> Result Error Bytes
 decode-zstd-frames src pos total rem-lim acc =
   if ge-i64 pos total then Ok (concat-chunks (reverse acc))
   else
@@ -1530,17 +1530,17 @@ decode-zstd-frames src pos total rem-lim acc =
 
 -- | Decompress a Zstd stream (including multi-frame and skippable frames)
 -- enforcing an explicit maximum output size.
-zstd-decompress-limit: Nat -> Bytes -> Result ZstdError Bytes
-zstd-decompress-limit max-out src =
+decompress-limit: Nat -> Bytes -> Result Error Bytes
+decompress-limit max-out src =
   let total = len-i64 src in
-  if eq-i64 total 0 then Err ZstdTruncated
+  if eq-i64 total 0 then Err Truncated
   else
     let max-i = case checked-to-i64 max-out of Some v -> v; None -> 268435456 in
     decode-zstd-frames src 0 total max-i list/Nil
 
 -- | Decompress a Zstd stream (default 256 MiB limit).
-zstd-decompress: Bytes -> Result ZstdError Bytes
-zstd-decompress src = zstd-decompress-limit 268435456 src
+decompress: Bytes -> Result Error Bytes
+decompress src = decompress-limit 268435456 src
 
 -- ===========================================================================
 -- FULL RFC 8878 ZSTANDARD ENCODER
@@ -2261,38 +2261,38 @@ try-huff-encode-literals lits =
                 let s2 = huff-encode-slice lits seg (wrapping-mul-i64 seg 2) codes-tbl in
                 let s3 = huff-encode-slice lits (wrapping-mul-i64 seg 2) (wrapping-mul-i64 seg 3) codes-tbl in
                 let s4 = huff-encode-slice lits (wrapping-mul-i64 seg 3) n codes-tbl in
-                let sb0 = bb-with-capacity (wrapping-add-i64 n 16) in
-                let sb1 = bb-push-u16-le sb0 (wrapping-i64-to-u16 (len-i64 s1)) in
-                let sb2 = bb-push-u16-le sb1 (wrapping-i64-to-u16 (len-i64 s2)) in
-                let sb3 = bb-push-u16-le sb2 (wrapping-i64-to-u16 (len-i64 s3)) in
-                let sb4 = bb-push-bytes (bb-push-bytes (bb-push-bytes (bb-push-bytes sb3 s1) s2) s3) s4 in
-                bb-finish sb4
+                let sb0 = with-capacity (wrapping-add-i64 n 16) in
+                let sb1 = push-u16-le sb0 (wrapping-i64-to-u16 (len-i64 s1)) in
+                let sb2 = push-u16-le sb1 (wrapping-i64-to-u16 (len-i64 s2)) in
+                let sb3 = push-u16-le sb2 (wrapping-i64-to-u16 (len-i64 s3)) in
+                let sb4 = push-bytes (push-bytes (push-bytes (push-bytes sb3 s1) s2) s3) s4 in
+                finish sb4
               else
                 huff-encode-slice lits 0 n codes-tbl
             ) in
             let comp-size = wrapping-add-i64 (len-i64 tree-bytes) (len-i64 stream-bytes) in
             if ge-i64 (wrapping-add-i64 comp-size 8) n then None
             else
-              let bb0 = bb-with-capacity (wrapping-add-i64 comp-size 8) in
+              let bb0 = with-capacity (wrapping-add-i64 comp-size 8) in
               let bb1 = (
                 if not use-quad && lt-i64 n 1024 && lt-i64 comp-size 1024 then
                   -- Size_Format = 0 (single stream, 10-bit regen + 10-bit comp = 3 bytes)
                   let hdr = bit-or-i64 2 (bit-or-i64 (wrapping-shl-i64 n 4) (wrapping-shl-i64 comp-size 14)) in
-                  let b1 = bb-push-u8 bb0 (wrapping-i64-to-u8 hdr) in
-                  let b2 = bb-push-u8 b1 (wrapping-i64-to-u8 (wrapping-shr-i64 hdr 8)) in
-                  bb-push-u8 b2 (wrapping-i64-to-u8 (wrapping-shr-i64 hdr 16))
+                  let b1 = push-u8 bb0 (wrapping-i64-to-u8 hdr) in
+                  let b2 = push-u8 b1 (wrapping-i64-to-u8 (wrapping-shr-i64 hdr 8)) in
+                  push-u8 b2 (wrapping-i64-to-u8 (wrapping-shr-i64 hdr 16))
                 else if use-quad && lt-i64 n 16384 && lt-i64 comp-size 16384 then
                   -- Size_Format = 2 (4 streams, 14-bit regen + 14-bit comp = 4 bytes)
                   let hdr = bit-or-i64 10 (bit-or-i64 (wrapping-shl-i64 n 4) (wrapping-shl-i64 comp-size 18)) in
-                  bb-push-u32-le bb0 (wrapping-i64-to-u32 hdr)
+                  push-u32-le bb0 (wrapping-i64-to-u32 hdr)
                 else
                   -- Size_Format = 3 (4 streams, 18-bit regen + 18-bit comp = 5 bytes)
                   let hdr = bit-or-i64 14 (bit-or-i64 (wrapping-shl-i64 n 4) (wrapping-shl-i64 comp-size 22)) in
-                  let b1 = bb-push-u32-le bb0 (wrapping-i64-to-u32 hdr) in
-                  bb-push-u8 b1 (wrapping-i64-to-u8 (wrapping-shr-i64 hdr 32))
+                  let b1 = push-u32-le bb0 (wrapping-i64-to-u32 hdr) in
+                  push-u8 b1 (wrapping-i64-to-u8 (wrapping-shr-i64 hdr 32))
               ) in
-              let bb2 = bb-push-bytes (bb-push-bytes bb1 tree-bytes) stream-bytes in
-              Some (bb-finish bb2)
+              let bb2 = push-bytes (push-bytes bb1 tree-bytes) stream-bytes in
+              Some (finish bb2)
 
 -- | Encode literals section (choosing RLE, Huffman, or Raw automatically).
 is-all-same: Bytes -> I64 -> I64 -> U8 -> Bool
@@ -2306,30 +2306,30 @@ encode-raw-or-rle-lits lits =
   let n = len-i64 lits in
   if gt-i64 n 8 && is-all-same lits 1 n (get-u8 lits 0) then
     -- RLE literals (type 1)
-    let bb0 = bb-with-capacity 8 in
+    let bb0 = with-capacity 8 in
     let bb1 = (
       if lt-i64 n 32 then
-        bb-push-u8 bb0 (wrapping-i64-to-u8 (bit-or-i64 1 (wrapping-shl-i64 n 3)))
+        push-u8 bb0 (wrapping-i64-to-u8 (bit-or-i64 1 (wrapping-shl-i64 n 3)))
       else if lt-i64 n 4096 then
-        bb-push-u16-le bb0 (wrapping-i64-to-u16 (bit-or-i64 5 (wrapping-shl-i64 n 4)))
+        push-u16-le bb0 (wrapping-i64-to-u16 (bit-or-i64 5 (wrapping-shl-i64 n 4)))
       else
         let h = bit-or-i64 13 (wrapping-shl-i64 n 4) in
-        bb-push-u8 (bb-push-u8 (bb-push-u8 bb0 (wrapping-i64-to-u8 h)) (wrapping-i64-to-u8 (wrapping-shr-i64 h 8))) (wrapping-i64-to-u8 (wrapping-shr-i64 h 16))
+        push-u8 (push-u8 (push-u8 bb0 (wrapping-i64-to-u8 h)) (wrapping-i64-to-u8 (wrapping-shr-i64 h 8))) (wrapping-i64-to-u8 (wrapping-shr-i64 h 16))
     ) in
-    bb-finish (bb-push-u8 bb1 (get-u8 lits 0))
+    finish (push-u8 bb1 (get-u8 lits 0))
   else
     -- Raw literals (type 0)
-    let bb0 = bb-with-capacity (wrapping-add-i64 n 4) in
+    let bb0 = with-capacity (wrapping-add-i64 n 4) in
     let bb1 = (
       if lt-i64 n 32 then
-        bb-push-u8 bb0 (wrapping-i64-to-u8 (wrapping-shl-i64 n 3))
+        push-u8 bb0 (wrapping-i64-to-u8 (wrapping-shl-i64 n 3))
       else if lt-i64 n 4096 then
-        bb-push-u16-le bb0 (wrapping-i64-to-u16 (bit-or-i64 4 (wrapping-shl-i64 n 4)))
+        push-u16-le bb0 (wrapping-i64-to-u16 (bit-or-i64 4 (wrapping-shl-i64 n 4)))
       else
         let h = bit-or-i64 12 (wrapping-shl-i64 n 4) in
-        bb-push-u8 (bb-push-u8 (bb-push-u8 bb0 (wrapping-i64-to-u8 h)) (wrapping-i64-to-u8 (wrapping-shr-i64 h 8))) (wrapping-i64-to-u8 (wrapping-shr-i64 h 16))
+        push-u8 (push-u8 (push-u8 bb0 (wrapping-i64-to-u8 h)) (wrapping-i64-to-u8 (wrapping-shr-i64 h 8))) (wrapping-i64-to-u8 (wrapping-shr-i64 h 16))
     ) in
-    bb-finish (bb-push-bytes bb1 lits)
+    finish (push-bytes bb1 lits)
 
 encode-literals-section: Bytes -> Bool -> Bytes
 encode-literals-section lits use-huff =
@@ -2390,7 +2390,7 @@ zstd-match-tail src p1 p2 end acc =
 emit-zstd-match: (len-i64 ht == 65536, lim8-n + 8 <= bytes/len src) => (src: Bytes) -> (lim8-n: Nat) -> (lim8: { r: I64 | r == lim8-n }) -> I64 -> I64 -> I64 -> I64 -> (ht: Bytes) -> I64 -> I64 -> I64 -> BytesBuilder %1 -> list/List EncSeq -> I64 -> I64 -> I64 -> (Bytes, list/List EncSeq, I64, I64, I64)
 emit-zstd-match src lim8-n lim8 block-end ip-limit anchor ip ht r1 r2 r3 lit-bb seqs ll mlen actual-off =
   let mlen-c = if gt-i64 mlen 131074 then 131074 else mlen in
-  let lit-bb1 = if gt-i64 ll 0 then bb-push-bytes-slice lit-bb src anchor ll else lit-bb in
+  let lit-bb1 = if gt-i64 ll 0 then push-bytes-slice lit-bb src anchor ll else lit-bb in
   let next-ip = wrapping-add-i64 ip mlen-c in
   if gt-i64 ll 0 then
     if eq-i64 actual-off r1 then
@@ -2436,8 +2436,8 @@ find-zstd-seqs src lim8-n lim8 block-end ip-limit anchor ip ht r1 r2 r3 lit-bb s
         find-zstd-seqs src lim8-n lim8 block-end ip-limit anchor (wrapping-add-i64 ip step) ht r1 r2 r3 lit-bb seqs
   else
     let rem = wrapping-sub-i64 block-end anchor in
-    let lit-bb1 = if gt-i64 rem 0 then bb-push-bytes-slice lit-bb src anchor rem else lit-bb in
-    (bb-finish lit-bb1, seqs, r1, r2, r3)
+    let lit-bb1 = if gt-i64 rem 0 then push-bytes-slice lit-bb src anchor rem else lit-bb in
+    (finish lit-bb1, seqs, r1, r2, r3)
 
 -- | Encode reversed list of `EncSeq` using hoisted FSE CTables & unboxed bit accumulator (zero per-seq table rebuild or BitWriter boxing!).
 encode-seqs-fse-loop: (dlim-n + 4 <= bytes/len dst) => list/List EncSeq -> FseCTable -> FseCTable -> FseCTable -> I64 -> I64 -> I64 -> (dst: Bytes) -> (dlim-n: Nat) -> (dlim: { r: I64 | r == dlim-n }) -> I64 -> U64 -> I64 -> (I64, I64, I64, I64, U64, I64)
@@ -2526,21 +2526,21 @@ encode-seqs-section rev-seqs num-seqs = case rev-seqs of
             bw-finish bw5
       else new 0
     ) in
-    let bb0 = bb-with-capacity (wrapping-add-i64 (len-i64 bs) 8) in
+    let bb0 = with-capacity (wrapping-add-i64 (len-i64 bs) 8) in
     let bb1 = (
       if lt-i64 num-seqs 128 then
-        bb-push-u8 bb0 (wrapping-i64-to-u8 num-seqs)
+        push-u8 bb0 (wrapping-i64-to-u8 num-seqs)
       else if lt-i64 num-seqs 0x7F00 then
         let b0 = wrapping-add-i64 (wrapping-shr-i64 num-seqs 8) 128 in
         let b1 = bit-and-i64 num-seqs 255 in
-        bb-push-u8 (bb-push-u8 bb0 (wrapping-i64-to-u8 b0)) (wrapping-i64-to-u8 b1)
+        push-u8 (push-u8 bb0 (wrapping-i64-to-u8 b0)) (wrapping-i64-to-u8 b1)
       else
         let v = wrapping-sub-i64 num-seqs 0x7F00 in
-        bb-push-u16-le (bb-push-u8 bb0 255) (wrapping-i64-to-u16 v)
+        push-u16-le (push-u8 bb0 255) (wrapping-i64-to-u16 v)
     ) in
     -- Modes byte = 0x00 (all 3 tables Predefined_Mode)
-    let bb2 = bb-push-u8 bb1 0 in
-    bb-finish (bb-push-bytes bb2 bs)
+    let bb2 = push-u8 bb1 0 in
+    finish (push-bytes bb2 bs)
 
 count-list-i64: forall a. list/List a -> I64 -> I64
 count-list-i64 xs acc = case xs of
@@ -2550,9 +2550,9 @@ count-list-i64 xs acc = case xs of
 push-block-header: BytesBuilder %1 -> Bool -> I64 -> I64 -> BytesBuilder
 push-block-header bb is-last btype bsize =
   let hdr = zstd-pack-block-hdr is-last (wrapping-i64-to-u32 btype) (wrapping-i64-to-u32 bsize) in
-  let b1 = bb-push-u8 bb (wrapping-u32-to-u8 hdr) in
-  let b2 = bb-push-u8 b1 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 8)) in
-  bb-push-u8 b2 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 16))
+  let b1 = push-u8 bb (wrapping-u32-to-u8 hdr) in
+  let b2 = push-u8 b1 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 8)) in
+  push-u8 b2 (wrapping-u32-to-u8 (wrapping-shr-u32 hdr 16))
 
 #[diverges]
 encode-zstd-blocks: BytesBuilder %1 -> Bytes -> I64 -> I64 -> Nat -> I64 -> I64 -> I64 -> BytesBuilder
@@ -2566,7 +2566,7 @@ encode-zstd-blocks bb src pos total level r1 r2 r3 =
   else if gt-i64 blen 4 && is-all-same (slice-i64 src pos blen) 1 blen (get-u8 src pos) then
     -- RLE block (type 1)
     let bb1 = push-block-header bb is-last 1 blen in
-    let bb2 = bb-push-u8 bb1 (get-u8 src pos) in
+    let bb2 = push-u8 bb1 (get-u8 src pos) in
     if is-last then bb2 else encode-zstd-blocks bb2 src bend total level r1 r2 r3
   else
     let n-nat = bytes/len src in
@@ -2576,7 +2576,7 @@ encode-zstd-blocks bb src pos total level r1 r2 r3 =
         let ht = new 65536 in
         let lim8-n = n-nat - 8 in
         let lim8 = to-i64 lim8-n in
-        let lit-bb0 = bb-with-capacity blen in
+        let lit-bb0 = with-capacity blen in
         case find-zstd-seqs src lim8-n lim8 bend (wrapping-sub-i64 bend 8) pos pos ht r1 r2 r3 lit-bb0 list/Nil of
           (lits, rev-seqs, nr1, nr2, nr3) ->
             let nseqs = count-list-i64 rev-seqs 0 in
@@ -2589,52 +2589,52 @@ encode-zstd-blocks bb src pos total level r1 r2 r3 =
     case try-comp of
       Some (lit-sec, seq-sec, comp-len, nr1, nr2, nr3) ->
         let bb1 = push-block-header bb is-last 2 comp-len in
-        let bb2 = bb-push-bytes (bb-push-bytes bb1 lit-sec) seq-sec in
+        let bb2 = push-bytes (push-bytes bb1 lit-sec) seq-sec in
         if is-last then bb2 else encode-zstd-blocks bb2 src bend total level nr1 nr2 nr3
       None ->
         let bb1 = push-block-header bb is-last 0 blen in
-        let bb2 = bb-push-bytes-slice bb1 src pos blen in
+        let bb2 = push-bytes-slice bb1 src pos blen in
         if is-last then bb2 else encode-zstd-blocks bb2 src bend total level r1 r2 r3
 
 -- | Compress `src` into a complete RFC 8878 Zstd frame with explicit `ZstdOptions`.
-zstd-compress-with: ZstdOptions -> Bytes -> Bytes
-zstd-compress-with opts src =
+compress-with: Options -> Bytes -> Bytes
+compress-with opts src =
   let n = len-i64 src in
-  let bb0 = bb-with-capacity (wrapping-add-i64 n 32) in
-  let bb1 = bb-push-u32-le bb0 zstd-magic in
+  let bb0 = with-capacity (wrapping-add-i64 n 32) in
+  let bb1 = push-u32-le bb0 zstd-magic in
   let cksum-bit = if opts.content-checksum then (4: U8) else 0 in
   let bb2 = (
     if opts.write-content-size then
       if lt-i64 n 256 then
         -- Single_Segment=1, FCS_Flag=0 (1-byte FCS)
         let fhd = bit-or-u8 0x20 cksum-bit in
-        bb-push-u8 (bb-push-u8 bb1 fhd) (wrapping-i64-to-u8 n)
+        push-u8 (push-u8 bb1 fhd) (wrapping-i64-to-u8 n)
       else if lt-i64 n 65792 then
         -- Single_Segment=1, FCS_Flag=1 (2-byte FCS + 256)
         let fhd = bit-or-u8 0x60 cksum-bit in
-        bb-push-u16-le (bb-push-u8 bb1 fhd) (wrapping-i64-to-u16 (wrapping-sub-i64 n 256))
+        push-u16-le (push-u8 bb1 fhd) (wrapping-i64-to-u16 (wrapping-sub-i64 n 256))
       else
         -- Single_Segment=1, FCS_Flag=2 (4-byte FCS)
         let fhd = bit-or-u8 0xA0 cksum-bit in
-        bb-push-u32-le (bb-push-u8 bb1 fhd) (wrapping-i64-to-u32 n)
+        push-u32-le (push-u8 bb1 fhd) (wrapping-i64-to-u32 n)
     else
       -- Window descriptor for 128 KiB window (exponent=7 -> 0x38)
       let fhd = cksum-bit in
-      bb-push-u8 (bb-push-u8 bb1 fhd) 0x38
+      push-u8 (push-u8 bb1 fhd) 0x38
   ) in
   let bb3 = encode-zstd-blocks bb2 src 0 n opts.level 1 4 8 in
   let bb4 = (
     if opts.content-checksum then
-      bb-push-u32-le bb3 (wrapping-u64-to-u32 (xxh64 src))
+      push-u32-le bb3 (wrapping-u64-to-u32 (xxh64 src))
     else bb3
   ) in
-  bb-finish bb4
+  finish bb4
 
 -- | Compress `src` at explicit compression level (`0` = raw/RLE, `1` = LZ77+FSE, `2..9` = LZ77+FSE+Huffman).
-zstd-compress-level: Nat -> Bytes -> Bytes
-zstd-compress-level lv src =
-  zstd-compress-with (ZstdOptions { level = lv, content-checksum = True, write-content-size = True }) src
+compress-level: Nat -> Bytes -> Bytes
+compress-level lv src =
+  compress-with (Options { level = lv, content-checksum = True, write-content-size = True }) src
 
 -- | Compress `src` with default options (level 3, content size + XXH64 checksum).
-zstd-compress: Bytes -> Bytes
-zstd-compress src = zstd-compress-with zstd-default-options src
+compress: Bytes -> Bytes
+compress src = compress-with default-options src

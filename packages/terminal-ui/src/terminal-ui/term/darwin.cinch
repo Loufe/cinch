@@ -19,16 +19,16 @@ import data/list
 import data/machine
 import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
 import data/option hiding (from-list, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import relation/eq
 import relation/ord
 
-export DarwinRawState, DarwinRawSaved, DarwinRawNotTty
-export darwin-isatty, darwin-getenv, darwin-winsize
-export darwin-enter-raw, darwin-exit-raw
-export darwin-write-bytes, darwin-read-stdin
-export darwin-winch-open, darwin-winch-drain, darwin-winch-close, darwin-poll-fds
-export darwin-exec-foreground, darwin-suspend-self
+export RawState, RawSaved, RawNotTty
+export isatty, getenv, winsize
+export enter-raw, exit-raw
+export write-bytes, read-stdin
+export winch-open, winch-drain, winch-close, poll-fds
+export exec-foreground, suspend-self
 
 prim d-load-u8: I64 -> U8
   unsafe llvm {
@@ -211,11 +211,11 @@ copy-cstr-loop ptr out i n =
     copy-cstr-loop ptr out (i + 1) n
   else ()
 
-darwin-isatty: I32 -> [IO] Bool
-darwin-isatty fd = ne-i32 (d-isatty fd) 0
+isatty: I32 -> [IO] Bool
+isatty fd = ne-i32 (d-isatty fd) 0
 
-darwin-getenv: String -> [IO] Option String
-darwin-getenv name =
+getenv: String -> [IO] Option String
+getenv name =
   let cpath = to-cstr name in
   let ptr = hold-bytes cpath (d-getenv (bytes-data cpath)) in
   if eq-i64 ptr 0 then None
@@ -231,8 +231,8 @@ read-u16-le b off =
     get b off + get b (off + 1) * 256
   else 0
 
-darwin-winsize: [IO] Option (Nat, Nat)
-darwin-winsize =
+winsize: [IO] Option (Nat, Nat)
+winsize =
   let ws = new 8 in
   let r = hold-bytes ws (darwin-ioctl-winsize 1 (bytes-data ws)) in
   if eq-i32 r 0 then
@@ -241,28 +241,28 @@ darwin-winsize =
     if cols > 0 && rows > 0 then Some (cols, rows) else None
   else None
 
-data DarwinRawState
-  | DarwinRawSaved: Bytes -> DarwinRawState
-  | DarwinRawNotTty: DarwinRawState
+data RawState
+  | RawSaved: Bytes -> RawState
+  | RawNotTty: RawState
 
-darwin-enter-raw: [IO] DarwinRawState
-darwin-enter-raw =
-  if not (darwin-isatty 0) then DarwinRawNotTty
+enter-raw: [IO] RawState
+enter-raw =
+  if not (isatty 0) then RawNotTty
   else
     let orig = new 128 in
     let r1 = hold-bytes orig (d-tcgetattr 0 (bytes-data orig)) in
-    if ne-i32 r1 0 then DarwinRawNotTty
+    if ne-i32 r1 0 then RawNotTty
     else
       let raw = new 128 in
       let _cp = copy-range raw orig 0 0 128 in
       let _mk = hold-bytes raw (d-cfmakeraw (bytes-data raw)) in
       let r2 = hold-bytes raw (d-tcsetattr 0 2 (bytes-data raw)) in
-      if eq-i32 r2 0 then DarwinRawSaved orig else DarwinRawNotTty
+      if eq-i32 r2 0 then RawSaved orig else RawNotTty
 
-darwin-exit-raw: DarwinRawState -> [IO] Unit
-darwin-exit-raw st = case st of
-  DarwinRawNotTty -> ()
-  DarwinRawSaved orig ->
+exit-raw: RawState -> [IO] Unit
+exit-raw st = case st of
+  RawNotTty -> ()
+  RawSaved orig ->
     let _r = hold-bytes orig (d-tcsetattr 0 2 (bytes-data orig)) in ()
 
 #[diverges]
@@ -281,11 +281,11 @@ write-all-loop b off len =
       write-all-loop b (off + adv) len
     else ()
 
-darwin-write-bytes: Bytes -> [IO] Unit
-darwin-write-bytes b = write-all-loop b 0 (bytes/len b)
+write-bytes: Bytes -> [IO] Unit
+write-bytes b = write-all-loop b 0 (bytes/len b)
 
-darwin-read-stdin: Nat -> [IO] Bytes
-darwin-read-stdin max-bytes =
+read-stdin: Nat -> [IO] Bytes
+read-stdin max-bytes =
   let cap = if max-bytes == 0 then 256 else max-bytes in
   let buf = new cap in
   let cap-u64 = case nat/checked-to-i64 cap of Some v -> wrapping-i64-to-u64 v; None -> 256 in
@@ -312,8 +312,8 @@ register-darwin-sig kq signo-u8 signo-i32 =
   ()
 
 -- Darwin struct kevent (32 bytes): watch SIGWINCH(28), SIGTERM(15), SIGINT(2), SIGTSTP(18), SIGCONT(19).
-darwin-winch-open: [IO] I32
-darwin-winch-open =
+winch-open: [IO] I32
+winch-open =
   let kq = d-kqueue 0 in
   if lt-i32 kq 0 then wrapping-i64-to-i32 (-1)
   else do
@@ -325,8 +325,8 @@ darwin-winch-open =
     kq
 
 -- Drain one kevent and classify: 0=none, 1=WINCH, 2=TERM/INT, 3=TSTP, 4=CONT
-darwin-winch-drain: I32 -> [IO] Nat
-darwin-winch-drain kq =
+winch-drain: I32 -> [IO] Nat
+winch-drain kq =
   if lt-i32 kq 0 then 0
   else
     let out = new 32 in
@@ -341,8 +341,8 @@ darwin-winch-drain kq =
       else 0
     else 0
 
-darwin-winch-close: I32 -> [IO] Unit
-darwin-winch-close kq =
+winch-close: I32 -> [IO] Unit
+winch-close kq =
   if lt-i32 kq 0 then ()
   else
     let _c = d-close kq in
@@ -361,8 +361,8 @@ prim d-raise: I32 -> I32
   llvm { ret i32 0 }
 
 -- Send SIGSTOP (17 on Darwin) to suspend process until shell `fg` sends SIGCONT.
-darwin-suspend-self: [IO] Unit
-darwin-suspend-self =
+suspend-self: [IO] Unit
+suspend-self =
   let _r = d-raise 17 in ()
 
 store-i32-le: Bytes -> Nat -> I32 -> Unit
@@ -372,8 +372,8 @@ store-i32-le b off v =
     let _u = store-le32 b off u in ()
   else ()
 
-darwin-poll-fds: I32 -> Nat -> [IO] Nat
-darwin-poll-fds winch-fd timeout-ms =
+poll-fds: I32 -> Nat -> [IO] Nat
+poll-fds winch-fd timeout-ms =
   let ms = case nat/checked-to-i64 timeout-ms of
         Some v -> if gt-i64 v 2147483647 then 2147483647 else wrapping-i64-to-i32 v
         None -> 100
@@ -405,8 +405,8 @@ fill-argv-ptrs arr off cstrs = case cstrs of
       fill-argv-ptrs arr (off + 8) rest
     else ()
 
-darwin-exec-foreground: String -> List String -> [IO] Int
-darwin-exec-foreground prog args =
+exec-foreground: String -> List String -> [IO] Int
+exec-foreground prog args =
   let prog-c = to-cstr prog in
   let arg-cs = Cons prog-c (map to-cstr args) in
   let argc = length-nat arg-cs in

@@ -11,15 +11,17 @@
 --   markdown [<file.md>] [--out <html>]
 --   highlight <file.cinch> [--out <html>]
 
+import effect/fs as fs
+import data/path as path
 import algebra/semigroup ((<>))
 import cinch/doc/extract (DocDecl, ModuleDoc, extract-doctests, extract-module-doc, module-doc-to-json, render-html-index, render-module-html, render-module-markdown)
 import cinch/doc/highlight (highlight-cinch-html, highlight-markdown-html)
 import cinch/document (Json, JArr, JArrEnd, JObj, JObjEnd, JStr, ordered-json-bytes)
 import data/list (List, map, reverse)
 import data/option (Option, None, Some)
-import data/path (path-from-string, path-join, path-stem, path-to-string)
+import data/path (from-string, stem, to-string)
 import data/string (from-bytes, to-bytes)
-import effect/fs (FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read, fs-write)
+import effect/fs (IsDirectory, IsFile, file-meta-kind, list, read, write)
 import text/scan (string-contains, string-ends-with, join, string-starts-with)
 
 import text/show (nat-to-string)
@@ -36,7 +38,7 @@ emit-output out-opt text = case out-opt of
   None -> do
     _ <- write-str text
     0
-  Some path -> case fs-write (path-from-string path) (to-bytes text) of
+  Some path -> case write (from-string path) (to-bytes text) of
     Ok () -> 0
     Err _ -> do
       _ <- write-str ("cinch doc: cannot write `" <> path <> "`\n")
@@ -64,11 +66,11 @@ is-in x xs = case xs of
 
 #[diverges]
 collect-cinch-files: String -> List String -> [IO] List String
-collect-cinch-files root acc = case fs-metadata (path-from-string root) of
+collect-cinch-files root acc = case fs/metadata (from-string root) of
   Err _ -> acc
   Ok metadata -> (case file-meta-kind metadata of
-    FileIsFile -> if string-ends-with ".cinch" root then root : acc else acc
-    FileIsDirectory -> (case fs-list (path-from-string root) of
+    IsFile -> if string-ends-with ".cinch" root then root : acc else acc
+    IsDirectory -> (case list (from-string root) of
       Err _ -> acc
       Ok names -> fold-dir-entries root names acc)
     _ -> acc)
@@ -81,20 +83,20 @@ fold-dir-entries dir names acc = case names of
     if nm == ".git" || nm == ".jj" || nm == "target" || nm == "build" then
       fold-dir-entries dir rest acc
     else
-      let child = path-to-string (path-join (path-from-string dir) (path-from-string nm)) in
+      let child = to-string (path/join (from-string dir) (from-string nm)) in
       do
         next <- collect-cinch-files child acc
         fold-dir-entries dir rest next
 
 load-doc: String -> Option String -> [IO] Result String ModuleDoc
-load-doc file mod-override = case fs-read (path-from-string file) of
+load-doc file mod-override = case read (from-string file) of
   Err _ -> Err ("cannot read `" <> file <> "`")
   Ok bs -> case from-bytes bs of
     None -> Err ("invalid UTF-8 in `" <> file <> "`")
     Some src ->
       let mod-name = case mod-override of
             Some m -> m
-            None -> path-stem (path-from-string file)
+            None -> stem (from-string file)
       in Ok (extract-module-doc mod-name file src)
 
 run-extract: List String -> [IO] Int
@@ -140,7 +142,7 @@ run-html args =
       let _ = raw-mkdir (to-bytes out-dir) True
       files <- collect-cinch-files root []
       docs <- load-all-docs files []
-      _ <- case fs-write (path-from-string (path-to-string (path-join (path-from-string out-dir) (path-from-string "index.html")))) (to-bytes (render-html-index title docs)) of
+      _ <- case write (from-string (to-string (path/join (from-string out-dir) (from-string "index.html")))) (to-bytes (render-html-index title docs)) of
         _ -> ()
       write-html-docs out-dir docs
 
@@ -148,8 +150,8 @@ write-html-docs: String -> List ModuleDoc -> [IO] Int
 write-html-docs out-dir docs = case docs of
   [] -> 0
   mdoc : rest ->
-    let out-file = path-to-string (path-join (path-from-string out-dir) (path-from-string (mdoc.md-module <> ".html")))
-    in case fs-write (path-from-string out-file) (to-bytes (render-module-html mdoc)) of
+    let out-file = to-string (path/join (from-string out-dir) (from-string (mdoc.md-module <> ".html")))
+    in case write (from-string out-file) (to-bytes (render-module-html mdoc)) of
       Ok () -> write-html-docs out-dir rest
       Err _ -> 1
 
@@ -226,7 +228,7 @@ run-highlight is-md args =
     None -> do
       _ <- write-str "cinch doc: requires an input file\n"
       1
-    Some file -> case fs-read (path-from-string file) of
+    Some file -> case read (from-string file) of
       Err _ -> do
         _ <- write-str ("cinch doc: cannot read `" <> file <> "`\n")
         1
@@ -238,9 +240,9 @@ run-highlight is-md args =
 
 run-one-doctest: (String -> [IO] Int) -> String -> Nat -> String -> [IO] Bool
 run-one-doctest check-fn file line-no code =
-  let tmp = "/tmp/cinch-doctest-" <> path-stem (path-from-string file) <> "-" <> nat-to-string line-no <> ".cinch"
+  let tmp = "/tmp/cinch-doctest-" <> stem (from-string file) <> "-" <> nat-to-string line-no <> ".cinch"
       wrapped = if string-contains "main" code then code else code <> "\nmain: Int\nmain = 0\n"
-  in case fs-write (path-from-string tmp) (to-bytes wrapped) of
+  in case write (from-string tmp) (to-bytes wrapped) of
     Err _ -> do
       _ <- write-str ("  [FAIL] " <> file <> ":" <> nat-to-string line-no <> " (cannot write temp doctest)\n")
       False
@@ -264,7 +266,7 @@ run-doctest-blocks check-fn file blocks passed failed = case blocks of
 run-doctest-files: (String -> [IO] Int) -> List String -> Nat -> Nat -> [IO] (Nat, Nat)
 run-doctest-files check-fn files passed failed = case files of
   [] -> (passed, failed)
-  f : rest -> case fs-read (path-from-string f) of
+  f : rest -> case read (from-string f) of
     Err _ -> run-doctest-files check-fn rest passed failed
     Ok bs -> case from-bytes bs of
       None -> run-doctest-files check-fn rest passed failed

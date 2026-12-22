@@ -1,4 +1,6 @@
 
+import data/hash-map as hash-map
+import text/lex as lex
 import data/char as char
 import data/string as string
 import cinch/ast as ast
@@ -7,11 +9,11 @@ import cinch/ast
 import cinch/parse/witness (witness-source)
 import cinch/document (JStr)
 import cinch/report
-import text/lex (span-start, line, span-col, TVar, TWord, TPunct, TAttr, TInnerAttr, TEOF, LToken, lt-token, LexedTokens, LexedFail, lex-error-message, lex-source, lex-source-slice)
+import text/lex (span-start, span-col, TVar, TWord, TPunct, TAttr, TInnerAttr, TEOF, LToken, lt-token, Tokens, Fail, error-message, source-slice)
 import text/lex/token (Span)
-import text/parse (ParseErrorBundle, ParseOutcome, Parsed, Failed, Bundle, EFail)
+import text/parse (ErrorBundle, Outcome, Parsed, Failed, Bundle, EFail)
 import text/scan (string-index-of, string-take, string-drop, string-strip, string-split-on, string-starts-with, string-ends-with)
-import data/array
+import data/array as array
 import data/bool
 import data/bytes
 import data/char hiding (code)
@@ -19,10 +21,10 @@ import data/list hiding (foldr)
 import data/machine (bit-and-u64, bit-or-u64, checked-u64-to-i64, eq-u64, wrapping-add-u64)
 import data/nat
 import data/option (Option, None, Some)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, finish, slice)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, sb-finish, slice)
 import text/show (nat-to-string, char-string)
 import algebra/semigroup
-import data/hash-map (HashMap, hash-map-empty)
+import data/hash-map (HashMap)
 import cinch/parallel (CompileTuning, default-tuning, tuning-chunk-size)
 import cinch/parse/type (PBad, POk, Ps, is-punct-t)
 import cinch/parse/type (parse-path)
@@ -52,13 +54,13 @@ export parse-tree-value-fields
 export IslandChunk, IslandHole, IslandText, SyntaxIslandRow
 export extract-module-syntax-islands, extract-program-syntax-islands
 
-parse-program: String -> Bytes -> ParseOutcome Program
+parse-program: String -> Bytes -> Outcome Program
 parse-program name src = parse-program-with name src []
 
-parse-program-with: String -> Bytes -> List Module -> ParseOutcome Program
+parse-program-with: String -> Bytes -> List Module -> Outcome Program
 parse-program-with name src interfaces = parse-program-with-index name src (module-name-index interfaces)
 
-parse-program-with-index: String -> Bytes -> HashMap String Module -> ParseOutcome Program
+parse-program-with-index: String -> Bytes -> HashMap String Module -> Outcome Program
 parse-program-with-index name src interfaces = parse-program-with-index-tuned default-tuning name src interfaces
 
 parse-range-chunk: Bytes -> HashMap String Module -> List (String, Fix) -> List (List LToken) -> List Module -> Option (List Module)
@@ -95,7 +97,7 @@ parse-module-ranges tuning src table interfaces fix =
       let slices = first : second : rest
           count = 2 + length-nat rest
           width = tuning-chunk-size tuning count
-      in case parse-range-chunk src hash-map-empty fix (map (\slice -> header-tokens slice [module-eof slice]) slices) [] of
+      in case parse-range-chunk src hash-map/empty fix (map (\slice -> header-tokens slice [module-eof slice]) slices) [] of
         None -> None
         Some headers ->
           let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces
@@ -324,16 +326,16 @@ lex-and-header-sections:
   List (String, Nat, Nat, Nat) ->
   List (String, Nat, List LToken) ->
   List Module ->
-  Result ParseErrorBundle (List (String, Nat, List LToken), List Module)
+  Result ErrorBundle (List (String, Nat, List LToken), List Module)
 lex-and-header-sections prog-name src lex-src sections tok-acc hdr-acc = case sections of
   [] -> Ok (reverse tok-acc, flatten-modules-submodules (reverse hdr-acc))
   (mname, start-b, end-b, start-l) : rest ->
-    case lex-source-slice lex-src (nat-to-u64-clamped start-b) (nat-to-u64-clamped end-b) (nat-to-u64-clamped start-l) of
-      LexedFail s k -> Err (Bundle prog-name src ([EFail s (lex-error-message k)]))
-      LexedTokens toks ->
+    case source-slice lex-src (nat-to-u64-clamped start-b) (nat-to-u64-clamped end-b) (nat-to-u64-clamped start-l) of
+      Fail s k -> Err (Bundle prog-name src ([EFail s (error-message k)]))
+      Tokens toks ->
         let table = token-table-from-list toks
             fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
-            hs = case parse-modules 0 (len src + 1) mname (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
+            hs = case parse-modules 0 (len src + 1) mname (header-tokens (tslice-all table) []) src hash-map/empty fix [] of
               POk headers _ -> headers
               PBad -> [] in
         lex-and-header-sections prog-name src lex-src rest ((mname, start-l, toks) : tok-acc) (foldl (\acc m -> m : acc) hdr-acc hs)
@@ -359,7 +361,7 @@ parse-body-sections src indexed section-toks acc = case section-toks of
           [] -> []
     in parse-body-sections src indexed rest (foldl (\so-far m -> m : so-far) acc marked)
 
-parse-program-with-index-tuned: CompileTuning -> String -> Bytes -> HashMap String Module -> ParseOutcome Program
+parse-program-with-index-tuned: CompileTuning -> String -> Bytes -> HashMap String Module -> Outcome Program
 parse-program-with-index-tuned tuning name raw-src interfaces =
   let default-name = default-module-name name
       src = normalize-unicode-source raw-src
@@ -373,16 +375,16 @@ parse-program-with-index-tuned tuning name raw-src interfaces =
           let indexed = index-module-names headers interfaces
               ms = parse-body-sections src indexed section-toks []
           in Parsed (Program (program-span-of ms) ms) (module-fix-errors ms))
-    [] -> case lex-source lex-src of
-      LexedFail s k -> Failed (Bundle name src ([EFail s (lex-error-message k)]))
-      LexedTokens toks ->
+    [] -> case lex/source lex-src of
+      Fail s k -> Failed (Bundle name src ([EFail s (error-message k)]))
+      Tokens toks ->
         let table = token-table-from-list toks
             fix = ("$bootstrap-header", Fix "header" 0) : scan-fixities-table table
             finish = \ms -> let flat = flatten-modules-submodules ms in
               Parsed (Program (program-span-of flat) flat) (module-fix-errors flat)
         in case parse-module-ranges tuning src table interfaces fix of
           Some ms -> finish ms
-          None -> case parse-modules 0 (len src + 1) default-name (header-tokens (tslice-all table) []) src hash-map-empty fix [] of
+          None -> case parse-modules 0 (len src + 1) default-name (header-tokens (tslice-all table) []) src hash-map/empty fix [] of
             POk headers rest ->
               let indexed = index-module-names (flatten-modules-submodules (reverse headers)) interfaces in
               case parse-modules 0 (len src + 1) default-name toks src indexed [] [] of
@@ -453,7 +455,7 @@ parse-module-attrs default-name toks src headers fix profiles =
         let start = sp-of t in
         case parse-module-block default-name toks src headers fix of
           POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (len src) in
-            let sp = Span (span-start start) finish (line start) (span-col start) in
+            let sp = Span (span-start start) finish (lex/span-line start) (span-col start) in
             POk (Module sp default-name (decl-spine sp ((attach-module-hotpatch-name default-name (reverse profiles)) <> ds))) rest4
           PBad -> PBad
       TEOF ->
@@ -472,7 +474,7 @@ parse-module-rest start profiles toks src headers fix =
         let body-toks = if is-word-t (lt-token w) "where" then rest3 else rest1 in
         case parse-module-block name body-toks src headers fix of
           POk ds rest4 -> let finish = case rest4 of next : more -> span-start (sp-of next); [] -> nat-to-u64-clamped (len src) in
-            let sp = Span (span-start start) finish (line start) (span-col start) in
+            let sp = Span (span-start start) finish (lex/span-line start) (span-col start) in
             POk (Module sp name (decl-spine sp ((attach-module-hotpatch-name name profiles) <> ds))) rest4
           PBad -> PBad
       [] -> PBad
@@ -486,8 +488,8 @@ with-witness-decls name toks tail ds =
   let source = witness-source ds region in
   if source == "" then POk (expand-module-deriving name ds) tail
   else let bytes = to-bytes source in
-    case lex-source bytes of
-      LexedTokens generated -> case parse-block generated bytes [] of
+    case lex/source bytes of
+      Tokens generated -> case parse-block generated bytes [] of
         POk helpers _ -> POk (expand-module-deriving name (ds <> helpers)) tail
         PBad -> PBad
       _ -> PBad
@@ -1222,7 +1224,7 @@ derive-json-arr-spine sp elems = case elems of
 derive-json-enc-array: Span -> List Expr -> Expr
 derive-json-enc-array sp encs = case encs of
   [] -> EVar sp (derive-lib "text/json/types.empty-array-encoding")
-  _ -> derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-array-encoding")) [derive-list-expr sp encs]
+  _ -> derive-expr-app sp (EVar sp (derive-lib "text/json/generic.array-encoding")) [derive-list-expr sp encs]
 
 derive-rec-pairs-expr: Span -> List DeriveField -> JsonDeriveOptions -> Nat -> Expr
 derive-rec-pairs-expr sp fs opts idx = case fs of
@@ -1233,7 +1235,7 @@ derive-rec-pairs-expr sp fs opts idx = case fs of
         var = EVar sp ("__g" <> nat-to-string idx)
         tail = derive-rec-pairs-expr sp rest opts (idx + 1)
     in if opts.jd-omit-nothing && is-opt then
-      derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-opt-pair-cons")) [ELitStr sp lbl, var, tail]
+      derive-expr-app sp (EVar sp (derive-lib "text/json/generic.opt-pair-cons")) [ELitStr sp lbl, var, tail]
     else
       let pair-e = derive-con-expr sp (derive-lib "text/json/types.Pair")
             [ELitStr sp lbl, derive-expr-app sp (EVar sp (derive-lib "text/json/types.to-json")) [var]] in
@@ -1248,9 +1250,9 @@ derive-rec-series-expr sp fs opts idx = case fs of
         var = EVar sp ("__g" <> nat-to-string idx)
         tail = derive-rec-series-expr sp rest opts (idx + 1)
     in if opts.jd-omit-nothing && is-opt then
-      derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-opt-series-cons")) [ELitStr sp lbl, var, tail]
+      derive-expr-app sp (EVar sp (derive-lib "text/json/generic.opt-series-cons")) [ELitStr sp lbl, var, tail]
     else
-      derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-series-cons")) [ELitStr sp lbl, var, tail]
+      derive-expr-app sp (EVar sp (derive-lib "text/json/generic.series-cons")) [ELitStr sp lbl, var, tail]
 
 derive-to-json-field-elems: Span -> Nat -> Nat -> List Expr
 derive-to-json-field-elems sp idx n =
@@ -1446,7 +1448,7 @@ derive-parse-rec-from-obj sp ctor opts extra-tag obj-var = case ctor of
           if opts.jd-reject-unknown then
             let base = derive-allowed-field-exprs sp fs opts in
             let allowed = (case extra-tag of Some tk -> (ELitStr sp tk) : base; None -> base) in
-            let chk = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-check-unknown-keys"))
+            let chk = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.check-unknown-keys"))
                   [derive-list-expr sp allowed, EVar sp obj-var] in
             derive-parser-step sp chk (PWild sp) parsed
           else parsed in
@@ -1476,7 +1478,7 @@ derive-parse-ctor-payload sp ctor opts val-e = case ctor of
     else if n == 0 then
       derive-expr-app sp (EVar sp (derive-lib "text/json/types.with-array"))
         [ ELitStr sp cname
-        , ELam sp [PVar sp "__arr"] (derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-expect-empty-array")) [derive-con-expr sp cname [], EVar sp "__arr"])
+        , ELam sp [PVar sp "__arr"] (derive-expr-app sp (EVar sp (derive-lib "text/json/generic.expect-empty-array")) [derive-con-expr sp cname [], EVar sp "__arr"])
         , val-e
         ]
     else if n == 1 then
@@ -1506,7 +1508,7 @@ derive-str-tag-dispatch sp tname cs opts = case cs of
   [] -> derive-tag-fallback sp tname "__tag"
   (MkDeriveCtor cname _ _) : rest ->
     let tag = derive-transform-ctor opts cname
-        cond = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-str-eq")) [EVar sp "__tag", ELitStr sp tag]
+        cond = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.str-eq")) [EVar sp "__tag", ELitStr sp tag]
     in EIf sp cond (derive-parser-pure sp (derive-con-expr sp cname [])) (derive-str-tag-dispatch sp tname rest opts)
 
 derive-tagged-obj-dispatch: Span -> String -> List DeriveCtor -> JsonDeriveOptions -> Expr
@@ -1515,14 +1517,14 @@ derive-tagged-obj-dispatch sp tname cs opts = case cs of
   ctor : rest -> case ctor of
     MkDeriveCtor cname is-rec fs ->
       let tag = derive-transform-ctor opts cname in
-      let cond = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-str-eq")) [EVar sp "__tag", ELitStr sp tag] in
+      let cond = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.str-eq")) [EVar sp "__tag", ELitStr sp tag] in
       let n = derive-field-count fs in
       let arm =
             if is-rec then derive-parse-rec-from-obj sp ctor opts (Some (opts.jd-tag-field)) "__obj"
             else if n == 0 then
               let ok = derive-parser-pure sp (derive-con-expr sp cname []) in
               if opts.jd-reject-unknown then
-                let chk = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-check-unknown-keys"))
+                let chk = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.check-unknown-keys"))
                       [derive-list-expr sp [ELitStr sp (opts.jd-tag-field)], EVar sp "__obj"] in
                 derive-parser-bind sp chk (PWild sp) ok
               else ok
@@ -1531,7 +1533,7 @@ derive-tagged-obj-dispatch sp tname cs opts = case cs of
                     [EVar sp (derive-lib "text/json/types.parser-pure"), EVar sp "__obj", ELitStr sp (opts.jd-contents-field)] in
               let parsed = derive-parser-bind sp cp (PVar sp "__cv") (derive-parse-ctor-payload sp ctor opts (EVar sp "__cv")) in
               if opts.jd-reject-unknown then
-                let chk = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-check-unknown-keys"))
+                let chk = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.check-unknown-keys"))
                       [derive-list-expr sp [ELitStr sp (opts.jd-tag-field), ELitStr sp (opts.jd-contents-field)], EVar sp "__obj"] in
                 derive-parser-bind sp chk (PWild sp) parsed
               else parsed in
@@ -1551,7 +1553,7 @@ derive-val-tag-dispatch sp tname cs opts = case cs of
   ctor : rest -> case ctor of
     MkDeriveCtor cname _ _ ->
       let tag = derive-transform-ctor opts cname
-          cond = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-str-eq")) [EVar sp "__tag", ELitStr sp tag]
+          cond = derive-expr-app sp (EVar sp (derive-lib "text/json/generic.str-eq")) [EVar sp "__tag", ELitStr sp tag]
       in EIf sp cond (derive-parse-ctor-payload sp ctor opts (EVar sp "__val")) (derive-val-tag-dispatch sp tname rest opts)
 
 derive-expand-from-json: DeriveShape -> JsonDeriveOptions -> Decl
@@ -1580,7 +1582,7 @@ derive-expand-from-json shape opts = case shape of
               if mode == "untagged" then derive-untagged-chain sp ctors opts
               else if mode == "object_with_single_field" then
                 let inner = ECase sp
-                      (derive-expr-app sp (EVar sp (derive-lib "text/json/generic.json-single-field")) [EVar sp "__obj"])
+                      (derive-expr-app sp (EVar sp (derive-lib "text/json/generic.single-field")) [EVar sp "__obj"])
                       (alt-spine sp
                         [ (derive-con-pat sp "Some" [PTuple sp (pat-spine sp [PVar sp "__tag", PVar sp "__val"])], derive-val-tag-dispatch sp tname ctors opts)
                         , (PWild sp, derive-parser-fail sp (ELitStr sp ("expected single-field JSON object for " <> tname)))
@@ -1679,7 +1681,7 @@ redact-instance: Span -> String -> List TypeParam -> Decl
 redact-instance sp name params =
   let ty = derive-ty-app sp (TName sp name) (derive-tvar-args sp (derive-forall-names params))
       target = derive-ty-app sp (TName sp (derive-lib "effect/throw.Throwable")) [ty]
-      method = DFun sp (definition-member "effect/throw.attachment") [([PWild sp], derive-con-expr sp (derive-lib "effect/throw.RedactedAttachment") [])]
+      method = DFun sp (definition-member "effect/throw.throwable-attachment") [([PWild sp], derive-con-expr sp (derive-lib "effect/throw.RedactedAttachment") [])]
   in DInstance sp True ("Throwable_Redacted_" <> name) params target (decl-spine sp [method])
 
 trace-declarations: List Decl -> List Decl -> List (String, Bool) -> List Decl -> Option Span -> List Decl
@@ -1728,18 +1730,18 @@ parse-stage-declarations: String -> String -> List (String, Fix) -> Result Strin
 parse-stage-declarations mod-name source fix =
   let wrapped = "module " <> mod-name <> "\n" <> indent-stage-lines (string-split-on "\n" source)
       bytes = to-bytes wrapped
-  in case lex-source bytes of
-    LexedFail _ kind -> Err ("Syntax.parseDeclarations lex error: " <> lex-error-message kind)
-    LexedTokens toks -> case parse-module mod-name toks bytes hash-map-empty fix of
+  in case lex/source bytes of
+    Fail _ kind -> Err ("Syntax.parseDeclarations lex error: " <> error-message kind)
+    Tokens toks -> case parse-module mod-name toks bytes hash-map/empty fix of
       POk m _ -> Ok (module-decls m)
       PBad -> Err "Syntax.parseDeclarations parse error"
 
 parse-generated-declarations: String -> String -> List (String, Fix) -> Result String (List Decl)
 parse-generated-declarations mod-name source fix =
   let bytes = to-bytes source in
-  case lex-source bytes of
-    LexedFail sp kind -> Err ("generated declaration lex error: " <> lex-error-message kind)
-    LexedTokens toks -> case parse-modules 0 (len bytes + 1) mod-name toks bytes hash-map-empty fix [] of
+  case lex/source bytes of
+    Fail sp kind -> Err ("generated declaration lex error: " <> error-message kind)
+    Tokens toks -> case parse-modules 0 (len bytes + 1) mod-name toks bytes hash-map/empty fix [] of
       POk ms _ -> Ok (collapse-module-decls (flatten-modules-submodules ms))
       PBad -> Err ("generated declaration parse error in module " <> mod-name <> ":\n" <> source)
 

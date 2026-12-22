@@ -17,6 +17,7 @@
 --   5. Streams aligned nextest-style status output and optionally writes
 --      JUnit XML (--junit) and JSON (--json-report / --format json) reports.
 
+import effect/process as process
 import data/list as list
 import cinch/soa/index (nat-to-u64-clamped)
 import algebra/semigroup
@@ -31,11 +32,11 @@ import data/int (from-i64)
 import data/list (reverse, map, split-at, any, concat-map, length-nat)
 import data/machine (eq-u64, gt-u64, wrapping-add-u64, div-u64, saturating-sub-u64, wrapping-u64-to-i64, wrapping-u64-to-u32, wrapping-shr-u64, checked-u64-to-i64, u32-to-nat)
 import data/nat (add, mul, to-int, checked-from-i64)
-import data/path (Path, path-from-string, path-to-string, path-is-absolute)
+import data/path (Path, from-string, to-string, is-absolute)
 import data/string (unpack, pack, concat, concat-all, length, to-bytes, from-bytes, from-u64)
-import effect/clock (clock-monotonic-ns)
-import effect/fs (fs-write)
-import effect/process (Command, command, command-with-env, Child, Stream, Stdout, Stderr, process-spawn, child-close-stdin, child-read, child-wait, child-close)
+import effect/clock (monotonic-ns)
+import effect/fs (write)
+import effect/process (Command, command, command-with-env, Child, Stream, Stdout, Stderr, child-close-stdin, child-read, child-wait, child-close)
 import text/scan (string-contains, string-starts-with, string-ends-with, string-index-of, string-take, string-drop, string-strip, string-pad-left, join)
 import text/show (nat-to-string, int-to-string)
 
@@ -856,8 +857,8 @@ spawn-one-test-env: Path -> TestCliConfig -> DiscoveredTest -> Nat -> Nat -> lis
 spawn-one-test-env exe-path cfg t attempt max-att additions =
   let to-ms = effective-timeout-ms cfg t
       cmd = build-test-command-env exe-path cfg t to-ms additions
-  in case clock-monotonic-ns of
-    t0 -> case process-spawn None cmd of
+  in case monotonic-ns of
+    t0 -> case process/spawn None cmd of
       Err _ -> MkSpawnedTest t None t0 to-ms attempt max-att
       Ok child -> case child-close-stdin child of
         _ -> MkSpawnedTest t (Some child) t0 to-ms attempt max-att
@@ -919,7 +920,7 @@ reap-spawned cfg s = case s of
       out-s -> case drain-stream child Stderr list/Nil of
         err-s -> case child-wait child of
           wait-res -> case child-close child of
-            _ -> case clock-monotonic-ns of
+            _ -> case monotonic-ns of
               t1 ->
                 let elapsed-ms = case checked-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0 in
                 case wait-res of
@@ -1296,10 +1297,10 @@ write-optional-reports: TestCliConfig -> RunSummary -> Nat -> Nat -> list/List T
 write-optional-reports cfg sm compile-ms total-ms results =
   case (case cfg.junit-path of
     None -> ()
-    Some p -> case fs-write (path-from-string p) (to-bytes (render-junit-xml sm total-ms results)) of _ -> ()) of
+    Some p -> case write (from-string p) (to-bytes (render-junit-xml sm total-ms results)) of _ -> ()) of
     _ -> case cfg.json-path of
       None -> ()
-      Some p -> case fs-write (path-from-string p) (render-json-report sm compile-ms total-ms results) of _ -> ()
+      Some p -> case write (from-string p) (render-json-report sm compile-ms total-ms results) of _ -> ()
 
 -- ------------------------------------------------------------------
 -- Top-level suite execution entry point
@@ -1321,16 +1322,16 @@ run-test-suite cfg executable compile-ms all-tests =
               in concat-all [badge, " ", nat-to-string total-selected, " tests across ", nat-to-string cfg.jobs, " worker(s) (compiled in ", format-duration-plain compile-ms, "s)\n"] in
       case ioWrite (to-bytes header) of
         _ ->
-          let prog = path-from-string executable
-              exe-path = if path-is-absolute prog then prog else path-from-string ("./" <> executable)
-          in case clock-monotonic-ns of
+          let prog = from-string executable
+              exe-path = if is-absolute prog then prog else from-string ("./" <> executable)
+          in case monotonic-ns of
             t0 ->
               case run-waves exe-path cfg cfg.jobs pars 0 list/Nil of
                 (par-res, fails1) ->
                   case run-waves exe-path cfg 1 sers fails1 par-res of
                     (all-ran, fails2) ->
                       case report-skips cfg skips of
-                        _ -> case clock-monotonic-ns of
+                        _ -> case monotonic-ns of
                           t1 ->
                             let total-ms = case checked-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0 in
                             let all-results = all-ran <> skips

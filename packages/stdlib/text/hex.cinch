@@ -11,38 +11,38 @@ import data/machine
 import data/nat
 import data/option hiding (from-list, from)
 import data/result hiding (from, map)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import data/wide
 
-export HexError, OddHexLength, InvalidHexByte, HexShortDestination
-export hex-encode, hex-decode, hex-encoded-length, hex-decoded-length
-export hex-encode-bytes, hex-decode-prefix, hex-encode-append, hex-decode-append
-export hex-encode-into, hex-decode-into
-export hex-dump, hex-dump-bytes, hex-error-message
+export Error, OddHexLength, InvalidHexByte, ShortDestination
+export encode, decode, encoded-length, decoded-length
+export encode-bytes, decode-prefix, encode-append, decode-append
+export encode-into, decode-into
+export dump, dump-bytes, error-message
 
 -- | A hexadecimal input or destination is invalid. Prefix APIs return completed output alongside this error.
-data HexError
+data Error
   -- | The final valid hexadecimal digit has no matching low digit.
-  | OddHexLength: HexError
+  | OddHexLength: Error
   -- | An invalid UTF-8 byte, represented by its zero-based byte offset followed by its value.
-  | InvalidHexByte: Nat -> Nat -> HexError
+  | InvalidHexByte: Nat -> Nat -> Error
   -- | Required output bytes and available destination bytes. No destination bytes were changed.
-  | HexShortDestination: Nat -> Nat -> HexError
+  | ShortDestination: Nat -> Nat -> Error
 
 -- | Render a diagnostic with original byte positions or the required output capacity.
-hex-error-message: HexError -> String
-hex-error-message error = case error of
+error-message: Error -> String
+error-message error = case error of
   OddHexLength -> "unpaired final hexadecimal digit"
   InvalidHexByte offset byte -> concat "invalid hexadecimal byte " (concat (nat-to-string byte) (concat " at byte " (nat-to-string offset)))
-  HexShortDestination required available -> concat "hexadecimal output requires " (concat (nat-to-string required) (concat " bytes; available " (nat-to-string available)))
+  ShortDestination required available -> concat "hexadecimal output requires " (concat (nat-to-string required) (concat " bytes; available " (nat-to-string available)))
 
 -- | The exact encoded character and byte count for a buffer of the given length: twice its length.
-hex-encoded-length: Nat -> Nat
-hex-encoded-length n = n * 2
+encoded-length: Nat -> Nat
+encoded-length n = n * 2
 
 -- | The maximum complete decoded byte count for an encoded length: floor(length / 2). This does not validate the input.
-hex-decoded-length: Nat -> Nat
-hex-decoded-length n = div n 2
+decoded-length: Nat -> Nat
+decoded-length n = div n 2
 
 -- | Render a nibble as its lowercase ASCII machine byte.
 hex-digit-u8: U8 -> U8
@@ -51,37 +51,37 @@ hex-digit-u8 n =
   else wrapping-add-u8 n 87
 
 -- | Encode all bytes as lowercase hexadecimal ASCII. Empty input produces empty text; complete blocks use SIMD and the tail is exact.
-hex-encode: Bytes -> String
-hex-encode b =
-  let out = new (hex-encoded-length (len b)) in
+encode: Bytes -> String
+encode b =
+  let out = new (encoded-length (len b)) in
   let filled = encode-buffer-from b 0 out 0 in
   case from-bytes out of
     Some s -> s
     None -> empty
 
 -- | Encode directly to a fresh lowercase ASCII buffer, without a text conversion.
-hex-encode-bytes: Bytes -> Bytes
-hex-encode-bytes input =
-  let out = new (hex-encoded-length (len input)) in
+encode-bytes: Bytes -> Bytes
+encode-bytes input =
+  let out = new (encoded-length (len input)) in
   let filled = encode-buffer-from input 0 out 0 in out
 
 -- | Append encoded bytes to a copied prefix. Neither input buffer is mutated or retained by alias.
-hex-encode-append: Bytes -> Bytes -> Bytes
-hex-encode-append prefix input =
+encode-append: Bytes -> Bytes -> Bytes
+encode-append prefix input =
   let start = len prefix in
-  let out = new (start + hex-encoded-length (len input)) in
+  let out = new (start + encoded-length (len input)) in
   let copied = copy-range out prefix 0 0 start in
   let filled = encode-buffer-from input 0 out start in out
 
 -- | Encode into a destination starting at an offset and return the written byte count.
 -- The entire destination range is checked before writing. Source/destination overlap is safe.
-hex-encode-into: Bytes -> Nat -> Bytes -> Result HexError Nat
-hex-encode-into destination start input =
-  let required = hex-encoded-length (len input) in
+encode-into: Bytes -> Nat -> Bytes -> Result Error Nat
+encode-into destination start input =
+  let required = encoded-length (len input) in
   if start <= len destination && required <= len destination - start then
     let source = copy-prefix input (len input) in
     let filled = encode-buffer-from source 0 destination start in Ok required
-  else Err (HexShortDestination required (saturating-sub (len destination) start))
+  else Err (ShortDestination required (saturating-sub (len destination) start))
 
 -- | Recognize an ASCII hexadecimal machine byte of either case, returning 255 for invalid bytes.
 hex-nibble-u8: U8 -> U8
@@ -94,39 +94,39 @@ hex-nibble-u8 byte =
     else 255
 
 -- | Decode text atomically: malformed input returns only an error, without a partial buffer.
-hex-decode: String -> Result HexError Bytes
-hex-decode text = case hex-decode-prefix (to-bytes text) of
+decode: String -> Result Error Bytes
+decode text = case decode-prefix (to-bytes text) of
   (out, None) -> Ok out
   (out, Some error) -> Err error
 
 -- | Decode all complete valid pairs from arbitrary encoded bytes, preserving a prefix on error.
 -- Invalid byte offsets refer to the original input, including invalid non-UTF-8 bytes.
-hex-decode-prefix: Bytes -> (Bytes, Option HexError)
-hex-decode-prefix input = hex-decode-append (new 0) input
+decode-prefix: Bytes -> (Bytes, Option Error)
+decode-prefix input = decode-append (new 0) input
 
 -- | Append decoded bytes to a copied prefix, retaining completed pairs even if later input is invalid.
 -- Error offsets refer to the encoded input, independently of the prefix length.
-hex-decode-append: Bytes -> Bytes -> (Bytes, Option HexError)
-hex-decode-append prefix input =
+decode-append: Bytes -> Bytes -> (Bytes, Option Error)
+decode-append prefix input =
   let start = len prefix in
-  let out = new (start + hex-decoded-length (len input)) in
+  let out = new (start + decoded-length (len input)) in
   if start <= len out then
     let copied = copy-range out prefix 0 0 start in
     case decode-buffer-from input 0 out start of
       (end, error) -> (if end == len out then out else copy-prefix out end, error)
-  else (copy-prefix prefix start, Some (HexShortDestination start (len out)))
+  else (copy-prefix prefix start, Some (ShortDestination start (len out)))
 
 -- | Decode into a destination and return completed bytes plus any decoding error.
 -- A short range returns zero and HexShortDestination before mutation; malformed input
 -- retains its valid decoded prefix. The source is snapshotted so overlap is safe.
-hex-decode-into: Bytes -> Nat -> Bytes -> (Nat, Option HexError)
-hex-decode-into destination start input =
-  let required = hex-decoded-length (len input) in
+decode-into: Bytes -> Nat -> Bytes -> (Nat, Option Error)
+decode-into destination start input =
+  let required = decoded-length (len input) in
   if start <= len destination && required <= len destination - start then
     let source = copy-prefix input (len input) in
     case decode-buffer-from source 0 destination start of
       (end, error) -> (saturating-sub end start, error)
-  else (0, Some (HexShortDestination required (saturating-sub (len destination) start)))
+  else (0, Some (ShortDestination required (saturating-sub (len destination) start)))
 
 -- | Snapshot an initialized prefix, including the empty prefix, without retaining an alias.
 copy-prefix: Bytes -> Nat -> Bytes
@@ -244,14 +244,14 @@ encode-loop-tail b i out oi =
 
 -- | Decode SIMD blocks directly into the output, then identify a scalar error or exact tail.
 -- Each decoded block is stored once; no per-byte list nodes are allocated.
-decode-buffer-from: Bytes -> Nat -> Bytes -> Nat -> (Nat, Option HexError)
+decode-buffer-from: Bytes -> Nat -> Bytes -> Nat -> (Nat, Option Error)
 decode-buffer-from input i out oi =
   if i <= len input && oi <= len out then
     decode-loop input (to-i64 i) out (to-i64 oi)
   else (oi, None)
 
 -- | Tail-recursive 128-bit SIMD decoding loop; falls back to scalar for tails or errors.
-decode-loop: Bytes -> I64 -> Bytes -> I64 -> (Nat, Option HexError)
+decode-loop: Bytes -> I64 -> Bytes -> I64 -> (Nat, Option Error)
 decode-loop input i out oi =
   let ni-len = len-i64 input in
   let no-len = len-i64 out in
@@ -280,7 +280,7 @@ decode-loop input i out oi =
   else decode-scalar input i out oi
 
 -- | Store valid pairs or stop at the first invalid byte, preferring an invalid tail to odd length.
-decode-scalar: Bytes -> I64 -> Bytes -> I64 -> (Nat, Option HexError)
+decode-scalar: Bytes -> I64 -> Bytes -> I64 -> (Nat, Option Error)
 decode-scalar input i out oi =
   if 0 <= i && i < len-i64 input && 0 <= oi then
     let first = get-u8-at input i in
@@ -295,29 +295,29 @@ decode-scalar input i out oi =
         else if oi < len-i64 out then
           let stored = set-u8-at out oi (bit-or-u8 (wrapping-shl-u8 high 4) low) in
           decode-scalar input (wrapping-add-i64 i 2) out (wrapping-add-i64 oi 1)
-        else (from-i64 oi, Some (HexShortDestination 1 0))
+        else (from-i64 oi, Some (ShortDestination 1 0))
       else (from-i64 oi, Some OddHexLength)
   else if 0 <= oi then (from-i64 oi, None)
   else (0, None)
 
 -- | Render sixteen-byte rows with eight-digit offsets, grouped lowercase hex and printable ASCII.
 -- Non-printable bytes become dots. Empty input is empty text; no final offset-only row is emitted.
-hex-dump: Bytes -> String
-hex-dump input = if len input == 0 then empty else
-  case from-bytes (hex-dump-bytes 0 input) of
+dump: Bytes -> String
+dump input = if len input == 0 then empty else
+  case from-bytes (dump-bytes 0 input) of
     Some text -> text
     None -> empty
 
 -- | Render a dump as ASCII bytes starting at an explicit 32-bit line offset.
 -- Offsets wrap modulo 2^32. A short last row is padded only before its ASCII column.
-hex-dump-bytes: U32 -> Bytes -> Bytes
-hex-dump-bytes offset input =
+dump-bytes: U32 -> Bytes -> Bytes
+dump-bytes offset input =
   if len input == 0 then new 0 else
     let count = len input in
     let full = div count 16 in
     let tail = rem count 16 in
     let out = new (full * 79 + (if tail == 0 then 0 else 63 + tail)) in
-    let digits = hex-encode-bytes input in
+    let digits = encode-bytes input in
     let template = to-bytes "                                                            |" in
     let filled = dump-lines input digits template 0 out 0 offset in out
 

@@ -8,20 +8,21 @@ import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
 import kafka/common
-import kafka/protocol/compression/types
-import kafka/protocol/record-batch
+import kafka/protocol/compression/types (Codec)
+import kafka/protocol/record-batch (
+  no-partition-leader-epoch, CreateTime, Attributes, Header, Record, RecordBatch, mk-record-batch)
 
 export PendingRecord (..), PartitionBatch (..), BatchAccumulator
-export accumulator-new, accumulator-append, accumulator-drain-all, accumulator-is-empty
-export build-record-batch-from-pending, split-records-by-size
-export accumulator-batches, accumulator-remove-partition
+export new, append, drain-all, is-empty
+export to-build-record-batch, split-records-by-size
+export batches, remove-partition
 
 data PendingRecord = {
   key: Option Bytes,
   val: Option Bytes,
-  headers: list/List RecordHeader,
+  headers: list/List Header,
   timestamp: I64,
 
 }
@@ -34,8 +35,8 @@ data PartitionBatch = {
 data BatchAccumulator
   | MkAccumulator: I32 -> list/List PartitionBatch -> BatchAccumulator
 
-accumulator-new: I32 -> BatchAccumulator
-accumulator-new max-batch-bytes = MkAccumulator max-batch-bytes list/Nil
+new: I32 -> BatchAccumulator
+new max-batch-bytes = MkAccumulator max-batch-bytes list/Nil
 
 estimate-record-bytes: PendingRecord -> I32
 estimate-record-bytes pr =
@@ -56,17 +57,17 @@ insert-pending target-tp pr rsz xs = case xs of
     else
       list/Cons pb (insert-pending target-tp pr rsz rest)
 
-accumulator-append: BatchAccumulator -> TopicPartition -> PendingRecord -> BatchAccumulator
-accumulator-append acc target-tp pr = case acc of
+append: BatchAccumulator -> TopicPartition -> PendingRecord -> BatchAccumulator
+append acc target-tp pr = case acc of
   MkAccumulator max-b batches ->
     MkAccumulator max-b (insert-pending target-tp pr (estimate-record-bytes pr) batches)
 
-accumulator-drain-all: BatchAccumulator -> (list/List PartitionBatch, BatchAccumulator)
-accumulator-drain-all acc = case acc of
+drain-all: BatchAccumulator -> (list/List PartitionBatch, BatchAccumulator)
+drain-all acc = case acc of
   MkAccumulator max-b batches -> (batches, MkAccumulator max-b list/Nil)
 
-accumulator-batches: BatchAccumulator -> list/List PartitionBatch
-accumulator-batches acc = case acc of
+batches: BatchAccumulator -> list/List PartitionBatch
+batches acc = case acc of
   MkAccumulator _ batches -> batches
 
 remove-partition-batch: TopicPartition -> list/List PartitionBatch -> list/List PartitionBatch
@@ -76,12 +77,12 @@ remove-partition-batch tp batches = case batches of
     if topic-partition-eq tp batch.tp then rest
     else list/Cons batch (remove-partition-batch tp rest)
 
-accumulator-remove-partition: TopicPartition -> BatchAccumulator -> BatchAccumulator
-accumulator-remove-partition tp acc = case acc of
+remove-partition: TopicPartition -> BatchAccumulator -> BatchAccumulator
+remove-partition tp acc = case acc of
   MkAccumulator max-b batches -> MkAccumulator max-b (remove-partition-batch tp batches)
 
-accumulator-is-empty: BatchAccumulator -> Bool
-accumulator-is-empty acc = case acc of
+is-empty: BatchAccumulator -> Bool
+is-empty acc = case acc of
   MkAccumulator _ batches -> case batches of list/Nil -> True; list/Cons _ _ -> False
 
 pending-to-records: I64 -> I32 -> list/List PendingRecord -> list/List Record
@@ -98,8 +99,8 @@ pending-to-records base-ts idx xs = case xs of
     } in
     list/Cons rec (pending-to-records base-ts (wrapping-add-i32 idx 1) rest)
 
-build-record-batch-from-pending: CompressionCodec -> Bool -> I64 -> I16 -> I32 -> list/List PendingRecord -> RecordBatch
-build-record-batch-from-pending codec is-tx pid pepoch bseq prs =
+to-build-record-batch: Codec -> Bool -> I64 -> I16 -> I32 -> list/List PendingRecord -> RecordBatch
+to-build-record-batch codec is-tx pid pepoch bseq prs =
   let base-ts = case prs of list/Nil -> 0; list/Cons first _ -> first.timestamp in
   let attrs = Attributes {
     compression = codec,

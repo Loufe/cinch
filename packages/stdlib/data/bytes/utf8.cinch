@@ -17,57 +17,57 @@ import data/string (utf8-valid-from)
 import data/wide
 import prim/machine (word-size32)
 
-export Utf8Status, Utf8End, Utf8Valid, Utf8Invalid, Utf8OutOfBounds, Utf8Step
-export utf8-scalar-step, utf8-end-step
-export utf8-step-char, utf8-step-width, utf8-step-status, utf8-decode-at, utf8-first, utf8-last-before, utf8-last
-export utf8-rune-error, utf8-rune-self, utf8-max-rune, utf8-max-width, utf8-rune-start, utf8-valid-rune, utf8-rune-length
-export utf8-count-between, utf8-decode-between
-export utf8-count, utf8-valid, utf8-first-invalid, utf8-full-rune, utf8-encode-rune, utf8-encode-into, utf8-append-rune
-export utf8-repair, utf8-repair-each, utf8-replace-invalid
+export Status, End, Valid, Invalid, OutOfBounds, Step
+export scalar-step, end-step
+export step-char, step-width, step-status, decode-at, first, last-before, last
+export rune-error, rune-self, max-rune, max-width, rune-start, valid-rune, rune-length
+export count-between, decode-between
+export count, valid, first-invalid, full-rune, encode-rune, encode-into, append-rune
+export repair, repair-each, replace-invalid
 
 -- | Whether a decoding position is valid, malformed, exactly at the end, or beyond the buffer.
-data Utf8Status
+data Status
   -- | Exactly the empty suffix; no input was consumed.
-  | Utf8End: Utf8Status
+  | End: Status
   -- | One shortest-form scalar encoding was consumed.
-  | Utf8Valid: Utf8Status
+  | Valid: Status
   -- | One malformed byte was consumed as U+FFFD, including a truncated encoding.
-  | Utf8Invalid: Utf8Status
+  | Invalid: Status
   -- | The requested offset is greater than the byte length; no input was consumed.
-  | Utf8OutOfBounds: Utf8Status
+  | OutOfBounds: Status
 
 -- | A decoded scalar, exact consumed byte width and explicit position status.
-data Utf8Step
+data Step
   -- | Private immutable observations; non-valid statuses carry the replacement scalar.
-  | DecodedStep: Char -> Nat -> Utf8Status -> Utf8Step
+  | DecodedStep: Char -> Nat -> Status -> Step
 
 -- | Observe the decoded scalar, or U+FFFD for an invalid/end/out-of-bounds step.
-utf8-step-char: Utf8Step -> Char
-utf8-step-char step = case step of DecodedStep value width status -> value
+step-char: Step -> Char
+step-char step = case step of DecodedStep value width status -> value
 
 -- | Observe consumed bytes: one through four for valid input, one for malformed input, zero at end or beyond.
-utf8-step-width: Utf8Step -> Nat
-utf8-step-width step = case step of DecodedStep value width status -> width
+step-width: Step -> Nat
+step-width step = case step of DecodedStep value width status -> width
 
 -- | Observe whether the position represents valid input, a malformed byte, end, or an invalid offset.
-utf8-step-status: Utf8Step -> Utf8Status
-utf8-step-status step = case step of DecodedStep value width status -> status
+step-status: Step -> Status
+step-status step = case step of DecodedStep value width status -> status
 
 -- | The scalar emitted for a malformed byte or invalid numeric encoding input.
-utf8-rune-error: Char
-utf8-rune-error = '\u{FFFD}'
+rune-error: Char
+rune-error = '\u{FFFD}'
 
 -- | The first byte requiring a multibyte encoding.
-utf8-rune-self: U32
-utf8-rune-self = 128
+rune-self: U32
+rune-self = 128
 
 -- | The greatest Unicode code point, which is a valid scalar.
-utf8-max-rune: U32
-utf8-max-rune = 1114111
+max-rune: U32
+max-rune = 1114111
 
 -- | Maximum bytes in a scalar's shortest UTF-8 encoding.
-utf8-max-width: Nat
-utf8-max-width = 4
+max-width: Nat
+max-width = 4
 
 -- | Decode a low-byte-first four-byte word with one through four available bytes.
 -- The packed result stores scalar bits 0..20, width bits 21..23, status bits 24..25
@@ -239,20 +239,20 @@ packed-valid: U32 -> Bool
 packed-valid packed = eq-u32 (bit-and-u32 packed 50331648) 16777216
 
 -- | Convert one verified packed result into safe scalar-facing observations.
-packed-step: U32 -> Utf8Step
+packed-step: U32 -> Step
 packed-step packed =
   let raw = bit-and-u32 packed 2097151 in
-  let value = case from-u32 raw of None -> utf8-rune-error; Some scalar -> scalar in
+  let value = case from-u32 raw of None -> rune-error; Some scalar -> scalar in
   let w = packed-width packed in
   let width = ((if 0 <= w then from-i64 w else 0): Nat) in
-  DecodedStep value width (if packed-valid packed then Utf8Valid else Utf8Invalid)
+  DecodedStep value width (if packed-valid packed then Valid else Invalid)
 
 -- | Decode at a byte offset; a malformed nonempty suffix always consumes exactly one byte.
-utf8-decode-at: Bytes -> Nat -> Utf8Step
-utf8-decode-at source at =
+decode-at: Bytes -> Nat -> Step
+decode-at source at =
   if at < len source then
     packed-step (decode-raw source (len-i64 source) (to-i64 at))
-  else DecodedStep utf8-rune-error 0 (if at == len source then Utf8End else Utf8OutOfBounds)
+  else DecodedStep rune-error 0 (if at == len source then End else OutOfBounds)
 
 -- | Decode at an absolute owner offset within the half-open byte span [start,end).
 -- Invalid bounds (start > end or end > buffer length), positions before start,
@@ -260,35 +260,35 @@ utf8-decode-at source at =
 -- A valid at == end returns Utf8End, including an empty span. The span is decoded
 -- independently: a leading continuation or encoding truncated by end consumes
 -- exactly one byte as Utf8Invalid. No byte outside the span is read or copied.
-utf8-decode-between: Bytes -> Nat -> Nat -> Nat -> Utf8Step
-utf8-decode-between source start end at =
+decode-between: Bytes -> Nat -> Nat -> Nat -> Step
+decode-between source start end at =
   if start <= end && end <= len source && start <= at && at <= end then
-    if at == end then utf8-end-step ()
+    if at == end then end-step ()
     else packed-step (decode-raw source (to-i64 end) (to-i64 at))
-  else DecodedStep utf8-rune-error 0 Utf8OutOfBounds
+  else DecodedStep rune-error 0 OutOfBounds
 
 -- | Decode the first scalar or one malformed byte; an empty buffer has Utf8End status.
-utf8-first: Bytes -> Utf8Step
-utf8-first source = utf8-decode-at source 0
+first: Bytes -> Step
+first source = decode-at source 0
 
 -- | Test whether a byte can start an encoding, including malformed leading bytes.
-utf8-rune-start: U8 -> Bool
-utf8-rune-start byte = ne-u8 (bit-and-u8 byte 192) 128
+rune-start: U8 -> Bool
+rune-start byte = ne-u8 (bit-and-u8 byte 192) 128
 
 -- | Search at most three preceding continuation bytes while retaining the exact prefix bound.
 last-start: Bytes -> I64 -> I64 -> I64
 last-start bs at remaining =
   if 0 < at && 0 < remaining && at < len-i64 bs then
     let byte = get-u8-at bs at in
-    if utf8-rune-start byte then at
+    if rune-start byte then at
     else last-start bs (wrapping-sub-i64 at 1) (wrapping-sub-i64 remaining 1)
   else at
 
 -- | Decode immediately before a byte offset; malformed endings consume exactly the final byte.
-utf8-last-before: Bytes -> Nat -> Utf8Step
-utf8-last-before source end =
-  if end > len source then DecodedStep utf8-rune-error 0 Utf8OutOfBounds
-  else if end == 0 then DecodedStep utf8-rune-error 0 Utf8End
+last-before: Bytes -> Nat -> Step
+last-before source end =
+  if end > len source then DecodedStep rune-error 0 OutOfBounds
+  else if end == 0 then DecodedStep rune-error 0 End
   else
     let limit = to-i64 end in
     let start = last-start source (wrapping-sub-i64 limit 1) 3 in
@@ -296,11 +296,11 @@ utf8-last-before source end =
     let width = packed-width packed in
     if packed-valid packed && eq-i64 (wrapping-add-i64 start width) limit then
       packed-step packed
-    else DecodedStep utf8-rune-error 1 Utf8Invalid
+    else DecodedStep rune-error 1 Invalid
 
 -- | Decode the final scalar or one final malformed byte; empty input has Utf8End status.
-utf8-last: Bytes -> Utf8Step
-utf8-last source = utf8-last-before source (len source)
+last: Bytes -> Step
+last source = last-before source (len source)
 
 -- | Skip complete 16-byte SIMD ASCII blocks and valid non-ASCII scalars until the first malformed byte or end.
 #[diverges]
@@ -358,8 +358,8 @@ invalid-scalar bs end at =
   if scan-valid packed then invalid-from bs end (wrapping-add-i64 at (scan-width packed)) else at
 
 -- | Locate the first malformed byte, preserving end as None and never copying input.
-utf8-first-invalid: Bytes -> Option Nat
-utf8-first-invalid source =
+first-invalid: Bytes -> Option Nat
+first-invalid source =
   let limit = len-i64 source in
   let at = invalid-from source limit 0 in
   if 0 <= at && lt-i64 at limit then Some (from-i64 at) else None
@@ -379,8 +379,8 @@ valid-after-prefix source limit at =
 -- Use Keiser–Lemire bulk validation (https://arxiv.org/abs/2010.03090)
 -- for long buffers on 64-bit targets. The native UTF-8 ABI takes a 64-bit
 -- pointer word; 32-bit code uses the portable scanner.
-utf8-valid: Bytes -> Bool
-utf8-valid source =
+valid: Bytes -> Bool
+valid source =
   let limit = len-i64 source in
   if word-size32 0 || lt-i64 limit 32 then eq-i64 (invalid-from source limit 0) limit
   else valid-after-prefix source limit 0
@@ -440,8 +440,8 @@ count-scalar bs end at count =
   count-from bs end (wrapping-add-i64 at (scan-width packed)) (wrapping-add-i64 count 1)
 
 -- | Count scalars with exact one-byte progress on all malformed input and 16-byte SIMD ASCII blocks.
-utf8-count: Bytes -> Nat
-utf8-count source =
+count: Bytes -> Nat
+count source =
   let total = count-from source (len-i64 source) 0 0 in
   if 0 <= total then from-i64 total else 0
 
@@ -450,8 +450,8 @@ utf8-count source =
 -- buffer length; valid empty spans return Some 0. Each malformed or truncated
 -- byte counts as one replacement scalar, including a continuation at start.
 -- SIMD/SWAR ASCII blocks and exact scalar fringes never read outside the span.
-utf8-count-between: Bytes -> Nat -> Nat -> Option Nat
-utf8-count-between source start end =
+count-between: Bytes -> Nat -> Nat -> Option Nat
+count-between source start end =
   if start <= end && end <= len source then
     let total = count-from source (to-i64 end) (to-i64 start) 0 in
     Some ((if 0 <= total then from-i64 total else 0): Nat)
@@ -459,25 +459,25 @@ utf8-count-between source start end =
 
 -- | Whether a nonempty prefix already determines a decoding step, valid or malformed.
 -- A potentially valid but incomplete sequence is false; an already invalid prefix is true.
-utf8-full-rune: Bytes -> Bool
-utf8-full-rune source =
+full-rune: Bytes -> Bool
+full-rune source =
   if len source > 0 then
     let packed = decode-raw source (len-i64 source) 0 in
     eq-u32 (bit-and-u32 packed 67108864) 0
   else False
 
 -- | Whether a numeric rune is a Unicode scalar; negatives, surrogates and values above U+10FFFF are false.
-utf8-valid-rune: I32 -> Bool
-utf8-valid-rune cp = ge-i32 cp 0 && le-i32 cp 1114111 && (lt-i32 cp 55296 || gt-i32 cp 57343)
+valid-rune: I32 -> Bool
+valid-rune cp = ge-i32 cp 0 && le-i32 cp 1114111 && (lt-i32 cp 55296 || gt-i32 cp 57343)
 
 -- | Return the exact encoded byte width, or None for an invalid numeric rune.
-utf8-rune-length: I32 -> Option Nat
-utf8-rune-length cp = if utf8-valid-rune cp then Some (if lt-i32 cp 128 then 1 else if lt-i32 cp 2048 then 2 else if lt-i32 cp 65536 then 3 else 4) else None
+rune-length: I32 -> Option Nat
+rune-length cp = if valid-rune cp then Some (if lt-i32 cp 128 then 1 else if lt-i32 cp 2048 then 2 else if lt-i32 cp 65536 then 3 else 4) else None
 
 -- | Pack a scalar encoding in low-byte-first order, placing its width in bits 32..34.
 encode-word: I32 -> U64
 encode-word cp =
-  let scalar = ((if utf8-valid-rune cp then wrapping-i32-to-u32 cp else 65533): U32) in
+  let scalar = ((if valid-rune cp then wrapping-i32-to-u32 cp else 65533): U32) in
   let one = lt-u32 scalar 128 in
   let two = lt-u32 scalar 2048 in
   let three = lt-u32 scalar 65536 in
@@ -510,18 +510,18 @@ write-encoded out at width packed = if width > 0 then
   else ()
 
 -- | Encode into an existing buffer, returning written width; insufficient capacity or an invalid offset writes nothing.
-utf8-encode-into: Bytes -> Nat -> I32 -> Option Nat
-utf8-encode-into out at cp = let packed = encode-word cp in let width = encoded-width packed in
+encode-into: Bytes -> Nat -> I32 -> Option Nat
+encode-into out at cp = let packed = encode-word cp in let width = encoded-width packed in
   if at + width <= len out then let written = write-encoded out at width packed in Some width else None
 
 -- | Encode a numeric rune into fresh bytes, replacing invalid scalar inputs with U+FFFD.
-utf8-encode-rune: I32 -> Bytes
-utf8-encode-rune cp = let packed = encode-word cp in let width = encoded-width packed in
+encode-rune: I32 -> Bytes
+encode-rune cp = let packed = encode-word cp in let width = encoded-width packed in
   let out = new width in let written = write-encoded out 0 width packed in out
 
 -- | Append one encoded numeric rune to a fresh copy of arbitrary source bytes.
-utf8-append-rune: Bytes -> I32 -> Bytes
-utf8-append-rune source cp = let packed = encode-word cp in let width = encoded-width packed in
+append-rune: Bytes -> I32 -> Bytes
+append-rune source cp = let packed = encode-word cp in let width = encoded-width packed in
   let count = len source in let out = new (count + width) in
   let copied = copy-range out source 0 0 count in
   let written = write-encoded out count width packed in out
@@ -577,24 +577,24 @@ repair-with source replacement each =
   out
 
 -- | Replace each maximal run of malformed bytes with one arbitrary byte replacement; output is always fresh.
-utf8-repair: Bytes -> Bytes -> Bytes
-utf8-repair source replacement = repair-with source replacement False
+repair: Bytes -> Bytes -> Bytes
+repair source replacement = repair-with source replacement False
 
 -- | Replace every malformed byte separately, retaining exact one-byte decoding progress; output is always fresh.
-utf8-repair-each: Bytes -> Bytes -> Bytes
-utf8-repair-each source replacement = repair-with source replacement True
+repair-each: Bytes -> Bytes -> Bytes
+repair-each source replacement = repair-with source replacement True
 
 -- | Repair every malformed byte as U+FFFD, producing fresh valid UTF-8 bytes.
-utf8-replace-invalid: Bytes -> Bytes
-utf8-replace-invalid source = let replacement = utf8-encode-rune 65533 in utf8-repair-each source replacement
+replace-invalid: Bytes -> Bytes
+replace-invalid source = let replacement = encode-rune 65533 in repair-each source replacement
 
 -- | Construct a valid decoding observation for one scalar, deriving its unique encoded width.
 -- Callers cannot provide inconsistent status or width metadata.
-utf8-scalar-step: Char -> Utf8Step
-utf8-scalar-step scalar = let code = to-u32 scalar in
+scalar-step: Char -> Step
+scalar-step scalar = let code = to-u32 scalar in
   let width = if lt-u32 code 128 then (1: Nat) else if lt-u32 code 2048 then 2 else if lt-u32 code 65536 then 3 else 4 in
-  DecodedStep scalar width Utf8Valid
+  DecodedStep scalar width Valid
 
 -- | Construct the empty-suffix observation without allocating or exposing a byte buffer.
-utf8-end-step: Unit -> Utf8Step
-utf8-end-step unit = DecodedStep utf8-rune-error 0 Utf8End
+end-step: Unit -> Step
+end-step unit = DecodedStep rune-error 0 End
