@@ -1263,6 +1263,25 @@ def resolve_group(
         )
 
 
+def field_owners(modules: List[Module]) -> Dict[str, Set[str]]:
+    """Every record that declares each field label, including the generated
+    and compiler modules this audit does not rename."""
+    repo = Path(__file__).resolve().parents[2]
+    seen = {m.path.resolve() for m in modules}
+    extra = [
+        parse_module(p)
+        for root in ("packages", "compiler/cinch")
+        for p in sorted((repo / root).rglob("*.cinch"))
+        if p.resolve() not in seen
+    ]
+    owners: Dict[str, Set[str]] = defaultdict(set)
+    for mod in list(modules) + extra:
+        for tname, td in mod.types.items():
+            for fname in td.fields:
+                owners[fname].add(f"{mod.module_name}#{tname}")
+    return owners
+
+
 def separate_shared_namespace(
     types: List[Member],
     ctors: List[Member],
@@ -1336,13 +1355,17 @@ def audit_modules(modules: List[Module]) -> AuditResult:
         full_kebab = kebab_tags_for_mod(mod)
         full_pascal, path_pascal_only = pascal_tags_for_mod(mod)
 
+        # Meta tables and rules are named by facts and lints as data, so
+        # their names stay.
+        meta_named = set(re.findall(r"(?m)^meta (?:table|rule|lattice|attr|lint|snapshot) ([\w-]+)", mod.masked))
+
         # ---- values namespace ----
         value_members: List[Member] = []
         for vname in mod.value_order:
             vd = mod.values[vname]
             if vname in special_handled[mod_name]:
                 continue
-            if vname in special_kept[mod_name]:
+            if vname in special_kept[mod_name] or vname in meta_named:
                 value_members.append(
                     Member("value", "value", vname, None, vname, vname, False, False)
                 )
@@ -1377,7 +1400,7 @@ def audit_modules(modules: List[Module]) -> AuditResult:
         type_members: List[Member] = []
         for tname in mod.type_order:
             td = mod.types[tname]
-            if not td.exported_type:
+            if not td.exported_type or tname in meta_named:
                 type_members.append(
                     Member(td.kind, "type", tname, None, tname, tname, False, False)
                 )
@@ -1482,6 +1505,23 @@ def audit_modules(modules: List[Module]) -> AuditResult:
                 if m.renameable and m.changed and m.candidate != m.name:
                     field_final[m.name][f"{mod_name}#{tname}"] = m.candidate
                     generic_ops.append(make_op("field", mod_name, m.owner, m.name, m.candidate))
+
+    # A label is rewritten by spelling, so it moves only when every type that
+    # declares it, in packages and in the compiler, moves it too.
+    declared_owners = field_owners(modules)
+    split = {
+        spelling for spelling, dests in field_final.items()
+        if declared_owners[spelling] - set(dests)
+    }
+    for spelling in sorted(split):
+        others = sorted(declared_owners[spelling] - set(field_final[spelling]))
+        unchanged_collisions.append(
+            f"field {spelling!r} is also declared by {', '.join(others[:3])}"
+        )
+        del field_final[spelling]
+    generic_ops = [
+        o for o in generic_ops if not (o["kind"] == "field" and o["from"] in split)
+    ]
 
     # Field spelling consistency across all renamed owners/modules.
     for spelling, dests in sorted(field_final.items()):
