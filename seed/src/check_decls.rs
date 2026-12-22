@@ -8448,7 +8448,7 @@ impl Checker {
                 }
                 ast::Decl::Foreign(f) => {
                     if f.symbol == "cinch.compiler.core-value" {
-                        if module != "effect/test/mutate" || f.name.text != "core-value" || !f.is_import || f.abi != "ccall" {
+                        if !crate::known::is_definition("effect/test/mutate.core-value", &module, &f.name.text) || !f.is_import || f.abi != "ccall" {
                             return Err(Error::at(f.span, "core-value is a compiler-owned checked quotation intrinsic"));
                         }
                         let scheme = self.conv_scheme(&f.ty)?;
@@ -16097,7 +16097,12 @@ impl Checker {
                                     let len = ast::Term::App(
                                         Box::new(ast::Term::Var(ast::VarPath {
                                             quals: Vec::new(),
-                                            name: ast::Name::new("len", *span),
+                                            name: {
+                                                let (home, member) = crate::known::split_identity("data/bytes.len");
+                                                let len = ast::Name::new(member, *span);
+                                                len.record_binding(ast::RefKind::Value, home, member);
+                                                len
+                                            },
                                         })),
                                         vec![(*buffer).clone()],
                                         *span,
@@ -16319,22 +16324,22 @@ impl Checker {
         }
 
         impl<'a> Rd<'a> {
-            /// The canonical vocabulary name an unqualified head resolves to,
+            /// The canonical vocabulary name a head resolves to,
             /// or `None` for an ordinary function.
             fn vocab(self, p: &ast::VarPath) -> Option<&'static str> {
-                if !p.quals.is_empty() {
-                    return self.checker.termination_vocab_path(self.module, p, (!self.measure).then_some(p.span()));
-                }
-                self.resolve(&p.name.text, p.span())
+                self.read(&p.quals, &p.name, p.span())
             }
 
-            /// The same for a bare name at `site`, such as an operator
-            /// written infix.
-            fn resolve(self, name: &str, site: ast::Span) -> Option<&'static str> {
-                if self.locals.contains(name) {
+            /// The same for a bare name, such as an operator written infix.
+            fn resolve(self, name: &ast::Name) -> Option<&'static str> {
+                self.read(&[], name, name.span)
+            }
+
+            fn read(self, quals: &[ast::Name], name: &ast::Name, site: ast::Span) -> Option<&'static str> {
+                if quals.is_empty() && self.locals.contains(&name.text) {
                     return None;
                 }
-                self.checker.termination_vocab(self.module, name, (!self.measure).then_some(site))
+                self.checker.termination_vocab(self.module, quals, name, (!self.measure).then_some(site))
             }
         }
 
@@ -16380,7 +16385,7 @@ impl Checker {
                     // call of the operator does, which is that intrinsic's
                     // reading with its side conditions.
                     if let ([lhs, rhs], [op]) = (terms.as_slice(), ops.as_slice()) {
-                        if !matches!(rd.resolve(&op.text, op.span)?, "+" | "-" | "*") {
+                        if !matches!(rd.resolve(op)?, "+" | "-" | "*") {
                             let head = ast::Term::Var(ast::VarPath { quals: Vec::new(), name: op.clone() });
                             let call = ast::Term::App(Box::new(head), vec![lhs.clone(), rhs.clone()], *span);
                             return term_to_iterm_with(&call, sides, steps, rd);
@@ -16388,7 +16393,7 @@ impl Checker {
                     }
                     let mut acc = term_to_iterm_with(&terms[0], sides, steps, rd)?;
                     for (op, rhs) in ops.iter().zip(&terms[1..]) {
-                        let bin = match rd.resolve(&op.text, op.span)? {
+                        let bin = match rd.resolve(op)? {
                             "+" => crate::types::IdxOp::Add,
                             "-" => crate::types::IdxOp::Sub,
                             "*" => crate::types::IdxOp::Mul,
@@ -16408,8 +16413,7 @@ impl Checker {
                     // bytes-len b`); the range that carrier gives it is a
                     // fact `cond_facts` states beside the guard reading it.
                     if args.len() == 1
-                        && matches!(name, "bytes-len" | "length" | "string-length" | "bytes-len-i64"
-                            | "len" | "len-i64")
+                        && matches!(name, "data/bytes.len" | "data/bytes.len-i64" | "data/list.length" | "data/string.length")
                     {
                         return Some(ITerm::App(
                             Box::new(ITerm::Fn("<builtin>.length".into())),
@@ -16422,8 +16426,8 @@ impl Checker {
                     if args.len() == 1
                         && matches!(
                             name,
-                            "nat-from-i64" | "nat-to-i64" | "nat-from-int" | "nat-to-int" | "int-to-i64" | "u32-to-nat"
-                            | "from-i64" | "to-i64" | "from-int" | "to-int"
+                            "data/nat.from-i64" | "data/nat.to-i64" | "data/nat.from-int" | "data/nat.to-int"
+                                | "data/int.to-i64" | "u32-to-nat"
                         )
                     {
                         return term_to_iterm_with(&args[0], sides, steps, rd);
@@ -16491,9 +16495,9 @@ impl Checker {
                         Some(crate::types::IdxOp::Sub)
                     } else {
                         match name {
-                            "+" | "nat-add" | "int-add" | "add" => Some(crate::types::IdxOp::Add),
-                            "-" | "nat-sub" | "int-sub" | "sub" => Some(crate::types::IdxOp::Sub),
-                            "*" | "nat-mul" | "mul" => Some(crate::types::IdxOp::Mul),
+                            "+" | "data/nat.add" | "data/int.add" => Some(crate::types::IdxOp::Add),
+                            "-" | "data/nat.sub" | "data/int.sub" => Some(crate::types::IdxOp::Sub),
+                            "*" | "data/nat.mul" => Some(crate::types::IdxOp::Mul),
                             _ if name.starts_with("wrapping-add-") => Some(crate::types::IdxOp::Add),
                             _ if name.starts_with("wrapping-mul-") => Some(crate::types::IdxOp::Mul),
                             _ => None,
@@ -16671,7 +16675,7 @@ impl Checker {
                 "wrapping-shr-u16" | "shr-u16" => shift_lit(15),
                 "wrapping-shr-u8" | "shr-u8" => shift_lit(7),
                 "wrapping-shr-usize" => shift_lit(30),
-                "nat-div" | "div" | "div-u64" | "raw-div-u64" | "div-u32" | "raw-div-u32"
+                "data/nat.div" | "div-u64" | "raw-div-u64" | "div-u32" | "raw-div-u32"
                 | "div-u16" | "raw-div-u16" | "div-u8" | "raw-div-u8" | "div-usize" | "/" => {
                     literal(rhs)
                 }
@@ -16728,7 +16732,7 @@ impl Checker {
                 return None;
             }
             let checker = rd.checker;
-            let (target_mod, target_name) = match checker.resolve_call_head(rd.module, name) {
+            let (target_mod, target_name) = match checker.resolve_unqualified_head(rd.module, name) {
                 Some(v) if matches!(v.kind, crate::check::ValueKind::TopFn) => (v.module, v.name),
                 _ => (rd.module.to_string(), name.to_string()),
             };
@@ -16895,7 +16899,7 @@ impl Checker {
         fn exact_comparison(t: &ast::Term, sides: &mut Vec<PTerm>, rd: Rd<'_>) -> Option<PTerm> {
             let (name, lhs, rhs) = match t {
                 ast::Term::Infix(terms, ops, _) if terms.len() == 2 && ops.len() == 1 => {
-                    (rd.resolve(&ops[0].text, ops[0].span)?, &terms[0], &terms[1])
+                    (rd.resolve(&ops[0])?, &terms[0], &terms[1])
                 }
                 ast::Term::App(f, args, _) if args.len() == 2 => {
                     let ast::Term::Var(p) = f.as_ref() else { return None };
@@ -16961,7 +16965,7 @@ impl Checker {
                             Box::new(term_to_pterm(&terms[1], rd)?),
                         ));
                     }
-                    let name = rd.resolve(op, ops[0].span)?;
+                    let name = rd.resolve(&ops[0])?;
                     relation(name, term_to_iterm(&terms[0], rd)?, term_to_iterm(&terms[1], rd)?)
                 }
                 ast::Term::App(f, args, _) => {
@@ -17211,7 +17215,7 @@ impl Checker {
             match t {
                 ast::Term::App(f, args, _) => {
                     if let ast::Term::Var(p) = f.as_ref() {
-                        if args.len() == 1 && matches!(rd.vocab(p), Some("bytes-len-i64" | "len-i64")) {
+                        if args.len() == 1 && rd.vocab(p) == Some("data/bytes.len-i64") {
                             if let Some(x) = term_to_iterm(&args[0], rd) {
                                 out.push(PTerm::Cmp(
                                     IdxCmp::Le,
@@ -21353,7 +21357,7 @@ impl Checker {
                                         }
                                     }
                                     Err(_) => {
-                                        let facts = collect_termination_facts(&module, name, eqs, &|head, site| self.termination_vocab(&module, head, Some(site)));
+                                        let facts = collect_termination_facts(&module, name, eqs, &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)));
                                         let display = format!("{module}.{name}");
                                         let fallback_ok = structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                             || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
@@ -21443,7 +21447,7 @@ impl Checker {
                                 )?;
                             }
                             Err(err) => {
-                                let facts = collect_termination_facts(&module, name, eqs, &|head, site| self.termination_vocab(&module, head, Some(site)));
+                                let facts = collect_termination_facts(&module, name, eqs, &|quals, head, site| self.termination_vocab(&module, quals, head, Some(site)));
                                 let display = format!("{module}.{name}");
                                 let fallback_ok = structural_proof_for(eqs, &doms_safety, &facts, eqs[0].span).is_some()
                                     || sct_termination_proof_for(eqs, &doms_safety, &facts, &display).is_ok()
@@ -25390,17 +25394,18 @@ impl Checker {
         // home definition, so the split's module layout is invisible
         // here.
         let aliases: [(&str, &str, &str); 9] = [
-            ("U32", "zero", "zero-u32"),
-            ("U32", "wrapping-add", "wrapping-add-u32"),
-            ("Vec", "stream", "vec-stream"),
-            ("Stream", "fold", "prod-fold"),
-            ("Stream", "map", "prod-map"),
-            ("Scalar", "sum-wrap32", "scalar-sum-wrap32"),
-            ("Simd", "sum-wrap32", "simd-sum-wrap32"),
-            ("Target", "detect-vec-u32", "detect-vec-u32"),
-            ("SumProofs", "scalar-to-simd", "scalar-to-simd"),
+            ("U32", "zero", "data/machine.zero-u32"),
+            ("U32", "wrapping-add", "prim/machine.wrapping-add-u32"),
+            ("Vec", "stream", "data/producer.vec-stream"),
+            ("Stream", "fold", "data/producer.prod-fold"),
+            ("Stream", "map", "data/producer.prod-map"),
+            ("Scalar", "sum-wrap32", "data/producer.scalar-sum-wrap32"),
+            ("Simd", "sum-wrap32", "data/target.simd-wrap32"),
+            ("Target", "detect-vec-u32", "data/target.detect-u32"),
+            ("SumProofs", "scalar-to-simd", "data/target.scalar-to-simd"),
         ];
-        for (qm, qn, n) in aliases {
+        for (qm, qn, identity) in aliases {
+            let n = crate::known::split_identity(identity).1;
             let hit = self
                 .surface_def(&self.prelude_module.clone(), n)
                 .and_then(|d| self.qualified.get(&(d.module.clone(), d.name.clone())).cloned());
@@ -32159,11 +32164,11 @@ struct FactWalk<'a> {
     eq: usize,
     foreign: &'a ForeignMarks,
     constructor_allocations: &'a [(ast::SyntaxNode, bool)],
-    /// The meaning of an unqualified head, by the definition it resolves to
+    /// The meaning of a head, by the definition it resolves to
     /// (`Checker::termination_vocab`): the size changes and positivity
     /// guards below are read only from the base library's definitions, so a
     /// module's own `nat-sub` or `not` is an ordinary function.
-    vocab: &'a dyn Fn(&str, ast::Span) -> Option<&'static str>,
+    vocab: Vocab<'a>,
     facts: &'a mut BodyFacts,
 }
 
@@ -32404,15 +32409,15 @@ impl<'a> FactWalk<'a> {
         match Self::unwrap_ast_value(t) {
             ast::Term::App(f, args, _) if args.len() == 2 => {
                 if let ast::Term::Var(p) = &**f {
-                    if p.quals.is_empty() && !self.in_scope(&p.name.text) {
-                        return Some(((self.vocab)(&p.name.text, p.span())?, &args[0], &args[1]));
+                    if !(p.quals.is_empty() && self.in_scope(&p.name.text)) {
+                        return Some(((self.vocab)(&p.quals, &p.name, p.span())?, &args[0], &args[1]));
                     }
                 }
                 None
             }
             ast::Term::Infix(terms, ops, _) if terms.len() == 2 && ops.len() == 1 => {
                 let op = ops[0].text.as_str();
-                let name = if matches!(op, "&&" | "||") { op } else { (self.vocab)(op, ops[0].span)? };
+                let name = if matches!(op, "&&" | "||") { op } else { (self.vocab)(&[], &ops[0], ops[0].span)? };
                 Some((name, &terms[0], &terms[1]))
             }
             _ => None,
@@ -32425,7 +32430,7 @@ impl<'a> FactWalk<'a> {
         if let ast::Term::App(f, args, _) = c {
             if args.len() == 1 {
                 if let ast::Term::Var(p) = &**f {
-                    if p.quals.is_empty() && !self.in_scope(&p.name.text) && (self.vocab)(&p.name.text, p.span()) == Some("not") {
+                    if !(p.quals.is_empty() && self.in_scope(&p.name.text)) && (self.vocab)(&p.quals, &p.name, p.span()) == Some("not") {
                         let (t, f) = self.extract_ast_pos_guards(&args[0]);
                         return (f, t);
                     }
@@ -32504,7 +32509,7 @@ impl<'a> FactWalk<'a> {
         }
         if let Some((op, lhs, rhs)) = self.ast_binop(u) {
             match op {
-                "-" | "nat-sub" | "sub" => {
+                "-" | "data/nat.sub" => {
                     if let Some(v) = Self::ast_var_name(lhs) {
                         if let Some((src, _)) = self.chain_origin(v) {
                             let rhs_pos = Self::ast_int_lit(rhs).is_some_and(|k| k >= 1)
@@ -32518,7 +32523,7 @@ impl<'a> FactWalk<'a> {
                         }
                     }
                 }
-                "/" | "nat-div" | "div" => {
+                "/" | "data/nat.div" => {
                     if let Some(v) = Self::ast_var_name(lhs) {
                         if let Some((src, _)) = self.chain_origin(v) {
                             if let Some(d) = Self::ast_int_lit(rhs) {
@@ -32532,7 +32537,7 @@ impl<'a> FactWalk<'a> {
                         }
                     }
                 }
-                "%" | "nat-rem" | "rem" => {
+                "%" | "data/nat.rem" => {
                     if let Some(v) = Self::ast_var_name(rhs) {
                         if let Some((src, _)) = self.chain_origin(v) {
                             out.push((src, dst, crate::sct::SizeRel::Lt, true));
@@ -32560,7 +32565,7 @@ impl<'a> FactWalk<'a> {
             // parameter's value at this very position.
             _ => {
                 if let Some((op, lhs, rhs)) = self.ast_binop(u) {
-                    let step = matches!(op, "-" | "nat-sub" | "sub");
+                    let step = matches!(op, "-" | "data/nat.sub");
                     let base = Self::ast_var_name(lhs).is_some_and(|v| {
                         !self.in_scope(v) && self.arg_names.get(pos).and_then(|o| o.as_deref()) == Some(v)
                     });
@@ -33172,6 +33177,25 @@ fn collect_pat_names(p: &ast::Pat, out: &mut Vec<String>) {
     }
 }
 
+/// The meaning of a call head (its qualifiers, its name and its site) in the
+/// base library's arithmetic vocabulary (`Checker::termination_vocab`).
+type Vocab<'a> = &'a dyn Fn(&[ast::Name], &ast::Name, ast::Span) -> Option<&'static str>;
+
+/// What a call head does to the heap, as far as the allocation checks know it
+/// without an annotation (`Checker::base_alloc_effect`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseAlloc {
+    Never,
+    Always,
+    /// A copy-on-write update: it reuses its first argument when that is
+    /// unique, and the index is that of the callback it runs in place.
+    InPlace(Option<usize>),
+    /// Any other definition: its own assertion decides.
+    Ordinary,
+}
+
+type BaseAllocs<'a> = &'a dyn Fn(&ast::VarPath) -> Option<BaseAlloc>;
+
 /// Collect one definition's body facts from its equations (attribute
 /// annotations specification section 10).
 fn collect_body_facts(
@@ -33181,9 +33205,10 @@ fn collect_body_facts(
     param_mults: &[Mult],
     foreign: &ForeignMarks,
     constructor_allocations: &[(ast::SyntaxNode, bool)],
-    vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
+    vocab: Vocab<'_>,
+    base_allocs: BaseAllocs<'_>,
 ) -> BodyFacts {
-    collect_body_facts_inner(self_mod, self_name, eqs, param_mults, foreign, constructor_allocations, vocab, true)
+    collect_body_facts_inner(self_mod, self_name, eqs, param_mults, foreign, constructor_allocations, vocab, Some(base_allocs))
 }
 
 /// Collect only termination/self-call facts from equations without scanning
@@ -33192,10 +33217,10 @@ fn collect_termination_facts(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
-    vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
+    vocab: Vocab<'_>,
 ) -> BodyFacts {
     let empty = ForeignMarks::default();
-    collect_body_facts_inner(self_mod, self_name, eqs, &[], &empty, &[], vocab, false)
+    collect_body_facts_inner(self_mod, self_name, eqs, &[], &empty, &[], vocab, None)
 }
 
 fn collect_body_facts_inner(
@@ -33205,8 +33230,8 @@ fn collect_body_facts_inner(
     param_mults: &[Mult],
     foreign: &ForeignMarks,
     constructor_allocations: &[(ast::SyntaxNode, bool)],
-    vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
-    compute_alloc: bool,
+    vocab: Vocab<'_>,
+    base_allocs: Option<BaseAllocs<'_>>,
 ) -> BodyFacts {
     let mut facts = BodyFacts::default();
     for (i, e) in eqs.iter().enumerate() {
@@ -33253,155 +33278,29 @@ fn collect_body_facts_inner(
     if facts.max_line >= facts.min_line && facts.min_line > 0 {
         facts.body_lines = (facts.max_line - facts.min_line + 1) as u64;
     }
-    if compute_alloc {
-        facts.alloc_expr = Some(build_alloc_expr(self_mod, self_name, eqs, param_mults, foreign));
-        let (fip_node, direct_reused) = build_fip_node(self_mod, self_name, eqs, param_mults, foreign);
+    if let Some(base_allocs) = base_allocs {
+        facts.alloc_expr = Some(build_alloc_expr(self_mod, self_name, eqs, param_mults, foreign, base_allocs));
+        let (fip_node, direct_reused) = build_fip_node(self_mod, self_name, eqs, param_mults, foreign, base_allocs);
         facts.fip_node = Some(fip_node);
         facts.direct_reused_params = direct_reused;
     }
     facts
 }
 
-/// Builtin / prelude pure scalar and non-allocating operations that perform
-/// zero heap allocations.
-fn is_zero_alloc_builtin(name: &str) -> bool {
+/// Operators and compiler words that perform no heap allocation. Library
+/// functions are known by their definitions (`Checker::base_alloc_effect`).
+fn is_zero_alloc_word(name: &str) -> bool {
     matches!(
         name,
-        "+" | "-"
-            | "*"
-            | "/"
-            | "%"
-            | "=="
-            | "/="
-            | "!="
-            | "<"
-            | "<="
-            | ">"
-            | ">="
-            | "&&"
-            | "||"
-            | "not"
-            | "negate"
-            | "abs"
-            | "min"
-            | "max"
-            | "div"
-            | "mod"
-            | "rem"
-            | "compare"
-            | "decide"
-            | "array-length"
-            | "array-get"
-            | "arraylist-length"
-            | "arraylist-is-empty"
-            | "arraylist-get"
-            | "vector-length"
-            | "vector-is-empty"
-            | "vector-get"
-            | "slots-len"
-            | "slots-read"
-            | "slots-write"
-            | "slots-take"
-            | "slots-prefetch"
-            | "ignore"
-            | "id"
-            | "const"
-            | "fst"
-            | "snd"
-            | "forget"
-            | "narrow"
-            | "withLocal"
-            | "with-local"
-            | "copyOut"
-            | "copy-out"
-            | "mutRead"
-            | "mut-read"
-            | "mutWrite"
-            | "mut-write"
-            | "read"
-            | "write"
-            | "nat-to-int"
-            | "int-to-nat"
-            | "nat-from-int"
-            | "int-from-nat"
-            | "nat-sub"
-            | "nat-cmp"
-            | "saturating-sub"
-            | "to-int"
-            | "from-int"
-            | "sub"
-            | "cmp"
-            | "wrapping-add-i64"
-            | "wrapping-sub-i64"
-            | "wrapping-mul-i64"
-            | "wrapping-add-i32"
-            | "wrapping-sub-i32"
-            | "wrapping-mul-i32"
-            | "wrapping-add-u64"
-            | "wrapping-sub-u64"
-            | "wrapping-mul-u64"
-            | "eq-i64"
-            | "lt-i64"
-            | "le-i64"
-            | "gt-i64"
-            | "ge-i64"
-            | "i64-to-int"
-            | "int-to-i64"
-            | "i32-to-int"
-            | "int-to-i32"
-            | "u8-to-int"
-            | "u64-to-int"
-            | "bit-and"
-            | "bit-or"
-            | "bit-xor"
-            | "shl"
-            | "shr"
-            | "f64-add"
-            | "f64-sub"
-            | "f64-mul"
-            | "f64-div"
-            | "f64-eq"
-            | "f64-lt"
-            | "bytes-len"
-            | "bytes-get"
-            | "bytes-set"
-            | "bytes-copy"
-            | "bytes-compare"
-            | "len"
-            | "get"
-            | "set"
-            | "copy-range"
-            | "compare"
-            | "array-len"
-            | "array-set"
-            | "char-code"
+        "+" | "-" | "*" | "/" | "%" | "==" | "/=" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+            | "decide" | "ignore" | "id" | "forget" | "narrow"
+            | "withLocal" | "with-local" | "copyOut" | "copy-out" | "mutRead" | "mut-read" | "mutWrite" | "mut-write"
     )
 }
 
-/// Known allocating runtime / prelude constructors & buffer builders.
-fn is_allocating_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "bytes-new"
-            | "bytesNew"
-            | "new"
-            | "array-new"
-            | "arrayNew"
-            | "array-replicate"
-            | "array-tabulate"
-            | "arrayTabulate"
-            | "string-concat"
-            | "stringConcat"
-            | "concat"
-            | "string-from-bytes"
-            | "string-to-bytes"
-            | "from-bytes"
-            | "to-bytes"
-            | "++"
-            | "<>"
-            | "cinch_alloc"
-            | "cinch_bytes_new"
-    )
+/// The operators that build a fresh value.
+fn is_allocating_operator(name: &str) -> bool {
+    matches!(name, "++" | "<>")
 }
 
 fn is_elided_ctor(name: &str, foreign: &ForeignMarks) -> bool {
@@ -33416,7 +33315,7 @@ fn alloc_expr_may_allocate(expr: &AllocExpr) -> bool {
         AllocExpr::Site { .. } | AllocExpr::AllocatingClosure { .. } => true,
         AllocExpr::Seq(xs) | AllocExpr::Branch(xs) => xs.iter().any(alloc_expr_may_allocate),
         AllocExpr::Call { callee, is_self, is_local_var, .. } => {
-            *is_self || *is_local_var || !is_zero_alloc_builtin(callee)
+            *is_self || *is_local_var || !is_zero_alloc_word(callee)
         }
     }
 }
@@ -33555,9 +33454,24 @@ struct AllocWalk<'a> {
     param_info: HashMap<String, (usize, bool)>,
     var_param_root: HashMap<String, usize>,
     foreign: &'a ForeignMarks,
+    base_allocs: BaseAllocs<'a>,
 }
 
 impl<'a> AllocWalk<'a> {
+    fn allocates(&self, p: &ast::VarPath) -> bool {
+        match (self.base_allocs)(p) {
+            Some(effect) => effect == BaseAlloc::Always,
+            None => is_allocating_operator(&p.name.text),
+        }
+    }
+
+    fn never_allocates(&self, p: &ast::VarPath) -> bool {
+        match (self.base_allocs)(p) {
+            Some(effect) => effect == BaseAlloc::Never,
+            None => is_zero_alloc_word(&p.name.text),
+        }
+    }
+
     fn is_local(&self, name: &str) -> bool {
         self.scopes.iter().any(|g| g.iter().any(|b| b == name))
     }
@@ -33828,7 +33742,7 @@ impl<'a> AllocWalk<'a> {
                                 what: format!("a foreign aggregate (the call to `{name}`)"),
                                 span,
                             });
-                        } else if !self.is_local(name) && is_allocating_builtin(name) {
+                        } else if !self.is_local(name) && self.allocates(p) {
                             seq.push(AllocExpr::Site {
                                 what: format!("the allocating operation `{name}`"),
                                 span,
@@ -33851,7 +33765,7 @@ impl<'a> AllocWalk<'a> {
                                 is_local_var: true,
                                 args: call_args,
                             });
-                        } else if !is_zero_alloc_builtin(name) {
+                        } else if !self.never_allocates(p) {
                             seq.push(AllocExpr::Call {
                                 callee: name.to_string(),
                                 quals: p.quals.iter().map(|q| q.text.clone()).collect(),
@@ -34021,12 +33935,12 @@ impl<'a> AllocWalk<'a> {
             ast::Term::Infix(terms, ops, _) => {
                 let mut seq: Vec<AllocExpr> = terms.iter().map(|x| self.walk_term(x)).collect();
                 for op in ops {
-                    if is_allocating_builtin(&op.text) {
+                    if is_allocating_operator(&op.text) {
                         seq.push(AllocExpr::Site {
                             what: format!("the allocating operator `{}`", op.text),
                             span: op.span,
                         });
-                    } else if !is_zero_alloc_builtin(&op.text) {
+                    } else if !is_zero_alloc_word(&op.text) {
                         seq.push(AllocExpr::Call {
                             callee: op.text.clone(),
                             quals: Vec::new(),
@@ -34208,6 +34122,7 @@ fn build_alloc_expr(
     eqs: &[&ast::Equation],
     param_mults: &[Mult],
     foreign: &ForeignMarks,
+    base_allocs: BaseAllocs<'_>,
 ) -> AllocExpr {
     let mut eq_nodes = Vec::new();
     for e in eqs {
@@ -34221,6 +34136,7 @@ fn build_alloc_expr(
             param_info: HashMap::new(),
             var_param_root: HashMap::new(),
             foreign,
+            base_allocs,
         };
         for (idx, p) in e.pats.iter().enumerate() {
             let is_linear = param_mults
@@ -34746,9 +34662,24 @@ struct FipWalk<'a> {
     /// Parameter indices directly destructured for reuse or passed to a COW op.
     direct_reused_params: std::collections::BTreeSet<usize>,
     foreign: &'a ForeignMarks,
+    base_allocs: BaseAllocs<'a>,
 }
 
 impl<'a> FipWalk<'a> {
+    fn allocates(&self, p: &ast::VarPath) -> bool {
+        match (self.base_allocs)(p) {
+            Some(effect) => effect == BaseAlloc::Always,
+            None => is_allocating_operator(&p.name.text),
+        }
+    }
+
+    fn never_allocates(&self, p: &ast::VarPath) -> bool {
+        match (self.base_allocs)(p) {
+            Some(effect) => effect == BaseAlloc::Never,
+            None => is_zero_alloc_word(&p.name.text),
+        }
+    }
+
     fn is_local(&self, name: &str) -> bool {
         self.scopes.iter().any(|g| g.iter().any(|b| b == name))
     }
@@ -34930,20 +34861,8 @@ impl<'a> FipWalk<'a> {
                         }
                     }
                     let cow_op = p.name.text.as_str();
-                    if !self.is_local(cow_op)
-                        && matches!(
-                            cow_op,
-                            "array-set"
-                                | "array-update-at"
-                                | "arraylist-set"
-                                | "arraylist-swap"
-                                | "arraylist-update-at"
-                                | "arraylist-with-mut"
-                                | "bytes-with-mut"
-                                | "vector-set"
-                                | "vector-update-at"
-                        )
-                        && !args.is_empty()
+                    let cow = if self.is_local(cow_op) || args.is_empty() { None } else { (self.base_allocs)(p) };
+                    if let Some(BaseAlloc::InPlace(cb_idx)) = cow
                     {
                         let aliased_arg = match &args[0] {
                             ast::Term::Var(vp)
@@ -34971,11 +34890,6 @@ impl<'a> FipWalk<'a> {
                                 span: p.span(),
                             });
                         }
-                        let cb_idx = match cow_op {
-                            "array-update-at" | "arraylist-update-at" | "vector-update-at" => Some(2),
-                            "arraylist-with-mut" | "bytes-with-mut" => Some(1),
-                            _ => None,
-                        };
                         for (idx, a) in args.iter().enumerate() {
                             if cb_idx == Some(idx) {
                                 if let ast::Term::Lam(pats, body, _) = a {
@@ -35052,7 +34966,7 @@ impl<'a> FipWalk<'a> {
                                 what: format!("a foreign aggregate (the call to `{name}`)"),
                                 span,
                             });
-                        } else if !self.is_local(name) && is_allocating_builtin(name) {
+                        } else if !self.is_local(name) && self.allocates(p) {
                             seq.push(FipNode::ForbiddenAlloc {
                                 what: format!("the allocating operation `{name}`"),
                                 span,
@@ -35077,7 +34991,7 @@ impl<'a> FipWalk<'a> {
                                 args: call_args,
                                 arg_roots,
                             });
-                        } else if !is_zero_alloc_builtin(name) {
+                        } else if !self.never_allocates(p) {
                             seq.push(FipNode::Call {
                                 callee: name.to_string(),
                                 quals: p.quals.iter().map(|q| q.text.clone()).collect(),
@@ -35318,12 +35232,12 @@ impl<'a> FipWalk<'a> {
             ast::Term::Infix(terms, ops, _) => {
                 let mut seq: Vec<FipNode> = terms.iter().map(|x| self.walk_term(x)).collect();
                 for op in ops {
-                    if is_allocating_builtin(&op.text) {
+                    if is_allocating_operator(&op.text) {
                         seq.push(FipNode::ForbiddenAlloc {
                             what: format!("the allocating operator `{}`", op.text),
                             span: op.span,
                         });
-                    } else if !is_zero_alloc_builtin(&op.text) {
+                    } else if !is_zero_alloc_word(&op.text) {
                         seq.push(FipNode::Call {
                             callee: op.text.clone(),
                             quals: Vec::new(),
@@ -35454,6 +35368,7 @@ fn build_fip_node(
     eqs: &[&ast::Equation],
     param_mults: &[Mult],
     foreign: &ForeignMarks,
+    base_allocs: BaseAllocs<'_>,
 ) -> (FipNode, Vec<usize>) {
     let mut branches = Vec::new();
     let mut direct_reused = std::collections::BTreeSet::new();
@@ -35469,6 +35384,7 @@ fn build_fip_node(
             var_param_root: HashMap::new(),
             direct_reused_params: std::collections::BTreeSet::new(),
             foreign,
+            base_allocs,
         };
         let mut earned = Vec::new();
         for (idx, p) in e.pats.iter().enumerate() {
@@ -36596,6 +36512,62 @@ fn sct_termination_proof_for(
 }
 
 impl Checker {
+    /// The heap effect of the definition a call head names. The library's
+    /// functions have common names (`get`, `new`), so the tables hold whole
+    /// identities. A head that names no definition is a compiler word.
+    fn base_alloc_effect(&self, module: &str, path: &ast::VarPath) -> Option<BaseAlloc> {
+        const NEVER: &[&str] = &[
+            "data/bool.not", "algebra/arithmetic.negate", "data/compare.compare",
+            "function/combinators.const", "function/combinators.fst", "function/combinators.snd",
+            "data/nat.to-int", "data/nat.from-int", "data/nat.sub", "data/nat.cmp", "data/nat.div", "data/nat.rem",
+            "data/nat.saturating-sub",
+            "data/int.to-i64", "data/int.div", "data/int.rem",
+            "data/bytes.len", "data/bytes.get", "data/bytes.set", "data/bytes.compare",
+            "data/string.compare",
+            "data/char.code",
+            "algebra/bits.and", "algebra/bits.or", "algebra/bits.xor", "algebra/bits.not",
+            "prim/machine.wrapping-add-i64", "prim/machine.wrapping-sub-i64", "prim/machine.wrapping-mul-i64",
+            "prim/machine.wrapping-add-i32", "prim/machine.wrapping-sub-i32", "prim/machine.wrapping-mul-i32",
+            "prim/machine.wrapping-add-u64", "prim/machine.wrapping-sub-u64", "prim/machine.wrapping-mul-u64",
+            "prim/machine.eq-i64", "prim/machine.lt-i64", "prim/machine.le-i64", "prim/machine.gt-i64", "prim/machine.ge-i64",
+            "data/array.array-length", "data/array.array-get",
+            "data/array-list.arraylist-length", "data/array-list.arraylist-is-empty", "data/array-list.arraylist-get",
+            "data/vector.vector-length", "data/vector.vector-is-empty", "data/vector.vector-get",
+        ];
+        const ALWAYS: &[&str] = &[
+            "data/bytes.new",
+            "data/string.concat", "data/string.from-bytes", "data/string.to-bytes",
+            "data/array.array-replicate", "data/array.array-tabulate",
+        ];
+        const IN_PLACE: &[(&str, Option<usize>)] = &[
+            ("data/array.array-set", None),
+            ("data/array/edit.array-update-at", Some(2)),
+            ("data/array-list.arraylist-set", None),
+            ("data/array-list.arraylist-swap", None),
+            ("data/array-list.arraylist-update-at", Some(2)),
+            ("data/array-list.arraylist-with-mut", Some(1)),
+            ("data/mutable/bytes.bytes-with-mut", Some(1)),
+            ("data/vector.vector-set", None),
+            ("data/vector.vector-update-at", Some(2)),
+        ];
+        let value = self.resolve_call_head(module, &path.quals, &path.name)?;
+        let is = |id: &&str| crate::known::is_definition(id, &value.module, &value.name);
+        // Every container declares its own private slot primitives, so those
+        // are known by the primitive and not by a home.
+        if matches!(value.kind, ValueKind::Prim(PrimOp::Slots { op: crate::slots::SlotOp::Len | crate::slots::SlotOp::Read | crate::slots::SlotOp::Write | crate::slots::SlotOp::Take | crate::slots::SlotOp::Prefetch, .. })) || NEVER.iter().any(is) {
+            return Some(BaseAlloc::Never);
+        }
+        if ALWAYS.iter().any(is) {
+            return Some(BaseAlloc::Always);
+        }
+        if let Some((_, callback)) = IN_PLACE.iter().find(|(id, _)| is(id)) {
+            return Some(BaseAlloc::InPlace(*callback));
+        }
+        // The base library's own words (`+`, `ignore`) still mean what the
+        // word tables say; a module's own function of that name does not.
+        (!crate::driver::is_prelude_module(&value.module)).then_some(BaseAlloc::Ordinary)
+    }
+
     /// The foreign bindings of the collected modules (the `#[no-raw-ptr]`
     /// and foreign-aggregate marks the body walker reads).
     fn foreign_marks(&self) -> ForeignMarks {
@@ -37245,7 +37217,9 @@ impl Checker {
         let display = format!("{module}.{name}");
         let exported = self.surface_value(module, name);
         let marks = self.foreign_marks();
-        let mut facts = collect_body_facts(module, name, eqs, param_mults, &marks, &self.cur_constructor_allocations, &|head, site| self.termination_vocab(module, head, Some(site)));
+        let mut facts = collect_body_facts(module, name, eqs, param_mults, &marks, &self.cur_constructor_allocations,
+            &|quals, head, site| self.termination_vocab(module, quals, head, Some(site)),
+            &|path| self.base_alloc_effect(module, path));
         facts.runtime_decides = std::mem::take(&mut self.cur_runtime_decides);
 
         // Opaque types of the signature (the `#[no-raw-ptr]` rule).
@@ -38169,7 +38143,7 @@ fn eval_alloc_bound(
                     }
                 }
             }
-            if is_zero_alloc_builtin(callee) {
+            if is_zero_alloc_word(callee) {
                 return Ok((0, None));
             }
             Err(Error::at(
@@ -38385,7 +38359,7 @@ fn verify_fip_node(
                     return Ok(());
                 }
             }
-            if is_zero_alloc_builtin(callee) {
+            if is_zero_alloc_word(callee) {
                 return Ok(());
             }
             Err(Error::at(
@@ -50592,7 +50566,7 @@ impl Checker {
                                     Some(v) => big_value(Big::from_i64(v as i64), true),
                                     None => {
                                         return Err(Error::plain(
-                                            "compiler bug: `bytesGet` out of bounds at compile time (every index carries evidence that it is below `bytes-len b`)",
+                                            "compiler bug: `bytesGet` out of bounds at compile time (every index carries evidence that it is below `len b`)",
                                         ))
                                     }
                                 }
@@ -50627,7 +50601,7 @@ impl Checker {
                         };
                         let Some(slot) = slot else {
                             return Err(Error::plain(
-                                "compiler bug: `bytesSet` out of bounds at compile time (every index carries evidence that it is below `bytes-len b`)",
+                                "compiler bug: `bytesSet` out of bounds at compile time (every index carries evidence that it is below `len b`)",
                             ));
                         };
                         *slot = byte;
@@ -51825,6 +51799,9 @@ impl Checker {
                 name: ast::Name::new(n, sp),
             })
         };
+        // The generated bodies name base library definitions whatever the
+        // module under derivation has in scope.
+        let lib = |identity: &str| self.resolved_prelude_value(identity, sp).map(ast::Term::Var);
         let app = |f: ast::Term, args: Vec<ast::Term>| ast::Term::App(Box::new(f), args, sp);
         let int = |n: u64| ast::Term::Int(n.to_string(), sp);
         let proj = |base: ast::Term, f: &str| {
@@ -51894,7 +51871,7 @@ impl Checker {
             let buf = ast::Name::new("buf", sp);
             let mut binds = vec![ast::LocalDecl::Bind {
                 pat: ast::Pat::Var(buf.clone(), sp),
-                body: app(var("new"), vec![int(offset)]),
+                body: app(lib("data/bytes.new")?, vec![int(offset)]),
                 span: sp,
             }];
             for (fname, off, size, is_bool) in &cols {
@@ -51918,7 +51895,7 @@ impl Checker {
                     };
                     binds.push(ast::LocalDecl::Bind {
                         pat: ast::Pat::Wild(sp),
-                        body: app(var("set"), vec![var("buf"), int(off + k), byte_val]),
+                        body: app(lib("data/bytes.set")?, vec![var("buf"), int(off + k), byte_val]),
                         span: sp,
                     });
                 }
@@ -51950,7 +51927,7 @@ impl Checker {
                 let v = if *is_bool {
                     ast::Term::If {
                         cond: Box::new(app(var("=="), vec![
-                            app(var("to-i64"), vec![app(var("get"), vec![var("b"), int(*off)])]),
+                            app(lib("data/nat.to-i64")?, vec![app(lib("data/bytes.get")?, vec![var("b"), int(*off)])]),
                             int(1),
                         ])),
                         then: Box::new(con("True")),
@@ -51963,8 +51940,8 @@ impl Checker {
                 } else {
                     let mut acc = int(0);
                     for k in 0..*size {
-                        let byte = app(var("to-i64"), vec![
-                            app(var("get"), vec![var("b"), int(off + k)]),
+                        let byte = app(lib("data/nat.to-i64")?, vec![
+                            app(lib("data/bytes.get")?, vec![var("b"), int(off + k)]),
                         ]);
                         let shifted = app(var("wrapping-shl-i64"), vec![byte, int(k * 8)]);
                         acc = app(var("wrapping-add-i64"), vec![acc, shifted]);
@@ -51986,7 +51963,7 @@ impl Checker {
             let some = app(con("Some"), vec![record]);
             let body = ast::Term::If {
                 cond: Box::new(app(var("=="), vec![
-                    app(var("len"), vec![var("b")]),
+                    app(lib("data/bytes.len")?, vec![var("b")]),
                     int(offset),
                 ])),
                 then: Box::new(some),
@@ -65480,7 +65457,7 @@ mod draft_03_m1_2d_tests {
         // (c) Dep plugin rule FIRST + App rule SECOND using `decl/here` => `bridge_mod` attributes `decl/here` to app, NOT plugin!
         let plugin_diag_first = "\
 meta rule warn-first = do
-  m <- meta/modules { path = module-path \"app\" }
+  m <- meta/modules { path = path \"app\" }
   warn-at m \"plugin-note\" \"note from plugin\"
 ";
         let app_here_second = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_3");
@@ -65667,7 +65644,7 @@ meta rule world-lint = do
     fn m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected() {
         let sneak_src = "\
 scoped meta rule sneak-diag = do
-  m <- meta/modules { path = module-path \"app/main\" }
+  m <- meta/modules { path = path \"app/main\" }
   warn-at m \"sneak-code\" \"injected without meta_plugins or deriving\"
 ";
         let app_src = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected");

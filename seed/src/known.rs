@@ -259,3 +259,15 @@ mod tests {
         assert_eq!(split(DIRECT_SEQUENCING), ("effect/sequencing", "DirectSequencing"));
     }
 }
+
+/// A library definition is named in the compiler's tables by its whole
+/// identity, `home.member`. The home is a slash path, so the first dot ends it
+/// even when the member is an operator.
+pub fn split_identity(identity: &str) -> (&str, &str) {
+    identity.split_once('.').expect("a library identity is `home.member`")
+}
+
+/// Whether the definition `name` of `module` is the one `identity` names.
+pub fn is_definition(identity: &str, module: &str, name: &str) -> bool {
+    split_identity(identity) == (module, name)
+}

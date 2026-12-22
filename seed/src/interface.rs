@@ -2414,8 +2414,8 @@ impl Iface {
             });
             let descriptor = foreign.last().unwrap();
             if descriptor.external == "cinch.compiler.core-value"
-                && (get("module")?.as_str()? != "effect/test/mutate"
-                    || descriptor.symbol != "core-value" || descriptor.kind != "intrinsic"
+                && (!crate::known::is_definition("effect/test/mutate.core-value", get("module")?.as_str()?, &descriptor.symbol)
+                    || descriptor.kind != "intrinsic"
                     || descriptor.abi != "ccall" || !descriptor.effects.is_empty() || !descriptor.params.is_empty())
             {
                 return Err(ParseError("core-value intrinsic has an invalid defining descriptor".into()));

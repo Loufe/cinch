@@ -718,6 +718,9 @@ fn method_site(s: &Scheme, ptys: &[Ty]) -> Option<(String, Vec<Ty>)> {
     Some((class.class.clone(), own))
 }
 
+/// The counts of a `String`: they read its length, never its bytes.
+const STRING_COUNTS: [&str; 3] = ["data/string.length", "data/string.byte-length", "data/string.byte-length-i64"];
+
 impl Checker {
     fn resolution_instances(&self) -> &[InstanceInfo] {
         self.declaration_seed.as_deref().map_or(&self.instance_list, |seed| &seed.instances)
@@ -11570,9 +11573,7 @@ impl Checker {
         let immutable_measure = name == Some(BYTE_LENGTH_INDEX)
             || value.is_some_and(|value| matches!(value.kind,
                 ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64 | BytesOp::Data)))
-                || (value.module == "data/string" && matches!(value.name.as_str(),
-                    "string-length" | "string-byte-length" | "string-byte-length-i64"
-                        | "length" | "byte-length" | "byte-length-i64")));
+                || STRING_COUNTS.iter().any(|id| crate::known::is_definition(id, &value.module, &value.name)));
         if immutable_measure { return false; }
         let takes_bytes = value.is_some_and(|value| {
             let mut ty = &value.scheme.ty;
@@ -16992,7 +16993,8 @@ impl Checker {
         out
     }
 
-    fn lookup_home_value(&self, module: &str, name: &str) -> Result<ValueInfo> {
+    fn lookup_home_value(&self, identity: &str) -> Result<ValueInfo> {
+        let (module, name) = crate::known::split_identity(identity);
         self.values
             .get(name)
             .and_then(|vs| vs.iter().find(|v| v.module == module))
@@ -20608,6 +20610,16 @@ impl Checker {
         empty && cons
     }
 
+    /// Whether an index operand is a `String`. `data/string` defines its own
+    /// `length`, so there the word is that function and not the baked
+    /// measure, which counts bytes or a list spine.
+    fn length_operand_is_string(&self, inference: &mut IndexInference, argument: &ast::Type, vars: &[String]) -> Result<bool> {
+        let Some(carrier) = self.captured_index_carrier_in(inference, argument, vars, None)? else { return Ok(false) };
+        let carrier = inference.uni.zonk(&carrier);
+        let carrier = self.refine_base(&carrier).unwrap_or(carrier);
+        Ok(matches!(&carrier, Ty::Adt(name, _) if name == crate::known::STRING))
+    }
+
     #[crate::grows_stack]
     fn builtin_length_domain_in(&self, inference: &mut IndexInference, argument: &ast::Type, vars: &[String]) -> Result<Option<Ty>> {
         let Some(carrier) = self.captured_index_carrier_in(inference, argument, vars, None)? else { return Ok(None) };
@@ -20615,7 +20627,7 @@ impl Checker {
         let carrier = self.refine_base(&carrier).unwrap_or(carrier);
         let supported = self.length_measure_carrier(&carrier);
         if !supported {
-            return Ok(None);
+            return Err(Error::at(argument.span(), crate::diagnostic!("length index operand needs Bytes or a list-shaped carrier, got {}", carrier)));
         }
         Ok(Some(carrier))
     }
@@ -20763,6 +20775,7 @@ impl Checker {
         if matches!(head, ast::Type::Var(..)) && !args.is_empty()
             && (!vars.contains(&name.text) || name.local_binding().is_some() || name.scoped_reference().is_some() || name.resolved_binding().is_some()) {
             let carrier = match name.source_spelling() {
+                "length" if self.length_operand_is_string(inference, args[0], vars)? => None,
                 "length" => self.builtin_length_domain_in(inference, args[0], vars)?.map(|domain| Ty::fun(domain, Ty::Nat)),
                 "toNat" => {
                     let operand = self.captured_index_carrier_in(inference, args[0], vars, None)?;
@@ -20976,7 +20989,14 @@ impl Checker {
         let mut type_arguments = Vec::new();
         let mut dictionaries = Vec::new();
         let mut implicit_arguments = Vec::new();
-        let head = if matches!(name, "toNat" | "length") {
+        let string_length = match args.first() {
+            Some(argument) if name == "length" => {
+                let mut inference = IndexInference::new(&self.uni);
+                self.length_operand_is_string(&mut inference, argument, vars)?
+            }
+            _ => false,
+        };
+        let head = if matches!(name, "toNat" | "length") && !string_length {
             if name == "length" {
                 let domain = args.first().map(|argument| {
                     let mut inference = IndexInference::new(&self.uni);
@@ -22314,7 +22334,7 @@ impl Checker {
         args: &[ITerm],
         binder: &str,
     ) -> Option<PTerm> {
-        let value = self.resolve_call_head(module, callee)?;
+        let value = self.resolve_unqualified_head(module, callee)?;
         if !matches!(
             value.kind,
             ValueKind::TopFn | ValueKind::Prim(_) | ValueKind::Method { .. } | ValueKind::EffectOp { .. }
@@ -22367,7 +22387,7 @@ impl Checker {
     /// mutual cycle can be verified after checking has moved on to another
     /// module, whose scope says nothing about this one's, so there only the
     /// module's own definition of the name is read.
-    fn resolve_call_head(&self, module: &str, name: &str) -> Option<ValueInfo> {
+    fn resolve_unqualified_head(&self, module: &str, name: &str) -> Option<ValueInfo> {
         if module == self.current_module {
             self.lookup_value(None, name).ok()
         } else {
@@ -22375,7 +22395,34 @@ impl Checker {
         }
     }
 
-    /// The meaning the termination reader gives an unqualified call head
+    /// The same for a head as written, qualified or not. A qualifier is an
+    /// alias of the module being checked, so another module's reads as
+    /// nothing.
+    fn resolve_call_head(&self, module: &str, quals: &[ast::Name], name: &ast::Name) -> Option<ValueInfo> {
+        if let Some(binding) = name.resolved_binding() {
+            if binding.kind() != ast::RefKind::Value {
+                return None;
+            }
+            return self.qualified.get(&(binding.module().into(), binding.name().into())).cloned();
+        }
+        if quals.is_empty() {
+            return self.resolve_unqualified_head(module, &name.text);
+        }
+        if module != self.current_module {
+            return None;
+        }
+        let path = quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/");
+        self.lookup_value(Some(&path), &name.text).ok()
+    }
+
+    /// Whether an unqualified name in the module being checked is the
+    /// library definition `identity`.
+    fn names_definition(&self, name: &str, identity: &str) -> bool {
+        crate::known::split_identity(identity).1 == name
+            && self.lookup_value(None, name).is_ok_and(|value| crate::known::is_definition(identity, &value.module, &value.name))
+    }
+
+    /// The meaning the termination reader gives a call head
     /// in `module`, decided by the definition the head resolves to rather
     /// than by its spelling.
     ///
@@ -22384,7 +22431,7 @@ impl Checker {
     /// conversions are the identity, the comparisons state their relation
     /// and the stepping intrinsics are arithmetic under their side
     /// conditions. That meaning belongs to the base library's definitions,
-    /// not to their names. A module's own top-level `bytes-len-i64`, `not`
+    /// not to their names. A module's own top-level `len-i64`, `not`
     /// or `lt-any` shadows the prelude and is an ordinary function, and the
     /// base library itself has names that fit a spelling rule without the
     /// meaning (`fe-add` is field arithmetic, `nat-to-u32` saturates, the
@@ -22395,8 +22442,8 @@ impl Checker {
     /// re-exports. Either way the module must belong to the base package,
     /// so no user module can supply the meaning.
     ///
-    /// The result is the definition's own name, so a renamed import keeps
-    /// its meaning, except that `string-count-add` is defined as
+    /// The result identifies the definition, so a renamed or qualified import
+    /// keeps its meaning, except that `string-count-add` is defined as
     /// `wrapping-add-i64` and reads as it.
     ///
     /// A class method (`+`, `<`) means what the instance it dispatches
@@ -22408,17 +22455,8 @@ impl Checker {
     /// module's own instance, leaves it an ordinary function. A measure is
     /// written in arithmetic and never elaborated, so it is read with no
     /// site.
-    pub(crate) fn termination_vocab(&self, module: &str, name: &str, site: Option<ast::Span>) -> Option<&'static str> {
-        let value = self.resolve_call_head(module, name)?;
-        self.termination_vocab_value(module, &value, site)
-    }
-
-    pub(crate) fn termination_vocab_path(&self, module: &str, path: &ast::VarPath, site: Option<ast::Span>) -> Option<&'static str> {
-        let value = self.resolve_var(path, path.span()).ok()?;
-        self.termination_vocab_value(module, &value, site)
-    }
-
-    fn termination_vocab_value(&self, module: &str, value: &ValueInfo, site: Option<ast::Span>) -> Option<&'static str> {
+    pub(crate) fn termination_vocab(&self, module: &str, quals: &[ast::Name], name: &ast::Name, site: Option<ast::Span>) -> Option<&'static str> {
+        let value = self.resolve_call_head(module, quals, name)?;
         let (canonical, home) = Self::termination_vocab_home(&value.name, &value.module)?;
         let declared_at_home = value.module == home
             || (!self.prelude_default.is_empty() && value.module == self.prelude_default);
@@ -22965,7 +23003,7 @@ impl Checker {
     }
 
     pub(crate) fn call_result_type_raw(&self, module: &str, name: &str, nargs: usize) -> Option<Ty> {
-        let value = self.resolve_call_head(module, name)?;
+        let value = self.resolve_unqualified_head(module, name)?;
         let mut result = &value.scheme.ty;
         for _ in 0..nargs {
             match result {
@@ -22986,7 +23024,7 @@ impl Checker {
     /// that happens to bind the same names to other values would otherwise
     /// read the callee's promise about its arguments as one about its own.
     pub(crate) fn call_result_type_at(&self, module: &str, name: &str, actuals: &[ITerm]) -> Option<Ty> {
-        let value = self.resolve_call_head(module, name)?;
+        let value = self.resolve_unqualified_head(module, name)?;
         let mut result = &value.scheme.ty;
         let mut formals: Vec<(&str, &ITerm)> = Vec::new();
         for actual in actuals {
@@ -23016,7 +23054,7 @@ impl Checker {
         if !quals.is_empty() {
             return quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/") == module;
         }
-        match self.resolve_call_head(module, name) {
+        match self.resolve_unqualified_head(module, name) {
             Some(v) => v.module == module,
             None => true,
         }
@@ -23030,7 +23068,7 @@ impl Checker {
         };
         let last = ctor.segments.last()?.text.as_str();
         let value = if ctor.segments.len() == 1 {
-            self.resolve_call_head(module, last)?
+            self.resolve_unqualified_head(module, last)?
         } else {
             let q = ctor.segments[..ctor.segments.len() - 1]
                 .iter()
@@ -23077,75 +23115,70 @@ impl Checker {
     /// it. Names outside this table are ordinary functions to the reader,
     /// whatever they are called (see `termination_vocab`).
     fn termination_vocab_home(name: &str, module: &str) -> Option<(&'static str, &'static str)> {
-        const FIXED: &[(&str, &str, &str)] = &[
-            ("bytes-len", "len", "data/bytes"),
-            ("bytes-len-i64", "len-i64", "data/bytes"),
-            ("string-length", "length", "data/string"),
-            ("nat-from-i64", "from-i64", "data/nat"),
-            ("nat-to-i64", "to-i64", "data/nat"),
-            ("nat-from-int", "from-int", "data/nat"),
-            ("nat-to-int", "to-int", "data/nat"),
-            ("nat-add", "add", "data/nat"),
-            ("nat-sub", "sub", "data/nat"),
-            ("nat-mul", "mul", "data/nat"),
-            ("nat-div", "div", "data/nat"),
-            ("nat-rem", "rem", "data/nat"),
-            ("saturating-sub", "saturating-sub", "data/nat"),
-            ("saturating-sub-bounded", "saturating-sub-bounded", "data/nat"),
-            ("int-to-i64", "to-i64", "data/int"),
-            ("int-add", "add", "data/int"),
-            ("int-sub", "sub", "data/int"),
-            ("len", "len", "data/bytes"),
-            ("len-i64", "len-i64", "data/bytes"),
-            ("length", "length", "data/string"),
-            ("byte-length", "byte-length", "data/string"),
-            ("byte-length-i64", "byte-length-i64", "data/string"),
-            ("from-i64", "from-i64", "data/nat"),
-            ("to-i64", "to-i64", "data/nat"),
-            ("from-int", "from-int", "data/nat"),
-            ("to-int", "to-int", "data/nat"),
-            ("add", "add", "data/nat"),
-            ("sub", "sub", "data/nat"),
-            ("mul", "mul", "data/nat"),
-            ("div", "div", "data/nat"),
-            ("rem", "rem", "data/nat"),
-            ("to-i64", "to-i64", "data/int"),
-            ("add", "add", "data/int"),
-            ("sub", "sub", "data/int"),
-            ("u32-to-nat", "u32-to-nat", "data/machine"),
-            ("div-u64", "div-u64", "data/machine"),
-            ("div-u32", "div-u32", "data/machine"),
-            ("div-u16", "div-u16", "data/machine"),
-            ("div-u8", "div-u8", "data/machine"),
-            ("div-usize", "div-usize", "data/machine"),
-            ("raw-div-u64", "raw-div-u64", "prim/machine"),
-            ("raw-div-u32", "raw-div-u32", "prim/machine"),
-            ("raw-div-u16", "raw-div-u16", "prim/machine"),
-            ("raw-div-u8", "raw-div-u8", "prim/machine"),
-            ("wrapping-shr-u64", "wrapping-shr-u64", "prim/machine"),
-            ("wrapping-shr-u32", "wrapping-shr-u32", "prim/machine"),
-            ("wrapping-shr-u16", "wrapping-shr-u16", "prim/machine"),
-            ("wrapping-shr-u8", "wrapping-shr-u8", "prim/machine"),
-            ("wrapping-shr-usize", "wrapping-shr-usize", "data/machine"),
-            ("shr-u64", "shr-u64", "data/float"),
-            ("sub-sat-u64", "sub-sat-u64", "effect/test/property"),
-            ("not", "not", "data/bool"),
-            ("+", "+", "algebra/arithmetic"),
-            ("-", "-", "algebra/arithmetic"),
-            ("*", "*", "algebra/arithmetic"),
-            ("/", "/", "algebra/arithmetic"),
-            ("%", "%", "algebra/arithmetic"),
-            ("==", "==", "relation/eq"),
-            ("/=", "/=", "relation/eq"),
-            ("<", "<", "relation/ord"),
-            ("<=", "<=", "relation/ord"),
-            (">", ">", "relation/ord"),
-            (">=", ">=", "relation/ord"),        ];
+        // A definition and its meaning. A name that says what it does by
+        // itself (`wrapping-shr-u64`) is its own meaning; one that needs its
+        // module (`data/nat.sub`, `data/int.sub`) means its whole identity,
+        // so a reader of the vocabulary can never confuse two homes.
+        const FIXED: &[(&str, &str)] = &[
+            ("data/bytes.len", "data/bytes.len"),
+            ("data/bytes.len-i64", "data/bytes.len-i64"),
+            ("data/string.length", "data/string.length"),
+            ("data/list.length", "data/list.length"),
+            ("data/nat.from-i64", "data/nat.from-i64"),
+            ("data/nat.to-i64", "data/nat.to-i64"),
+            ("data/nat.from-int", "data/nat.from-int"),
+            ("data/nat.to-int", "data/nat.to-int"),
+            ("data/nat.add", "data/nat.add"),
+            ("data/nat.sub", "data/nat.sub"),
+            ("data/nat.mul", "data/nat.mul"),
+            ("data/nat.div", "data/nat.div"),
+            ("data/nat.rem", "data/nat.rem"),
+            ("data/nat.saturating-sub", "saturating-sub"),
+            ("data/nat.saturating-sub-bounded", "saturating-sub-bounded"),
+            ("data/int.to-i64", "data/int.to-i64"),
+            ("data/int.add", "data/int.add"),
+            ("data/int.sub", "data/int.sub"),
+            ("data/machine.u32-to-nat", "u32-to-nat"),
+            ("data/machine.div-u64", "div-u64"),
+            ("data/machine.div-u32", "div-u32"),
+            ("data/machine.div-u16", "div-u16"),
+            ("data/machine.div-u8", "div-u8"),
+            ("data/machine.div-usize", "div-usize"),
+            ("prim/machine.raw-div-u64", "raw-div-u64"),
+            ("prim/machine.raw-div-u32", "raw-div-u32"),
+            ("prim/machine.raw-div-u16", "raw-div-u16"),
+            ("prim/machine.raw-div-u8", "raw-div-u8"),
+            ("prim/machine.wrapping-shr-u64", "wrapping-shr-u64"),
+            ("prim/machine.wrapping-shr-u32", "wrapping-shr-u32"),
+            ("prim/machine.wrapping-shr-u16", "wrapping-shr-u16"),
+            ("prim/machine.wrapping-shr-u8", "wrapping-shr-u8"),
+            ("data/machine.wrapping-shr-usize", "wrapping-shr-usize"),
+            ("data/float.shr-u64", "shr-u64"),
+            ("effect/test/property.sub-sat-u64", "sub-sat-u64"),
+            ("data/bool.not", "not"),
+            ("algebra/arithmetic.+", "+"),
+            ("algebra/arithmetic.-", "-"),
+            ("algebra/arithmetic.*", "*"),
+            ("algebra/arithmetic./", "/"),
+            ("algebra/arithmetic.%", "%"),
+            ("relation/eq.==", "=="),
+            ("relation/eq./=", "/="),
+            ("relation/ord.<", "<"),
+            ("relation/ord.<=", "<="),
+            ("relation/ord.>", ">"),
+            ("relation/ord.>=", ">="),
+        ];
         if name == "string-count-add" {
             return Some(("wrapping-add-i64", "data/string"));
         }
-        if let Some(&(_, canonical, home)) = FIXED.iter().find(|(n, _, h)| *n == name && (*h == module || module.is_empty())) {
-            return Some((canonical, home));
+        if let Some(&(identity, meaning)) = FIXED.iter().find(|(id, _)| crate::known::is_definition(id, module, name)) {
+            return Some((meaning, crate::known::split_identity(identity).0));
+        }
+        // The base facade may declare the vocabulary itself, and its own
+        // `sub` does not say which carrier's it is.
+        let mut named = FIXED.iter().filter(|(id, _)| crate::known::split_identity(id).1 == name);
+        if let (Some(&(identity, meaning)), None) = (named.next(), named.next()) {
+            return Some((meaning, crate::known::split_identity(identity).0));
         }
         // The machine families: the stepping intrinsics and the
         // comparisons, one per scalar carrier, each carrier's family in
@@ -26180,10 +26213,9 @@ impl Checker {
                                 // vocabulary name, which is a function
                                 // applied to the argument rather than a
                                 // free value.
-                                let is_measure = matches!(
-                                    v.as_str(),
-                                    "length" | "toNat" | "bytes-len" | "byte-length" | "len"
-                                );
+                                let is_measure = matches!(v.as_str(), "length" | "toNat")
+                                    || self.names_definition(&v, "data/bytes.len")
+                                    || self.names_definition(&v, "data/string.byte-length");
                                 if v.is_empty()
                                     || is_measure
                                     || arg_binders.contains(&v)

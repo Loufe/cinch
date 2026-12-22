@@ -123,7 +123,7 @@ fn meta_nat(n: u128) -> Value {
 fn meta_dyn_constant(v: &crate::meta_tables::MetaValue, string_ctor: &str) -> Value {
     use crate::meta_tables::{MetaData, MetaValue};
     let ctor = |name: &str, tag: usize, fields: Vec<Value>| Value::Adt {
-        ctor: format!("data/reflect.{name}"),
+        ctor: name.to_string(),
         tag,
         fields,
     };
@@ -139,24 +139,24 @@ fn meta_dyn_constant(v: &crate::meta_tables::MetaValue, string_ctor: &str) -> Va
         )
     };
     match v {
-        MetaValue::Unit => ctor("DynUnit", 0, Vec::new()),
-        MetaValue::Bool(b) => ctor("DynBool", 1, vec![Value::Bool(*b)]),
-        MetaValue::Int(i) => ctor("DynInt", 2, vec![Value::Big { nat: false, digits: i.to_string() }]),
-        MetaValue::Nat(n) => ctor("DynNat", 3, vec![meta_nat(*n)]),
-        MetaValue::String(s) => ctor("DynString", 4, vec![string(s)]),
-        MetaValue::Symbol(s) => ctor("DynSymbol", 5, vec![Value::Sym(s.clone())]),
+        MetaValue::Unit => ctor("data/reflect.Unit", 0, Vec::new()),
+        MetaValue::Bool(b) => ctor("data/reflect.DynBool", 1, vec![Value::Bool(*b)]),
+        MetaValue::Int(i) => ctor("data/reflect.DynInt", 2, vec![Value::Big { nat: false, digits: i.to_string() }]),
+        MetaValue::Nat(n) => ctor("data/reflect.Nat", 3, vec![meta_nat(*n)]),
+        MetaValue::String(s) => ctor("data/reflect.DynString", 4, vec![string(s)]),
+        MetaValue::Symbol(s) => ctor("data/reflect.Symbol", 5, vec![Value::Sym(s.clone())]),
         MetaValue::Bytes(b) => {
-            ctor("DynBytes", 6, vec![Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(b.clone())))])
+            ctor("data/reflect.Bytes", 6, vec![Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(b.clone())))])
         }
         MetaValue::Option(inner) => {
             let items = inner.iter().map(|x| meta_dyn_constant(x, string_ctor)).collect();
-            ctor("DynList", 7, vec![list(items)])
+            ctor("data/reflect.List", 7, vec![list(items)])
         }
         MetaValue::List(xs) | MetaValue::Set(xs) | MetaValue::Tuple(xs) => {
-            ctor("DynList", 7, vec![list(xs.iter().map(|x| meta_dyn_constant(x, string_ctor)).collect())])
+            ctor("data/reflect.List", 7, vec![list(xs.iter().map(|x| meta_dyn_constant(x, string_ctor)).collect())])
         }
         MetaValue::Record { fields } => ctor(
-            "DynRecord",
+            "data/reflect.Record",
             8,
             vec![list(
                 fields
@@ -169,7 +169,7 @@ fn meta_dyn_constant(v: &crate::meta_tables::MetaValue, string_ctor: &str) -> Va
                     .collect(),
             )],
         ),
-        other => ctor("DynString", 4, vec![string(&other.to_canonical_json().to_string())]),
+        other => ctor("data/reflect.DynString", 4, vec![string(&other.to_canonical_json().to_string())]),
     }
 }
 
@@ -908,7 +908,7 @@ impl Checker {
     fn meta_dyn_value(&self, v: &crate::meta_tables::MetaValue) -> Value {
         use crate::meta_tables::{MetaData, MetaValue};
         let ctor = |name: &str, tag: usize, fields: Vec<Value>| Value::Adt {
-            ctor: format!("data/reflect.{name}"),
+            ctor: name.to_string(),
             tag,
             fields,
         };
@@ -919,24 +919,24 @@ impl Checker {
             )
         };
         match v {
-            MetaValue::Unit => ctor("DynUnit", 0, Vec::new()),
-            MetaValue::Bool(b) => ctor("DynBool", 1, vec![Value::Bool(*b)]),
-            MetaValue::Int(i) => ctor("DynInt", 2, vec![Value::Big { nat: false, digits: i.to_string() }]),
-            MetaValue::Nat(n) => ctor("DynNat", 3, vec![meta_nat(*n)]),
-            MetaValue::String(s) => ctor("DynString", 4, vec![Value::Str(s.clone())]),
-            MetaValue::Symbol(s) => ctor("DynSymbol", 5, vec![Value::Sym(s.clone())]),
+            MetaValue::Unit => ctor("data/reflect.Unit", 0, Vec::new()),
+            MetaValue::Bool(b) => ctor("data/reflect.DynBool", 1, vec![Value::Bool(*b)]),
+            MetaValue::Int(i) => ctor("data/reflect.DynInt", 2, vec![Value::Big { nat: false, digits: i.to_string() }]),
+            MetaValue::Nat(n) => ctor("data/reflect.Nat", 3, vec![meta_nat(*n)]),
+            MetaValue::String(s) => ctor("data/reflect.DynString", 4, vec![Value::Str(s.clone())]),
+            MetaValue::Symbol(s) => ctor("data/reflect.Symbol", 5, vec![Value::Sym(s.clone())]),
             MetaValue::Bytes(b) => {
-                ctor("DynBytes", 6, vec![Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(b.clone())))])
+                ctor("data/reflect.Bytes", 6, vec![Value::Bytes(std::rc::Rc::new(std::cell::RefCell::new(b.clone())))])
             }
             MetaValue::Option(inner) => match inner {
-                None => ctor("DynList", 7, vec![list(Vec::new())]),
-                Some(x) => ctor("DynList", 7, vec![list(vec![self.meta_dyn_value(x)])]),
+                None => ctor("data/reflect.List", 7, vec![list(Vec::new())]),
+                Some(x) => ctor("data/reflect.List", 7, vec![list(vec![self.meta_dyn_value(x)])]),
             },
             MetaValue::List(xs) | MetaValue::Set(xs) | MetaValue::Tuple(xs) => {
-                ctor("DynList", 7, vec![list(xs.iter().map(|x| self.meta_dyn_value(x)).collect())])
+                ctor("data/reflect.List", 7, vec![list(xs.iter().map(|x| self.meta_dyn_value(x)).collect())])
             }
             MetaValue::Record { fields } => ctor(
-                "DynRecord",
+                "data/reflect.Record",
                 8,
                 vec![list(
                     fields
@@ -949,7 +949,7 @@ impl Checker {
                         .collect(),
                 )],
             ),
-            other => ctor("DynString", 4, vec![Value::Str(other.to_canonical_json().to_string())]),
+            other => ctor("data/reflect.DynString", 4, vec![Value::Str(other.to_canonical_json().to_string())]),
         }
     }
 
@@ -971,15 +971,15 @@ impl Checker {
             }
             out
         }
-        match ctor.rsplit('.').next().unwrap_or(ctor) {
-            "DynUnit" => MetaValue::Unit,
-            "DynBool" => self.value_to_meta(&first, Some(&Ty::Bool)),
-            "DynInt" => self.value_to_meta(&first, Some(&Ty::Int)),
-            "DynNat" => self.value_to_meta(&first, Some(&Ty::Nat)),
-            "DynString" => self.value_to_meta(&first, Some(&string)),
-            "DynSymbol" => self.value_to_meta(&first, Some(&Ty::Sym)),
-            "DynBytes" => self.value_to_meta(&first, Some(&Ty::Bytes)),
-            "DynList" => MetaValue::List(
+        match ctor {
+            "data/reflect.Unit" => MetaValue::Unit,
+            "data/reflect.DynBool" => self.value_to_meta(&first, Some(&Ty::Bool)),
+            "data/reflect.DynInt" => self.value_to_meta(&first, Some(&Ty::Int)),
+            "data/reflect.Nat" => self.value_to_meta(&first, Some(&Ty::Nat)),
+            "data/reflect.DynString" => self.value_to_meta(&first, Some(&string)),
+            "data/reflect.Symbol" => self.value_to_meta(&first, Some(&Ty::Sym)),
+            "data/reflect.Bytes" => self.value_to_meta(&first, Some(&Ty::Bytes)),
+            "data/reflect.List" => MetaValue::List(
                 elems(&first)
                     .into_iter()
                     .map(|x| match x {
@@ -988,7 +988,7 @@ impl Checker {
                     })
                     .collect(),
             ),
-            "DynRecord" => {
+            "data/reflect.Record" => {
                 let mut out = Vec::new();
                 for pair in elems(&first) {
                     let Value::Adt { fields: kv, .. } = pair else { continue };

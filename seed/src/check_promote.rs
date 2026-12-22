@@ -411,26 +411,56 @@ impl Checker {
         }
     }
 
-    fn promoted_binop_of(name: &str) -> Option<crate::promote::PBinOp> {
+    /// The type-level operator a head names. An operator is its own
+    /// spelling; the named arithmetic (`data/nat.add`) is read by the
+    /// definition it resolves to, so a module's own `add` is an ordinary
+    /// promoted function.
+    fn promoted_binop(&self, quals: &[ast::Name], name: &str) -> Option<crate::promote::PBinOp> {
         use crate::promote::PBinOp;
-        Some(match name {
-            "+" | "nat-add" | "int-add" | "add" => PBinOp::Add,
-            "-" | "nat-sub" | "int-sub" | "sub" | "checked-sub" => PBinOp::Sub,
-            "*" | "nat-mul" | "int-mul" | "mul" => PBinOp::Mul,
-            "/" | "nat-div" | "int-div" | "div" => PBinOp::Div,
-            "%" | "nat-rem" | "int-rem" | "rem" => PBinOp::Rem,
-            "==" | "string-eq" => PBinOp::Eq,
-            "/=" => PBinOp::Ne,
-            "<" => PBinOp::Lt,
-            "<=" => PBinOp::Le,
-            ">" => PBinOp::Gt,
-            ">=" => PBinOp::Ge,
-            "&&" => PBinOp::And,
-            "||" => PBinOp::Or,
-            "string-concat" | "concat" => PBinOp::StrConcat,
-            "++" => PBinOp::ListAppend,
-            _ => return None,
-        })
+        if quals.is_empty() {
+            let operator = match name {
+                "+" => Some(PBinOp::Add),
+                "-" => Some(PBinOp::Sub),
+                "*" => Some(PBinOp::Mul),
+                "/" => Some(PBinOp::Div),
+                "%" => Some(PBinOp::Rem),
+                "==" => Some(PBinOp::Eq),
+                "/=" => Some(PBinOp::Ne),
+                "<" => Some(PBinOp::Lt),
+                "<=" => Some(PBinOp::Le),
+                ">" => Some(PBinOp::Gt),
+                ">=" => Some(PBinOp::Ge),
+                "&&" => Some(PBinOp::And),
+                "||" => Some(PBinOp::Or),
+                "++" => Some(PBinOp::ListAppend),
+                _ => None,
+            };
+            if operator.is_some() {
+                return operator;
+            }
+        }
+        const NAMED: &[(&str, PBinOp)] = &[
+            ("data/nat.add", PBinOp::Add),
+            ("data/int.add", PBinOp::Add),
+            ("data/nat.sub", PBinOp::Sub),
+            ("data/int.sub", PBinOp::Sub),
+            ("data/nat.checked-sub", PBinOp::Sub),
+            ("data/nat.mul", PBinOp::Mul),
+            ("data/int.mul", PBinOp::Mul),
+            ("data/nat.div", PBinOp::Div),
+            ("data/int.div", PBinOp::Div),
+            ("data/nat.rem", PBinOp::Rem),
+            ("data/int.rem", PBinOp::Rem),
+            ("data/string.concat", PBinOp::StrConcat),
+        ];
+        // Resolving every variable would cost a scope walk for each; the
+        // definition's own name rules out almost all of them.
+        if !NAMED.iter().any(|(id, _)| crate::known::split_identity(id).1 == name) {
+            return None;
+        }
+        let path = quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/");
+        let value = self.lookup_value((!quals.is_empty()).then_some(path.as_str()), name).ok()?;
+        NAMED.iter().find(|(id, _)| crate::known::is_definition(id, &value.module, &value.name)).map(|(_, op)| *op)
     }
 
     #[crate::grows_stack]
@@ -521,9 +551,9 @@ impl Checker {
                     if name == "not" {
                         return Ok(PExpr::Native(NativeBuiltin::Not));
                     }
-                    if let Some(op) = Self::promoted_binop_of(name) {
-                        return Ok(PExpr::Native(NativeBuiltin::BinOp(op)));
-                    }
+                }
+                if let Some(op) = self.promoted_binop(&vp.quals, name) {
+                    return Ok(PExpr::Native(NativeBuiltin::BinOp(op)));
                 }
                 let qual_str = if vp.quals.is_empty() {
                     None
@@ -567,8 +597,8 @@ impl Checker {
                 }
                 // Direct binary operator fast path!
                 if let ast::Term::Var(vp) = cur_head {
-                    if vp.quals.is_empty() && locals.iter().all(|l| l != &vp.name.text) {
-                        if vp.name.text == "not" && all_args.len() == 1 {
+                    if !vp.quals.is_empty() || locals.iter().all(|l| l != &vp.name.text) {
+                        if vp.quals.is_empty() && vp.name.text == "not" && all_args.len() == 1 {
                             return Ok(PExpr::UnaryOp {
                                 op: PUnaryOp::Not,
                                 arg: Box::new(self.compile_promoted_term(
@@ -578,7 +608,7 @@ impl Checker {
                                 )?),
                             });
                         }
-                        if let Some(op) = Self::promoted_binop_of(&vp.name.text) {
+                        if let Some(op) = self.promoted_binop(&vp.quals, &vp.name.text) {
                             if all_args.len() == 2 {
                                 let l = self.compile_promoted_term(module, all_args[0], locals)?;
                                 let r = self.compile_promoted_term(module, all_args[1], locals)?;
@@ -771,7 +801,7 @@ impl Checker {
                 if n.text == "not" {
                     return Ok(PExpr::Native(NativeBuiltin::Not));
                 }
-                if let Some(op) = Self::promoted_binop_of(&n.text) {
+                if let Some(op) = self.promoted_binop(&[], &n.text) {
                     return Ok(PExpr::Native(NativeBuiltin::BinOp(op)));
                 }
                 if let Some(pfn) = self.lookup_promoted_fn(None, &n.text, *span)? {
@@ -850,7 +880,7 @@ impl Checker {
                             )?),
                         });
                     }
-                    if let Some(op) = Self::promoted_binop_of(&n.text) {
+                    if let Some(op) = self.promoted_binop(&[], &n.text) {
                         if args.len() == 2 {
                             let l = self.compile_promoted_type_as_pexpr(args[0], lam_params, outer_vars)?;
                             let r = self.compile_promoted_type_as_pexpr(args[1], lam_params, outer_vars)?;
@@ -938,7 +968,7 @@ impl Checker {
                     // Expecting a promoted function value (bare ref `double` or partial app `add 10`).
                     if let ast::Type::Var(n, vspan) = arg {
                         if !vars.contains(&n.text) {
-                            if let Some(op) = Self::promoted_binop_of(&n.text) {
+                            if let Some(op) = self.promoted_binop(&[], &n.text) {
                                 has_closure = true;
                                 pvals.push(PVal::Native(crate::promote::NativeBuiltin::BinOp(op)));
                                 continue;

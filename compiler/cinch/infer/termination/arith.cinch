@@ -2,7 +2,7 @@
 -- extraction over checked Core terms for termination verification.
 
 import data/list as list
-import cinch/nominal (GlobalSymbol, dotted-member)
+import cinch/nominal (GlobalSymbol, dotted-member, names-definition)
 import algebra/semigroup
 import data/bool
 import data/char (code, is-ascii-digit, is-ascii-alpha)
@@ -20,13 +20,13 @@ import cinch/proof (exact-add, exact-scale, AArgument, AArgumentsEnd, ACall, AIn
 import cinch/type/syntax (KType, Store, UApp, UArg, UEnd, UBound, UCompare, UCon, UFun, UFunEff, UIndex, UIndexByteLength, UIndexForget, UIndexMath, UIndexPromote, UPi, UProofFun, UPropAnd, UPropApp, UPropLit, UPropNonNegative, UPropNonZero, UPropNot, UPropPositive, URefine, URequire, URigid, UType, UUsageArrow)
 import cinch/type/subst (refinement-view)
 import cinch/type (Requirement, Scheme, scheme-body, scheme-requirements)
-import cinch/export-type (diagnostic-member-name, export-global)
+import cinch/export-type (defining-name, diagnostic-member-name)
 import cinch/core/syntax (CApply, CApplyEff, CArgument, CArgumentsEnd, CCast, CDecision, CDischarge, CEGiven, CEInstance, CErasedApply, CForget, CGuard, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualifiedUse, CRefine, CRefineProof, CRequire, CUnit, CUse, CWith, CoreGiven, CoreConstructor, CoreData, CorePattern, CoreTerm, core-data-constructors, core-data-name, core-type, term-children)
 import cinch/core/grind/graph (grind-la-proves-fast, grind-la-proves-omega)
 
 export MeasureExpr, MLit, MVar, MBytesLen, MStringLen, MArrayLen, MVectorLen, MListLen, MNeg, MAdd, MSub, MMul
 export TermEnv (..), empty-term-env, with-helpers, with-hyp, bind-given, prove-omega, prove-unsat
-export arith-var, short-global-name, decode-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
+export arith-var, short-global-name, unwrap-app, unwrap-wrappers, lookup-let-rhs, resolve-local-id
 export parse-decreases-measures, eval-measure-at
 export type-bounds-for-var, refinement-prop, pattern-entry-facts, scheme-param-facts, scheme-binder-facts
 export term-cond, term-arith, arg-arith-with-facts, bind-let-facts, case-arm-facts, guard-measures-in-term
@@ -225,11 +225,6 @@ prove-unsat hyps = prove-omega hyps PFalsehood
 
 -- ---------------------------------------------------------------------------
 -- Naming helpers & wrapper unwrapping
-
-decode-global-name: String -> String
-decode-global-name raw = case export-global raw of
-  Ok clean -> clean
-  Err _ -> raw
 
 short-global-name: String -> String
 short-global-name raw =
@@ -444,15 +439,18 @@ decode-method-arith-op: String -> Option String
 decode-method-arith-op name =
   let short = short-global-name name in
   if short == "+" || short == "add-u64" || short == "add-u32" || short == "add-u16" || short == "add-u8" || short == "add-usize"
-     || short == "add-i64" || short == "add-i32" || short == "add-i16" || short == "add-i8" || short == "add-isize" || short == "add" || short == "add"
+     || short == "add-i64" || short == "add-i32" || short == "add-i16" || short == "add-i8" || short == "add-isize"
+     || defining-name name == "data/nat.add" || defining-name name == "data/int.add"
      || string-starts-with "i.algebra$2farithmetic$2eAdd$2e$2b" name
      || (string-starts-with "#instance-method:" name && (string-ends-with "Add_Nat:0" name || string-ends-with "Add_Int:0" name)) then Some "+"
   else if short == "-" || short == "sub-u64" || short == "sub-u32" || short == "sub-u16" || short == "sub-u8" || short == "sub-usize"
-     || short == "sub-i64" || short == "sub-i32" || short == "sub-i16" || short == "sub-i8" || short == "sub-isize" || short == "sub" || short == "sub"
+     || short == "sub-i64" || short == "sub-i32" || short == "sub-i16" || short == "sub-i8" || short == "sub-isize"
+     || defining-name name == "data/nat.sub" || defining-name name == "data/int.sub"
      || string-starts-with "i.algebra$2farithmetic$2eSub$2e$2d" name
      || (string-starts-with "#instance-method:" name && (string-ends-with "Sub_Nat:0" name || string-ends-with "Sub_Int:0" name)) then Some "-"
   else if short == "*" || short == "mul-u64" || short == "mul-u32" || short == "mul-u16" || short == "mul-u8" || short == "mul-usize"
-     || short == "mul-i64" || short == "mul-i32" || short == "mul-i16" || short == "mul-i8" || short == "mul-isize" || short == "mul" || short == "mul"
+     || short == "mul-i64" || short == "mul-i32" || short == "mul-i16" || short == "mul-i8" || short == "mul-isize"
+     || defining-name name == "data/nat.mul" || defining-name name == "data/int.mul"
      || string-starts-with "i.algebra$2farithmetic$2eMul$2e$2a" name
      || (string-starts-with "#instance-method:" name && (string-ends-with "Mul_Nat:0" name || string-ends-with "Mul_Int:0" name)) then Some "*"
   else None
@@ -482,7 +480,7 @@ decode-cmp-op name =
 
 is-base-module-symbol: String -> Bool
 is-base-module-symbol raw =
-  let dec = decode-global-name raw in
+  let dec = defining-name raw in
   string-starts-with "data/" dec || string-starts-with "base/data/" dec
     || string-starts-with "prim/" dec || string-starts-with "base/prim/" dec
     || string-starts-with "algebra/" dec || string-starts-with "base/algebra/" dec
@@ -512,9 +510,9 @@ head-name env term = case unwrap-wrappers term of
         let mshort = short-global-name name in
         if mshort == "+" || mshort == "-" || mshort == "*" then
           if is-builtin-arith-dict dict then Some name else None
-        -- `Div_Nat` is `(/) x y = nat-div x y`; no other quotient is a floor.
+        -- `Div_Nat` is `(/) x y = nat/div x y`; no other quotient is a floor.
         else if mshort == "/" then
-          if is-base-module-symbol dict && short-global-name dict == "Div_Nat" then Some "div" else None
+          if is-base-module-symbol dict && short-global-name dict == "Div_Nat" then Some "data/nat.div" else None
         else if is-builtin-cmp-dict dict then Some name else None
       (CEGiven _ _ capability) : _ ->
         (case lookup-given capability (env.te-givens) of
@@ -606,10 +604,11 @@ is-unsigned-shr short =
     || short == "shr-u64" || short == "shr-u32" || short == "shr-u16" || short == "shr-u8" || short == "shr-usize"
 
 is-unsigned-div: String -> Bool
-is-unsigned-div short =
+is-unsigned-div name =
+  let short = short-global-name name in
   short == "raw-div-u64" || short == "raw-div-u32" || short == "raw-div-u16" || short == "raw-div-u8"
     || short == "div-u64" || short == "div-u32" || short == "div-u16" || short == "div-u8" || short == "div-usize"
-    || short == "div" || short == "natDiv"
+    || short == "natDiv" || defining-name name == "data/nat.div"
 
 resolve-local-id: Nat -> TermEnv -> Nat -> Nat
 resolve-local-id fuel env id =
@@ -620,17 +619,43 @@ resolve-local-id fuel env id =
       other -> id)
     None -> id
 
+-- | The length a head measures, by the definition it names.
+length-measure: String -> Option (Nat -> Arithmetic)
+length-measure name = case defining-name name of
+  "data/bytes.len" -> Some bytes-len-var
+  "data/bytes.len-i64" -> Some bytes-len-var
+  "data/string.length" -> Some string-len-var
+  "data/list.length-nat" -> Some list-len-var
+  "data/array.array-length" -> Some array-len-var
+  other -> (case short-global-name name of
+    "bytesLen" -> Some bytes-len-var
+    "bytesLenI64" -> Some bytes-len-var
+    "stringLen" -> Some string-len-var
+    "arrayLen" -> Some array-len-var
+    "vectorLen" -> Some vector-len-var
+    unmeasured -> None)
+
 extract-len-var: TermEnv -> String -> CoreTerm -> Option Arithmetic
-extract-len-var env short arg = case unwrap-wrappers arg of
-  CLocal _ _ raw-id _ _ ->
-    let id = resolve-local-id 8 env raw-id in
-    if short == "len" || short == "bytesLen" || short == "len-i64" || short == "bytesLenI64" then Some (bytes-len-var id)
-    else if short == "length" || short == "stringLen" then Some (string-len-var id)
-    else if short == "array-length" || short == "arrayLen" then Some (array-len-var id)
-    else if short == "vector-len" || short == "vectorLen" then Some (vector-len-var id)
-    else if short == "length-nat" then Some (list-len-var id)
-    else None
+extract-len-var env name arg = case (length-measure name, unwrap-wrappers arg) of
+  (Some measure, CLocal _ _ raw-id _ _) -> Some (measure (resolve-local-id 8 env raw-id))
   other -> None
+
+-- | A conversion that keeps the number it is given.
+preserves-value: String -> Bool
+preserves-value name = case defining-name name of
+  "data/nat.from-i64" -> True
+  "data/nat.to-i64" -> True
+  "data/nat.from-int" -> True
+  "data/nat.to-int" -> True
+  "data/int.to-i64" -> True
+  "data/machine.u32-to-nat" -> True
+  "data/machine.checked-u64-to-i64" -> True
+  "data/machine.checked-i64-to-u64" -> True
+  other ->
+    let short = short-global-name name in
+    short == "natFromI64" || short == "natToI64" || short == "intToNat" || short == "intFromNat" || short == "intToI64"
+      -- Many modules bind these two conversions privately.
+      || short == "u64-to-nat" || short == "nat-to-u64"
 
 unsigned-max-for-short: String -> Option Arithmetic
 unsigned-max-for-short short =
@@ -679,9 +704,9 @@ app-arith f env res-ty fn-name sp =
   let short = short-global-name fn-name in
   case sp of
     [a] ->
-      (case extract-len-var env short a of
+      (case extract-len-var env fn-name a of
         Some av -> Some av
-        None -> if short == "from-i64" || short == "natFromI64" || short == "to-i64" || short == "natToI64" || short == "from-int" || short == "intToNat" || short == "to-int" || short == "intFromNat" || short == "to-i64" || short == "intToI64" || short == "u32-to-nat" || short == "checked-u64-to-i64" || short == "checked-i64-to-u64" || short == "u64-to-nat" || short == "nat-to-u64" then
+        None -> if preserves-value fn-name then
             term-arith f env a
           else if short == "inc" then (case term-arith f env a of Some x -> Some (APlus x (AInteger 1)); None -> None)
           else if short == "dec" then
@@ -777,8 +802,7 @@ term-arith fuel env term =
       let (env1, hd, sp) = unwrap-app-env f env other in
       case head-name env1 hd of
         Some fn-name ->
-          let short = short-global-name fn-name in
-          if (short == "len" || short == "bytesLen" || short == "len-i64" || short == "bytesLenI64" || short == "length" || short == "stringLen" || short == "array-length" || short == "arrayLen" || short == "vector-len" || short == "vectorLen" || short == "length-nat") && not (head-is-base-len hd) then None
+          if (case length-measure fn-name of Some _ -> not (head-is-base-len hd); None -> False) then None
           else (case app-arith f env1 (core-type term) fn-name sp of
             Some value -> Some value
             None -> (case helper-arith f env1 fn-name sp of
@@ -882,7 +906,7 @@ div-step-parts fuel env term =
               (Some lhs, Some shift) ->
                 if shift > 0 then (case pow2-nat (from-int shift) of Some d -> Some (lhs, d); None -> None) else None
               other2 -> None)
-          else if is-unsigned-div short then
+          else if is-unsigned-div fn-name then
             (case (term-arith f env1 a, term-const-int f env1 b) of
               (Some lhs, Some d) -> if d >= 2 then Some (lhs, d) else None
               other2 -> None)
@@ -1382,23 +1406,25 @@ parse-m-atom fuel chars =
         (case parse-int-literal num-str of Some n -> Some (MLit n, r1); None -> None)
       else if is-ascii-alpha ch || c == 95 then
         let (ident, r1) = tokenize-measure-ident rest [] in
-        let short = last-name-segment ident in
-        if short == "len" || short == "bytes-len" || short == "bytesLen" || short == "len-i64" || short == "bytesLenI64"
-          || short == "length" || short == "string-length" || short == "array-length" || short == "vector-len"
-          || short == "length-nat" then
-          let r2 = unpack (string-strip (pack r1)) in
-          (case r2 of
-            c1 : _ | is-ascii-alpha c1 || code c1 == 95 ->
-              let (arg, r3) = tokenize-measure-ident r2 [] in
-              let m = if short == "len" || short == "bytes-len" || short == "bytesLen" || short == "len-i64" || short == "bytesLenI64" then MBytesLen arg
-                      else if short == "length" || short == "string-length" then MStringLen arg
-                      else if short == "array-length" then MArrayLen arg
-                      else if short == "vector-len" then MVectorLen arg
-                      else MListLen arg in
-              Some (m, r3)
-            other -> Some (MVar ident, r1))
-        else Some (MVar ident, r1)
+        case measure-word ident of
+          Some measure ->
+            let r2 = unpack (string-strip (pack r1)) in
+            (case r2 of
+              c1 : _ | is-ascii-alpha c1 || code c1 == 95 ->
+                let (arg, r3) = tokenize-measure-ident r2 [] in
+                Some (measure arg, r3)
+              other -> Some (MVar ident, r1))
+          None -> Some (MVar ident, r1)
       else None
+
+-- | The length measure a word of index text names.
+measure-word: String -> Option (String -> MeasureExpr)
+measure-word word =
+  if names-definition word "data/bytes.len" || names-definition word "data/bytes.len-i64" then Some MBytesLen
+  else if names-definition word "data/string.length" then Some MStringLen
+  else if names-definition word "data/array.array-length" then Some MArrayLen
+  else if names-definition word "data/list.length-nat" then Some MListLen
+  else None
 
 tokenize-measure-digits: list/List Char -> list/List Char -> (String, list/List Char)
 tokenize-measure-digits chars acc = case chars of

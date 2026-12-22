@@ -146,9 +146,7 @@ impl Checker {
         let value = self
             .lookup_qualified_by_head(name)
             .or_else(|| self.lookup_qualified_by_prim_unit(name))?;
-        if value.module == "data/string" && matches!(value.name.as_str(),
-            "string-length" | "string-byte-length" | "string-byte-length-i64"
-                | "length" | "byte-length" | "byte-length-i64") {
+        if STRING_COUNTS.iter().any(|id| crate::known::is_definition(id, &value.module, &value.name)) {
             return Some(false);
         }
         match &value.kind {

@@ -1,7 +1,8 @@
 
 import data/list as list
 import data/bool as bool
-import cinch/nominal (GlobalSymbol)
+import cinch/export-type (defining-name)
+import cinch/nominal (GlobalSymbol, definition-home, definition-member)
 import cinch/ast (Decl, DInlineHint)
 import cinch/type/syntax (Store, UForall, UFun, UFunEff, UPi, UProofFun, UQual, UType, UUsageArrow, UsageAffine, UsageOne, add-error)
 import cinch/type (Scheme, scheme-body)
@@ -95,84 +96,52 @@ is-elided-ctor-in-datas datas cname = any (\d ->
         other -> False) in
   elided && ctor-list-has cname (core-data-constructors d)) datas
 
+-- | A callee known not to allocate: an operator or compiler word, a function
+-- of the arithmetic and comparison modules, a named library read, or a slot
+-- primitive.
 core-zero-alloc-callee: String -> Bool
 core-zero-alloc-callee name =
-  name == "+" || name == "-" || name == "*" || name == "/" || name == "%"
-    || name == "==" || name == "/=" || name == "<" || name == "<=" || name == ">" || name == ">="
-    || name == "&&" || name == "||" || name == "not" || name == "negate" || name == "compare"
-    || name == "decide" || name == "ignore" || name == "id"
-    || ends-with-text name ".+" || ends-with-text name ".-" || ends-with-text name ".*"
-    || ends-with-text name "./" || ends-with-text name ".%" || ends-with-text name ".negate" || ends-with-text name ".compare"
-    || ends-with-text name ".==" || ends-with-text name "./=" || ends-with-text name ".<"
-    || ends-with-text name ".<=" || ends-with-text name ".>" || ends-with-text name ".>="
-    || ends-with-text name ".&&" || ends-with-text name ".||" || ends-with-text name ".not"
-    || ends-with-text name ".wrapping-add-i64" || ends-with-text name ".wrapping-sub-i64"
-    || ends-with-text name ".wrapping-mul-i64" || ends-with-text name ".eq-i64"
-    || string-starts-with "i.prim$2fmachine$2e" name || string-starts-with "i.data$2fmachine$2e" name
-    || string-starts-with "i.prim$2fwide$2e" name || string-starts-with "i.data$2fwide$2e" name
-    || string-starts-with "prim/machine." name || string-starts-with "data/machine." name
-    || string-starts-with "prim/wide." name || string-starts-with "data/wide." name
-    || string-starts-with "i.algebra$2farithmetic$2e" name || string-starts-with "algebra/arithmetic." name
-    || string-starts-with "i.algebra$2fbits$2e" name || string-starts-with "algebra/bits." name
-    || string-starts-with "i.data$2fcompare$2e" name || string-starts-with "data/compare." name
-    || string-starts-with "i.relation$2feq$2e" name || string-starts-with "relation/eq." name
-    || string-starts-with "i.relation$2ford$2e" name || string-starts-with "relation/ord." name
-    || ends-with-text name ".lt-i64" || ends-with-text name ".le-i64"
-    || ends-with-text name ".to-int" || ends-with-text name ".int-to-nat"
-    || ends-with-text name ".sub" || ends-with-text name ".cmp"
-    || ends-with-text name ".decide" || ends-with-text name ".ignore"
-    || ends-with-text name ".array-length" || ends-with-text name ".array-get"
-    || ends-with-text name ".arraylist-length" || ends-with-text name ".arraylist-is-empty" || ends-with-text name ".arraylist-get"
-    || ends-with-text name ".vector-length" || ends-with-text name ".vector-is-empty" || ends-with-text name ".vector-get"
-    || ends-with-text name ".slots-len" || ends-with-text name ".slots-read" || ends-with-text name ".slots-write"
-    || ends-with-text name ".slots-take" || ends-with-text name ".slots-prefetch"
-    || name == "array-length" || name == "array-get"
-    || name == "arraylist-length" || name == "arraylist-is-empty" || name == "arraylist-get"
-    || name == "vector-length" || name == "vector-is-empty" || name == "vector-get"
-    || name == "cinch.runtime.arrayLen" || name == "cinch.runtime.arrayGet"
-    || name == "cinch.runtime.slotsLen" || name == "cinch.runtime.slotsRead"
-    || name == "cinch.runtime.slotsWrite" || name == "cinch.runtime.slotsTake"
-    || name == "cinch.runtime.slotsPrefetch"
+  let defined = defining-name name in
+  let home = definition-home defined in
+  let member = definition-member defined in
+  elem name ["not", "negate", "compare", "decide", "ignore", "id"]
+    || elem member ["+", "-", "*", "/", "%", "==", "/=", "<", "<=", ">", ">=", "&&", "||"]
+    || elem home ["prim/machine", "data/machine", "prim/wide", "data/wide", "algebra/arithmetic", "algebra/bits", "data/compare", "relation/eq", "relation/ord"]
+    || elem defined
+      [ "data/bool.not", "data/bytes.compare", "data/string.compare"
+      , "data/nat.to-int", "data/nat.from-int", "data/nat.sub", "data/nat.cmp"
+      , "data/array.array-length", "data/array.array-get"
+      , "data/array-list.arraylist-length", "data/array-list.arraylist-is-empty", "data/array-list.arraylist-get"
+      , "data/vector.vector-length", "data/vector.vector-is-empty", "data/vector.vector-get"
+      ]
+    -- Every container declares its own private slot primitives.
+    || (string-starts-with "data/" home && elem member ["slots-len", "slots-read", "slots-write", "slots-take", "slots-prefetch"])
+    || elem name
+      [ "cinch.runtime.arrayLen", "cinch.runtime.arrayGet", "cinch.runtime.slotsLen", "cinch.runtime.slotsRead"
+      , "cinch.runtime.slotsWrite", "cinch.runtime.slotsTake", "cinch.runtime.slotsPrefetch"
+      ]
 
 core-cow-inplace-callee: String -> Bool
 core-cow-inplace-callee name =
-  case ends-with-text name ".array-set" || ends-with-text name ".array-update-at"
-    || ends-with-text name ".arraylist-set" || ends-with-text name ".arraylist-swap"
-    || ends-with-text name ".arraylist-update-at" || ends-with-text name ".arraylist-with-mut"
-    || ends-with-text name ".bytes-with-mut"
-    || ends-with-text name ".vector-set" || ends-with-text name ".vector-update-at" of
-    True -> True
-    False -> name == "array-set" || name == "array-update-at"
-      || name == "arraylist-set" || name == "arraylist-swap"
-      || name == "arraylist-update-at" || name == "arraylist-with-mut"
-      || name == "bytes-with-mut"
-      || name == "vector-set" || name == "vector-update-at"
-      || name == "cinch.runtime.arraySet" || name == "cinch.runtime.arrayEnsureUnique"
-      || name == "cinch.runtime.arrayTakeSlot" || name == "cinch.runtime.arrayPutSlot"
-      || name == "cinch.runtime.slotsEnsureUnique" || name == "cinch.runtime.bytesEnsureUnique"
-      || ends-with-text name "$2earray$2dset" || ends-with-text name "$2earray$2dupdate$2dat"
-      || ends-with-text name "$2earraylist$2dset" || ends-with-text name "$2earraylist$2dswap"
-      || ends-with-text name "$2earraylist$2dupdate$2dat" || ends-with-text name "$2earraylist$2dwith$2dmut"
-      || ends-with-text name "$2ebytes$2dwith$2dmut"
-      || ends-with-text name "$2evector$2dset" || ends-with-text name "$2evector$2dupdate$2dat"
+  elem (defining-name name)
+    [ "data/array.array-set", "data/array-list.arraylist-set", "data/array-list.arraylist-swap", "data/vector.vector-set" ]
+    || (case core-cow-callback-index name of
+      Some _ -> True
+      None -> False)
+    || elem name
+      [ "cinch.runtime.arraySet", "cinch.runtime.arrayEnsureUnique", "cinch.runtime.arrayTakeSlot", "cinch.runtime.arrayPutSlot"
+      , "cinch.runtime.slotsEnsureUnique", "cinch.runtime.bytesEnsureUnique"
+      ]
 
 core-cow-callback-index: String -> Option Nat
 core-cow-callback-index name =
-  if ends-with-text name ".array-update-at" || ends-with-text name ".arraylist-update-at" || ends-with-text name ".vector-update-at"
-    || name == "array-update-at" || name == "arraylist-update-at" || name == "vector-update-at"
-    || ends-with-text name "$2earray$2dupdate$2dat" || ends-with-text name "$2earraylist$2dupdate$2dat" || ends-with-text name "$2evector$2dupdate$2dat"
-    then Some 2
-  else if ends-with-text name ".arraylist-with-mut" || ends-with-text name ".bytes-with-mut"
-    || name == "arraylist-with-mut" || name == "bytes-with-mut"
-    || ends-with-text name "$2earraylist$2dwith$2dmut" || ends-with-text name "$2ebytes$2dwith$2dmut"
-    then Some 1
+  let defined = defining-name name in
+  if elem defined ["data/array/edit.array-update-at", "data/array-list.arraylist-update-at", "data/vector.vector-update-at"] then Some 2
+  else if elem defined ["data/array-list.arraylist-with-mut", "data/mutable/bytes.bytes-with-mut"] then Some 1
   else None
 
 core-allocating-prim: String -> Bool
-core-allocating-prim op =
-  op == "mut-borrow" || op == "new" || op == "array-new"
-    || op == "array-replicate" || op == "array-tabulate"
-    || op == "concat" || op == "from-bytes" || op == "to-bytes"
+core-allocating-prim op = op == "mut-borrow"
 
 -- Extract per-parameter linearity flags (`True` for `%1` / `%aff`) from a scheme.
 extract-linear-params: UType -> list/List Bool

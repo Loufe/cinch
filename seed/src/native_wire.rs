@@ -2333,7 +2333,7 @@ mod tests {
         let table = table("data/char");
         let declarations = rows(&table, "declarations");
         let unsupported = rows(&table, "unsupported");
-        for member in ["char-to-u32", "to-u32", "raw-u32-to-char"] {
+        for member in ["to-u32", "raw-u32-to-char"] {
             let identity = format!("data/char.{member}");
             assert!(!unsupported.contains(&J::from(&identity)), "actual primitive is transportable: {identity}");
             let declaration = declarations.iter().find(|row| matches!(parts(row),
@@ -2353,7 +2353,7 @@ mod tests {
             assert!(array(immarg).unwrap().is_empty());
             assert_eq!(proof, &node("RewriteTerm", [node("EVar", ["verify".into()])]));
             primitive_body(&bodies[0]).unwrap();
-            if member == "char-to-u32" || member == "to-u32" {
+            if member == "to-u32" {
                 let ("TDepArrow" | "TArrow", [.., result]) = parts(annotation).unwrap() else { panic!("source arrow") };
                 let ("TRefine", [_, _, predicate]) = parts(result).unwrap() else { panic!("actual source refinement") };
                 #[crate::grows_stack]

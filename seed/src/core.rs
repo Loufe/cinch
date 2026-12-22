@@ -9669,10 +9669,10 @@ fn split_chain(e: &Core) -> (Vec<ChainStage>, Core) {
     loop {
         let stage = match &cur {
             Core::App(h, args) if args.len() == 2 => match &**h {
-                Core::Global(g, v) if is_unit(g, ".prod-map") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-map") => {
                     Some(ChainStage { map: true, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
-                Core::Global(g, v) if is_unit(g, ".prod-take") => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-take") => {
                     Some(ChainStage { map: false, arg: args[0].clone(), head: g.clone(), classes: v.clone() })
                 }
                 _ => None,
@@ -9697,10 +9697,10 @@ struct ChainStage {
     classes: Vec<Class>,
 }
 
-/// Whether a unit is the prelude unit named by `suffix`, in any
+/// Whether a unit is the library definition `identity`, in any
 /// representation copy.
-fn is_unit(g: &GlobalId, suffix: &str) -> bool {
-    crate::repr::base_unit(&g.symbol()).ends_with(suffix)
+fn is_unit(g: &GlobalId, identity: &str) -> bool {
+    crate::repr::base_unit(&g.symbol()) == identity
 }
 
 /// The class at `i` of a producer library unit's vector: `prod-map` and
@@ -9765,10 +9765,10 @@ impl<'a> Driver<'a> {
     fn fuse(&mut self, e: &Core) -> Option<Core> {
         let (is_fold, head, head_classes, args) = match e {
             Core::App(h, args) => match &**h {
-                Core::Global(g, v) if is_unit(g, ".prod-fold") && args.len() == 3 => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-fold") && args.len() == 3 => {
                     (true, g.clone(), v.clone(), args.clone())
                 }
-                Core::Global(g, v) if is_unit(g, ".prod-map") && args.len() == 2 => {
+                Core::Global(g, v) if is_unit(g, "data/producer.prod-map") && args.len() == 2 => {
                     (false, g.clone(), v.clone(), args.clone())
                 }
                 _ => return None,
@@ -10088,7 +10088,7 @@ impl<'a> Driver<'a> {
         let c = Self::resolve_alias(cond, aliases);
         match c {
             Core::App(h, args) => match &**h {
-                Core::Global(g, _) if g.as_str().ends_with(".not") && args.len() == 1 => {
+                Core::Global(g, _) if g.as_str() == "data/bool.not" && args.len() == 1 => {
                     let mut inner = Vec::new();
                     Self::decompose_guard(&args[0], aliases, &mut inner);
                     for mut g in inner {
