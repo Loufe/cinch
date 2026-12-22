@@ -7234,8 +7234,9 @@ fn match_exhaustive_cascade<'a>(
                     all_distinct_fns = false;
                 }
                 let key = (fn_id.to_string(), *env_len);
-                seen.insert(key.clone());
-                branches.push((key, &*t.body));
+                if seen.insert(key.clone()) {
+                    branches.push((key, &*t.body));
+                }
                 e = &*f.body;
             }
             _ => break,
@@ -7279,7 +7280,10 @@ fn match_exhaustive_cascade<'a>(
         _ => return None,
     };
     let _ = all_distinct_fns;
-    branches.push((last_key, e));
+    // A leaf for a target an earlier test took is never reached.
+    if !seen.contains(&last_key) {
+        branches.push((last_key, e));
+    }
     Some((*clo_var, branches))
 }
 
@@ -8703,10 +8707,8 @@ fn rewrite_webs_expr(
                                 .into_iter()
                                 .map(|(k, b)| (k, b.clone()))
                                 .collect();
-                            let mut covered_keys: HashSet<TargetKey> = HashSet::new();
                             let mut alts: Vec<CAlt<Core>> = Vec::with_capacity(ordered.len());
                             for (k, mut body) in branch_info {
-                                covered_keys.insert(k.clone());
                                 rewrite_webs_expr(
                                     &mut body,
                                     unit,
