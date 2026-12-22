@@ -238,9 +238,9 @@ fn m1_3c_parameterized_meta_ifds_taint_field_sensitive_barrier_and_sarif_code_fl
     )
     .unwrap();
     let dep_obj = dir.join("dep_pkg/dep.o");
-    let dep_cpk = dir.join("dep_pkg/dep.cpk");
+    let dep_cpk = dir.join("dep_pkg/build/package.cpk");
     let out_dep = cinch_cmd(&dir.join("dep_pkg"))
-        .args(["emit-object", "Relay.cinch", "-o", dep_obj.to_str().unwrap()])
+        .args(["emit-object", "Relay.cinch", "--package-module", "Relay", "-o", dep_obj.to_str().unwrap()])
         .output()
         .expect("emit dep .cpk");
     assert!(
@@ -276,8 +276,8 @@ fn m1_3c_parameterized_meta_ifds_taint_field_sensitive_barrier_and_sarif_code_fl
         .args([
             "check",
             "App.cinch",
-            "--interface-optimisations",
-            dep_cpk.to_str().unwrap(),
+            "--package-object",
+            dep_obj.to_str().unwrap(),
             "--format",
             "sarif",
         ])

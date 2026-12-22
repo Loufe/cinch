@@ -5354,6 +5354,10 @@ pub struct Program {
     pub imported_dictionaries: std::collections::BTreeMap<String, ImportedDictionaryAbi>,
     /// Fixed dictionary prefixes read by separately compiled projections.
     pub imported_families: std::collections::BTreeMap<String, crate::specialize::MethodFamily>,
+    /// Target-IR `prim` plans carried by linked `.cpk` package optimisations so
+    /// saturated direct calls can emit local `alwaysinline` target-IR workers
+    /// without polluting this build's own `prims` manifest.
+    pub imported_prims: Vec<PrimPlan>,
     /// Module names owned by external `.cpk` package objects in this build:
     /// `lambda_set` treats units in these modules as external boundaries fed by
     /// `imported_lss` rather than peeking at their checked bodies.
@@ -5559,6 +5563,7 @@ impl Program {
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
             imported_families: Default::default(),
+            imported_prims: Vec::new(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -5621,6 +5626,7 @@ impl Program {
             imported_units: self.imported_units.clone(),
             imported_dictionaries: self.imported_dictionaries.clone(),
             imported_families: self.imported_families.clone(),
+            imported_prims: self.imported_prims.clone(),
             external_modules: self.external_modules.clone(),
             lent_entries: self.lent_entries.clone(),
             private_modules: self.private_modules.clone(),
@@ -12662,6 +12668,7 @@ mod tests {
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
             imported_families: Default::default(),
+            imported_prims: Vec::new(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),
@@ -12743,6 +12750,7 @@ mod tests {
             imported_units: Default::default(),
             imported_dictionaries: Default::default(),
             imported_families: Default::default(),
+            imported_prims: Vec::new(),
             external_modules: Vec::new(),
             lent_entries: Default::default(),
             private_modules: Vec::new(),

@@ -290,7 +290,7 @@ fn vsr_machine_m12_formal_model_verifies_uncapped_with_zero_violations() {
     let spec_str = spec_path.to_string_lossy().to_string();
 
     let t0 = Instant::now();
-    let inspect_out = Command::new(bin)
+    let inspect_out = Command::new(&bin)
         .args([
             "model",
             "inspect",

@@ -142,14 +142,11 @@ fn run_against_package_object(tag: &str, extra: &[&str]) {
     .expect("build the package object");
     assert_eq!(code, 0);
     let caches = tempfile::tempdir().expect("cache dir");
-    let cpk = package.join("build/package.cpk");
     if extra.contains(&"--dependency-checking") {
         std::fs::remove_file(package.join("data/rows.cinch")).unwrap();
     }
     let mut args: Vec<&str> = vec!["build", "main.cinch", "-o", "bin", "--package-object", object.to_str().unwrap()];
-    for flag in extra {
-        args.push(if *flag == "<cpk>" { cpk.to_str().unwrap() } else { flag });
-    }
+    args.extend_from_slice(extra);
     let build = Command::new(env!("CARGO_BIN_EXE_cinch"))
         .current_dir(dir.path())
         .args(&args)
@@ -174,7 +171,6 @@ fn run_against_package_object(tag: &str, extra: &[&str]) {
 #[test]
 fn specialized_copies_of_a_package_s_code_link_into_the_program() {
     run_against_package_object("package object", &[]);
-    run_against_package_object("interface optimisations", &["--interface-optimisations", "<cpk>"]);
 }
 
 #[test]

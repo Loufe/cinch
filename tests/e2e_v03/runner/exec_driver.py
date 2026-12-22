@@ -57,7 +57,6 @@ _VALUE_FLAGS = frozenset(
         "--inline-model",
         "--max-simplifier-iterations",
         "--stack-frame-limit",
-        "--interface-optimisations",
         "--interface-package-private",
         "--runtime-archive",
         "--target-version",

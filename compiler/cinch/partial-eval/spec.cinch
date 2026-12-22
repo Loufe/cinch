@@ -22,7 +22,7 @@ import cinch/partial-eval/domain (pe-is-pure-row, pe-is-true, pe-max-nat, pe-max
 import cinch/partial-eval/domain (pe-max-spec-nodes, pe-max-total-clones, pe-named, pe-pats-max-id, pe-rebuild-spine, pe-span, pe-spine)
 import cinch/partial-eval/domain (pe-term-max-id, pe-term-nodes, pe-type-closed, pe-type-tag, pe-types-closed, pe-unit-ty)
 import cinch/partial-eval/observations (fuse-observations)
-import cinch/partial-eval/env (PeEnv, PeTables, pe-build-method-tables, pe-build-tables, pe-empty-env, pe-env-resolve, pe-evidences-no-given, pe-mentions-global, pe-term-simple-for-inline)
+import cinch/partial-eval/env (PeEnv, PeTables, pe-build-method-tables, pe-build-tables, pe-build-tables-with-hints, pe-empty-env, pe-env-resolve, pe-evidences-no-given, pe-is-noinline-hint, pe-mentions-global, pe-term-simple-for-inline)
 import cinch/partial-eval/pipeline (adapter-candidate, fuse-pipeline, open-packet)
 import cinch/partial-eval/closed-loop (loop-candidate, close-loop, consume-callback, propagate-aliases)
 import cinch/partial-eval/online (pe-static-view, pe-restore-call, pe-term, pe-wrap-lets)
@@ -32,7 +32,7 @@ export PeCloneInfo (..), PeSpecState (..), pe-all-var-or-wild, pe-all-word-types
 export pe-freshen-pat, pe-freshen-term, pe-fv-present, pe-in-string-set, pe-index-def-names, pe-index-non-word-datas, pe-index-string-set
 export pe-is-pure-arrow, pe-is-word-type, pe-lift-body-ok, pe-nat-in, pe-online-def, pe-online-defs, pe-pat-bound-ids
 export pe-pat-scope, pe-pats-bound-ids, pe-pats-scope, pe-prepend-arrows, pe-scope-lookup, pe-type-head-name
-export pe-specialize-round
+export pe-specialize-round, pe-specialize-round-with-hints
 
 pe-dce-term: PeTables -> CoreTerm -> CoreTerm
 pe-dce-term tables term = case pe-dce-acc tables term empty of
@@ -393,6 +393,7 @@ pe-interesting-param term pid callee pos kind = case term of
   CLet _ _ key _ _ rhs body ->
     pe-interesting-param rhs pid callee pos kind
       || (key /= pid && pe-interesting-param body pid callee pos kind)
+      || (pe-is-var pid rhs && pe-interesting-param body key callee pos kind)
   CAlternative _ pat body rest ->
     pe-interesting-param body pid callee pos kind || pe-interesting-param rest pid callee pos kind
   CGuard _ _ g b -> pe-interesting-param g pid callee pos kind || pe-interesting-param b pid callee pos kind
@@ -646,15 +647,17 @@ pe-defs-max-id defs = case defs of
   [] -> 0
   d : rest -> pe-max-nat (pe-clauses-max-id (d.clauses)) (pe-defs-max-id rest)
 
-pe-index-eligible: list/List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
-pe-index-eligible defs acc = case defs of
+pe-index-eligible: HashMap String String -> list/List CoreDefinition -> HashMap String CoreDefinition -> HashMap String CoreDefinition
+pe-index-eligible inline-hints defs acc = case defs of
   [] -> acc
   d : rest ->
-    let adapters = if adapter-candidate d then hash-map/insert ("#adapter:" <> d.name) d acc else acc
-        next = if pe-spec-eligible d then hash-map/insert (d.name) d acc
-          else if loop-candidate d then hash-map/insert ("#loop:" <> d.name) d adapters
-          else adapters in
-    pe-index-eligible rest next
+    if pe-is-noinline-hint inline-hints (d.name) then pe-index-eligible inline-hints rest acc
+    else
+      let adapters = if adapter-candidate d then hash-map/insert ("#adapter:" <> d.name) d acc else acc
+          next = if pe-spec-eligible d then hash-map/insert (d.name) d acc
+            else if loop-candidate d then hash-map/insert ("#loop:" <> d.name) d adapters
+            else adapters in
+      pe-index-eligible inline-hints rest next
 
 -- A literal used as a changing loop counter specializes only the first
 -- iteration, leaving a call to the original worker on the back edge.
@@ -740,7 +743,7 @@ pe-get-or-make-clone tables eligible def pos shape st =
               let wrapped = CLet csp (core-type redirected) pid pname (mono pty) (shape.template) redirected in
               let reduced = pe-reduce-clause tables new-pats wrapped in
               let simplified = case shape.template of
-                    CUse _ _ (GlobalSymbol name) "value" [] | (case hash-map/lookup ("#loop:" <> base-callee) eligible of Some _ -> True; None -> False) ->
+                    CUse _ _ (GlobalSymbol name) "value" [] | not (pe-is-noinline-hint (tables.inline-hints) name) && (case hash-map/lookup ("#loop:" <> base-callee) eligible of Some _ -> True; None -> False) ->
                       (case hash-map/lookup name eligible of
                         Some cb -> case cb.clauses of
                           [CoreClause _ _ rhs] | pe-term-nodes rhs <= 48 && pe-term-simple-for-inline rhs ->
@@ -1206,7 +1209,8 @@ pe-known-parameter key pats args = case (pats, args) of
 -- a recursive specialization this introduces no new global definition.
 pe-open-callback: PeTables -> HashMap String CoreDefinition -> Nat -> Span -> String -> list/List UType -> list/List CoreTerm -> Option CoreTerm
 pe-open-callback tables eligible off sp name actuals args =
-  case hash-map/lookup ("#adapter:" <> name) eligible of
+  if pe-is-noinline-hint (tables.inline-hints) name then None
+  else case hash-map/lookup ("#adapter:" <> name) eligible of
     Some d -> case d.clauses of
       [CoreClause _ pats body] | length-nat pats == length-nat args && pe-term-nodes body <= 24 && not (pe-mentions-global name body) && pe-is-pure-row (core-effects body) ->
         (case pe-spine body [] of
@@ -1357,15 +1361,19 @@ pe-spec-defs tables eligible st defs = case defs of
 
 pe-specialize-round: list/List CoreInstance -> list/List CoreData -> PeSpecState -> list/List CoreDefinition -> (PeSpecState, list/List CoreDefinition)
 pe-specialize-round instances datas init-st defs =
-  let tables = pe-build-method-tables instances datas defs in
+  pe-specialize-round-with-hints empty instances datas init-st defs
+
+pe-specialize-round-with-hints: HashMap String String -> list/List CoreInstance -> list/List CoreData -> PeSpecState -> list/List CoreDefinition -> (PeSpecState, list/List CoreDefinition)
+pe-specialize-round-with-hints inline-hints instances datas init-st defs =
+  let tables = pe-build-tables-with-hints inline-hints instances datas defs in
   case init-st.source-request of
-    None -> pe-specialize-online-round datas init-st (pe-online-defs tables defs)
+    None -> pe-specialize-online-round inline-hints datas init-st (pe-online-defs tables defs)
     Some request -> case pe-online-defs-with-source tables defs (init-st.source-request) of
-      (online, source) -> pe-specialize-online-round datas (pe-with-source source init-st) online
-pe-specialize-online-round: list/List CoreData -> PeSpecState -> list/List CoreDefinition -> (PeSpecState, list/List CoreDefinition)
-pe-specialize-online-round datas init-st online =
-  let tables2 = pe-build-tables datas online
-      eligible = pe-index-eligible online empty
+      (online, source) -> pe-specialize-online-round inline-hints datas (pe-with-source source init-st) online
+pe-specialize-online-round: HashMap String String -> list/List CoreData -> PeSpecState -> list/List CoreDefinition -> (PeSpecState, list/List CoreDefinition)
+pe-specialize-online-round inline-hints datas init-st online =
+  let tables2 = pe-build-tables-with-hints inline-hints [] datas online
+      eligible = pe-index-eligible inline-hints online empty
       prev-made = init-st.made
       start-nid = pe-max-nat (init-st.next-id) (pe-defs-max-id online + 1)
       round-st = PeSpecState empty (init-st.memo) (init-st.per-callee) prev-made [] start-nid (init-st.source-request)
@@ -1374,7 +1382,7 @@ pe-specialize-online-round datas init-st online =
       if st.made == prev-made then (st, rewritten)
       else
         let combined = rewritten <> reverse (st.clones)
-            tables3 = pe-build-tables datas combined
+            tables3 = pe-build-tables-with-hints inline-hints [] datas combined
         in case st.source-request of
           None -> (st, pe-online-defs tables3 combined)
           Some request -> case pe-online-defs-with-source tables3 combined (st.source-request) of
