@@ -49,7 +49,7 @@ Any request outside the table below returns JSON-RPC error `-32601` (`method not
 | `textDocument/inlayHint` | request | Renders inline effect, allocation, proof, and custom `#[lsp-badge]` annotations. |
 | `textDocument/codeLens` | request | Renders interactive lenses on derived types, `open data`, `machine`, metadata tables/rules, and wrapped functions. |
 | `textDocument/codeAction` | request | Offers `✓ verified` quick-fixes that passed an in-memory incremental typecheck. |
-| `textDocument/formatting` | request | Formats the document with the zero-config Draft 0.3 formatter (`cinch fmt`), returning a full-document `TextEdit` after AST-equivalence verification. |
+| `textDocument/formatting` | request | Formats the document using `cinch fmt`. |
 | `textDocument/prepareCallHierarchy` | request | Opens caller and callee hierarchies in $O(1)$ from indexed call tables. |
 | `textDocument/semanticTokens/full` | request | Returns the delta-encoded full-document semantic token array. |
 | `cinch/proofGoal` | request | Returns structured proof goals at `{ textDocument, position }`. |

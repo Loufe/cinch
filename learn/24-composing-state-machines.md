@@ -403,7 +403,7 @@ Every counterexample trace annotates each step with `(changed: ...)` showing onl
 
 ## 2. CLI inspection: `cinch verify model`
 
-Use `cinch verify model` (legacy alias: `cinch model`) to inspect state counts, reductions, deadlocks, shortest traces to predicates, and Graphviz graphs even while a contract is failing:
+Use `cinch verify model` to inspect state counts, reductions, deadlocks, shortest traces to predicates, and Graphviz graphs even while a contract is failing:
 
 ```sh
 # Summarize machines and contract/refinement verdicts

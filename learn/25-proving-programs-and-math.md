@@ -296,7 +296,7 @@ main = 0
 
 ## 8. Interactive proof inspection (`cinch verify proof-state`)
 
-Inspect live proof goals and active hypotheses at any line from the CLI (legacy alias: `cinch proof-state`):
+Inspect live proof goals and active hypotheses at any line from the CLI:
 
 ```sh
 # Human-readable goal view for every proof site in a file

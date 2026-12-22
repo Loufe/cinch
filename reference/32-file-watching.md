@@ -20,10 +20,10 @@ Rather than polling modification times or relying on raw OS callbacks that drop 
 
 # Compiler reload-on-save (`-w`/`--watch` and `cinch watch`)
 
-Pass `-w` or `--watch` to daily commands (`cinch check -w`, `cinch build -w`, `cinch run -w`, `cinch test -w`, `cinch lint -w`), or invoke `cinch watch` directly, to attach the kernel watcher to typechecking, native builds, long-running servers, and JSON delta queries:
+Pass `-w` or `--watch` to everyday commands (`cinch check -w`, `cinch build -w`, `cinch run -w`, `cinch test -w`, `cinch lint -w`) to re-run automatically whenever source files change, or invoke `cinch watch` directly for streaming queries:
 
 ```sh
-# Instant typechecking on save (shorthand for `cinch watch check`):
+# Re-typecheck on save:
 cinch check -w src/main.cinch
 
 # Rebuild a native executable (or --shared library) on save:
@@ -32,7 +32,7 @@ cinch build -w src/main.cinch -o build/app -O1
 # Compile, run, and cleanly restart a long-running process on save:
 cinch run -w src/server.cinch -- --port 8080
 
-# Manage the resident incremental compiler daemon:
+# Manage the background incremental compiler daemon:
 cinch daemon start
 cinch daemon status
 cinch daemon stop

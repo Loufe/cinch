@@ -139,15 +139,15 @@ The type checker verifies types, not business logic: a program that passes `chec
 
 # Format, lint, and fix as you go
 
-The `cinch` CLI also includes a zero-config formatter, static linter, and verified auto-fixer:
+The `cinch` CLI also formats code, checks for common pitfalls, and applies safe automated fixes:
 
 ```sh
-cinch fmt main.cinch          # format in canonical Draft 0.3 style (use --check in CI)
-cinch lint main.cinch         # check architectural, perf, idiom, and slop rules
+cinch fmt main.cinch          # format into Cinch's standard layout (use --check in CI)
+cinch lint main.cinch         # check for common bugs, performance traps, and simpler idioms
 cinch fix main.cinch          # apply compiler-verified fixes (add --dry-run to preview)
 ```
 
-Pass `--lint` to `cinch check --lint main.cinch` to run typechecking and linting in a single pass, or `-w` to re-run on save (`cinch check -w main.cinch`). See [Using the compiler](../reference/01-using-the-compiler.md) for the full command hierarchy and `-C`/`-V`/`-W`/`-D`/`-A` flags.
+Pass `--lint` to run typechecking and linting together (`cinch check --lint main.cinch`), or `-w` to re-check automatically whenever you save (`cinch check -w main.cinch`). See [Using the compiler](../reference/01-using-the-compiler.md) for the full command reference.
 
 # Exercises
 

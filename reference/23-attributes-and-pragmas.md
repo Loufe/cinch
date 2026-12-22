@@ -86,9 +86,9 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[derive(C, ...)]` | `data` declaration | Same as a `deriving (C, ...)` clause: one `compiler/DeriveRequest` row per class | No (the derived instances are) |
 | `#[json(option, ...)]` | `data` declaration | Options of the built-in `ToJSON`/`FromJSON` derivers (`field_label`, `sum`, `omit_nothing`, ...), also the request's `options`; an unknown option is an error | No (the derived instances are) |
 | `#[json(flatten)]` | Record field | Marks the field flattened for a JSON deriver; it reads the attribute from `meta/fields.attrs` | No |
-| `#[allow(...)]`, `#[deny(...)]` | Module or declaration | Suppresses or escalates diagnostic and lint codes via `compiler/AllowLint`/`DenyLint` (non-suppressible lints reject `#[allow(...)]` with `E-LINT-FORBIDDEN-ALLOW`) | No |
-| `#[fmt-skip]` | Declaration | Preserves verbatim formatting for the annotated declaration under `cinch fmt` and LSP formatting | No |
-| `#![module-scc("...")]` | Module (inner) | Declares an explicit strongly-connected module group for `cinch lint` architectural layer checks | No |
+| `#[allow(...)]`, `#[deny(...)]` | Module or declaration | Suppresses or escalates lints and diagnostics (non-suppressible safety lints reject `#[allow(...)]`) | No |
+| `#[fmt-skip]` | Declaration | Leaves formatting untouched for the annotated declaration when running `cinch fmt` | No |
+| `#![module-scc("...")]` | Module (inner) | Groups mutually dependent modules under one shared layer name when checking module-boundary lints | No |
 
 ## Relational `meta` tables and lattices
 

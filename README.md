@@ -87,17 +87,16 @@ Common commands:
 
 | Task | Command |
 | --- | --- |
-| Check a program | `cinch check main.cinch` (add `--lint` or `-w`/`--watch`) |
+| Check a program | `cinch check main.cinch` (add `--lint` or `-w` to re-check on save) |
 | Run a program | `cinch run main.cinch` |
 | Build an executable | `cinch build main.cinch -o main` |
-| Format source files | `cinch fmt [--check \| --diff \| --stdin]` |
-| Run architectural, perf, idiom & slop lints | `cinch lint [paths...]` |
-| Apply verified fixes, renames, or codemods | `cinch fix [qualify \| imports \| rename \| codemod]` |
-| Emit LLVM IR or inspect Core IR | `cinch emit ir main.cinch -o main.ll` / `cinch emit core main.cinch` |
-| Verify models, proofs, or mutations | `cinch verify model\|prims\|codegen\|proof-state\|mutate ...` |
+| Format source files | `cinch fmt` (use `--check` in CI) |
+| Lint source files | `cinch lint` |
+| Apply safe automated fixes | `cinch fix` (add `--dry-run` to preview) |
+| Emit LLVM IR or Core IR | `cinch emit ir main.cinch -o main.ll` / `cinch emit core main.cinch` |
 | Start the REPL or language server | `cinch repl` / `cinch lsp` |
 
-See [Using the compiler](reference/01-using-the-compiler.md) for the full CLI hierarchy, scoped flags (`-C`, `-V`, `-W/-D/-A`, `-Z`), targets, and build artifacts.
+See [Using the compiler](reference/01-using-the-compiler.md) for the full command reference, compiler flags, targets, and build artifacts.
 
 ## Documentation
 

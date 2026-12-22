@@ -4,10 +4,10 @@ A single incremental analysis engine serves all three compiler front ends: the C
 
 ```sh
 cinch check main.cinch                 # typecheck without codegen or linking (fastest loop)
-cinch check --lint main.cinch          # typecheck and run built-in lints together
-cinch check --format sarif main.cinch  # export diagnostics and trace paths as SARIF 2.1.0
-cinch fmt --check                      # verify canonical Draft 0.3 formatting
-cinch lint --format sarif              # run architectural, perf, idiom, and slop lints
+cinch check --lint main.cinch          # typecheck and run lints together
+cinch check --format sarif main.cinch  # export diagnostics and trace paths as SARIF
+cinch fmt --check                      # verify standard formatting without modifying files
+cinch lint --format sarif              # run static lints and export SARIF
 cinch fix --strict main.cinch          # apply compiler-verified quick-fixes in place
 cinch run main.cinch                   # typecheck, compile, link, and execute
 cinch lsp                              # run the shared analysis over LSP stdio
