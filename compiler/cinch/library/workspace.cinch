@@ -7,17 +7,17 @@
 
 import cinch/library/syntax (parse-module, exported-symbols)
 import cinch/library/types
-import data/list (List, Nil, Cons, reverse, map, append)
+import data/list (List, Nil, Cons, reverse, map, append, any, partition)
 import data/option (Option, None, Some)
 import data/path (Path, path-from-string, path-to-string, path-join, path-basename)
 import data/result (Result, Ok, Err)
 import data/string (from-bytes, to-bytes, char-at, length, slice, concat, empty)
 import data/string as string
 import effect/fs (FsError, FileKind, FileIsDirectory, FileIsFile, file-meta-kind, fs-list, fs-metadata, fs-read)
-import text/scan (string-ends-with, string-starts-with, string-drop)
+import text/scan (string-ends-with, string-split-on, string-starts-with, string-drop)
 import cinch/soa/index (nat-to-u64-clamped)
 
-export load-workspace, workspace-module-for-name, workspace-module-for-path, workspace-prefix-files
+export load-workspace, workspace-module-for-name, workspace-module-for-path, workspace-prefix-files, matching-texts, glob-matches?
 
 skip-dir: String -> Bool
 skip-dir name =
@@ -193,3 +193,73 @@ filter-prefix mods prefix acc = case mods of
   m : rest ->
     if string-starts-with prefix m.workspace-module-path then filter-prefix rest prefix (m : acc)
     else filter-prefix rest prefix acc
+
+-- ---------------------------------------------------------------- text files
+
+-- `*` stands for any run of characters inside one path segment.
+segment-matches?: String -> String -> Bool
+segment-matches? pattern segment = case string-split-on "*" pattern of
+  [exact] -> exact == segment
+  first : rest -> case strip-text first segment of
+    Some remaining -> star-rest rest remaining
+    None -> False
+  [] -> False
+
+strip-text: String -> String -> Option String
+strip-text prefix s = if string-starts-with prefix s then Some (string-drop (nat-to-u64-clamped (length prefix)) s) else None
+
+#[diverges]
+star-rest: List String -> String -> Bool
+star-rest parts text = case parts of
+  [] -> text == ""
+  [final] -> string-ends-with final text
+  part : rest -> case strip-text part text of
+    Some remaining -> star-rest rest remaining || (text /= "" && star-rest parts (string-drop 1 text))
+    None -> text /= "" && star-rest parts (string-drop 1 text)
+
+#[diverges]
+segments-match?: List String -> List String -> Bool
+segments-match? pattern path = case (pattern, path) of
+  ([], []) -> True
+  ("**" : more, []) -> segments-match? more []
+  ("**" : more, _ : rest) -> segments-match? more path || segments-match? pattern rest
+  (p : more, s : rest) -> segment-matches? p s && segments-match? more rest
+  _ -> False
+
+-- Whether the globs select a path. A glob written `!pattern` excludes.
+glob-matches?: List String -> String -> Bool
+glob-matches? globs path =
+  let segments = string-split-on "/" path
+      hit = \g -> segments-match? (string-split-on "/" g) segments
+      (excluded, included) = partition (string-starts-with "!") globs
+  in any hit included && not (any (\g -> hit (string-drop 1 g)) excluded)
+
+#[diverges]
+walk-texts: List String -> String -> String -> List String -> List (String, String) -> [IO r] List (String, String)
+walk-texts globs rel-base full-base names acc = case names of
+  [] -> acc
+  name : rest ->
+    let rel = join-rel rel-base name
+        full = join-rel full-base name
+    in case entry-kind (path-from-string full) of
+      Ok FileIsDirectory ->
+        if skip-dir name then walk-texts globs rel-base full-base rest acc
+        else (case fs-list (path-from-string full) of
+          Ok inner -> walk-texts globs rel-base full-base rest (walk-texts globs rel full inner acc)
+          Err _ -> walk-texts globs rel-base full-base rest acc)
+      Ok FileIsFile ->
+        if string-ends-with ".cinch" name || not (glob-matches? globs rel) then walk-texts globs rel-base full-base rest acc
+        else (case fs-read (path-from-string full) of
+          Ok content -> (case from-bytes content of
+            Some text -> walk-texts globs rel-base full-base rest ((full, text) : acc)
+            None -> walk-texts globs rel-base full-base rest acc)
+          Err _ -> walk-texts globs rel-base full-base rest acc)
+      _ -> walk-texts globs rel-base full-base rest acc
+
+-- UTF-8 files other than Cinch sources whose workspace path matches.
+matching-texts: String -> List String -> [IO r] List (String, String)
+matching-texts root globs = case globs of
+  [] -> []
+  _ -> case fs-list (path-from-string root) of
+    Ok names -> walk-texts globs "" root names []
+    Err _ -> []

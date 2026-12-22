@@ -9,12 +9,13 @@ import cinch/library
 import cinch/refactor/plan
 import cinch/refactor/scope
 import cinch/refactor/sites (name-table)
+import cinch/refactor/sweep
 import cinch/refactor/types
 import data/bool as bool
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import data/list as list
 import data/path (path-from-string)
-import data/string (from-bytes)
+import data/string (from-bytes, to-bytes)
 import effect/fs (fs-rename, fs-write)
 import text/scan (join)
 import text/show (nat-to-string)
@@ -158,8 +159,8 @@ run-rules ws operations =
     Err e -> Err e
     Ok _ ->
       let bundles = list/foldl (\acc m -> list/foldl (\seen (ctor, owner) -> hash-map-insert ctor owner seen) acc (m: ModuleIdentity).mi-bundles) hash-map-empty index.ii-modules
-          renames = Renames (symbol-table ops) (field-table ops) index.ii-owners bundles
-          ctx = PlanContext renames index (build-surfaces renames index) (name-table index.ii-prelude)
+          renames = Renames (symbol-table ops) (field-table ops) index.ii-owners bundles (name-table index.ii-primitives)
+          ctx = PlanContext renames index (build-surfaces renames index) (name-table index.ii-prelude) (sweep-table True False ops)
           planned = list/foldl (rule-edits ctx) (Edited [] hash-map-empty 0 []) index.ii-modules
       in case first-error (list/reverse planned.ed-errors) of
         Err e -> Err e
@@ -210,6 +211,11 @@ write-changed files count = case files of
         Err _ -> Err ("cannot rename temp for `" <> target <> "`")
         Ok _ -> write-changed rest (count + 1)
 
+sweep-files: SweepTable -> list/List (String, String) -> list/List (String, String, Nat)
+sweep-files table texts = list/filter-map (\(path, text) -> case sweep-text table text of
+  Some (next, count) -> Some (path, next, count)
+  None -> None) texts
+
 apply-rule-file: Bool -> Workspace -> RuleFile -> [IO r] Result String CodemodSummary
 apply-rule-file should-write ws rules = case resolve-plugin-list ws rules.rule-plugins [] of
   Err e -> Err e
@@ -225,8 +231,11 @@ apply-rule-file should-write ws rules = case resolve-plugin-list ws rules.rule-p
               _ -> list/foldl (plugin-edits next plugins) (Edited [] planned.ed-changed planned.ed-edits []) next.workspace-files
         in case first-error (list/reverse final.ed-errors) of
           Err e -> Err e
-          Ok _ ->
-            let changed = hash-map-to-list final.ed-changed
-                summary = \files -> CodemodSummary files final.ed-edits (list/length-nat plugins)
-            in if should-write then (case write-changed changed 0 of Err e -> Err e; Ok files -> Ok (summary files))
+          Ok _ -> do
+            texts <- matching-texts ws.workspace-root rules.rule-sweep-globs
+            let swept = sweep-files (sweep-table rules.rule-qualified-paths rules.rule-kebab-identifiers (renames-of rules.rule-operations)) texts
+            let changed = hash-map-to-list final.ed-changed <> list/map (\(path, text, count) -> (path, to-bytes text)) swept
+            let edits = list/foldl (\total (path, text, count) -> total + count) final.ed-edits swept
+            let summary = \files -> CodemodSummary files edits (list/length-nat plugins)
+            if should-write then (case write-changed changed 0 of Err e -> Err e; Ok files -> Ok (summary files))
                else Ok (summary (list/length-nat changed))

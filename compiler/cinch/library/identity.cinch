@@ -9,9 +9,11 @@
 
 import algebra/semigroup ((<>))
 import cinch/ast
+import cinch/builtin (builtin-bindings, primitive-type-names)
 import cinch/library/types
 import cinch/library/syntax (parse-module)
 import cinch/report (Diagnostic)
+import cinch/nominal (interface-global)
 import cinch/resolve (build-scope)
 import cinch/resolve/scope (Binding, GlobalId, Scoped, View, binding-symbol, collect-implicit-ctors, global-name, import-views, module-order, own-bindings, reference-names)
 import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
@@ -20,10 +22,10 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list as list
 import text/lex (span-start)
 import text/lex/token (Span)
-import text/scan (string-starts-with, string-contains)
+import text/scan (string-starts-with, string-contains, string-drop)
 
 export NamedSymbol (..), NameUse (..), MethodSite (..), ImportScope (..), ModuleIdentity (..), IdentityIndex (..)
-export index-identities, span-offset, offset-u64, diagnostic-text, module-symbol, is-global-symbol, module-identity, shared-module?
+export index-identities, symbol-spellings, span-offset, offset-u64, diagnostic-text, module-symbol, is-global-symbol, module-identity, shared-module?
 
 -- A visible spelling and the global symbol it names.
 data NamedSymbol = {
@@ -75,6 +77,8 @@ data IdentityIndex = {
   -- Shared library modules in dependency order, then standalone programs.
   ii-modules: list/List ModuleIdentity,
   ii-prelude: list/List NamedSymbol,
+  -- Kernel names every module sees beneath its imports.
+  ii-primitives: list/List NamedSymbol,
   -- Global symbol to its defining module and member.
   ii-owners: HashMap String (String, String),
   ii-unparsed: list/List WorkspaceModule,
@@ -82,6 +86,15 @@ data IdentityIndex = {
 
 module-symbol: String -> String -> String
 module-symbol home name = global-name home name
+
+-- Every form in which text can spell one declaration, without the phase
+-- mark: `a/b.name`, `a/b/name`, and the two escaped symbol forms.
+symbol-spellings: String -> String -> list/List String
+symbol-spellings home name =
+  [ home <> "." <> name
+  , home <> "/" <> name
+  , string-drop 2 (global-name home name)
+  , string-drop 2 (interface-global (home <> "." <> name)) ]
 
 is-global-symbol: String -> Bool
 is-global-symbol symbol = string-contains "." symbol
@@ -387,7 +400,11 @@ index-identities ws =
       prelude-surface = case hash-map-lookup "prelude" shared.rs-done of
         Some scoped -> list/map named-of (scoped: Scoped).surface
         None -> []
-  in IdentityIndex (list/reverse finished.rs-out) prelude-surface finished.rs-owners (list/reverse parsed.pw-unparsed)
+  in IdentityIndex (list/reverse finished.rs-out) prelude-surface primitive-names finished.rs-owners (list/reverse parsed.pw-unparsed)
+
+primitive-names: list/List NamedSymbol
+primitive-names = list/map (\(name, symbol) -> NamedSymbol name symbol) builtin-bindings
+  <> list/map (\name -> NamedSymbol name name) ("Array" : primitive-type-names)
 
 module-identity: IdentityIndex -> String -> Option ModuleIdentity
 module-identity index name = list/find (\m -> (m: ModuleIdentity).mi-shared && m.mi-name == name) index.ii-modules

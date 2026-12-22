@@ -84,6 +84,14 @@ RESERVED_KEYWORDS = {
     "component",
 }
 
+# Type names the language provides in every module. A module that spells one
+# of these cannot also declare it.
+PRIMITIVE_TYPES = {
+    "Int", "Nat", "Bool", "Unit", "String", "Char", "Bytes", "Symbol", "Array",
+    "Isize", "Usize", "I8", "I16", "I32", "I64", "I128",
+    "U8", "U16", "U32", "U64", "U128", "F32", "F64",
+}
+
 PROTECTED_SUFFIXES = {
     "str",
     "nat",
@@ -1376,6 +1384,9 @@ def audit_modules(modules: List[Module]) -> AuditResult:
                 continue
             cand = type_candidate(tname, full_pascal)
             retry = type_candidate(tname, path_pascal_only)
+            if cand in PRIMITIVE_TYPES and re.search(rf"\b{cand}\b", mod.masked):
+                unchanged_collisions.append(f"{mod_name} types: {tname} would hide the primitive {cand}")
+                cand = retry = tname
             type_members.append(
                 Member(td.kind, "type", tname, None, cand, retry, True, cand != tname)
             )
