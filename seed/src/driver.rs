@@ -6935,6 +6935,14 @@ pub struct DriverOptions {
     pub no_query_cache: bool,
     /// `--format text|sarif`: output format for compiler/meta diagnostics.
     pub format: OutputFormat,
+    /// `--lint`: run built-in lint packs (`arch`, `perf`, `idiom`, `slop`) during `check`.
+    pub lint_enabled: bool,
+    /// `-W <pack|code>`: promote specified lint rule or pack to warning.
+    pub lint_warn: Vec<String>,
+    /// `-D <pack|code>`: deny specified lint rule or pack as hard compile error.
+    pub lint_deny: Vec<String>,
+    /// `-A <pack|code>`: allow/suppress specified lint rule or pack.
+    pub lint_allow: Vec<String>,
     pub program_args: Vec<String>,
 }
 

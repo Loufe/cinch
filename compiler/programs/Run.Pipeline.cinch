@@ -50,7 +50,10 @@ import cinch/cxx/cli (run-cxx-cli-with-runner)
 import cinch/doc/cli (run-doc-cli-with-runner)
 import cinch/pkg/cli (run-pkg-cli)
 import cinch/repl/cli (run-repl-cli)
-import cinch/refactor/cli (run-codemod-cli, run-refactor-cli)
+import cinch/refactor/cli (run-codemod-cli, run-refactor-cli, run-fix-rename-cli, run-fix-qualify-cli, run-fix-imports-cli, run-fix-codemod-cli)
+import cinch/cli/hierarchy (CliPreOutcome, CliShowHelp, CliShowVersion, CliBadArgs, CliReady, preprocess-cli-words, cli-root-help)
+import cinch/fmt/cli (run-fmt-cli)
+import cinch/lint/cli (run-lint-cli)
 import cinch/target (TargetProfile, configured-profile, configure-platform, host-profile, profile-of-triple, profile-with-prim-verify, profile-with-jpl, profile-with-proof-cache, profile-with-replay-only, profile-with-deny-todo, valid-prim-verify-mode)
 import data/list (reverse)
 import data/path (Path, from-string)
@@ -155,6 +158,10 @@ pipeline-specs =
   , ValueSpec "target"
   , ValueSpec "require-capability"
   , ValueSpec "target-feature"
+  , FlagSpec "lint"
+  , ValueSpec "warn-lint"
+  , ValueSpec "deny-lint"
+  , ValueSpec "allow-lint"
   ]
 
 -- A caller can check conditional source against an explicit platform and
@@ -252,6 +259,9 @@ data Subcommand
   | SubRepl: core/List String -> Subcommand
   | SubCodemod: core/List String -> Subcommand
   | SubRefactor: core/List String -> Subcommand
+  | SubFmt: core/List String -> Subcommand
+  | SubLint: core/List String -> Subcommand
+  | SubCheckOne: core/List String -> Subcommand
 
 has-fast-flag: core/List String -> Bool
 has-fast-flag ws = case ws of
@@ -325,6 +335,12 @@ split-cli ws acc check-plat = case ws of
     "repl" -> Some (reverse acc, check-plat, SubRepl rest)
     "codemod" -> Some (reverse acc, check-plat, SubCodemod rest)
     "refactor" -> Some (reverse acc, check-plat, SubRefactor rest)
+    "fmt" -> Some (reverse acc, check-plat, SubFmt rest)
+    "lint" -> Some (reverse acc, check-plat, SubLint rest)
+    "check-one" -> Some (reverse acc, check-plat, SubCheckOne rest)
+    "--warn-lint" -> take-value w rest acc check-plat
+    "--deny-lint" -> take-value w rest acc check-plat
+    "--allow-lint" -> take-value w rest acc check-plat
     "--prim-verify" -> take-value w rest acc check-plat
     "--proof-cache" -> take-value w rest acc check-plat
     "--compile-profile" -> take-value w rest acc check-plat
@@ -532,6 +548,10 @@ apply-option opt opts = case opt-name opt of
       , workers = opts.workers, rc-debug = opts.rc-debug, reclaim = opts.reclaim, inlining = opts.inlining
       , prim-verify = mode-word, jpl = opts.jpl, proof-cache = opts.proof-cache, replay-only = opts.replay-only, deny-todo = opts.deny-todo })
     _ -> None
+  "lint" -> Some opts
+  "warn-lint" -> Some opts
+  "deny-lint" -> Some opts
+  "allow-lint" -> Some opts
   _ -> None
 
 apply-options: core/List OptVal -> CliOptions -> Option CliOptions
@@ -641,42 +661,28 @@ mutate-usage-text: String
 mutate-usage-text = "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] [--runtime PATH] [--clang PATH] <file.cinch>\n"
 
 run-words: core/List String -> [IO] Int
-run-words raw-ws = case raw-ws of
-  [] -> bad-args-with cli-usage-text
-  ["--help"] -> do
-    _ <- ioWrite (to-bytes cli-help-text)
+run-words raw-ws = case preprocess-cli-words raw-ws of
+  CliShowHelp txt -> do
+    _ <- ioWrite (to-bytes txt)
     0
-  ["-h"] -> do
-    _ <- ioWrite (to-bytes cli-help-text)
-    0
-  ["help"] -> do
-    _ <- ioWrite (to-bytes cli-help-text)
-    0
-  ["help", "test"] -> do
-    _ <- ioWrite (to-bytes test-help-text)
-    0
-  ["help", "bench"] -> do
-    _ <- ioWrite (to-bytes bench-help-text)
-    0
-  ["help", "mutate"] -> do
-    _ <- ioWrite (to-bytes mutate-usage-text)
-    0
-  ["help", _] -> do
-    _ <- ioWrite (to-bytes cli-help-text)
-    0
-  ["--version"] -> do
+  CliShowVersion -> do
     _ <- ioWrite (to-bytes cli-version-text)
     0
-  ["-V"] -> do
-    _ <- ioWrite (to-bytes cli-version-text)
-    0
-  ["version"] -> do
-    _ <- ioWrite (to-bytes cli-version-text)
-    0
-  _ ->
-    let print-lss-stats = has-lss-stats-flag raw-ws in
-    let ws = strip-lss-stats-flag raw-ws in
-    case split-cli ws [] None of
+  CliBadArgs msg -> bad-args-with msg
+  CliReady norm-ws -> case norm-ws of
+    ["help", "test"] -> do
+      _ <- ioWrite (to-bytes test-help-text)
+      0
+    ["help", "bench"] -> do
+      _ <- ioWrite (to-bytes bench-help-text)
+      0
+    ["help", "mutate"] -> do
+      _ <- ioWrite (to-bytes mutate-usage-text)
+      0
+    _ ->
+      let print-lss-stats = has-lss-stats-flag norm-ws in
+      let ws = strip-lss-stats-flag norm-ws in
+      case split-cli ws [] None of
     None -> bad-args-with bad-args-msg
     Some (flag-words, check-plat, sub) -> case parse pipeline-specs flag-words of
       Err _ -> bad-args-with bad-args-msg
@@ -743,8 +749,22 @@ run-words raw-ws = case raw-ws of
                                 None -> wanted
                           in compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim core-wanted (EmitCoreAt stage) src (from-string out) (from-string out) (from-string out)
                     in run-core-cli emit-hook rest
-                  SubFix rest ->
-                    run-fix-cli rest
+                  SubFix rest -> case rest of
+                    "rename" : more -> run-fix-rename-cli more
+                    "qualify" : more -> run-fix-qualify-cli more
+                    "imports" : more -> run-fix-imports-cli more
+                    "codemod" : more -> run-fix-codemod-cli more
+                    _ -> run-fix-cli rest
+                  SubFmt rest -> run-fmt-cli rest
+                  SubLint rest -> run-lint-cli rest
+                  SubCheckOne rest -> case rest of
+                    [source] -> do
+                      default-inputs <- resolve-default-base opts.manifest opts.object-config
+                      let diag-p = from-string "/tmp/cinch-check-one"
+                      case default-inputs of
+                        (Some m, _) -> compile-manifest-profile-mode-tuned tuning opts.inlining opts.reclaim wanted TypesOnly m source diag-p diag-p diag-p
+                        (None, _) -> compile-source-profile-mode-tuned tuning opts.inlining opts.reclaim wanted TypesOnly source diag-p diag-p diag-p
+                    _ -> bad-args-with bad-args-msg
                   SubMeta rest ->
                     run-meta-cli rest
                   SubServeDaemon rest ->

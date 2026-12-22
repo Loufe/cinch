@@ -1,0 +1,532 @@
+-- | cinch/cli/hierarchy: consolidated two-level CLI hierarchy and scoped
+-- option namespaces (`-C`, `-V`, `-W/-D/-A`, `-Z`) for Stage 3 (`design/cli-hierarchy.md`).
+--
+-- Pre-processes raw CLI words into canonical internal `Run.Pipeline` options
+-- and subcommands while preserving every legacy flat bootstrap flag silently.
+
+import algebra/semigroup ((<>))
+import data/bool as bool
+import data/list as list
+import data/list (List, reverse)
+import data/option (Option, None, Some)
+import data/result (Result, Ok, Err)
+import data/string as string
+import text/scan (string-drop, string-split-on, string-starts-with)
+
+export CliPreOutcome (..), preprocess-cli-words, cli-root-help, cli-short-usage, cli-topic-help
+
+data CliPreOutcome
+  | CliShowHelp: String -> CliPreOutcome
+  | CliShowVersion: CliPreOutcome
+  | CliBadArgs: String -> CliPreOutcome
+  | CliReady: List String -> CliPreOutcome
+
+cli-short-usage: String
+cli-short-usage =
+  "Usage:\n"
+  <> "  cinch [OPTIONS] <COMMAND> [ARGS...]\n\n"
+  <> "Run 'cinch --help' for all commands and option namespaces.\n"
+
+cli-root-help: String
+cli-root-help =
+  "cinch — compiler and toolchain for the Cinch programming language\n\n"
+  <> "Usage:\n"
+  <> "  cinch [OPTIONS] <COMMAND> [ARGS...]\n\n"
+  <> "Daily commands:\n"
+  <> "  check       Type, effect, ownership, totality, and proof check (-w/--watch, --lint)\n"
+  <> "  build       Compile packages or files into binaries, libraries, or objects\n"
+  <> "  run         Compile and run a target (--backend llvm|fast|jit, -w/--watch)\n"
+  <> "  test        Run unit, property, doc (--doc), meta (--meta), or mutation (--mutate) tests\n"
+  <> "  bench       Run statistical benchmarks\n"
+  <> "  fmt         Format Cinch source files conventionally (--check, --diff, --stdin)\n"
+  <> "  lint        Run architectural (deslop), perf, boundary, idiom (hlint), and slop lints\n"
+  <> "  fix         Apply verified lint fixes, symbol renames, qualifications, and codemods\n"
+  <> "  repl        Start an interactive REPL session\n\n"
+  <> "Toolchains & introspection:\n"
+  <> "  pkg         Manage dependencies, lockfiles, and base artifacts (add, install, base-artifact)\n"
+  <> "  doc         Build, search, lookup, and render documentation (build, search, lookup, render)\n"
+  <> "  verify      Formal verification & TLA+ models (prims, codegen, model, proof-state, mutate)\n"
+  <> "  meta        Inspect compile-time relational tables & rules (schema, query, inspect, explain)\n"
+  <> "  emit        Emit or diff intermediate artifacts (core, ir, object, interfaces, bodies, cxx)\n"
+  <> "  hotpatch    Inspect, verify, bundle, and roll back live-patchable modules\n"
+  <> "  lsp         Run the Language Server Protocol server over stdio\n"
+  <> "  daemon      Manage the resident compiler server (start, status, ping, stop)\n\n"
+  <> "Scoped option namespaces:\n"
+  <> "  -C <k>[=<v>]   Codegen & linking (opt-level, inline, reclaim, stack-alloc, link-obj, shared)\n"
+  <> "  -V <k>[=<v>]   Verification profile (profile=dev|strict|jpl, prims, deny-todo, proof-cache)\n"
+  <> "  -W/-D/-A <r>   Lint severity overrides (warn, deny as error, allow/suppress)\n"
+  <> "  -Z <k>[=<v>]   Internal compiler & bootstrap flags (dump-core, rc-debug, worker)\n"
+  <> "  -O0..-O3       Optimization level shorthand (--release = -O2)\n"
+  <> "  -j, --jobs <N> Worker thread budget\n"
+  <> "  -h, --help     Show help ('cinch help <command|-C|-V|-W|-Z>' for topic details)\n"
+  <> "  -V, --version  Show compiler version\n"
+
+cli-topic-help: String -> String
+cli-topic-help topic = case topic of
+  "verify" ->
+    "cinch verify — formal verification, SMT/BV proofs, and TLA+ model checking\n\n"
+    <> "Usage:\n"
+    <> "  cinch verify prims [OPTIONS...]\n"
+    <> "  cinch verify codegen [<file.cinch>] [--module=<M>] [--llvm=<out.ll>]\n"
+    <> "  cinch verify model <file.cinch> [--json]\n"
+    <> "  cinch verify proof-state <file.cinch>\n"
+    <> "  cinch verify mutate <file.cinch> [--fn <name>] [--mutators <a,b>]\n"
+  "emit" ->
+    "cinch emit — emit or diff intermediate compiler representations\n\n"
+    <> "Usage:\n"
+    <> "  cinch emit core <file.cinch> [--stage=checked|solved|owned|lowered] [-o <out.core>]\n"
+    <> "  cinch emit core-check <file.core>\n"
+    <> "  cinch emit core-diff <a.core> <b.core>\n"
+    <> "  cinch emit ir <file.cinch> [-o <out.ll>]\n"
+    <> "  cinch emit object <source.cinch> <out.ll> <out.o> <out.abi>\n"
+    <> "  cinch emit interfaces <file.cinch> [-o <prefix>]\n"
+    <> "  cinch emit bodies <file.cinch> [-o <out>]\n"
+    <> "  cinch emit cxx <command> [OPTIONS...]\n"
+  "fmt" ->
+    "cinch fmt — zero-config conventional Draft 0.3 source formatter\n\n"
+    <> "Usage:\n"
+    <> "  cinch fmt [PATHS...] [--check] [--diff [<rev>]] [--stdin]\n"
+  "lint" ->
+    "cinch lint — architectural (deslop), runtime-hazard, idiom (hlint), and slop linter\n\n"
+    <> "Usage:\n"
+    <> "  cinch lint [PATHS...] [-W <rule>] [-D <rule>] [-A <rule>]\n"
+    <> "             [--only <packs>] [--ignore <rules>]\n"
+    <> "             [--baseline [<file>]] [--update-baseline] [--ratchet]\n"
+    <> "             [--diff <rev>] [--format human|agent|json|sarif] [-w|--watch]\n"
+  "fix" ->
+    "cinch fix — verified automated lint fixes, symbol renames, qualifications, and codemods\n\n"
+    <> "Usage:\n"
+    <> "  cinch fix [PATHS...] [--dry-run] [--suggested] [--rule <code|pack>] [--strict]\n"
+    <> "  cinch fix rename --module <m> --from <old> --to <new> [--kind <k>] [--owner <T>] [--dry-run]\n"
+    <> "  cinch fix qualify --module <m> [--alias <a>] [PATHS...] [--dry-run]\n"
+    <> "  cinch fix imports [PATHS...] [--dry-run]\n"
+    <> "  cinch fix codemod [<rules.json>] [--plugin <mod>:<entry>|all] [--list-plugins] [--dry-run]\n"
+  "daemon" ->
+    "cinch daemon — manage the resident incremental compiler server\n\n"
+    <> "Usage:\n"
+    <> "  cinch daemon start [--socket <path>]\n"
+    <> "  cinch daemon status [--socket <path>]\n"
+    <> "  cinch daemon ping [--socket <path>]\n"
+    <> "  cinch daemon stop [--socket <path>]\n"
+  "check" ->
+    "cinch check — type, effect, ownership, totality, and proof check\n\n"
+    <> "Usage:\n"
+    <> "  cinch check [-w|--watch] [--lint] <file.cinch> [<diagnostics-out>]\n"
+  "-C" -> codegen-help-text
+  "C" -> codegen-help-text
+  "codegen" -> codegen-help-text
+  "-V" -> verify-ns-help-text
+  "V" -> verify-ns-help-text
+  "-W" -> lint-ns-help-text
+  "W" -> lint-ns-help-text
+  "lints" -> lint-ns-help-text
+  "-Z" -> internal-ns-help-text
+  "Z" -> internal-ns-help-text
+  _ -> cli-root-help
+
+codegen-help-text: String
+codegen-help-text =
+  "cinch -C — codegen, optimization, and linking options\n\n"
+  <> "Usage:\n"
+  <> "  cinch -C <key>[=<value>] <COMMAND> ...\n\n"
+  <> "Keys:\n"
+  <> "  opt-level=0|1|2|3             Optimization level (-O0..-O3)\n"
+  <> "  inline=on|off|threshold|benefit\n"
+  <> "  reclaim=perceus|none          Reference-count reclamation policy\n"
+  <> "  stack-alloc=on|off            Escape-analyzed stack frame allocation\n"
+  <> "  stack-frame-limit=<bytes>     Maximum stack frame reservation per unit\n"
+
+verify-ns-help-text: String
+verify-ns-help-text =
+  "cinch -V — verification profile and proof-checking options\n\n"
+  <> "Usage:\n"
+  <> "  cinch -V <key>[=<value>] <COMMAND> ...\n\n"
+  <> "Keys:\n"
+  <> "  profile=dev|strict|jpl        Select verification profile preset\n"
+  <> "  prims=default|strict|lax|off  Primitive verification strictness\n"
+  <> "  deny-todo                     Reject unfinished 'by todo' proof holes\n"
+  <> "  uncapped-models               Fail if any 'machine' hits its state cap\n"
+  <> "  proof-cache=<dir>             Content-addressed LRAT proof cache directory\n"
+  <> "  replay-only                   Verify cached proofs without invoking solvers\n"
+
+lint-ns-help-text: String
+lint-ns-help-text =
+  "cinch -W / -D / -A — lint severity controls\n\n"
+  <> "Usage:\n"
+  <> "  cinch [-W <pack|code>] [-D <pack|code>] [-A <pack|code>] <check|lint> ...\n"
+
+internal-ns-help-text: String
+internal-ns-help-text =
+  "cinch -Z — internal compiler, diagnostics, and bootstrap worker options\n\n"
+  <> "Usage:\n"
+  <> "  cinch -Z <key>[=<value>] <COMMAND> ...\n\n"
+  <> "Keys:\n"
+  <> "  rc-debug                      Out-of-line reference-count assertions\n"
+  <> "  worker=ir|stream|object       Internal bootstrap worker loop\n"
+  <> "  dump-core=<stage>             Emit Core IR sidecar\n"
+  <> "  lss-stats                     Print lambda-set specialization statistics\n"
+
+split-eq: String -> Option (String, String)
+split-eq kv = case string-split-on "=" kv of
+  k : v : rest ->
+    let rhs = case rest of
+          [] -> v
+          _ -> v <> "=" <> join-eq rest
+    in Some (k, rhs)
+  _ -> None
+
+join-eq: List String -> String
+join-eq parts = case parts of
+  [] -> ""
+  [x] -> x
+  x : rest -> x <> "=" <> join-eq rest
+
+expand-c-flag: String -> Result String (List String)
+expand-c-flag kv =
+  if kv == "shared" || kv == "shared=on" || kv == "shared=true" then Ok []
+  else case split-eq kv of
+    None -> Err ("cinch: unknown or value-missing -C option `" <> kv <> "` (run 'cinch help -C')\n")
+    Some (k, v) -> case k of
+      "opt-level" ->
+        if v == "2" || v == "3" then Ok ["--release"]
+        else if v == "0" || v == "1" then Ok []
+        else Err ("cinch: -C opt-level expects 0, 1, 2, or 3, got `" <> v <> "`\n")
+      "inline" ->
+        if v == "on" || v == "yes" || v == "true" || v == "threshold" || v == "benefit" then Ok ["--inline"]
+        else if v == "off" || v == "no" || v == "false" then Ok []
+        else Err ("cinch: -C inline expects `on`, `off`, `threshold`, or `benefit`, got `" <> v <> "`\n")
+      "reclaim" ->
+        if v == "none" || v == "off" then Ok ["--no-reclaim"]
+        else if v == "perceus" || v == "on" then Ok []
+        else Err ("cinch: -C reclaim expects `perceus` or `none`, got `" <> v <> "`\n")
+      "stack-alloc" ->
+        if v == "on" || v == "off" then Ok []
+        else Err ("cinch: -C stack-alloc expects `on` or `off`, got `" <> v <> "`\n")
+      "stack-frame-limit" -> Ok []
+      "simplifier-iters" -> Ok []
+      "unfoldings" -> Ok []
+      "link-obj" -> Ok []
+      "runtime-archive" -> Ok []
+      "allow-raw-link" -> Ok []
+      "target-cpu" ->
+        if v == "generic" || v == "baseline" then Ok ["--portable-isa"]
+        else if v == "native" then Ok []
+        else Err ("cinch: -C target-cpu expects `native` or `generic`, got `" <> v <> "`\n")
+      "lowering-scope" -> Ok []
+      _ -> Err ("cinch: unknown -C option `" <> k <> "` (run 'cinch help -C')\n")
+
+expand-v-flag: String -> Result String (List String)
+expand-v-flag kv = case kv of
+  "deny-todo" -> Ok ["--deny-todo"]
+  "uncapped-models" -> Ok []
+  "replay-only" -> Ok ["--replay-only"]
+  _ -> case split-eq kv of
+    None -> Err ("cinch: unknown -V option `" <> kv <> "` (run 'cinch help -V')\n")
+    Some (k, v) -> case k of
+      "profile" -> case v of
+        "jpl" -> Ok ["--jpl"]
+        "strict" -> Ok ["--prim-verify", "strict", "--deny-todo"]
+        "dev" -> Ok ["--prim-verify", "default"]
+        _ -> Err ("cinch: -V profile expects `dev`, `strict`, or `jpl`, got `" <> v <> "`\n")
+      "prims" -> Ok ["--prim-verify", v]
+      "proof-cache" -> Ok ["--proof-cache", v]
+      _ -> Err ("cinch: unknown -V option `" <> k <> "` (run 'cinch help -V')\n")
+
+expand-z-flag: String -> Result String (List String)
+expand-z-flag kv = case kv of
+  "rc-debug" -> Ok ["--rc-debug"]
+  "lss-stats" -> Ok ["--lss-stats"]
+  "escape-report" -> Ok []
+  "print-link-plan" -> Ok []
+  _ -> case split-eq kv of
+    None -> Err ("cinch: unknown -Z option `" <> kv <> "` (run 'cinch help -Z')\n")
+    Some (k, v) -> case k of
+      "worker" -> case v of
+        "ir" -> Ok ["--serve-ir"]
+        "stream" -> Ok ["--serve-stream"]
+        "object" -> Ok ["--serve-object"]
+        _ -> Err ("cinch: -Z worker expects `ir`, `stream`, or `object`, got `" <> v <> "`\n")
+      "dump-core" -> Ok ["--emit-core"]
+      "dict-calls" -> Ok []
+      "saturate-partial" -> Ok []
+      "late-known-ctor" -> Ok []
+      "contify" -> Ok []
+      "specialise-args" -> Ok []
+      "dep-check" -> Ok []
+      "iface-private" -> Ok []
+      "query-cache" -> Ok []
+      "runtime-dispatch" -> Ok []
+      _ -> Err ("cinch: unknown -Z option `" <> k <> "` (run 'cinch help -Z')\n")
+
+#[diverges]
+expand-namespaces: List String -> List String -> Result String (List String)
+expand-namespaces ws acc = case ws of
+  [] -> Ok (reverse acc)
+  "--" : rest -> Ok (reverse acc <> ("--" : rest))
+  "-C" : kv : rest -> case expand-c-flag kv of
+    Err e -> Err e
+    Ok flags -> expand-namespaces rest (reverse flags <> acc)
+  "-C" : [] -> Err "cinch: -C requires <key>[=<value>]\n"
+  "-O0" : rest -> expand-namespaces rest acc
+  "-O1" : rest -> expand-namespaces rest acc
+  "-O2" : rest -> expand-namespaces rest ("--release" : acc)
+  "-O3" : rest -> expand-namespaces rest ("--release" : acc)
+  "-V" : kv : rest -> case expand-v-flag kv of
+    Err e -> Err e
+    Ok flags -> expand-namespaces rest (reverse flags <> acc)
+  "-V" : [] -> Err "cinch: -V requires <key>[=<value>]\n"
+  "-W" : rule : rest -> expand-namespaces rest (rule : "--warn-lint" : acc)
+  "-W" : [] -> Err "cinch: -W requires a lint code or pack\n"
+  "-D" : rule : rest -> expand-namespaces rest (rule : "--deny-lint" : acc)
+  "-D" : [] -> Err "cinch: -D requires a lint code or pack\n"
+  "-A" : rule : rest -> expand-namespaces rest (rule : "--allow-lint" : acc)
+  "-A" : [] -> Err "cinch: -A requires a lint code or pack\n"
+  "-Z" : kv : rest -> case expand-z-flag kv of
+    Err e -> Err e
+    Ok flags -> expand-namespaces rest (reverse flags <> acc)
+  "-Z" : [] -> Err "cinch: -Z requires <key>[=<value>]\n"
+  w : rest ->
+    if bool/not (string-starts-with "--" w) && string-starts-with "-C" w && string/length w > 2 then
+      case expand-c-flag (string-drop 2 w) of
+        Err e -> Err e
+        Ok flags -> expand-namespaces rest (reverse flags <> acc)
+    else if bool/not (string-starts-with "--" w) && string-starts-with "-V" w && string/length w > 2 then
+      case expand-v-flag (string-drop 2 w) of
+        Err e -> Err e
+        Ok flags -> expand-namespaces rest (reverse flags <> acc)
+    else if bool/not (string-starts-with "--" w) && string-starts-with "-W" w && string/length w > 2 then
+      expand-namespaces rest (string-drop 2 w : "--warn-lint" : acc)
+    else if bool/not (string-starts-with "--" w) && string-starts-with "-D" w && string/length w > 2 then
+      expand-namespaces rest (string-drop 2 w : "--deny-lint" : acc)
+    else if bool/not (string-starts-with "--" w) && string-starts-with "-A" w && string/length w > 2 then
+      expand-namespaces rest (string-drop 2 w : "--allow-lint" : acc)
+    else if bool/not (string-starts-with "--" w) && string-starts-with "-Z" w && string/length w > 2 then
+      case expand-z-flag (string-drop 2 w) of
+        Err e -> Err e
+        Ok flags -> expand-namespaces rest (reverse flags <> acc)
+    else
+      expand-namespaces rest (w : acc)
+
+-- Known leading value flags accepted before the subcommand in `Run.Pipeline`.
+is-leading-value-flag?: String -> Bool
+is-leading-value-flag? w =
+  list/elem w
+    [ "-j"
+    , "--jobs"
+    , "--prim-verify"
+    , "--proof-cache"
+    , "--compile-profile"
+    , "--object-roots"
+    , "--interfaces"
+    , "--objects"
+    , "--target"
+    , "--require-capability"
+    , "--target-feature"
+    , "--warn-lint"
+    , "--deny-lint"
+    , "--allow-lint"
+    ]
+
+-- Partition leading global options from `[subcmd, ...rest]` if a subcommand word is present.
+#[diverges]
+split-leading-globals: List String -> List String -> Option (List String, String, List String)
+split-leading-globals ws acc = case ws of
+  [] -> None
+  "--check-platform" : a : b : c : d : e : f : g : more ->
+    split-leading-globals more (g : f : e : d : c : b : a : "--check-platform" : acc)
+  w : rest ->
+    if is-leading-value-flag? w then
+      case rest of
+        v : more -> split-leading-globals more (v : w : acc)
+        [] -> None
+    else if string-starts-with "--" w && w /= "--serve" then
+      split-leading-globals rest (w : acc)
+    else
+      Some (reverse acc, w, rest)
+
+has-flag-before-dd?: String -> List String -> Bool
+has-flag-before-dd? target ws = case ws of
+  [] -> False
+  "--" : _ -> False
+  w : rest -> if w == target then True else has-flag-before-dd? target rest
+
+has-watch-flag?: List String -> Bool
+has-watch-flag? ws = has-flag-before-dd? "-w" ws || has-flag-before-dd? "--watch" ws
+
+strip-flag-before-dd: String -> List String -> List String
+strip-flag-before-dd target ws = case ws of
+  [] -> []
+  "--" : rest -> "--" : rest
+  w : rest ->
+    if w == target then strip-flag-before-dd target rest
+    else w : strip-flag-before-dd target rest
+
+strip-watch-flags: List String -> List String
+strip-watch-flags ws = strip-flag-before-dd "-w" (strip-flag-before-dd "--watch" ws)
+
+normalize-backend-flags: List String -> Result String (List String)
+normalize-backend-flags ws = case ws of
+  [] -> Ok []
+  "--" : rest -> Ok ("--" : rest)
+  "--backend" : b : rest -> normalize-backend-word b rest
+  "--backend" : [] -> Err "cinch: --backend requires `llvm`, `fast`, or `jit`\n"
+  w : rest ->
+    if string-starts-with "--backend=" w then
+      normalize-backend-word (string-drop 10 w) rest
+    else case normalize-backend-flags rest of
+      Err e -> Err e
+      Ok tail -> Ok (w : tail)
+
+normalize-backend-word: String -> List String -> Result String (List String)
+normalize-backend-word b rest = case b of
+  "llvm" -> normalize-backend-flags rest
+  "fast" -> case normalize-backend-flags rest of
+    Err e -> Err e
+    Ok tail -> Ok ("--fast" : tail)
+  "jit" -> Err "cinch: `--backend jit` is provided by the seed JIT runner\n"
+  _ -> Err ("cinch: unknown --backend `" <> b <> "` (expected `llvm`, `fast`, or `jit`)\n")
+
+-- Normalize `<src> [-o <out> | <out>]` into `[src, out]` using `default-ext` when `-o` is omitted.
+norm-two-pos: String -> List String -> Result String (List String)
+norm-two-pos default-ext ws = collect-two-pos default-ext ws [] None
+
+collect-two-pos: String -> List String -> List String -> Option String -> Result String (List String)
+collect-two-pos default-ext ws pos out-opt = case ws of
+  [] -> case (reverse pos, out-opt) of
+    ([src], Some out) -> Ok [src, out]
+    ([src, out], None) -> Ok [src, out]
+    ([src], None) | default-ext /= "" -> Ok [src, src <> default-ext]
+    _ -> Err "cinch emit: expected `<source.cinch> [-o <output>]`\n"
+  "-o" : out : rest -> collect-two-pos default-ext rest pos (Some out)
+  "-o" : [] -> Err "cinch emit: -o requires an output path\n"
+  w : rest -> collect-two-pos default-ext rest (w : pos) out-opt
+
+has-both-iface-and-obj?: List String -> Bool
+has-both-iface-and-obj? leading =
+  list/elem "--interfaces" leading && list/elem "--objects" leading
+
+-- Separate lint flags (`--lint`, `--warn-lint X`, `--deny-lint X`, `--allow-lint X`) from positional check args.
+partition-check-args: List String -> List String -> List String -> Result String (List String, List String)
+partition-check-args ws flags pos = case ws of
+  [] -> Ok (reverse flags, reverse pos)
+  "--lint" : rest -> partition-check-args rest ("--lint" : flags) pos
+  "--warn-lint" : r : rest -> partition-check-args rest (r : "--warn-lint" : flags) pos
+  "--deny-lint" : r : rest -> partition-check-args rest (r : "--deny-lint" : flags) pos
+  "--allow-lint" : r : rest -> partition-check-args rest (r : "--allow-lint" : flags) pos
+  w : rest ->
+    if string-starts-with "-" w then
+      Err ("cinch check: unknown option `" <> w <> "` (run 'cinch help check')\n")
+    else
+      partition-check-args rest flags (w : pos)
+
+is-help-only?: List String -> Bool
+is-help-only? ws = case ws of
+  ["--help"] -> True
+  ["-h"] -> True
+  _ -> False
+
+normalize-subcommand: List String -> String -> List String -> CliPreOutcome
+normalize-subcommand leading sub rest = case sub of
+  "verify" ->
+    if rest == [] || is-help-only? rest then CliShowHelp (cli-topic-help "verify")
+    else case rest of
+      "prims" : more -> CliReady (leading <> ("verify-prims" : more))
+      "codegen" : more -> CliReady (leading <> ("verify-codegen" : more))
+      "model" : more -> CliReady (leading <> ("model" : more))
+      "proof-state" : more -> CliReady (leading <> ("proof-state" : more))
+      "mutate" : more -> CliReady (leading <> ("mutate" : "--verify" : more))
+      other : _ -> CliBadArgs ("cinch verify: unknown subcommand `" <> other <> "` (run 'cinch help verify')\n")
+      [] -> CliShowHelp (cli-topic-help "verify")
+  "emit" ->
+    if rest == [] || is-help-only? rest then CliShowHelp (cli-topic-help "emit")
+    else case rest of
+      "core" : more -> CliReady (leading <> ("core" : "emit" : more))
+      "core-check" : more -> CliReady (leading <> ("core" : "verify" : more))
+      "core-diff" : more -> CliReady (leading <> ("core" : "diff" : more))
+      "cxx" : more -> CliReady (leading <> ("cxx" : more))
+      "object" : more -> CliReady (leading <> ("--emit-object" : more))
+      "ir" : more -> case norm-two-pos ".ll" more of
+        Err e -> CliBadArgs e
+        Ok two ->
+          let flag = if has-both-iface-and-obj? leading then "--emit-ir" else "--emit-ir-only"
+          in CliReady (leading <> (flag : two))
+      "interfaces" : more -> case norm-two-pos "" more of
+        Err e -> CliBadArgs e
+        Ok two -> CliReady (leading <> ("--emit-interfaces" : two))
+      "bodies" : more -> case norm-two-pos ".bodies" more of
+        Err e -> CliBadArgs e
+        Ok two -> CliReady (leading <> ("--emit-bodies" : two))
+      other : _ -> CliBadArgs ("cinch emit: unknown target `" <> other <> "` (run 'cinch help emit')\n")
+      [] -> CliShowHelp (cli-topic-help "emit")
+  "daemon" ->
+    if rest == [] || is-help-only? rest then CliShowHelp (cli-topic-help "daemon")
+    else case rest of
+      "start" : more -> CliReady (leading <> ("--serve" : more))
+      "ping" : more -> CliReady (leading <> ("--serve" : "ping" : more))
+      "status" : more -> CliReady (leading <> ("--serve" : "ping" : more))
+      "stop" : more -> CliReady (leading <> ("--serve" : "shutdown" : more))
+      "shutdown" : more -> CliReady (leading <> ("--serve" : "shutdown" : more))
+      other : _ -> CliBadArgs ("cinch daemon: unknown action `" <> other <> "` (expected start, status, ping, or stop)\n")
+      [] -> CliShowHelp (cli-topic-help "daemon")
+  "doc" -> case rest of
+    "build" : more -> CliReady (leading <> ("doc" : "html" : more))
+    _ -> CliReady (leading <> ("doc" : rest))
+  "check" ->
+    if is-help-only? rest then CliShowHelp (cli-topic-help "check")
+    else if has-watch-flag? rest then
+      CliReady (leading <> ("watch" : "check" : strip-watch-flags rest))
+    else case partition-check-args rest [] [] of
+      Err e -> CliBadArgs e
+      Ok (cflags, [src]) -> CliReady (leading <> cflags <> ["check-one", src])
+      Ok (cflags, [src, out]) -> CliReady (leading <> cflags <> ["--check", src, out])
+      Ok _ -> CliBadArgs "usage: cinch check [-w|--watch] [--lint] <file.cinch> [<diagnostics-out>]\n"
+  "build" ->
+    if has-watch-flag? rest then
+      CliReady (leading <> ("watch" : "build" : strip-watch-flags rest))
+    else case normalize-backend-flags rest of
+      Err e -> CliBadArgs e
+      Ok norm-rest -> CliReady (leading <> ("build" : norm-rest))
+  "run" ->
+    if has-watch-flag? rest then
+      CliReady (leading <> ("watch" : "run" : strip-watch-flags rest))
+    else case normalize-backend-flags rest of
+      Err e -> CliBadArgs e
+      Ok norm-rest -> CliReady (leading <> ("run" : norm-rest))
+  "test" ->
+    if has-flag-before-dd? "--doc" rest then
+      CliReady (leading <> ("doc" : "test" : strip-flag-before-dd "--doc" rest))
+    else if has-flag-before-dd? "--mutate" rest then
+      CliReady (leading <> ("mutate" : "--tests" : strip-flag-before-dd "--mutate" rest))
+    else if has-watch-flag? rest then
+      CliReady (leading <> ("watch" : "check" : strip-watch-flags rest))
+    else case normalize-backend-flags rest of
+      Err e -> CliBadArgs e
+      Ok norm-rest -> CliReady (leading <> ("test" : norm-rest))
+  "lint" ->
+    if is-help-only? rest then CliShowHelp (cli-topic-help "lint")
+    else CliReady (leading <> ("lint" : rest))
+  "fmt" ->
+    if is-help-only? rest then CliShowHelp (cli-topic-help "fmt")
+    else CliReady (leading <> ("fmt" : rest))
+  "fix" ->
+    if is-help-only? rest then CliShowHelp (cli-topic-help "fix")
+    else CliReady (leading <> ("fix" : rest))
+  _ -> CliReady (leading <> (sub : rest))
+
+preprocess-cli-words: List String -> CliPreOutcome
+preprocess-cli-words raw = case raw of
+  [] -> CliBadArgs cli-short-usage
+  ["--help"] -> CliShowHelp cli-root-help
+  ["-h"] -> CliShowHelp cli-root-help
+  ["help"] -> CliShowHelp cli-root-help
+  ["help", topic] ->
+    if topic == "test" || topic == "bench" || topic == "mutate" then CliReady raw
+    else CliShowHelp (cli-topic-help topic)
+  ["--version"] -> CliShowVersion
+  ["-V"] -> CliShowVersion
+  ["version"] -> CliShowVersion
+  _ -> case expand-namespaces raw [] of
+    Err e -> CliBadArgs e
+    Ok expanded -> case split-leading-globals expanded [] of
+      None -> CliReady expanded
+      Some (leading, sub, rest) -> normalize-subcommand leading sub rest

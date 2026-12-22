@@ -18,6 +18,7 @@ pub mod ast;
 pub mod cabi;
 pub(crate) mod cancellable;
 pub mod check;
+pub mod cli_hierarchy;
 pub mod coalesce;
 pub mod codegen;
 pub mod core_facts;

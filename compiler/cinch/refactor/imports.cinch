@@ -1,0 +1,112 @@
+-- | cinch/refactor/imports: semantic import cleanup (`cinch fix imports`).
+--
+-- Prunes unused symbols from explicit selective imports and removes exact
+-- duplicate import statements while preserving module-level instance imports.
+-- Every edit is subsequently verified by `check-identities` in `apply.cinch`.
+
+import algebra/semigroup ((<>))
+import cinch/library
+import cinch/refactor/plan (Item, PlanContext, but-last, delete-items, drop-through, item-name, old-export, split-items, tokens-in)
+import cinch/refactor/scope (FileScope, ImportPlan, Renames, file-scope, in-set?, old-layers)
+import cinch/refactor/sites (Site, TokenView, classify, live-tokens, statement-span)
+import data/bool as bool
+import data/hash-map as hash-map
+import data/hash-map (HashMap, empty)
+import data/list as list
+import data/machine (wrapping-add-u64)
+import data/string as string
+import text/lex/token (Span, end)
+import text/lex/token as token
+import text/scan (string-ends-with, string-starts-with)
+
+export plan-import-cleanup, matches-filter-paths?
+
+matches-filter-paths?: ModuleIdentity -> list/List String -> Bool
+matches-filter-paths? m paths = case paths of
+  [] -> True
+  _ ->
+    let p = (m.mi-file).workspace-module-path
+    in list/any (\f -> f == "." || f == p || f == m.mi-name || string-ends-with ("/" <> f) p || string-starts-with (f <> "/") p) paths
+
+-- Collect every resolved symbol (and any type owning a used constructor)
+-- referenced anywhere in `m`.
+used-symbols-of: Renames -> ModuleIdentity -> list/List Site -> HashMap String Bool
+used-symbols-of rn m sites =
+  let add-with-owner = \acc sym ->
+        if sym == "" then acc
+        else
+          let acc1 = hash-map/insert sym True acc
+          in case hash-map/lookup sym rn.rn-bundles of
+            Some owner -> hash-map/insert owner True acc1
+            None -> acc1
+      from-uses = list/foldl (\acc u -> add-with-owner acc (u: NameUse).use-symbol) empty m.mi-uses
+  in list/foldl (\acc s -> add-with-owner acc (s: Site).site-symbol) from-uses sites
+
+used-qualifiers-of: list/List Site -> HashMap String Bool
+used-qualifiers-of sites =
+  list/foldl (\acc s ->
+    if (s: Site).site-qualifier == "" then acc
+    else hash-map/insert s.site-qualifier True acc) empty sites
+
+-- Extend a span by 1 byte if followed immediately by `\n` so deleting a
+-- whole duplicate import line leaves no blank gap.
+line-delete-span: String -> Span -> Span
+line-delete-span src sp =
+  let stop = span-offset (Span (end sp) (end sp) 1 1)
+  in case string/char-at src stop of
+    Some '\n' -> Span (token/start sp) (wrapping-add-u64 (end sp) 1) (token/line sp) (token/col sp)
+    _ -> sp
+
+import-key: ImportView -> String
+import-key v = v.import-path <> "|as=" <> v.import-alias
+
+plan-one-import: PlanContext -> ModuleIdentity -> list/List TokenView -> HashMap String Bool -> HashMap String Bool -> HashMap String Nat -> (HashMap String Bool, list/List ExactEdit) -> ImportPlan -> (HashMap String Bool, list/List ExactEdit)
+plan-one-import ctx m tokens used-syms used-quals path-counts (seen-keys, acc-edits) p =
+  let written = p.ip-view
+      sp = statement-span written.import-span tokens
+      v = ImportView written.import-path written.import-alias sp written.import-members written.import-hidden
+      key = import-key v
+      src = (m.mi-file).workspace-module-text
+      path-count = case hash-map/lookup v.import-path path-counts of Some n -> n; None -> 0
+  in if v.import-members == [] && v.import-hidden == [] then
+       if in-set? key seen-keys then
+         (seen-keys, acc-edits <> [DeleteSpan (line-delete-span src sp)])
+       else
+         (hash-map/insert key True seen-keys, acc-edits)
+     else if v.import-members /= [] then
+       let inside = tokens-in sp tokens
+           listed = split-items (but-last (drop-through "(" inside)) 0 [] []
+           item-unused? = \it -> case old-export ctx v.import-path (item-name it) of
+             Some sym -> bool/not (in-set? sym used-syms)
+             None -> False
+       in if list/is-empty listed then
+            (seen-keys, acc-edits)
+          else if list/all item-unused? listed then
+            if v.import-alias /= "" && in-set? v.import-alias used-quals then
+              (hash-map/insert key True seen-keys, acc-edits <> [ReplaceSpan sp ("import " <> v.import-path <> " as " <> v.import-alias)])
+            else if path-count > 1 then
+              (seen-keys, acc-edits <> [DeleteSpan (line-delete-span src sp)])
+            else
+              (seen-keys, acc-edits)
+          else
+            (seen-keys, acc-edits <> delete-items item-unused? listed None)
+     else
+       (seen-keys, acc-edits)
+
+plan-import-cleanup: PlanContext -> list/List String -> ModuleIdentity -> list/List ExactEdit
+plan-import-cleanup ctx filter-paths m =
+  let facade = list/any (\it -> (it: ExportItemView).export-is-module) (module-export-items m.mi-parsed)
+  in if facade || bool/not (matches-filter-paths? m filter-paths) then []
+     else
+       let scope = file-scope ctx.pc-renames ctx.pc-surfaces m
+           layers = old-layers ctx.pc-prelude m
+           sites = classify ctx.pc-index layers m
+           tokens = live-tokens (tokens-of-module m.mi-file)
+           used-syms = used-symbols-of ctx.pc-renames m sites.sm-sites
+           used-quals = used-qualifiers-of sites.sm-sites
+           path-counts = list/foldl (\acc p ->
+             let mp = ((p: ImportPlan).ip-view).import-path
+                 cur = case hash-map/lookup mp acc of Some n -> n; None -> 0
+             in hash-map/insert mp (cur + 1) acc) empty scope.fs-plans
+           (_, edits) = list/foldl (plan-one-import ctx m tokens used-syms used-quals path-counts) (empty, []) scope.fs-plans
+       in edits
