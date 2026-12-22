@@ -39,6 +39,29 @@ fn literal_kind(term: &Term) -> Option<(&'static str, &str)> {
 }
 
 impl Encoder<'_> {
+    // Never use source spelling to match a generated binder. An identically
+    // named free variable must still go through nominal resolution.
+    fn lexical_name(&self, n: &ast::Name) -> R<String> {
+        if n.declaration_binding().is_some() {
+            return Err(err("nonportable declaration handle"));
+        }
+        let Some(binding) = n.local_binding() else {
+            if n.text.starts_with("#world-local-") {
+                return Err(err("reserved world template binder"));
+            }
+            return Ok(n.text.clone());
+        };
+        let Some(locals) = &self.world_locals else {
+            return Err(err("nonportable lexical handle"));
+        };
+        let mut locals = locals.borrow_mut();
+        let ordinal = locals.iter().position(|key| key == binding).unwrap_or_else(|| {
+            locals.push(binding.clone());
+            locals.len() - 1
+        });
+        Ok(format!("#world-local-{ordinal}"))
+    }
+
     fn reference_value(&self, path: &ast::ConPath) -> R<J> {
         self.reference(RefKind::Value, path)
     }
@@ -64,13 +87,11 @@ impl Encoder<'_> {
     fn pattern(&self, pattern: &Pat, scope: &mut Vec<String>) -> R<J> {
         Ok(match pattern {
             Pat::Var(n, span) => {
-                if n.local_binding().is_some() || n.declaration_binding().is_some() {
-                    return Err(err("nonportable lexical pattern handle"));
-                }
+                let name = self.lexical_name(n)?;
                 self.at(*span);
                 self.at(n.span);
-                scope.push(n.text.clone());
-                node("PVar", [n.text.as_str().into()])
+                scope.push(name.clone());
+                node("PVar", [name.into()])
             }
             Pat::Wild(span) => { self.at(*span); node("PWild", []) }
             Pat::Unit(span) => { self.at(*span); node("PUnit", []) }
@@ -88,8 +109,9 @@ impl Encoder<'_> {
             Pat::As(n, inner, span) => {
                 self.at(*span);
                 self.at(n.span);
-                scope.push(n.text.clone());
-                node("PAs", [n.text.as_str().into(), self.pattern(inner, scope)?])
+                let name = self.lexical_name(n)?;
+                scope.push(name.clone());
+                node("PAs", [name.into(), self.pattern(inner, scope)?])
             }
             Pat::Tuple(items, span) | Pat::List(items, span) => {
                 self.at(*span);
@@ -155,7 +177,7 @@ impl Encoder<'_> {
     fn in_quote_scope(&self, scope: &[String], f: impl FnOnce(&Encoder<'_>) -> R<J>) -> R<J> {
         let quoted = Encoder {
             home: self.home, resolve: self.resolve, header: self.header.clone(),
-            meta_body: Default::default(), splice_scope: Some((self, scope)),
+            meta_body: Default::default(), world_locals: None, splice_scope: Some((self, scope)),
             spans: std::cell::RefCell::new(self.spans.take()),
         };
         let result = f(&quoted);
@@ -287,6 +309,15 @@ impl Encoder<'_> {
                             let term = self.carried_term(term, &inner)?;
                             node("Bind", [term, self.pattern(pat, &mut inner)?, (*fallible).into()])
                         }
+                        ast::DoStmt::Using { pat, term, close, span } => {
+                            self.at(*span);
+                            let term = self.carried_term(term, &inner)?;
+                            let close = match close {
+                                Some(close) => self.carried_term(close, &inner)?,
+                                None => J::Null,
+                            };
+                            node("Using", [term, self.pattern(pat, &mut inner)?, close])
+                        }
                         ast::DoStmt::Expr { term, span } => {
                             self.at(*span);
                             node("Expr", [self.carried_term(term, &inner)?])
@@ -307,12 +338,10 @@ impl Encoder<'_> {
                 node("EL", [path.name.text.as_str().into()])
             }
             Term::Var(path) => {
-                if path.name.local_binding().is_some() || path.name.declaration_binding().is_some() {
-                    return Err(err("nonportable lexical expression handle"));
-                }
-                if path.quals.is_empty() && scope.contains(&path.name.text) {
+                let name = self.lexical_name(&path.name)?;
+                if path.quals.is_empty() && scope.contains(&name) {
                     self.at(path.name.span);
-                    node("EL", [path.name.text.as_str().into()])
+                    node("EL", [name.into()])
                 } else {
                     let segments = path.quals.iter().cloned().chain(std::iter::once(path.name.clone())).collect();
                     node("EG", [self.reference_value(&ast::ConPath { segments })?])
@@ -555,6 +584,11 @@ pub(super) fn term_syntax(value: &J) -> R<()> {
             for stmt in array(stmts)? {
                 match parts(stmt)? {
                     ("Bind", [rhs, pat, flag]) => { term_syntax(rhs)?; pattern_syntax(pat)?; super::boolean(flag)?; }
+                    ("Using", [rhs, pat, close]) => {
+                        term_syntax(rhs)?;
+                        pattern_syntax(pat)?;
+                        if !matches!(close, J::Null) { term_syntax(close)?; }
+                    }
                     ("Expr", [term]) => term_syntax(term)?,
                     ("Let", [decls]) => { for decl in array(decls)? { local_syntax(decl)?; } }
                     _ => return Err(err("malformed carried do statement")),
@@ -756,7 +790,7 @@ impl Decoder<'_> {
                 let inst = ast::InstDecl {
                     named: false, name: None, params, forall_binders: Vec::new(), ctx, target,
                     methods, method_sigs: Vec::new(), repr_builders: Vec::new(),
-                    repr_justifies: Vec::new(), repr_specializes: Vec::new(), span: instance_span,
+                    repr_justifies: Vec::new(), repr_specializes: Vec::new(), resolve_ladder: None, resolve_rank: 0, span: instance_span,
                 };
                 Term::QuoteBlock { kind: ast::QuoteKind::Instance, body: ast::QuoteBody::Instance(Box::new(inst)), span }
             }
@@ -779,6 +813,12 @@ impl Decoder<'_> {
                     Ok(match parts(row)? {
                         ("Bind", [term, pat, flag]) => ast::DoStmt::Bind {
                             term: self.term(term)?, pat: self.pattern(pat)?, fallible: super::boolean(flag)?, span,
+                        },
+                        ("Using", [term, pat, close]) => ast::DoStmt::Using {
+                            term: self.term(term)?,
+                            pat: self.pattern(pat)?,
+                            close: match close { J::Null => None, close => Some(self.term(close)?) },
+                            span,
                         },
                         ("Expr", [term]) => ast::DoStmt::Expr { term: self.term(term)?, span },
                         ("Let", [items]) => ast::DoStmt::Let { decls: array(items)?.iter()

@@ -160,3 +160,19 @@ fn jpl_profile_accepts_permuted_and_guarded_nat_sct_recursion() {
     check_sources(source, "sct-jpl-positive.cinch")
         .unwrap_or_else(|e| panic!("expected JPL SCT recursion to check, got: {e}"));
 }
+
+#[test]
+fn only_unreachable_calls_can_skip_the_decrease_check() {
+    // The inner guard contradicts the outer one in the first fixture.
+    // Changing only its literal makes the unchanged recursive argument reachable.
+    check_sources(
+        common::cinch_corpus::source("sct_termination", "unreachable_non_decreasing_call"),
+        "sct-test.cinch",
+    )
+    .expect("an impossible branch cannot recurse");
+    refuses(
+        "reachable self call",
+        common::cinch_corpus::source("sct_termination", "reachable_non_decreasing_call"),
+        "decreases",
+    );
+}

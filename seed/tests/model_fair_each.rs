@@ -6,9 +6,17 @@ mod common;
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::{driver_opts, DriverOptions, Mode};
-use cinch::model_cli;
 use common::source_frontend::check_sources;
 use std::path::PathBuf;
+
+fn run_model_cli(args: &[&str]) -> i32 {
+    let status = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .arg("model")
+        .args(args)
+        .status()
+        .expect("run stage3 model cli");
+    status.code().unwrap_or(1)
+}
 
 fn write_temp_project(tag: &str, src: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -90,9 +98,9 @@ fn two_actor_starvation_fails_under_fair_and_passes_under_fair_each() {
     let dir = write_temp_project("inspect-fair-each", &fair_each_machine);
     let file = dir.join("Main.cinch");
     let file_str = file.to_string_lossy().to_string();
-    assert_eq!(model_cli::cli(&["inspect".into(), file_str.clone()]), 0);
+    assert_eq!(run_model_cli(&["inspect", &file_str]), 0);
     assert_eq!(
-        model_cli::cli(&["inspect".into(), file_str, "TwoActors".into(), "--json".into()]),
+        run_model_cli(&["inspect", &file_str, "TwoActors", "--json"]),
         0
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -166,13 +174,9 @@ fn model_fail_on_capped_gate_rejects_capped_and_accepts_uncapped() {
 
     // 3. `cinch model inspect` without vs with `--model-fail-on-capped`.
     let capped_str = entry_capped.to_string_lossy().to_string();
-    assert_eq!(model_cli::cli(&["inspect".into(), capped_str.clone()]), 0);
+    assert_eq!(run_model_cli(&["inspect", &capped_str]), 0);
     assert_eq!(
-        model_cli::cli(&[
-            "inspect".into(),
-            capped_str.clone(),
-            "--model-fail-on-capped".into(),
-        ]),
+        run_model_cli(&["inspect", &capped_str, "--model-fail-on-capped"]),
         1
     );
 
@@ -193,7 +197,7 @@ fn model_fail_on_capped_gate_rejects_capped_and_accepts_uncapped() {
         "expected cap diagnostic on stderr, got:\n{stderr_text}"
     );
 
-    let env_inspect = std::process::Command::new(bin)
+    let env_inspect = std::process::Command::new(common::stage3_cli::stage3_compiler())
         .args(["model", "inspect", &capped_str])
         .env("CINCH_MODEL_FAIL_ON_CAPPED", "1")
         .output()
@@ -212,11 +216,7 @@ fn model_fail_on_capped_gate_rejects_capped_and_accepts_uncapped() {
         "uncapped machine should pass under --model-fail-on-capped"
     );
     assert_eq!(
-        model_cli::cli(&[
-            "inspect".into(),
-            uncapped_str.clone(),
-            "--model-fail-on-capped".into(),
-        ]),
+        run_model_cli(&["inspect", &uncapped_str, "--model-fail-on-capped"]),
         0
     );
     let env_uncapped = std::process::Command::new(bin)

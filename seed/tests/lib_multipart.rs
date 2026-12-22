@@ -613,12 +613,12 @@ fn multipart_declarations_have_canonical_documentation() {
         ),
     ] {
         let parsed =
-            cinch::cinchdoc::parse_source(source, Some(module), module, None, false).unwrap();
+            common::stage3_cli::doc_extract(source, Some(module), module).unwrap();
         assert!(parsed.doc.is_some(), "{module}");
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc

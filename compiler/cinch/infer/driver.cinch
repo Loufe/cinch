@@ -1,11 +1,12 @@
 
+import cinch/soa/index (nat-to-u64-clamped)
 import cinch/ast
 import cinch/ast/codec (portable-law-syntax)
 import cinch/kinds (KindIndex, kind-well-formed-in, empty-type-scope)
-import cinch/type/syntax (KFun, KProp, KType, KValue, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UUsageArrow, UsageOne, add-error, index-of-type, store-error-count, value-carrier)
+import cinch/type/syntax (UError, KFun, KProp, KType, KValue, Kind, Store, UApp, UArg, UBound, UCon, UEnd, UForall, UFun, UFunEff, UPi, UProofFun, UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, USigma, UTuple, UType, UUsageArrow, UsageOne, add-error, index-of-type, store-error-count, value-carrier)
 import cinch/type/pretty (display-type-text, empty-store, enter-level, restore-level)
 import cinch/type/subst (include-effects, kind-equal, normalize, refinement-view, same-shape, store-errors, type-kind, unify)
-import cinch/type (Requirement, add-diagnostics, finish-numbers, instantiate, later-parts, map-requirements, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound, thunk-parts, with-active-reprs, with-goal-collection, with-law-scope)
+import cinch/type (mono, Requirement, add-diagnostics, finish-numbers, instantiate, later-parts, map-requirements, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound, thunk-parts, with-active-reprs, with-goal-collection, with-law-scope)
 import cinch/promote
 import cinch/prim-verify/types (SpecDef, MkSpecDef, OutcomeVerified, OutcomeAssumed, OutcomeDisproved, OutcomeRejected, OutcomeOpen, is-verify-justification-word)
 import cinch/prim-verify (verify-rewrite-rule-with-defs-and-records)
@@ -14,20 +15,17 @@ import cinch/total
 import cinch/body-contract
 import cinch/guarded
 import text/show (nat-to-string)
-import text/scan (string-starts-with, string-drop)
-import data/nat (checked-nat-to-i64)
-import data/machine (wrapping-i64-to-u64, max-bound-u64)
+import text/scan (string-split-on, string-starts-with, string-drop)
 import data/string (string-slice)
-import cinch/core/syntax (CApply, CApplyEff, CArgument, CErasedApply, CMethod, CPVar, CPWild, CPolyElim, CPrimitive, CQualElim, CQualifiedUse, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, UniformData, UnpackedRecord, core-data-closed, core-data-constructors, core-data-layout, core-data-name, core-effects, core-type)
-import cinch/core/ops (normalize-term-types, rewrite-term-equal)
-import cinch/core/total (make-proof-scope, with-checked-body-bindings)
+import cinch/core/syntax (CArgumentsEnd, CTuple, CApply, CApplyEff, CArgument, CErasedApply, CMethod, CPVar, CPWild, CPolyElim, CPrimitive, CQualElim, CQualifiedUse, CUse, CoreConstructor, CoreData, CoreGiven, CorePattern, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, UniformData, UnpackedRecord, core-data-closed, core-data-constructors, core-data-layout, core-data-name, core-effects, core-type)
+import cinch/core/ops (CoreClause, CoreDefinition, normalize-term-types, rewrite-term-equal)
+import cinch/core/obligations (make-proof-scope, with-checked-body-bindings)
 import cinch/logical (specification-names, split-specifications)
 import cinch/instance
-import cinch/global
-import cinch/contracts (declaration-references, expr-references, ImportedClasses, imported-class-row, reference-index, referenced, materialize-native-proof-extension)
+import cinch/contracts (declaration-references, expr-references, ImportedClasses, imported-class-row, reference-index, referenced, materialize-native-extension)
 import cinch/load (contract-usage-nominals)
-import cinch/usage (UsageShape, read-usage-shape, prepare-usage-shape)
-import cinch/export-type (export-global, diagnostic-member-name)
+import cinch/usage (UsageShape, read-usage-shape, UsageCache, usage-decoder)
+import cinch/export-type (defining-identity, export-global, diagnostic-member-name)
 import cinch/typing/context (task-free)
 import cinch/dictionary (resolve-inventory-term, check-law-term-evidence, law-context-resolves)
 import cinch/nominal (interface-global)
@@ -39,6 +37,7 @@ import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/temporal-mc/types (MkMcContext)
 import cinch/represent (ReprSpec, prepare-represent-decls, repr-spec-implicit-pairs)
 import cinch/mutation-core (concrete-law-givens, finite-domain)
+import cinch/elaboration (CheckedMutationLaw)
 import cinch/mutation-samples (run-sampled-law)
 import cinch/native-mutation (native-referenced-roots)
 import cinch/elaboration (CheckedBinding, CheckedRewrite, ConstructorFamilies)
@@ -52,21 +51,23 @@ import cinch/elaboration (portable-default-global)
 import cinch/elaboration (predicate-syntax, primitive-type)
 import cinch/elaboration (source-method-symbol)
 import cinch/elaboration (zero)
-import cinch/infer/context (ImportedSyntax, RecordShape, TypeContext, byte-length-binding, context-kind, context-records, field, find-refinement, kind-result, root-name, string-length-binding)
+import cinch/infer/context (canonical-identity, ImportedSyntax, RecordShape, TypeContext, byte-length-binding, context-kind, context-records, field, find-refinement, kind-result, root-name, string-length-binding)
 import cinch/infer/type-conv (domains, lookup-typed-field, primitive-kinds, record-storage-name, record-typed-fields, result-type)
 import cinch/infer/promoted (make-scheme, parameters)
-import cinch/infer/imports (context-add-kind, context-with-corec-flags, contract-text, declared-cited-law, env-inventory, imported-cited-law, indexed, law-input-type, opened-locals, source-equation-method)
+import cinch/infer/imports (bind-arrow-pattern, mutation-law-member, mutation-law-syntax, context-add-kind, context-with-corec-flags, contract-text, declared-cited-law, env-inventory, imported-cited-law, indexed, law-input-type, opened-locals, source-equation-method)
 import cinch/infer/singleton (law-domain-text)
 import cinch/infer/pattern (lookup-expression-value)
 import cinch/infer/bisim (first-guard-error)
 import cinch/infer/expr (check-required, infer)
-import cinch/infer/proof (bind-requirements, constructor-result-arguments, imported-carrier-kinds, law-class-arguments, law-local-quantifiers, law-operands, law-type-locals, normalize-patterns, type-names)
-import cinch/infer/body (NominalStep, applied-family, check-imported-refinements, clause-index, context-with-import-indexes, context-with-native-transitions, prepare-interface-nominal-plan, source-native-transition-contracts, typed-class)
+import cinch/infer/proof (bind-requirements, constructor-result-arguments, imported-carrier-kinds, law-class-arguments, law-local-quantifiers, law-type-locals, normalize-patterns, type-names)
+import cinch/infer/body (NominalIndex, projected-usage, applied-family, check-imported-refinements, context-with-import-indexes, context-with-native-transitions, source-native-transition-contracts, typed-class)
 import cinch/infer/alloc (bind-value-parameters, index-foreign-declarations, law-assumption-identity)
 import cinch/infer/laws (ElaborationImports, InstanceBodyPlans, codata-cycle-member, collect-clauses-proof-todos, first-recursive-reference, proof-signatures, source-native-proof-type-children)
+import cinch/source-declaration-plan (SourceDeclarationPlan)
 import cinch/infer/temporal (add-record-shape, attach-proof-equations, codata-present, collect-spec-record-defs, env-instances, index-codata-cycles, prepare-source-declarations-with, proof-declarations, record-declarations, record-definitions-present, record-shapes, unwrap-corec, unwrap-corec-declarations)
 
-export LawSampling (..), PreparedContracts (..), PreparedModule (..), PreparedUsageRow (..), check-data-closed, check-imported-instance-laws, check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations, codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has, decl-callee-alloc-bound, ends-with-text, index-contract-nominals, index-nominal-plans, parse-alloc-bounded-hint, prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals, source-native-proof-bounds, source-native-proof-type, unwrap-core-app
+export retain-mutation-laws
+export LawSampling (..), PreparedContracts (..), PreparedModule (..), PreparedUsageRow (..), check-data-closed, check-imported-instance-laws, check-law-instances, check-source-laws, check-source-rewrites, check-upgrade-declarations, codata-cycle-index, collect-instances-proof-todos, core-args-list, core-max-nat, ctor-list-has, decl-callee-alloc-bound, ends-with-text, parse-alloc-bounded-hint, prepare-contract-usage, prepare-module-with-goals, prepared-usage-read, projected-nominals, source-native-proof-bounds, source-native-proof-type, unwrap-core-app
 
 check-data-closed: List CoreData -> Store -> Store
 check-data-closed datas st = case datas of
@@ -75,8 +76,8 @@ check-data-closed datas st = case datas of
 rewrite-matches: CoreTerm -> Bool
 rewrite-matches term = case term of
   CApply sp ty function argument -> rewrite-matches function
-  CUse sp ty name role actuals -> True
-  CQualifiedUse sp ty name role actuals evidence -> True
+  CUse sp ty _ role actuals -> True
+  CQualifiedUse sp ty _ role actuals evidence -> True
   CMethod sp ty name owner slot actuals evidence -> True
   CPrimitive sp ty name arguments -> True
   other -> False
@@ -674,9 +675,9 @@ data PreparedUsageRow = {
 }
 data PreparedContracts = {
   field0: (ImportedClasses, List (String, Json)),
-  field1: (HashMap String (List Json), HashMap String (List Json)),
+  field1: HashMap String (List Json),
   field2: HashMap String (List PreparedUsageRow),
-  field3: HashMap String (List NominalStep),
+  field3: NominalIndex,
   field4: TypeContext,
   field5: HashMap String (List Json),
   field6: HashMap String ImportedSyntax,
@@ -686,14 +687,6 @@ projected-nominals: HashMap String (List Json) -> String -> Json -> List Json
 projected-nominals indexed name doc = case hash-map-lookup name indexed of
   Some rows -> rows
   None -> contract-usage-nominals doc
-
-index-contract-nominals: List Decl -> HashMap String (List Json) -> Option (HashMap String (List Json))
-index-contract-nominals declarations indexed = case declarations of
-  [] -> Some indexed
-  (DInterface sp home hash doc) : rest -> case hash-map-lookup home indexed of
-    Some prior -> None
-    None -> index-contract-nominals rest (hash-map-insert home (contract-usage-nominals doc) indexed)
-  other : rest -> index-contract-nominals rest indexed
 
 known-usage-row: Json -> List PreparedUsageRow -> Option ((String -> Option Kind) -> Result String UsageShape)
 known-usage-row row prepared = case prepared of
@@ -707,36 +700,28 @@ prepared-usage-read indexed kinds row = case field "identity" row of
     None -> read-usage-shape kinds row)
   other -> read-usage-shape kinds row
 
-index-prepared-usage: List Json -> HashMap String (List PreparedUsageRow) -> List Json -> (HashMap String (List PreparedUsageRow), List Json)
-index-prepared-usage rows indexed retained = case rows of
+index-prepared-usage: UsageCache -> List Json -> HashMap String (List PreparedUsageRow) -> List Json -> (HashMap String (List PreparedUsageRow), List Json)
+index-prepared-usage cache rows indexed retained = case rows of
   [] -> (indexed, reverse retained)
   row : rest -> case field "identity" row of
     JStr name -> let prior = (case hash-map-lookup name indexed of Some found -> found; None -> []) in
       (case known-usage-row row prior of
-        Some read -> index-prepared-usage rest indexed retained
-        None -> let ready = PreparedUsageRow row (prepare-usage-shape row) in
-          index-prepared-usage rest (hash-map-insert name (ready : prior) indexed) (row : retained))
-    other -> index-prepared-usage rest indexed (row : retained)
+        Some read -> index-prepared-usage cache rest indexed retained
+        None -> let ready = PreparedUsageRow row (usage-decoder cache name row) in
+          index-prepared-usage cache rest (hash-map-insert name (ready : prior) indexed) (row : retained))
+    other -> index-prepared-usage cache rest indexed (row : retained)
 
 -- The resolver keeps the original interface order. Retain the first exact
 -- copy of each proof, with its original owner and position. If a proof
 -- fails in the source context, collect-usage replays the complete rows so
 -- the same declarations report the same diagnostics.
-prepare-contract-usage: List Decl -> HashMap String (List Json) -> (HashMap String (List PreparedUsageRow), HashMap String (List Json)) -> (HashMap String (List PreparedUsageRow), HashMap String (List Json))
-prepare-contract-usage declarations nominals state = case (declarations, state) of
+prepare-contract-usage: UsageCache -> List Decl -> NominalIndex -> (HashMap String (List PreparedUsageRow), HashMap String (List Json)) -> (HashMap String (List PreparedUsageRow), HashMap String (List Json))
+prepare-contract-usage cache declarations nominals state = case (declarations, state) of
   ((DInterface sp home hash doc) : rest, (indexed, distinct)) ->
-    (case index-prepared-usage (projected-nominals nominals home doc) indexed [] of
-      (recipes, rows) -> prepare-contract-usage rest nominals (recipes, hash-map-insert home rows distinct))
-  (other : rest, current) -> prepare-contract-usage rest nominals current
+    (case index-prepared-usage cache (projected-usage nominals home doc) indexed [] of
+      (recipes, rows) -> prepare-contract-usage cache rest nominals (recipes, hash-map-insert home rows distinct))
+  (other : rest, current) -> prepare-contract-usage cache rest nominals current
   ([], current) -> current
-
-index-nominal-plans: List Decl -> HashMap String (List Json) -> HashMap String (List NominalStep) -> HashMap String (List NominalStep)
-index-nominal-plans contracts nominals indexed = case contracts of
-  [] -> indexed
-  (DInterface sp home hash doc) : rest -> case prepare-interface-nominal-plan (projected-nominals nominals home doc) doc of
-    Some plan -> index-nominal-plans rest nominals (hash-map-insert home plan indexed)
-    None -> index-nominal-plans rest nominals indexed
-  other : rest -> index-nominal-plans rest nominals indexed
 
 -- The trimmed total-body passes share every original interface in order.
 -- Only the source kinds and binders need to be checked again for each pass.
@@ -744,7 +729,7 @@ data PreparedModule = {
   field0: List Decl,
   field1: List Decl,
   field2: List Decl,
-  field3: HashMap String (List (List Pat, Expr)),
+  declaration-plan: Result String SourceDeclarationPlan,
   field4: List (String, Kind),
   field5: TypeContext,
   field6: Store,
@@ -752,7 +737,7 @@ data PreparedModule = {
   field8: List ReprSpec,
 
 }
-prepare-source-declarations: ElaborationImports -> Bool -> List (String, Kind) -> List Decl -> TypeContext -> Store -> (List Decl, List (String, Kind), TypeContext, Store)
+prepare-source-declarations: ElaborationImports -> Bool -> List (String, Kind) -> List Decl -> TypeContext -> Store -> (List Decl, Result String SourceDeclarationPlan, List (String, Kind), TypeContext, Store)
 prepare-source-declarations imports initial prior-classes unkinded base-kinds contracts =
   prepare-source-declarations-with unkinded imports initial prior-classes unkinded base-kinds contracts
 source-native-proof-kind: Kind -> Bool
@@ -894,13 +879,13 @@ source-native-proof-data-kinds claimed declarations checked index carried = case
   other : rest -> source-native-proof-data-kinds claimed rest checked index carried
 source-native-proof-kind-imports: ElaborationImports -> List Decl -> List Decl -> TypeContext -> ElaborationImports
 source-native-proof-kind-imports imports materialized added checked = case imports of
-  ElaborationImports admitted signatures syntax ordered families nominals reader planned (seed, instances) ->
+  ElaborationImports admitted signatures syntax ordered families nominals reader (seed, instances) ->
     let base = (case seed of Some ready -> ready; None -> imported-carrier-kinds materialized primitive-kinds) in
     let claimed = source-native-proof-claimed-types added hash-map-empty in
     let carried = (case checked of
           TypeContext handling declarations aliases active observations effects classes payloads fams ->
             source-native-proof-data-kinds claimed added checked (declarations.kind-index) base) in
-    ElaborationImports admitted signatures syntax ordered families nominals reader planned (Some carried, instances)
+    ElaborationImports admitted signatures syntax ordered families nominals reader (Some carried, instances)
 #[diverges]
 has-native-proof-type-predicate: TypeContext -> TypeExpr -> Bool
 has-native-proof-type-predicate kinds syntax =
@@ -935,7 +920,7 @@ has-native-proof-trigger kinds declarations = case declarations of
 #[diverges]
 prepare-native-proof-module: Bool -> ElaborationImports -> String -> PreparedModule -> PreparedModule
 prepare-native-proof-module collect-goals imports label current = case current of
-  PreparedModule unkinded declarations specifications clauses classes kinds st refinements repr-specs ->
+  PreparedModule unkinded declarations specifications plan classes kinds st refinements repr-specs ->
     if store-error-count st /= 0 then current
     else if not (has-native-proof-trigger kinds declarations || has-native-proof-trigger kinds specifications) then current
     else
@@ -951,10 +936,10 @@ prepare-native-proof-module collect-goals imports label current = case current o
               roots = native-referenced-roots (\name -> referenced name references && not (referenced name types) && not (string-length-binding name kinds) && not (byte-length-binding name kinds)) declarations
           in case roots of
             [] -> current
-            other2 -> case materialize-native-proof-extension roots declarations of
-              (materialized, added, retired, False, errors) -> PreparedModule unkinded declarations specifications clauses classes kinds (add-diagnostics errors st) refinements repr-specs
-              (materialized, added, retired, True, errors) -> case errors of
-                first : rest -> PreparedModule unkinded declarations specifications clauses classes kinds (add-diagnostics errors st) refinements repr-specs
+            other2 -> case materialize-native-extension False roots declarations of
+              (materialized, added, retired, False, errors, pool) -> PreparedModule unkinded declarations specifications plan classes kinds (add-diagnostics errors st) refinements repr-specs
+              (materialized, added, retired, True, errors, pool) -> case errors of
+                first : rest -> PreparedModule unkinded declarations specifications plan classes kinds (add-diagnostics errors st) refinements repr-specs
                 [] -> prepare-module-with-goals-mode False collect-goals (source-native-proof-kind-imports imports materialized added kinds) label (materialized <> specifications)
 
 collect-corec-flags: List Decl -> HashMap String Bool -> HashMap String Bool -> (HashMap String Bool, HashMap String Bool)
@@ -975,9 +960,9 @@ prepare-module-with-goals collect-goals imports label original =
 #[diverges]
 prepare-module-with-goals-mode: Bool -> Bool -> ElaborationImports -> String -> List Decl -> PreparedModule
 prepare-module-with-goals-mode allow-native-proof collect-goals imports label original =
-  let (interfaces, rows, parsed, foreign-rows, ordered-classes, nominals, plans, headers, total-instances) = (case imports of
-    ElaborationImports admitted signatures (syntax, foreign-index) ordered families (nominal-rows, distinct) read-usage planned (seed, instances) ->
-      (admitted, signatures, syntax, foreign-index, ordered, nominal-rows, planned, seed, instances)) in
+  let (interfaces, rows, parsed, foreign-rows, ordered-classes, headers, total-instances) = (case imports of
+    ElaborationImports admitted signatures (syntax, foreign-index) ordered families (nominal-rows, distinct) read-usage (seed, instances) ->
+      (admitted, signatures, syntax, foreign-index, ordered, seed, instances)) in
   let (corec-map, corec-proof-map) = collect-corec-flags original hash-map-empty hash-map-empty in
   let has-codata = codata-present original in
   let unmarked0 = if has-codata then unwrap-corec-declarations original else original in
@@ -986,7 +971,7 @@ prepare-module-with-goals-mode allow-native-proof collect-goals imports label or
   let unkinded = if record-definitions-present declarations then record-declarations (record-shapes declarations) declarations else declarations in
   let (repr-prepared, repr-specs, repr-prep-errs) = prepare-represent-decls unkinded in
   let initial = add-diagnostics repr-prep-errs (with-active-reprs (repr-spec-implicit-pairs repr-specs) (with-goal-collection collect-goals (empty-store label))) in
-  let (transitions, transition-store) = source-native-transition-contracts original initial in
+  let (transitions, transition-store) = source-native-transition-contracts None original initial in
   let guarded = if has-codata then check-codata-bodies (codata-headers original) (codata-cycle-index original) original transition-store else transition-store in
   let (refinements, contracts) = check-imported-refinements repr-prepared hash-map-empty guarded in
   -- Every data head registers before any constructor type converts
@@ -997,21 +982,16 @@ prepare-module-with-goals-mode allow-native-proof collect-goals imports label or
   -- Preserve the canonical import syntax and foreign index in this lineage.
   let foreign-index = (case foreign-rows of Some ready -> ready; None -> index-foreign-declarations repr-prepared hash-map-empty) in
   let base-kinds = context-with-corec-flags corec-map corec-proof-map (context-with-native-transitions transitions (context-with-import-indexes parsed foreign-index carrier-kinds)) in
-  let (ds, classes, method-kinds, method-store) = prepare-source-declarations imports True [] repr-prepared base-kinds contracts in
+  let (ds, plan, classes, method-kinds, method-store) = prepare-source-declarations imports True [] repr-prepared base-kinds contracts in
   let flagged-kinds = context-with-corec-flags corec-map corec-proof-map method-kinds
-      prepared = PreparedModule unkinded ds specs (clause-index ds) classes flagged-kinds method-store refinements repr-specs
+      prepared = PreparedModule unkinded ds specs plan classes flagged-kinds method-store refinements repr-specs
   in if allow-native-proof then prepare-native-proof-module collect-goals imports label prepared else prepared
-
-infer-driver-nat-to-u64: Nat -> U64
-infer-driver-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
 
 ends-with-text: String -> String -> Bool
 ends-with-text s suf =
   let n = string-length s
       m = string-length suf
-  in n >= m && string-drop (infer-driver-nat-to-u64 (n - m)) s == suf
+  in n >= m && string-drop (nat-to-u64-clamped (n - m)) s == suf
 
 parse-decimal-nat-chars: List Char -> Nat -> Option Nat
 parse-decimal-nat-chars chars acc = case chars of
@@ -1036,7 +1016,7 @@ decl-callee-alloc-bound wanted decls = case decls of
   [] -> None
   (DInlineHint sp name (Ok h)) : rest ->
     if name == wanted || ends-with-text wanted ("." <> name) then
-      if h == "no-alloc" || h == "alloc=in-place" then Some 0
+      if h == "no-alloc" then Some 0
       else if h == "alloc=once" then Some 1
       else case parse-alloc-bounded-hint h of
         Some k -> Some k
@@ -1106,8 +1086,7 @@ codata-call-graphs ds forward backward vertices = case ds of
 -- A singleton is recursive only when it has an edge to itself.
 codata-cycle-index: List Decl -> HashMap String (Nat, Bool)
 codata-cycle-index ds = case codata-call-graphs ds hash-map-empty hash-map-empty [] of
-  (forward, backward, vertices) -> case graph-finish-order forward vertices hash-map-empty [] of
-    (seen, order) -> index-codata-cycles forward backward order hash-map-empty 0 hash-map-empty
+  (forward, backward, vertices) -> index-codata-cycles forward backward vertices
 constructs-observations: String -> Expr -> Bool
 constructs-observations owner expression = case expression of
   ERecord sp name fields -> owner == name
@@ -1135,6 +1114,9 @@ data GuardFlow
   | NoGuardFlow: GuardFlow
   | CodataResultFlow: String -> GuardFlow
   | LaterResultFlow: GuardFlow
+  | DelayedResultFlow: GuardFlow
+is-delayed-result: GuardFlow -> Bool
+is-delayed-result flow = case flow of DelayedResultFlow -> True; other -> False
 is-later-flow: GuardFlow -> Bool
 is-later-flow flow = case flow of LaterResultFlow -> True; other -> False
 is-codata-flow: String -> GuardFlow -> Bool
@@ -1148,7 +1130,7 @@ recursive-call-allowed productive diverges position = case position of
 later-observation-type: TypeExpr -> Bool
 later-observation-type ty = case ty of
   TFun sp input body -> later-observation-type body
-  TFunEff sp input (TRow at (TArgsEnd end) None) body -> later-observation-type body
+  TFunEff sp input (TRow at (TArgsEnd end) []) body -> later-observation-type body
   TApp sp (TName at head) (TArg arg carrier (TArgsEnd end)) -> head == "Later"
   TApp sp (TName at head) (TArg arg1 clock (TArg arg2 carrier (TArgsEnd end))) -> head == "Later"
   other -> False
@@ -1162,22 +1144,24 @@ later-observation label fields = case fields of
 guarded-recursive-reference: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> ObservationPosition -> GuardFlow -> Expr -> Option (Span, String)
 guarded-recursive-reference records group productive diverges position flow expression =
   case expression of
-    ERecord sp name values -> (case position of
-      GuardedObservation -> None
-      other -> (case hash-map-lookup name records of
-        Some (RecordShape owner labels (Some fields)) -> guarded-observation-fields records group productive diverges (is-codata-flow owner flow) fields values
-        other -> guarded-recursive-reference records group productive diverges position NoGuardFlow values))
+    ERecord sp name values -> (case hash-map-lookup name records of
+      Some (RecordShape owner labels (Some fields)) ->
+        guarded-observation-fields records group productive diverges
+          (is-codata-flow owner flow || is-delayed-result flow) fields values
+      other -> guarded-recursive-reference records group productive diverges position NoGuardFlow values)
     ERecordField sp name value rest ->
       first-guard-error
         (guarded-recursive-reference records group productive diverges position NoGuardFlow value)
         (guarded-recursive-reference records group productive diverges position NoGuardFlow rest)
-    EApp sp (EVar at name) (ELam site patterns body) | (name == "b.delay") -> (case position of
-      GuardedObservation -> None
-      other -> guarded-recursive-reference records group productive diverges
-        (if is-later-flow flow then GuardedObservation else DeferredObservation) NoGuardFlow body)
+    EApp sp (EVar at name) (ELam site patterns body) | (name == "b.delay") ->
+      if is-later-flow flow then guarded-recursive-reference records group productive diverges GuardedObservation DelayedResultFlow body
+      else guarded-recursive-reference records group productive diverges DeferredObservation NoGuardFlow body
+    -- A guard covers the returned call spine, never its arguments.
+    -- In particular, forcing the next transition inside the delay
+    -- consumes the guard before an observation can be returned.
     EApp sp first second ->
       first-guard-error
-        (guarded-recursive-reference records group productive diverges position NoGuardFlow first)
+        (guarded-recursive-reference records group productive diverges position (if is-delayed-result flow then flow else NoGuardFlow) first)
         (guarded-recursive-reference records group productive diverges position NoGuardFlow second)
     EForget sp atoms body -> guarded-recursive-reference records group productive diverges position flow body
     EAnn sp body annotation -> guarded-recursive-reference records group productive diverges position flow body
@@ -1266,7 +1250,7 @@ guarded-recursive-reference records group productive diverges position flow expr
         (guarded-recursive-reference records group productive diverges position NoGuardFlow rest)
     EQuote sp body -> guarded-recursive-reference records group productive diverges position flow body
     ESplice sp body -> guarded-recursive-reference records group productive diverges position NoGuardFlow body
-    other -> if recursive-call-allowed productive diverges position then None else case first-recursive-reference group (expr-references expression) of
+    other -> if recursive-call-allowed productive diverges position && (not productive || is-delayed-result flow) then None else case first-recursive-reference group (expr-references expression) of
       Some name -> Some (expr-span expression, name)
       None -> None
 guarded-observation-fields: HashMap String RecordShape -> (String -> Bool) -> Bool -> Bool -> Bool -> List (String, TypeExpr) -> Expr -> Option (Span, String)
@@ -1380,3 +1364,96 @@ check-one-upgrade kinds env sp syn st = case syn of
               [] -> st1)
       other -> add-error sp (string-concat-all ["upgrade requires record types: `", old-short, "` and `", new-short, "`"]) st
 
+-- Law checking needs expression inference. Keep that dependency out of
+-- the declaration and imported proof machinery.
+#[diverges]
+law-operands: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> UType -> LawSyntax -> Store -> (List CorePattern, Option (CoreTerm, CoreTerm), Store)
+law-operands classes kinds families env locals inputs syntax st = case syntax of
+  LawForall parameters body -> law-operands classes kinds families env locals inputs body st
+  -- Requirements were opened and their actual named dictionaries bound
+  -- by the caller before the value telescope is elaborated.
+  LawUsing bounds body -> law-operands classes kinds families env locals inputs body st
+  LawArrow domain body ->
+    let pattern = case domain of TBound sp name ty tail -> PVar sp name; other -> PWild (type-expr-span domain) in
+    (case bind-arrow-pattern classes kinds families env locals pattern inputs st of
+      (bound, checked, effects, result, ready) -> case law-operands classes kinds families bound locals result body ready of
+        (patterns, operands, final) -> (checked : patterns, operands, final))
+  LawEquation left right -> case infer classes kinds families env locals left st of
+    (first, checked) -> case check-required classes kinds families env locals right (normalize checked (core-type first)) checked of
+      (second, done) -> ([], Some (first, second), include-effects (expr-span right) (core-effects second) (URow UEnd)
+        (include-effects (expr-span left) (core-effects first) (URow UEnd) done))
+  LawProposition ty -> ([], None, add-error (type-expr-span ty) "class law proposition form needs checked elaboration" st)
+
+retain-mutation-laws: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> ImportedClasses -> List Decl -> List CoreClass -> List CoreInstance -> Store -> (List CheckedMutationLaw, Store)
+retain-mutation-laws classes kinds families env rows declarations descriptions instances st =
+  retain-mutation-laws-with-proof-status (mutation-proof-todo-owners declarations) classes kinds families env rows declarations descriptions instances st
+retain-mutation-laws-with-proof-status: Result String (List String) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> ImportedClasses -> List Decl -> List CoreClass -> List CoreInstance -> Store -> (List CheckedMutationLaw, Store)
+retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions instances st = case instances of
+  [] -> ([], st)
+  dictionary : rest -> case (scheme-params (dictionary.scheme), scheme-requirements (dictionary.scheme), root-name (scheme-body (dictionary.scheme))) of
+    ([], [], Some owner) -> case find-class owner descriptions of
+      Some description -> case mutation-law-member (defining-identity owner) of
+        Some member -> (case mutation-law-syntax description member declarations rows of
+          Some syntax -> case retain-one-mutation-law proof-status classes kinds families env description dictionary (defining-identity owner <> "." <> member) syntax st of
+            (mine, checked) -> case retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest checked of
+              (more, done) -> (mine <> more, done)
+          None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st)
+        None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
+      None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
+    other -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
+-- These are the official declared assumptions of the admitted interfaces,
+-- not proof-reference display names. An empty set supplies no body authority.
+mutation-proof-todo-owners: List Decl -> Result String (List String)
+mutation-proof-todo-owners declarations = case declarations of
+  [] -> Ok []
+  (DInterface sp home hash metadata) : rest -> case mutation-proof-todo-rows (field "declared" (field "assumptions" metadata)) of
+    Err message -> Err ("mutation proof provenance for " <> home <> ": " <> message)
+    Ok mine -> case mutation-proof-todo-owners rest of Err message -> Err message; Ok more -> Ok (mine <> more)
+  other : rest -> mutation-proof-todo-owners rest
+mutation-proof-todo-rows: Json -> Result String (List String)
+mutation-proof-todo-rows rows = case rows of
+  JArrEnd -> Ok []
+  JNull -> Ok []
+  JArr (JStr entry) rest -> case mutation-proof-todo-rows rest of
+    Err message -> Err message
+    Ok more -> if string-starts-with "proof-todo " entry then
+      (case string-split-on ": " (string-drop 11 entry) of
+        owner : predicate : tail -> if owner /= "" && predicate /= "" && canonical-identity owner == owner then Ok (owner : more) else Err "malformed canonical proof-todo assumption"
+        other -> Err "malformed official proof-todo assumption")
+      else Ok more
+  other -> Err "declared proof assumptions are not a string array"
+retain-one-mutation-law: Result String (List String) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> CoreClass -> CoreInstance -> String -> LawSyntax -> Store -> (List CheckedMutationLaw, Store)
+retain-one-mutation-law proof-status classes kinds families env description dictionary identity syntax st =
+  let level = st.level in
+  let (subject, requirements, actuals, factory-store) = open-qualified True (dictionary.scheme) (enter-level st) in
+  let parameters = description.params in
+  let types = constructor-result-arguments subject [] in
+  let (header, declared) = make-scheme False classes kinds parameters (law-input-type (dictionary.s) syntax) factory-store in
+  let law-parameters = law-local-quantifiers parameters (scheme-params header) in
+  let substitutions = law-class-arguments parameters types in
+  let specialized = qualified law-parameters (map-requirements (substitute-bound substitutions) (scheme-requirements header)) (substitute-bound substitutions (scheme-body header)) in
+  let (inputs, law-requirements, law-actuals, opened) = open-qualified True specialized declared in
+  let locals = opened-locals law-parameters law-actuals <> law-type-locals parameters types in
+  case bind-requirements (dictionary.s) [Requirement "#self" subject] env opened of
+    (self-env, givens, self-ready) -> case bind-requirements (dictionary.s) law-requirements self-env self-ready of
+      (bound, law-givens, ready) -> case law-operands classes kinds families bound locals inputs syntax ready of
+        (patterns, Some (first, second), checked) ->
+          case resolve-inventory-term False classes (env-inventory env) givens (concrete-law-givens givens first) checked of
+            (left, checked-left) -> case resolve-inventory-term False classes (env-inventory env) givens (concrete-law-givens givens second) checked-left of
+              (right, checked-right) ->
+                let final = finish-numbers checked-right in
+                let done = restore-level level final in
+                let typed = normalize-term-types final in
+                let a = typed left in let b = typed right in
+                let pair = UTuple (UArg (core-type a) (UArg (core-type b) UEnd)) in
+                let ps = normalize-patterns final patterns in
+                let body = CTuple (dictionary.s) pair (CArgument (dictionary.s) a (CArgument (dictionary.s) b (CArgumentsEnd (dictionary.s)))) in
+                let equation = CoreDefinition (dictionary.s) ("#mutation-law." <> dictionary.name <> "." <> identity)
+                      (mono (mutation-law-arrow ps pair)) [] givens [] [CoreClause (dictionary.s) ps body] in
+                if store-error-count done == store-error-count st then ([CheckedMutationLaw identity dictionary equation proof-status], done) else ([], done)
+        (patterns, None, checked) -> ([], restore-level level checked)
+mutation-law-arrow: List CorePattern -> UType -> UType
+mutation-law-arrow patterns result = case patterns of
+  [] -> result
+  (CPVar sp ty id name) : rest -> UFun ty (mutation-law-arrow rest result)
+  other -> UError

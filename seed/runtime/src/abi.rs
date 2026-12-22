@@ -273,6 +273,7 @@ pub(crate) fn box_sym(v: crate::sym::SymCell) -> i64 {
 ///
 /// `p` is the payload pointer of a live block whose header kind is
 /// `header_kind`, and is not read again.
+#[inline(always)]
 pub(crate) unsafe fn drop_box_payload(p: *mut u8, header_kind: u8) {
     use crate::block::{KIND_BYTES as B, KIND_INT as I, KIND_NAT as N};
     match header_kind {
@@ -681,7 +682,13 @@ pub unsafe extern "C" fn cinch_alloc_shaped(size: i64, kind: i64, field: i64) ->
     if size < 0 {
         panic_exit(b"compiler bug: cinch_alloc_shaped called with negative size");
     }
-    unsafe { crate::block::allocate_shaped(size as usize, shaped_kind(kind), field as u32, false) }
+    let kind = shaped_kind(kind);
+    if kind == crate::block::KIND_CLOSURE {
+        if let Some(p) = crate::effects::take_replay_storage(size as usize, field as u32) {
+            return p;
+        }
+    }
+    unsafe { crate::block::allocate_shaped(size as usize, kind, field as u32, false) }
 }
 
 /// [`cinch_alloc_shaped`] of an escaped closure or dictionary, described by
@@ -719,8 +726,19 @@ pub unsafe extern "C" fn cinch_free(word: i64) {
     ) {
         return;
     }
+    let k = crate::block::kind(h);
+    if !crate::heap::rc_debug()
+        && crate::block::kind_has_shape(k)
+        && !crate::block::shape_escaped(crate::block::layout(h))
+        && unsafe { crate::heap::try_free_small_fast(crate::small::local(), p.sub(crate::block::HEADER_BYTES)) }
+    {
+        return;
+    }
+    if k == crate::block::KIND_FINALIZED {
+        unsafe { crate::finalized::finalize_block(p, h) };
+    }
     unsafe {
-        drop_box_payload(p, crate::block::kind(h));
+        drop_box_payload(p, k);
         crate::block::free(p);
     }
 }
@@ -911,6 +929,37 @@ pub unsafe extern "C" fn cinch_nat_cmp(a: i64, b: i64) -> i64 {
     ordering_word(crate::limbs::cmp_limbs(x, y))
 }
 
+// Both code generators pass literal lengths as i64, including on wasm32.
+// Keep the Rust parsing API in bytes indexed by usize.
+#[cfg(target_pointer_width = "32")]
+mod literal_abi {
+    use super::{raise, Error};
+
+    fn length(len: u64) -> usize {
+        usize::try_from(len).unwrap_or_else(|_| raise(Error::CorruptValue))
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn cinch_integer_literal(
+        slot: *const std::sync::atomic::AtomicI64,
+        ptr: *const u8,
+        len: u64,
+        natural: i64,
+    ) -> i64 {
+        unsafe { super::cinch_integer_literal(slot, ptr, length(len), natural) }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn cinch_nat_from_decimal(ptr: *const u8, len: u64) -> i64 {
+        unsafe { super::cinch_nat_from_decimal(ptr, length(len)) }
+    }
+
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn cinch_int_from_decimal(ptr: *const u8, len: u64) -> i64 {
+        unsafe { super::cinch_int_from_decimal(ptr, length(len)) }
+    }
+}
+
 /// Materialize a non-immediate integer literal once per generated site.
 /// The compiler cannot emit the Rust-owned limb vector as a static block.
 ///
@@ -918,7 +967,7 @@ pub unsafe extern "C" fn cinch_nat_cmp(a: i64, b: i64) -> i64 {
 /// `slot` is a private, zero-initialized, eight-byte-aligned static dedicated
 /// to this literal. `ptr` addresses `len` valid decimal bytes for its lifetime.
 /// The value must be outside the selected type's immediate range.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_pointer_width = "64", unsafe(no_mangle))]
 pub unsafe extern "C" fn cinch_integer_literal(
     slot: *const std::sync::atomic::AtomicI64,
     ptr: *const u8,
@@ -956,7 +1005,7 @@ pub unsafe extern "C" fn cinch_integer_literal(
 
 /// Parse ASCII decimal digits at `ptr` into a `Nat` word, faulting on
 /// malformed input.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_pointer_width = "64", unsafe(no_mangle))]
 pub unsafe extern "C" fn cinch_nat_from_decimal(ptr: *const u8, len: usize) -> i64 {
     let text = match unsafe { bytes(ptr, len) } {
         Ok(t) => t,
@@ -1174,7 +1223,7 @@ pub unsafe extern "C" fn cinch_int_cmp(a: i64, b: i64) -> i64 {
 
 /// Parse an optionally signed ASCII decimal numeral at `ptr` into an `Int`
 /// word, faulting on malformed input.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_pointer_width = "64", unsafe(no_mangle))]
 pub unsafe extern "C" fn cinch_int_from_decimal(ptr: *const u8, len: usize) -> i64 {
     let text = match unsafe { bytes(ptr, len) } {
         Ok(t) => t,

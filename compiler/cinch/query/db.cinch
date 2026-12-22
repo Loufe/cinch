@@ -1,35 +1,302 @@
 -- | cinch/query/db: pure-Cinch Salsa-style red-green memoized query engine.
 --
--- Built directly on Cinch's Tier 1-3 concurrent stdlib (`Atomic`,
--- `ConcurrentHashMap`, `ConcurrentLru`, `MVar`) with ZERO compiler-only hacks:
+-- Built directly on Cinch's Tier 1-3 concurrent stdlib (`Atomic`, `MVar`,
+-- `Map`) with ZERO compiler-only hacks and ZERO `#[diverges]` callees (so
+-- `query-db-eval` is provably terminating and safe inside structured
+-- `withScope` / `spawn` / `par-both-scope` cancellable tasks):
 --   * Global monotonic `Revision` (`Atomic U64`) + 3-tier `last_changed_at`
 --     (`DurHigh`, `DurMedium`, `DurLow`) for O(1) durability shortcuts.
+--   * 64-shard striped concurrent string table (`StrTable v`) using a
+--     provably terminating (`#[decreases]`) zero-copy 8-byte-stride FNV-1a
+--     shard selector and `Map String v`.
 --   * 100% write-free, allocation-free `QueryHitFast` path on `metas`.
 --   * Per-key singleflight deduplication (`inflight` table) so concurrent
 --     workers never duplicate cold/red parses, checks, or IR emissions.
---   * Cooperative `cancellation_flag` (`Atomic Bool`) checked on every query.
---   * Permanent lightweight `MemoMeta` (`ConcurrentHashMap String MemoMeta`)
---     separated from bounded evictable payloads (`ConcurrentLru String a`), so
---     long-lived watch daemons stay bounded in RSS without losing early cutoff.
+--   * Cooperative `cancellation_flag` (`Atomic Bool`) + `pollCancel` checked
+--     on every query.
+--   * Permanent lightweight `MemoMeta` (`StrTable MemoMeta`) separated from
+--     bounded evictable payloads (`PayloadCache a`), so long-lived watch
+--     daemons stay bounded in RSS without losing early cutoff.
 --   * Dirty tracking (`Atomic Bool`) so clean builds skip on-disk persistence.
 --   * Early cutoff (backdating): when a recomputed query produces the same
 --     structural hash (`new-hash == old-hash`), `changed_at` stays backdated
 --     to its previous revision so downstream dependents remain GREEN.
 
+import cinch/query/singleflight-kernel (SfRole, SfOwner, SfWaiter, sf-role-for-owner, sf-resolve-wait)
 import cinch/query/types
-import data/concurrent/hash-map (ConcurrentHashMap, cmap-new, cmap-get, cmap-insert, cmap-remove, cmap-modify, cmap-size, cmap-to-list)
-import data/concurrent/lru (ConcurrentLru, lru-new, lru-get, lru-insert, lru-size)
-import data/machine (wrapping-add-u64)
+import data/list (reverse)
+import data/machine (u8-to-u64, checked-u64-to-i64, bit-and-u64, bit-xor-u64, wrapping-add-i64, wrapping-add-u64, wrapping-mul-u64, wrapping-shr-u64)
+import data/map (Map, map-empty, map-lookup, map-insert, map-delete, map-to-list)
+import data/nat (checked-div, checked-nat-from-i64, checked-nat-to-i64, nat-rem)
 import data/option (Option, Some, None)
-import effect/concurrent/atomic (Atomic, MemoryOrder, Relaxed, Acquire, Release, SeqCst, atomic-new, atomic-load, atomic-store, atomic-fetch-add)
-import effect/concurrent/mvar (MVar, mvar-new-empty, mvar-read, mvar-put)
+import data/string (string-byte-length, string-byte-length-i64, string-get-u8-at, string-load-le64-at)
+import effect/concurrent/atomic (Atomic, MemoryOrder, Relaxed, Acquire, Release, SeqCst, atomic-new, atomic-load, atomic-store, atomic-fetch-add, atomic-fetch-sub)
+import effect/concurrent/mvar (MVar, mvar-new, mvar-new-empty, mvar-read, mvar-read-or-cancel, mvar-take, mvar-put)
 
-export QueryDb, QueryDbSnapshot (..)
+export QueryDb, QueryDbSnapshot (..), StrTable
+export str-table-new, str-table-get, str-table-insert, str-table-remove, str-table-modify, str-table-size, str-table-to-list
 export query-db-new, query-db-revision, query-db-cancel, query-db-clear-cancel, query-db-is-canceled
 export query-db-is-dirty, query-db-clear-dirty, query-db-is-fresh
 export query-db-set-input, query-db-set-input-meta, query-db-get-input-hash
 export query-db-eval, query-db-meta-count, query-db-payload-count
 export query-db-snapshot, query-db-restore
+
+-- ---------------------------------------------------------------------------
+-- Provably terminating 64-shard striped concurrent string table (`StrTable v`)
+-- ---------------------------------------------------------------------------
+
+u64-as-nat: U64 -> Nat
+u64-as-nat w = case checked-u64-to-i64 w of
+  Some i -> case checked-nat-from-i64 i of
+    Some n -> n
+    None -> 0
+  None -> 0
+
+fnv-step: U64 -> U64 -> U64
+fnv-step h b = wrapping-mul-u64 (bit-xor-u64 h b) 0x00000100000001B3
+
+#[decreases(fuel)]
+fnv-str-blocks: Nat -> String -> I64 -> I64 -> U64 -> U64
+fnv-str-blocks fuel s i len h =
+  if fuel == 0 then h
+  else if wrapping-add-i64 i (8: I64) <= len then
+    let w = string-load-le64-at s i
+        h1 = fnv-step h (bit-and-u64 w (255: U64))
+        h2 = fnv-step h1 (bit-and-u64 (wrapping-shr-u64 w 8) (255: U64))
+        h3 = fnv-step h2 (bit-and-u64 (wrapping-shr-u64 w 16) (255: U64))
+        h4 = fnv-step h3 (bit-and-u64 (wrapping-shr-u64 w 24) (255: U64))
+        h5 = fnv-step h4 (bit-and-u64 (wrapping-shr-u64 w 32) (255: U64))
+        h6 = fnv-step h5 (bit-and-u64 (wrapping-shr-u64 w 40) (255: U64))
+        h7 = fnv-step h6 (bit-and-u64 (wrapping-shr-u64 w 48) (255: U64))
+        h8 = fnv-step h7 (wrapping-shr-u64 w 56)
+    in fnv-str-blocks (fuel - 1) s (wrapping-add-i64 i (8: I64)) len h8
+  else if i < len then
+    fnv-str-blocks (fuel - 1) s (wrapping-add-i64 i (1: I64)) len (fnv-step h (u8-to-u64 (string-get-u8-at s i)))
+  else h
+
+str-shard-index: String -> Nat
+str-shard-index s =
+  let h = fnv-str-blocks (string-byte-length s) s (0: I64) (string-byte-length-i64 s) 0xCBF29CE484222325 in
+  u64-as-nat (bit-and-u64 h (63: U64))
+
+data StrShard8 a
+  | MkStrShard8: a -> a -> a -> a -> a -> a -> a -> a -> StrShard8 a
+
+data StrShard64 a
+  | MkStrShard64: StrShard8 a -> StrShard8 a -> StrShard8 a -> StrShard8 a -> StrShard8 a -> StrShard8 a -> StrShard8 a -> StrShard8 a -> StrShard64 a
+
+data StrTable v
+  | MkStrTable: StrShard64 (MVar (Map String v)) -> StrTable v
+
+new-str-shard8: forall v. [MVar] StrShard8 (MVar (Map String v))
+new-str-shard8 = do
+  s0 <- mvar-new map-empty
+  s1 <- mvar-new map-empty
+  s2 <- mvar-new map-empty
+  s3 <- mvar-new map-empty
+  s4 <- mvar-new map-empty
+  s5 <- mvar-new map-empty
+  s6 <- mvar-new map-empty
+  s7 <- mvar-new map-empty
+  MkStrShard8 s0 s1 s2 s3 s4 s5 s6 s7
+
+str-table-new: forall v. [MVar] StrTable v
+str-table-new = do
+  g0 <- new-str-shard8
+  g1 <- new-str-shard8
+  g2 <- new-str-shard8
+  g3 <- new-str-shard8
+  g4 <- new-str-shard8
+  g5 <- new-str-shard8
+  g6 <- new-str-shard8
+  g7 <- new-str-shard8
+  MkStrTable (MkStrShard64 g0 g1 g2 g3 g4 g5 g6 g7)
+
+pick-str8: forall a. StrShard8 a -> Nat -> a
+pick-str8 (MkStrShard8 s0 s1 s2 s3 s4 s5 s6 s7) idx = case idx of
+  0 -> s0
+  1 -> s1
+  2 -> s2
+  3 -> s3
+  4 -> s4
+  5 -> s5
+  6 -> s6
+  _ -> s7
+
+pick-str64: forall a. StrShard64 a -> Nat -> a
+pick-str64 (MkStrShard64 g0 g1 g2 g3 g4 g5 g6 g7) idx =
+  let hi = case checked-div idx 8 of Some q -> q; None -> 0
+      lo = nat-rem idx 8
+      group = case hi of
+        0 -> g0
+        1 -> g1
+        2 -> g2
+        3 -> g3
+        4 -> g4
+        5 -> g5
+        6 -> g6
+        _ -> g7
+  in pick-str8 group lo
+
+str-shard-for: forall v. StrTable v -> String -> MVar (Map String v)
+str-shard-for (MkStrTable shards) key =
+  pick-str64 shards (str-shard-index key)
+
+str-table-get: forall v. StrTable v -> String -> [MVar] Option v
+str-table-get tbl key =
+  map-lookup key (mvar-read (str-shard-for tbl key))
+
+str-table-insert: forall v. StrTable v -> String -> v -> [MVar] Option v
+str-table-insert tbl key value = do
+  let cell = str-shard-for tbl key
+  cur <- mvar-take cell
+  let prev = map-lookup key cur
+  mvar-put cell (map-insert key value cur)
+  prev
+
+str-table-remove: forall v. StrTable v -> String -> [MVar] Option v
+str-table-remove tbl key = do
+  let cell = str-shard-for tbl key
+  cur <- mvar-take cell
+  let prev = map-lookup key cur
+      next = case prev of
+        None -> cur
+        Some _ -> map-delete key cur
+  mvar-put cell next
+  prev
+
+str-table-modify: forall v. StrTable v -> String -> (Option v -> Option v) -> [MVar] Option v
+str-table-modify tbl key f = do
+  let cell = str-shard-for tbl key
+  cur <- mvar-take cell
+  let next = f (map-lookup key cur)
+      updated = case next of
+        None -> map-delete key cur
+        Some v -> map-insert key v cur
+  mvar-put cell updated
+  next
+
+str-shards8-list: forall a. StrShard8 a -> List a -> List a
+str-shards8-list (MkStrShard8 s0 s1 s2 s3 s4 s5 s6 s7) acc =
+  s0 : (s1 : (s2 : (s3 : (s4 : (s5 : (s6 : (s7 : acc)))))))
+
+all-str-shards: forall a. StrShard64 a -> List a
+all-str-shards (MkStrShard64 g0 g1 g2 g3 g4 g5 g6 g7) =
+  str-shards8-list g0 (str-shards8-list g1 (str-shards8-list g2 (str-shards8-list g3 (str-shards8-list g4 (str-shards8-list g5 (str-shards8-list g6 (str-shards8-list g7 [])))))))
+
+count-pairs: forall k v. List (k, v) -> Nat -> Nat
+count-pairs xs acc = case xs of
+  [] -> acc
+  _ : rest -> count-pairs rest (acc + 1)
+
+sum-str-cells: forall v. List (MVar (Map String v)) -> Nat -> [MVar] Nat
+sum-str-cells cells acc = case cells of
+  [] -> acc
+  cell : rest -> sum-str-cells rest (acc + count-pairs (map-to-list (mvar-read cell)) 0)
+
+str-table-size: forall v. StrTable v -> [MVar] Nat
+str-table-size (MkStrTable shards) =
+  sum-str-cells (all-str-shards shards) 0
+
+prepend-str-pairs: forall v. List (String, v) -> List (String, v) -> List (String, v)
+prepend-str-pairs xs acc = case xs of
+  [] -> acc
+  p : rest -> prepend-str-pairs rest (p : acc)
+
+collect-str-cells: forall v. List (MVar (Map String v)) -> List (String, v) -> [MVar] List (String, v)
+collect-str-cells cells acc = case cells of
+  [] -> reverse acc
+  cell : rest -> collect-str-cells rest (prepend-str-pairs (map-to-list (mvar-read cell)) acc)
+
+str-table-to-list: forall v. StrTable v -> [MVar] List (String, v)
+str-table-to-list (MkStrTable shards) =
+  collect-str-cells (all-str-shards shards) []
+
+-- ---------------------------------------------------------------------------
+-- Bounded concurrent approximate-LRU payload cache (`PayloadCache a`)
+-- ---------------------------------------------------------------------------
+
+data PayloadEntry a
+  | MkPayloadEntry: Atomic U64 -> a -> PayloadEntry a
+
+data PayloadCache a
+  | MkPayloadCache: Nat -> I64 -> Atomic U64 -> Atomic I64 -> StrTable (PayloadEntry a) -> PayloadCache a
+
+payload-cache-new: forall a. Nat -> [MVar] PayloadCache a
+payload-cache-new cap = do
+  let cap-i64 = case checked-nat-to-i64 cap of Some n -> n; None -> (9223372036854775807: I64)
+  clk <- atomic-new (1: U64)
+  cnt <- atomic-new (0: I64)
+  tbl <- str-table-new
+  MkPayloadCache cap cap-i64 clk cnt tbl
+
+payload-cache-size: forall a. PayloadCache a -> [MVar] Nat
+payload-cache-size (MkPayloadCache _ _ _ cnt _) =
+  case checked-nat-from-i64 (atomic-load cnt Relaxed) of
+    Some n -> n
+    None -> 0
+
+payload-cache-get: forall a. PayloadCache a -> String -> [MVar] Option a
+payload-cache-get (MkPayloadCache _ _ clk _ tbl) key =
+  case str-table-get tbl key of
+    None -> None
+    Some (MkPayloadEntry stamp val) -> do
+      cur <- atomic-load clk Relaxed
+      if atomic-load stamp Relaxed < cur then
+        case atomic-store stamp cur Relaxed of
+          _ -> Some val
+        else Some val
+
+find-oldest-payload: forall a. List (String, PayloadEntry a) -> Option (String, U64) -> [MVar] Option String
+find-oldest-payload entries best = case entries of
+  [] -> case best of
+    None -> None
+    Some (k, _) -> Some k
+  (k, MkPayloadEntry stamp _) : rest -> do
+    t <- atomic-load stamp Relaxed
+    case best of
+      None -> find-oldest-payload rest (Some (k, t))
+      Some (_, bt) ->
+        if t < bt then find-oldest-payload rest (Some (k, t))
+        else find-oldest-payload rest best
+
+#[decreases(fuel)]
+evict-payloads-fuel: forall a. Nat -> I64 -> Atomic I64 -> StrTable (PayloadEntry a) -> [MVar] Unit
+evict-payloads-fuel fuel cap-i64 cnt tbl =
+  if fuel == 0 then ()
+  else if atomic-load cnt Relaxed <= cap-i64 then ()
+  else do
+    items <- str-table-to-list tbl
+    victim-opt <- find-oldest-payload items None
+    case victim-opt of
+      None -> ()
+      Some victim ->
+        case str-table-remove tbl victim of
+          Some _ -> do
+            _ <- atomic-fetch-sub cnt (1: I64) Relaxed
+            evict-payloads-fuel (fuel - 1) cap-i64 cnt tbl
+          None ->
+            evict-payloads-fuel (fuel - 1) cap-i64 cnt tbl
+
+payload-cache-insert: forall a. PayloadCache a -> String -> a -> [MVar] Unit
+payload-cache-insert (MkPayloadCache cap cap-i64 clk cnt tbl) key val =
+  if cap == 0 then ()
+  else do
+    tick <- atomic-fetch-add clk (2: U64) Relaxed
+    entry-stamp <- atomic-new (wrapping-add-u64 tick (1: U64))
+    let entry = MkPayloadEntry entry-stamp val
+    case str-table-insert tbl key entry of
+      Some _ -> ()
+      None -> do
+        prev <- atomic-fetch-add cnt (1: I64) Relaxed
+        if prev >= cap-i64 then
+          let budget = case checked-nat-from-i64 prev of Some n -> n + 8; None -> 64 in
+          evict-payloads-fuel budget cap-i64 cnt tbl
+          else ()
+
+-- ---------------------------------------------------------------------------
+-- Salsa red-green `QueryDb`
+-- ---------------------------------------------------------------------------
 
 -- | Singleflight rendezvous cell preventing thundering-herd recomputation
 -- when multiple worker threads request the same uncached/red query key.
@@ -38,16 +305,16 @@ data InflightEntry a
 
 -- | Concurrent Salsa-style query database parameterized by payload type `a`.
 data QueryDb a
-  | MkQueryDb: Atomic U64                                    -- current revision
-    -> Atomic U64                                    -- last_changed_at[DurLow]
-    -> Atomic U64                                    -- last_changed_at[DurMedium]
-    -> Atomic U64                                    -- last_changed_at[DurHigh]
-    -> Atomic Bool                                   -- cooperative cancellation_flag
-    -> Atomic Bool                                   -- dirty flag for persistence skip
-    -> Atomic U64                                    -- monotonic singleflight owner id
-    -> ConcurrentHashMap String MemoMeta             -- permanent lightweight metadata
-    -> ConcurrentLru String a                        -- bounded evictable payloads
-    -> ConcurrentHashMap String (InflightEntry a)    -- singleflight in-flight deduplication
+  | MkQueryDb: Atomic U64                         -- current revision
+    -> Atomic U64                         -- last_changed_at[DurLow]
+    -> Atomic U64                         -- last_changed_at[DurMedium]
+    -> Atomic U64                         -- last_changed_at[DurHigh]
+    -> Atomic Bool                        -- cooperative cancellation_flag
+    -> Atomic Bool                        -- dirty flag for persistence skip
+    -> Atomic U64                         -- monotonic singleflight owner id
+    -> StrTable MemoMeta                  -- permanent lightweight metadata
+    -> PayloadCache a                     -- bounded evictable payloads
+    -> StrTable (InflightEntry a)         -- singleflight in-flight deduplication
     -> QueryDb a
 
 -- | Allocate a fresh `QueryDb` at revision 1 with LRU payload cap `lru-cap`.
@@ -61,9 +328,9 @@ query-db-new lru-cap =
     (atomic-new False)
     (atomic-new False)
     (atomic-new (1: U64))
-    cmap-new
-    (lru-new lru-cap)
-    cmap-new
+    str-table-new
+    (payload-cache-new lru-cap)
+    str-table-new
 
 -- | Read the current global revision.
 query-db-revision: forall a. QueryDb a -> [MVar] U64
@@ -115,23 +382,23 @@ query-db-set-input db key dur new-hash val =
   case db of
     MkQueryDb rev _ _ _ _ dirty _ metas payloads _ ->
       let k = query-key-id key in
-      case cmap-get metas k of
+      case str-table-get metas k of
         Some old ->
           if old.meta-value-hash == new-hash then False
           else do
             prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
             let next-rev = wrapping-add-u64 prev-rev (1: U64)
             bump-durability db dur next-rev
-            _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
-            lru-insert payloads k val
+            _ <- str-table-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+            payload-cache-insert payloads k val
             mark-dirty dirty
             True
         None -> do
           prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
           let next-rev = wrapping-add-u64 prev-rev (1: U64)
           bump-durability db dur next-rev
-          _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
-          lru-insert payloads k val
+          _ <- str-table-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+          payload-cache-insert payloads k val
           mark-dirty dirty
           True
 
@@ -143,27 +410,27 @@ query-db-set-input-meta db key dur new-hash =
   case db of
     MkQueryDb rev _ _ _ _ dirty _ metas _ _ ->
       let k = query-key-id key in
-      case cmap-get metas k of
+      case str-table-get metas k of
         Some old ->
           if old.meta-value-hash == new-hash then False
           else do
             prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
             let next-rev = wrapping-add-u64 prev-rev (1: U64)
             bump-durability db dur next-rev
-            _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+            _ <- str-table-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
             mark-dirty dirty
             True
         None -> do
           prev-rev <- atomic-fetch-add rev (1: U64) SeqCst
           let next-rev = wrapping-add-u64 prev-rev (1: U64)
           bump-durability db dur next-rev
-          _ <- cmap-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
+          _ <- str-table-insert metas k (MemoMeta new-hash next-rev next-rev dur [])
           mark-dirty dirty
           True
 
 query-db-get-input-hash: forall a. QueryDb a -> QueryKey -> [MVar] Option String
 query-db-get-input-hash (MkQueryDb _ _ _ _ _ _ _ metas _ _) key =
-  case cmap-get metas (query-key-id key) of
+  case str-table-get metas (query-key-id key) of
     None -> None
     Some m -> Some (m.meta-value-hash)
 
@@ -174,28 +441,28 @@ query-db-is-fresh db key = case db of
   MkQueryDb rev _ _ _ _ _ _ metas payloads _ -> do
     let k = query-key-id key
     cur-rev <- atomic-load rev Acquire
-    case cmap-get metas k of
+    case str-table-get metas k of
       None -> False
       Some metadata -> do
         dur-rev <- last-changed-for db (metadata.meta-durability)
         if metadata.meta-verified-at == cur-rev || dur-rev <= metadata.meta-verified-at then
-          case lru-get payloads k of
+          case payload-cache-get payloads k of
             Some _ -> True
             None -> False
           else
             if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
-              case lru-get payloads k of
+              case payload-cache-get payloads k of
                 Some _ -> True
                 None -> False
             else False
 
 -- | Check whether any recorded dependency key has changed since `verified-at`
 -- OR has not yet been verified at `cur-rev` (transitive red-green soundness).
-any-dep-changed: forall a. QueryDb a -> ConcurrentHashMap String MemoMeta -> U64 -> List String -> U64 -> [MVar] Bool
+any-dep-changed: forall a. QueryDb a -> StrTable MemoMeta -> U64 -> List String -> U64 -> [MVar] Bool
 any-dep-changed db metas cur-rev deps verified-at = case deps of
   [] -> False
   d : rest ->
-    case cmap-get metas d of
+    case str-table-get metas d of
       None -> True
       Some dm ->
         if dm.meta-changed-at > verified-at then True
@@ -210,30 +477,30 @@ any-dep-changed db metas cur-rev deps verified-at = case deps of
 -- backdating.
 --
 -- `compute` returns `(value, value-hash, recorded-dep-keys, min-durability)`.
-query-db-eval: forall a. QueryDb a -> List String -> QueryKey -> ( [MVar] (a, String, List String, Durability)) -> [MVar] QueryOutcome a
+query-db-eval: forall r a. QueryDb a -> List String -> QueryKey -> ( [Cancel r, MVar] (a, String, List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
 query-db-eval db active-stack key compute =
-  if query-db-is-canceled db then QueryCanceled
+  if query-db-is-canceled db || pollCancel () then QueryCanceled
   else
     let k = query-key-id key in
     if elem k active-stack then QueryCycle k
     else case db of
       MkQueryDb rev _ _ _ _ dirty next-id metas payloads inflight -> do
         cur-rev <- atomic-load rev Acquire
-        case cmap-get metas k of
+        case str-table-get metas k of
           Some metadata -> do
             -- 1. O(1) lock-free, write-free fast path: already verified or durability unchanged.
             dur-rev <- last-changed-for db (metadata.meta-durability)
             if metadata.meta-verified-at == cur-rev || dur-rev <= metadata.meta-verified-at then
-              case lru-get payloads k of
+              case payload-cache-get payloads k of
                 Some cached -> QueryHitFast cached
                 None ->
                   recompute-singleflight dirty next-id metas payloads inflight k cur-rev (Some metadata) compute
               else
                 -- 2. Red-green dependency check: if all deps are verified and unchanged, stay GREEN!
                 if not (any-dep-changed db metas cur-rev (metadata.meta-deps) (metadata.meta-verified-at)) then
-                  case lru-get payloads k of
+                  case payload-cache-get payloads k of
                     Some cached -> do
-                      _ <- cmap-insert metas k (MemoMeta (metadata.meta-value-hash) cur-rev (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps))
+                      _ <- str-table-insert metas k (MemoMeta (metadata.meta-value-hash) cur-rev (metadata.meta-changed-at) (metadata.meta-durability) (metadata.meta-deps))
                       mark-dirty dirty
                       QueryHitGreen cached
                     None ->
@@ -244,36 +511,38 @@ query-db-eval db active-stack key compute =
           None ->
             recompute-singleflight dirty next-id metas payloads inflight k cur-rev None compute
 
-recompute-singleflight: forall a.
+recompute-singleflight: forall r a.
      Atomic Bool
   -> Atomic U64
-  -> ConcurrentHashMap String MemoMeta
-  -> ConcurrentLru String a
-  -> ConcurrentHashMap String (InflightEntry a)
+  -> StrTable MemoMeta
+  -> PayloadCache a
+  -> StrTable (InflightEntry a)
   -> String
   -> U64
   -> Option MemoMeta
-  -> ( [MVar] (a, String, List String, Durability))
-  -> [MVar] QueryOutcome a
+  -> ( [Cancel r, MVar] (a, String, List String, Durability))
+  -> [Cancel r, MVar] QueryOutcome a
 recompute-singleflight dirty next-id metas payloads inflight k cur-rev prev compute = do
   my-id <- atomic-fetch-add next-id (1: U64) Relaxed
   my-cell <- mvar-new-empty
-  chosen <- cmap-modify inflight k (\existing -> case existing of
+  chosen <- str-table-modify inflight k (\existing -> case existing of
         Some other -> Some other
         None -> Some (MkInflight my-id my-cell))
   case chosen of
     Some (MkInflight owner-id cell) ->
-      if owner-id == my-id then do
-        outcome <- recompute-and-backdate dirty metas payloads k cur-rev prev compute
-        _ <- cmap-remove inflight k
-        mvar-put cell outcome
-        outcome
-      else
-        mvar-read cell
+      case sf-role-for-owner owner-id my-id of
+        SfOwner -> do
+          outcome <- recompute-and-backdate dirty metas payloads k cur-rev prev compute
+          _ <- str-table-remove inflight k
+          mvar-put cell outcome
+          outcome
+        SfWaiter _ -> do
+          opt <- mvar-read-or-cancel cell
+          sf-resolve-wait opt
     None ->
       recompute-and-backdate dirty metas payloads k cur-rev prev compute
 
-recompute-and-backdate: forall a. Atomic Bool -> ConcurrentHashMap String MemoMeta -> ConcurrentLru String a -> String -> U64 -> Option MemoMeta -> ( [MVar] (a, String, List String, Durability)) -> [MVar] QueryOutcome a
+recompute-and-backdate: forall r a. Atomic Bool -> StrTable MemoMeta -> PayloadCache a -> String -> U64 -> Option MemoMeta -> ( [Cancel r, MVar] (a, String, List String, Durability)) -> [Cancel r, MVar] QueryOutcome a
 recompute-and-backdate dirty metas payloads k cur-rev prev compute = do
   computed <- compute
   case computed of
@@ -283,38 +552,29 @@ recompute-and-backdate dirty metas payloads k cur-rev prev compute = do
         Some old ->
           if old.meta-value-hash == new-hash then do
             -- EARLY CUTOFF (BACKDATE): keep `old.meta-changed-at`!
-            _ <- cmap-insert metas k (MemoMeta new-hash cur-rev (old.meta-changed-at) dur deps)
-            lru-insert payloads k val
+            _ <- str-table-insert metas k (MemoMeta new-hash cur-rev (old.meta-changed-at) dur deps)
+            payload-cache-insert payloads k val
             QueryBackdated val
           else do
-            _ <- cmap-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps)
-            lru-insert payloads k val
+            _ <- str-table-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps)
+            payload-cache-insert payloads k val
             QueryRecomputed val
         None -> do
-          _ <- cmap-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps)
-          lru-insert payloads k val
+          _ <- str-table-insert metas k (MemoMeta new-hash cur-rev cur-rev dur deps)
+          payload-cache-insert payloads k val
           QueryRecomputed val
 
 query-db-meta-count: forall a. QueryDb a -> [MVar] Nat
-query-db-meta-count (MkQueryDb _ _ _ _ _ _ _ metas _ _) = cmap-size metas
+query-db-meta-count (MkQueryDb _ _ _ _ _ _ _ metas _ _) = str-table-size metas
 
 query-db-payload-count: forall a. QueryDb a -> [MVar] Nat
-query-db-payload-count (MkQueryDb _ _ _ _ _ _ _ _ payloads _) = lru-size payloads
+query-db-payload-count (MkQueryDb _ _ _ _ _ _ _ _ payloads _) = payload-cache-size payloads
 
--- | Pure snapshot of a `QueryDb` for on-disk persistence across processes.
-data QueryDbSnapshot a = {
-  snap-rev: U64,
-  snap-dur-low: U64,
-  snap-dur-med: U64,
-  snap-dur-high: U64,
-  snap-entries: List (String, MemoMeta, Option a),
-
-}
-collect-snap-entries: forall a. ConcurrentLru String a -> List (String, MemoMeta) -> List (String, MemoMeta, Option a) -> [MVar] List (String, MemoMeta, Option a)
+collect-snap-entries: forall a. PayloadCache a -> List (String, MemoMeta) -> List (String, MemoMeta, Option a) -> [MVar] List (String, MemoMeta, Option a)
 collect-snap-entries payloads items acc = case items of
   [] -> acc
   (k, metadata) : rest -> do
-    payload <- lru-get payloads k
+    payload <- payload-cache-get payloads k
     collect-snap-entries payloads rest ((k, metadata, payload) : acc)
 
 query-db-snapshot: forall a. QueryDb a -> [MVar] QueryDbSnapshot a
@@ -323,24 +583,24 @@ query-db-snapshot (MkQueryDb rev d-low d-med d-high _ _ _ metas payloads _) = do
   dl <- atomic-load d-low Acquire
   dm <- atomic-load d-med Acquire
   dh <- atomic-load d-high Acquire
-  meta-items <- cmap-to-list metas
+  meta-items <- str-table-to-list metas
   entries <- collect-snap-entries payloads meta-items []
   QueryDbSnapshot r dl dm dh entries
 
-restore-snap-entries: forall a. ConcurrentHashMap String MemoMeta -> ConcurrentLru String a -> List (String, MemoMeta, Option a) -> [MVar] Unit
+restore-snap-entries: forall a. StrTable MemoMeta -> PayloadCache a -> List (String, MemoMeta, Option a) -> [MVar] Unit
 restore-snap-entries metas payloads entries = case entries of
   [] -> ()
   (k, metadata, opt-val) : rest -> do
-    _ <- cmap-insert metas k metadata
+    _ <- str-table-insert metas k metadata
     case opt-val of
-      Some v -> lru-insert payloads k v
+      Some v -> payload-cache-insert payloads k v
       None -> ()
     restore-snap-entries metas payloads rest
 
 query-db-restore: forall a. Nat -> QueryDbSnapshot a -> [MVar] QueryDb a
 query-db-restore lru-cap snap = do
-  metas <- cmap-new
-  payloads <- lru-new lru-cap
+  metas <- str-table-new
+  payloads <- payload-cache-new lru-cap
   restore-snap-entries metas payloads (snap.snap-entries)
   MkQueryDb
     (atomic-new (snap.snap-rev))
@@ -352,4 +612,4 @@ query-db-restore lru-cap snap = do
     (atomic-new (1: U64))
     metas
     payloads
-    cmap-new
+    str-table-new

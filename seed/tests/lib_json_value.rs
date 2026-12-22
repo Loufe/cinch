@@ -101,18 +101,12 @@ fn json_value_buffers_positions_and_chunk_boundaries_are_independent() {
 #[test]
 fn json_value_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/text/json/value.cinch");
-    let parsed = cinch::cinchdoc::parse_source(
-        source,
-        Some("Text.Json.Value"),
-        "Text.Json.Value",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(source, Some("Text.Json.Value"), "Text.Json.Value")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc
@@ -219,4 +213,19 @@ fn rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn json_on_demand_folds() {
+    run(common::cinch_corpus::source("lib_json_value", "on_demand_folds"));
+}
+
+#[test]
+fn json_wide_tape() {
+    run(common::cinch_corpus::source("lib_json_value", "wide_tape"));
+}
+
+#[test]
+fn json_projects_exact_keys_across_nested_values() {
+    run(common::cinch_corpus::source("lib_json_value", "project_keys"));
 }

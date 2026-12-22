@@ -1,4 +1,6 @@
 
+import cinch/nominal (GlobalSymbol)
+import cinch/lambda-set/dispatch (split-dispatch)
 import cinch/lambda-set/lift (pe-lift-lambdas-program)
 import cinch/lambda-set/analysis (LssCtx, LssDefInfo, LssSingleCtor, LssState, LssStats, lss-empty-stats, lss-eval-defs, lss-ext-defs-info, lss-fixpoint, lss-index-defs-info, lss-index-instances, lss-init-state)
 import cinch/lambda-set/analysis (lss-program-has-indirect, lss-provider-lss, lss-stats-add, lss-stats-summary)
@@ -102,7 +104,7 @@ lss-count-indirect-term defs-info term = case term of
     (case pe-spine term [] of
       (head, args) -> case head of
         CUse _ _ _ "constructor" _ -> lss-count-indirect-list defs-info args
-        CUse _ _ gname "value" _ ->
+        CUse _ _ (GlobalSymbol gname) "value" _ ->
           if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
             lss-count-indirect-list defs-info args
           else case hash-map-lookup gname defs-info of
@@ -118,7 +120,7 @@ lss-count-indirect-term defs-info term = case term of
     (case pe-spine term [] of
       (head, args) -> case head of
         CUse _ _ _ "constructor" _ -> lss-count-indirect-list defs-info args
-        CUse _ _ gname "value" _ ->
+        CUse _ _ (GlobalSymbol gname) "value" _ ->
           if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
             lss-count-indirect-list defs-info args
           else case hash-map-lookup gname defs-info of
@@ -181,7 +183,7 @@ lss-compute-closed-web-keys: HashMap String Bool -> HashMap String Bool -> LssCt
 lss-compute-closed-web-keys opaque-set inst-method-set ctx settled defs =
   if not (lss-defs-have-closure-work defs) then hash-map-empty
   else
-    let sid-limit = case lss-eval-defs ctx defs (LssState (settled.fn-params) (settled.fn-ret) (settled.ctor-tag) (settled.ctor-fields) hash-map-empty hash-map-empty False) 0 of (_, n) -> n in
+    let sid-limit = case lss-eval-defs ctx defs (LssState (settled.fn-params) (settled.fn-ret) (settled.ctor-tag) (settled.ctor-fields) hash-map-empty hash-map-empty False "" None) 0 of (_, n) -> n in
     let wg0 = lss-wg-seed-sites settled 0 sid-limit lss-wg-empty
         wg1 = lss-wg-seed-defs ctx settled defs wg0
         wg2 = lss-wg-taint-ineligible opaque-set inst-method-set ctx settled (wg1.wg-keys) wg1
@@ -212,7 +214,7 @@ lss-max-spec-depth spec-depths defs acc = case defs of
 #[diverges]
 lss-poly-rounds: Option RuntimeObject -> HashMap String Nat -> HashMap String Bool -> HashMap String (List (Nat, String)) -> HashMap String Bool -> HashMap String LssSingleCtor -> HashMap String Bool -> HashMap String Bool -> HashMap String LssUnitSummary -> LssState -> Nat -> Nat -> HashMap String Nat -> HashMap String LssDefInfo -> LssCtx -> LssState -> Nat -> List CoreDefinition -> Nat -> Bool -> (List CoreDefinition, HashMap String LssDefInfo, LssCtx, LssState, Nat, Bool, Nat)
 lss-poly-rounds provider ctors non-words inst-methods nullary-ctors single-ctors opaque-set inst-method-set ext-lss empty-st round max-rounds budgets defs-info ctx-base settled start-nid defs total-cnt did-any =
-  if round >= max-rounds then (defs, defs-info, ctx-base, settled, start-nid, did-any, total-cnt)
+  if settled.changed || round >= max-rounds then (defs, defs-info, ctx-base, settled, start-nid, did-any, total-cnt)
   else
     case lss-poly-specialize ctx-base opaque-set settled round start-nid budgets defs of
       (defs1, did-poly, poly-cnt, next-budgets) ->
@@ -242,11 +244,14 @@ pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas 
   in if not (lss-program-has-indirect ctors defs-info defs) then ([], defs, False, lss-empty-stats)
   else
     let ctx0 = LssCtx ctors defs-info non-words inst-methods nullary-ctors single-ctors hash-map-empty ext-lss
-        empty-st = LssState hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty False
+        empty-st = LssState hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty False "" None
         init-st0 = lss-init-state opaque-set defs-info defs empty-st
         settled0 = lss-fixpoint ctx0 defs init-st0 8
         start-nid0 = pe-defs-max-id defs + 1
-    in case lss-factory-specialize datas ctx0 opaque-set inst-method-set settled0 start-nid0 defs of
+    -- A changing state can still be missing targets. Roll back this pass
+    -- if any analysis (including reanalysis after a rewrite) runs out of fuel.
+    in if settled0.changed then ([], defs, False, lss-empty-stats)
+    else case lss-factory-specialize datas ctx0 opaque-set inst-method-set settled0 start-nid0 defs of
       (defs1, did-fac, fac-cnt) ->
         let (defs-info1, ctx1-base, settled1, start-nid1) = if did-fac then (
               let di1 = lss-ext-defs-info provider (lss-index-defs-info non-words opaque-set inst-method-set defs1 hash-map-empty)
@@ -258,24 +263,29 @@ pe-devirt-closures-with-object-hints-datas-and-stats spec-depths provider datas 
         let max-rounds = let m = lss-max-spec-depth spec-depths defs1 0 in if m > 1 then m else 1 in
         case lss-poly-rounds provider ctors non-words inst-methods nullary-ctors single-ctors opaque-set inst-method-set ext-lss empty-st 0 max-rounds spec-depths defs-info1 ctx1-base settled1 start-nid1 defs1 0 False of
           (defs2, defs-info2, ctx2-base, settled2, start-nid2, did-poly, poly-cnt) ->
-            case lss-contify-defs ctx2-base non-words opaque-set inst-method-set settled2 start-nid2 defs2 of
-              (defs2b, did-cont, cont-cnt) ->
-                let (defs-info3, ctx3-base, settled3, start-nid3) = if did-cont then (
+            if settled2.changed then ([], defs, False, lss-empty-stats)
+            else case lss-contify-defs ctx2-base non-words opaque-set inst-method-set settled2 start-nid2 defs2 of
+              (cont-defs, did-cont, cont-cnt) ->
+                -- Contification changes the binder map. Only consult matching flow facts.
+                let (defs2b, splits) = if did-cont then (cont-defs, 0)
+                      else split-dispatch ctx2-base settled2 opaque-set start-nid2 cont-defs in
+                let (defs-info3, ctx3-base, settled3, start-nid3) = if did-cont || splits > 0 then (
                       let di3 = lss-ext-defs-info provider (lss-index-defs-info non-words opaque-set inst-method-set defs2b hash-map-empty)
                           cb3 = LssCtx ctors di3 non-words inst-methods nullary-ctors single-ctors hash-map-empty ext-lss
                           is3 = lss-init-state opaque-set di3 defs2b empty-st
                           st3 = lss-fixpoint cb3 defs2b is3 8
                       in (di3, cb3, st3, pe-defs-max-id defs2b + 1)
                     ) else (defs-info2, ctx2-base, settled2, start-nid2) in
-                let closed-keys = lss-compute-closed-web-keys opaque-set inst-method-set ctx3-base settled3 defs2b
-                    ctx3 = LssCtx ctors defs-info3 non-words inst-methods nullary-ctors single-ctors closed-keys ext-lss
+                if settled3.changed then ([], defs, False, lss-empty-stats)
+                else let closed-keys = lss-compute-closed-web-keys opaque-set inst-method-set ctx3-base settled3 defs2b
+                         ctx3 = LssCtx ctors defs-info3 non-words inst-methods nullary-ctors single-ctors closed-keys ext-lss
                 in case lss-rw-defs ctx3 settled3 start-nid3 0 defs2b of
                   (defs3, tally) ->
-                    let did-any = did-fac || did-poly || did-cont || tally.rw-changed in
+                    let did-any = did-fac || did-poly || did-cont || splits > 0 || tally.rw-changed in
                     case lss-run-webs datas opaque-set inst-method-set ctors non-words inst-methods nullary-ctors single-ctors defs3 did-any of
                       (extra-datas, defs4, did-web, web-stats) ->
                         let rem = lss-count-remaining-apply (lss-ext-defs-info provider (lss-index-defs-info non-words opaque-set inst-method-set defs4 hash-map-empty)) defs4
-                            st-rw = LssStats (tally.rw-devirt) (tally.rw-guarded) poly-cnt fac-cnt (tally.rw-dicts) 0 0 0 0 0 0 0 cont-cnt rem
+                            st-rw = LssStats (tally.rw-devirt) (tally.rw-guarded) (poly-cnt + splits * 2) fac-cnt (tally.rw-dicts) 0 0 0 0 0 0 0 cont-cnt rem (settled0.first-loss)
                         in (extra-datas, defs4, did-web, lss-stats-add st-rw web-stats)
 
 partial-eval-program: List CoreData -> List CoreDefinition -> List CoreDefinition
@@ -297,7 +307,7 @@ partial-eval-program-with-instances-and-datas datas instances opaque-roots defin
     (extra-datas, out-defs, _, _) -> (extra-datas, out-defs)
 
 pe-with-source: Option SourceEmissionRequest -> PeSpecState -> PeSpecState
-pe-with-source source (PeSpecState memo per-callee made clones next-id previous) = PeSpecState memo per-callee made clones next-id source
+pe-with-source source (PeSpecState deferred memo per-callee made clones next-id previous) = PeSpecState deferred memo per-callee made clones next-id source
 pe-note-rewrite: String -> CoreDefinition -> CoreDefinition -> PeSpecState -> PeSpecState
 pe-note-rewrite kind before after state = case state.source-request of
   None -> state
@@ -358,7 +368,7 @@ partial-eval-program-with-object-inline-hints-stats-and-source inline-hints spec
               ) else (extra-datas, after3, stats, None)
   Some request ->
     let start-id = pe-defs-max-id definitions + 1 in
-    case pe-specialize-round-with-hints inline-hints instances datas (PeSpecState hash-map-empty hash-map-empty 0 [] start-id source) definitions of
+    case pe-specialize-round-with-hints inline-hints instances datas (PeSpecState hash-map-empty hash-map-empty hash-map-empty 0 [] start-id source) definitions of
       (first, after-first) -> case pe-specialize-round-with-hints inline-hints instances datas first after-first of
         (second, after-second) -> ([], after-second, lss-empty-stats, second.source-request)
 

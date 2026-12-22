@@ -837,6 +837,10 @@ pub fn analyze_matches_and_specialize(
                     if alt >= ast.tag.len() || ast.tag[alt] != AST_EXPR_CASE_ALT {
                         continue;
                     }
+                    if ast.tag.get(ast.data_b[alt] as usize) == Some(&AST_EXPR_GUARDED) {
+                        flat_ok = false;
+                        break;
+                    }
                     let pnode = ast.data_a[alt] as usize;
                     if pnode >= ast.tag.len() {
                         flat_ok = false;
@@ -970,8 +974,11 @@ pub fn analyze_matches_and_specialize(
                             });
                         }
                     }
-                    rows_for_dt.push((row.clone(), (arm_k - 1) as u32, ast.data_b[alt]));
-                    matrix.push(row);
+                    // A guarded arm cannot establish coverage of its pattern.
+                    if ast.tag.get(ast.data_b[alt] as usize) != Some(&AST_EXPR_GUARDED) {
+                        rows_for_dt.push((row.clone(), (arm_k - 1) as u32, ast.data_b[alt]));
+                        matrix.push(row);
+                    }
                 }
                 if is_nested {
                     nested += 1;

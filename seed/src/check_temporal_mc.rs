@@ -535,7 +535,7 @@ impl MachineReport {
     }
 
     pub fn to_json(&self) -> String {
-        use crate::lsp::Json;
+        use crate::json_util::Json;
         let actions: Vec<Json> = self
             .actions
             .iter()
@@ -807,7 +807,7 @@ impl ExploredMachine {
                 wfields.dedup();
                 MachineActionReport {
                     name: a.name.clone(),
-                    fn_id: a.fn_id.0.to_string(),
+                    fn_id: a.fn_id.to_string(),
                     read_fields: rfields,
                     write_fields: wfields,
                     result_kind: match a.result_kind {
@@ -893,7 +893,7 @@ fn analyze_core_footprint(
         }
         Core::App(f, args) => {
             if let Core::Ctor(cid, _) = &**f {
-                let is_state_ctor = state_ctor.map_or(true, |sc| cid.0 == sc || cid.0.ends_with(&format!(".{sc}")));
+                let is_state_ctor = state_ctor.map_or(true, |sc| cid.symbol() == sc || cid.as_str().ends_with(&format!(".{sc}")));
                 if is_state_ctor {
                     for (slot, arg) in args.iter().enumerate() {
                         let unchanged_proj = matches!(
@@ -916,7 +916,7 @@ fn analyze_core_footprint(
                 }
             }
             if let Core::Global(g, _) = &**f {
-                let short = g.0.rsplit('.').next().unwrap_or(&g.0);
+                let short = g.as_str().rsplit('.').next().unwrap_or(g.as_str());
                 if !matches!(short, "Some" | "None" | "Cons" | "Nil")
                     && args.iter().any(|a| matches!(a, Core::Var(l) if Some(*l) == state_param))
                 {
@@ -3167,12 +3167,12 @@ impl Checker {
                 crate::core::FnMeta::default(),
                 &mut lcx,
             )?;
-            cx.fns.insert(h.id.0.to_string(), fndef);
+            cx.fns.insert(h.id.to_string(), fndef);
         }
         let core = lower(&ec, &lcx);
         lcx.finish()?;
         for extra in lcx.extra_fns.borrow_mut().drain(..) {
-            cx.fns.insert(extra.id.0.to_string(), extra);
+            cx.fns.insert(extra.id.to_string(), extra);
         }
         self.eval_core(cx, &core, &mut Vec::new())
     }
@@ -3312,9 +3312,9 @@ impl Checker {
             let result_kind = self.classify_action_result(&cur_ty, &state_ty, act_name.span, &act_name.text)?;
 
             // Compute static field footprint for POR analysis.
-            self.ensure_fn(&mut cx, &action_id.0)?;
+            self.ensure_fn(&mut cx, &action_id.symbol())?;
             let mut footprint = ActionFootprint::default();
-            if let Some(fndef) = cx.fns.get(action_id.0.as_str()) {
+            if let Some(fndef) = cx.fns.get(action_id.as_str()) {
                 let state_param = fndef.params.len().checked_sub(1).map(LocalId);
                 let state_ctor = match &state_ty {
                     Ty::Adt(id, _) => Some(id.as_str()),

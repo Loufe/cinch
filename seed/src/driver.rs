@@ -1988,6 +1988,26 @@ fn scan_source_tokens_inner(
                     target_imps.push((name, true));
                 }
             }
+            // Keep the lightweight dependency scan in sync with the
+            // witness helpers added by the full parser.
+            tok if (matches!(tok, lexer::Tok::Meta) || matches!(tok, lexer::Tok::VarId(s) if s == "throw"))
+                && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::At))
+                && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LBrace))
+                && (matches!(tokens.get(i + 3).map(|t| &t.tok), Some(lexer::Tok::ConId(_)))
+                    || matches!(tokens.get(i + 4).map(|t| &t.tok), Some(lexer::Tok::QualSlash))) =>
+            {
+                let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].derive_imports
+                } else {
+                    &mut root_derive_imports
+                };
+                for name in ["effect/throw", "data/trace", "data/option", "data/list"] {
+                    if !target.iter().any(|m| m == name) {
+                        target.push(name.to_owned());
+                    }
+                }
+                i += 1;
+            }
             lexer::Tok::Import => {
                 if brace_depth == 1 && block_stack.is_empty() {
                     has_top_level_non_module = true;
@@ -5016,7 +5036,7 @@ pub fn admit_artifact(
 ) -> Result<()> {
     for a in adapters {
         for b in &a.bindings {
-            if b.export && !program.fns.iter().any(|f| f.id.0 == b.impl_unit) {
+            if b.export && !program.fns.iter().any(|f| f.id.symbol() == b.impl_unit) {
                 return Err(Error::plain(format!(
                     "the world exports {} but the program defines no implementation `{}` (WebAssembly and WASI specification section 9)",
                     b.symbol, b.impl_unit
@@ -5260,7 +5280,6 @@ fn load_project_sources_for(
         captured_meta_diagnostics: None,
         demand_elab_info: false,
         demand_core_tables: Default::default(),
-        meta_inspection: None,
     };
     // The root project's own modules, in the same dependency order: the
     // modules it declares, without the toolchain `cinch/stdlib` and vendored
@@ -5448,7 +5467,6 @@ pub fn run_meta_tests_for_file(
         captured_meta_diagnostics: None,
         demand_elab_info: false,
         demand_core_tables: Default::default(),
-        meta_inspection: None,
     };
     let (_program, _ifaces, report, _) = check::check_program_multi_full_with_preludes(
         &prelude.modules,
@@ -5460,282 +5478,6 @@ pub fn run_meta_tests_for_file(
         &project.module_preludes,
     )?;
     Ok(report.meta_tests)
-}
-
-/// Summary of applying verified `Diagnostic.suggest_edit` fixes in `cinch fix`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FixSummary {
-    pub applied: usize,
-    pub skipped_unverified: usize,
-    pub skipped_overlapping: usize,
-    pub modified_files: Vec<String>,
-}
-
-/// Verify and apply `SuggestEdit`s emitted by meta rules across `path`'s project.
-///
-/// Always verifies every edit in-memory via [`crate::meta_driver::verify_suggested_edit`]
-/// before touching disk. When `strict` is `true`, any unverified `suggest_edit` causes
-/// the command to fail without writing any edits.
-pub fn run_fix_for_file(path: &Path, strict: bool) -> Result<FixSummary> {
-    let build = crate::core::BuildProfiles::of_target(&crate::core::TargetProfile::native());
-    let profile = &build.target;
-    let mut parse_tokens = HashMap::new();
-    let project = load_project_for(path, &build, Some(&mut parse_tokens), None, false)?;
-    let adapters = wit_for_source(path)?;
-    let prelude = parse_prelude(&adapters)?;
-    let prelude_fixities = prelude.base.clone();
-    let mut module_fixities: HashMap<String, FixityTable> = prelude.fixities.clone();
-    let mut exported_fixities = prelude.exported_fixities.clone();
-    let files_using_prelude: HashSet<String> = project
-        .module_file
-        .iter()
-        .filter(|(name, _)| !project.module_preludes.get(*name).is_some_and(String::is_empty))
-        .map(|(_, p)| p.display().to_string())
-        .collect();
-    let mut parsed_by_file: HashMap<String, HashMap<String, crate::ast::Module>> = HashMap::new();
-    let empty_fixities = FixityTable::default();
-    let mut modules: Vec<crate::ast::Module> = Vec::new();
-    for name in &project.order {
-        let file = &project.module_file[name];
-        let key = file.display().to_string();
-        let parsed = match parsed_by_file.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let key = entry.key();
-                let base = if files_using_prelude.contains(key) {
-                    &prelude_fixities
-                } else {
-                    &empty_fixities
-                };
-                let tokens = parse_tokens.remove(key).ok_or_else(|| {
-                    Error::plain(format!("{key}: missing token stream for loaded source"))
-                })?;
-                let root_name = project
-                    .file_root
-                    .get(key.as_str())
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let allow_multi = project
-                    .file_allow_multi
-                    .get(key.as_str())
-                    .copied()
-                    .unwrap_or(true);
-                let parsed = parse_source_tokens_with_root_opts(
-                    &tokens,
-                    key,
-                    root_name,
-                    allow_multi,
-                    base,
-                    &exported_fixities,
-                )?;
-                module_fixities.extend(parsed.fixities);
-                exported_fixities.extend(parsed.exported_fixities);
-                let mut by_name = HashMap::new();
-                for module in parsed.modules {
-                    by_name.entry(module.name.text.clone()).or_insert(module);
-                }
-                entry.insert(by_name)
-            }
-        };
-        let m = parsed
-            .remove(name)
-            .ok_or_else(|| Error::plain(format!("{file:?}: no module {name}")))?;
-        modules.push(m);
-    }
-    let mut hashes: HashMap<String, String> = HashMap::new();
-    let mut files: HashMap<String, String> = HashMap::new();
-    for name in &project.order {
-        let key = project.module_file[name].display().to_string();
-        let digest = crate::interface::content_hash(&project.sources[&key]);
-        hashes.insert(name.clone(), digest);
-        files.insert(name.clone(), key);
-    }
-    for (name, hash) in family_source_hashes() {
-        let file = base_module_display(&name);
-        hashes.entry(name.clone()).or_insert(hash);
-        files.entry(name).or_insert(file);
-    }
-    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let (meta_plugins, root_package) = project
-        .packages
-        .first()
-        .map(|(_, pkg, _)| (pkg.meta_plugins.clone(), pkg.name.clone()))
-        .unwrap_or_default();
-    let captured_meta_diags = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let scx = StagingCx {
-        fixities: module_fixities,
-        files: files.clone(),
-        display_files: project.display.clone(),
-        provenance_files: provenance_files(&project),
-        imported: HashMap::new(),
-        prior_inputs: Vec::new(),
-        mode: StageMode::Refresh,
-        workdir: dir,
-        entry_modules: project.entry_modules.clone(),
-        schema_tool: std::env::var("CINCH_SCHEMA_TOOL").ok(),
-        machine_inspect_only: false,
-        machine_trace_query: None,
-        meta_plugins,
-        root_package,
-        module_owners: project.owner.clone(),
-        is_root_target: true,
-        active_meta_uses: HashMap::new(),
-        run_meta_tests: false,
-        linked_only: Default::default(),
-        captured_meta_diagnostics: Some(captured_meta_diags.clone()),
-        demand_elab_info: false,
-        demand_core_tables: Default::default(),
-        meta_inspection: None,
-    };
-    let check_res = check::check_program_multi_full_with_preludes(
-        &prelude.modules,
-        &modules,
-        &hashes,
-        &scx,
-        &adapters,
-        profile,
-        &project.module_preludes,
-    );
-    let recs = match check_res {
-        Ok((_program, _ifaces, report, _)) => {
-            if report.meta_diagnostics.is_empty() {
-                captured_meta_diags
-                    .lock()
-                    .map(|g| g.clone())
-                    .unwrap_or_default()
-            } else {
-                report.meta_diagnostics
-            }
-        }
-        Err(err) => {
-            let captured = captured_meta_diags
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if captured.iter().any(|r| r.suggest_edit.is_some()) {
-                captured
-            } else {
-                return Err(err);
-            }
-        }
-    };
-
-    let mut edits_by_file: BTreeMap<String, Vec<(String, crate::meta_driver::SuggestEdit)>> =
-        BTreeMap::new();
-    for rec in recs {
-        if let Some(edit) = rec.suggest_edit {
-            let target_mod = edit.module.as_deref().unwrap_or(&rec.module).to_string();
-            let Some(file_key) = files.get(&target_mod).or_else(|| files.get(&rec.module)) else {
-                continue;
-            };
-            edits_by_file
-                .entry(file_key.clone())
-                .or_default()
-                .push((target_mod, edit));
-        }
-    }
-
-    let mut summary = FixSummary::default();
-    let mut staged_writes: Vec<(String, String)> = Vec::new();
-    for (file_key, file_edits) in edits_by_file {
-        let Some(source) = project.sources.get(&file_key) else {
-            continue;
-        };
-        let file_modules: HashSet<String> = files
-            .iter()
-            .filter_map(|(m, f)| (f == &file_key).then_some(m.clone()))
-            .collect();
-        let file_root = modules
-            .iter()
-            .find(|m| file_modules.contains(&m.name.text))
-            .map(|m| m.name.text.clone())
-            .unwrap_or_else(|| file_edits[0].0.clone());
-        let extra_modules: Vec<crate::ast::Module> = modules
-            .iter()
-            .filter(|m| !file_modules.contains(&m.name.text))
-            .cloned()
-            .collect();
-
-        let mut verified_ranges: Vec<(usize, usize, String)> = Vec::new();
-        for (_mod_name, edit) in file_edits {
-            let verified = crate::meta_driver::verify_suggested_edit_with_ctx(
-                source,
-                &file_root,
-                &extra_modules,
-                &prelude.modules,
-                &edit,
-                &scx.fixities,
-                &project.owner,
-            )
-            .is_ok();
-            if !verified {
-                summary.skipped_unverified += 1;
-                if strict {
-                    return Err(Error::plain(format!(
-                        "cinch fix --strict: unverified suggest_edit in {file_key}: {}",
-                        edit.description
-                    )));
-                }
-                continue;
-            }
-            let Some((sb, eb)) = crate::meta_driver::suggest_edit_byte_range(source, edit.span)
-            else {
-                summary.skipped_unverified += 1;
-                if strict {
-                    return Err(Error::plain(format!(
-                        "cinch fix --strict: invalid suggest_edit span in {file_key}: {}",
-                        edit.description
-                    )));
-                }
-                continue;
-            };
-            verified_ranges.push((sb, eb, edit.replacement));
-        }
-        verified_ranges.sort_by_key(|(s, e, _)| (*s, *e));
-        let mut accepted: Vec<(usize, usize, String)> = Vec::new();
-        for (sb, eb, repl) in verified_ranges {
-            if accepted.last().is_some_and(|(_, prev_e, _)| sb < *prev_e) {
-                summary.skipped_overlapping += 1;
-                continue;
-            }
-            accepted.push((sb, eb, repl));
-        }
-        if accepted.is_empty() {
-            continue;
-        }
-        let mut updated = source.clone();
-        let applied_count = accepted.len();
-        for (sb, eb, repl) in accepted.into_iter().rev() {
-            updated.replace_range(sb..eb, &repl);
-        }
-        if applied_count > 1 {
-            if let Err(reason) = crate::meta_driver::verify_edited_source_with_ctx(
-                &updated,
-                &file_root,
-                &extra_modules,
-                &prelude.modules,
-                &scx.fixities,
-                &project.owner,
-            ) {
-                if strict {
-                    return Err(Error::plain(format!(
-                        "cinch fix --strict: combined edits failed verification in {file_key}: {reason}"
-                    )));
-                }
-                summary.skipped_unverified += applied_count;
-                continue;
-            }
-        }
-        summary.applied += applied_count;
-        staged_writes.push((file_key, updated));
-    }
-
-    for (file_key, updated) in staged_writes {
-        std::fs::write(&file_key, &updated)
-            .map_err(|e| Error::plain(format!("cinch fix: failed to write {file_key}: {e}")))?;
-        summary.modified_files.push(file_key);
-    }
-    Ok(summary)
 }
 
 /// The base prelude family and one user source parsed against it:
@@ -7564,224 +7306,6 @@ struct CoreRow {
     path: String,
 }
 
-/// `cinch core ...`: the Core text tools (design/core-output.md section 2).
-///
-/// `emit` runs the compile pipeline through the dump (no IR, no link),
-/// `verify` parses and re-checks a Core file, and `diff` reports the first
-/// structural divergence between two files. The return value is the process
-/// exit code, so `main` can hand it straight to `exit`.
-pub fn core_cli(args: &[String]) -> i32 {
-    match args.first().map(String::as_str) {
-        Some("emit") => core_emit(&args[1..]),
-        Some("verify") => core_verify(&args[1..]),
-        Some("diff") => core_diff(&args[1..]),
-        _ => {
-            eprintln!("{}", core_usage());
-            2
-        }
-    }
-}
-
-fn core_usage() -> &'static str {
-    "\
-cinch core: the annotated Core dump (design/core-output.md)
-
-usage:
-  cinch core emit <file.cinch> [--stage=<name>] [--target <triple>] [-o <out.core>]
-                     [--max-simplifier-iterations <n>] [--no-direct-dict-calls]
-                     [--case-of-case] [--no-inline] [--no-contify] [--no-specialise-arguments] [--inline-model <threshold|benefit>] [--no-stack-alloc]
-                     [--stack-frame-limit <bytes>] [--no-reclaim]
-  cinch core verify <file.core>
-  cinch core diff <a.core> <b.core>
-
-stages: checked, solved, elaborated (aliases), owned, lowered (the default)
-"
-}
-
-fn core_emit(args: &[String]) -> i32 {
-    let mut file: Option<&str> = None;
-    let mut out: Option<&str> = None;
-    let mut stage = crate::coretext::Stage::Lowered;
-    let mut opts = DriverOptions::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" => {
-                i += 1;
-                match args.get(i) {
-                    Some(path) => out = Some(path),
-                    None => {
-                        eprintln!("cinch core emit: -o needs a path");
-                        return 2;
-                    }
-                }
-            }
-            "--target" => {
-                i += 1;
-                match args.get(i) {
-                    Some(triple) => opts.target = Some(triple.clone()),
-                    None => {
-                        eprintln!("cinch core emit: --target needs a triple such as aarch64-apple-darwin");
-                        return 2;
-                    }
-                }
-            }
-            "--target-version" => {
-                i += 1;
-                match args.get(i) {
-                    Some(version) => opts.target_version = Some(version.clone()),
-                    None => {
-                        eprintln!("cinch core emit: --target-version needs a version such as 14.0");
-                        return 2;
-                    }
-                }
-            }
-            "--max-simplifier-iterations" => {
-                i += 1;
-                match args.get(i).and_then(|n| n.parse::<u32>().ok()) {
-                    Some(n) => opts.max_simplifier_iterations = Some(n),
-                    None => {
-                        eprintln!("cinch core emit: --max-simplifier-iterations needs a non-negative count");
-                        return 2;
-                    }
-                }
-            }
-            "--no-direct-dict-calls" => opts.no_direct_dict_calls = true,
-            "--known-ctor-computed" => opts.known_ctor_computed = true,
-            "--no-late-known-ctor" => opts.no_late_known_ctor = true,
-            "--no-projection" => opts.no_projection = true,
-            "--no-saturate-partial" => opts.no_saturate_partial = true,
-            "--no-inline" => opts.no_inline = true,
-            "--no-contify" => opts.no_contify = true,
-            "--no-specialise-arguments" => opts.no_specialise_arguments = true,
-            "--inline-model" => {
-                i += 1;
-                match args.get(i) {
-                    Some(v) if v == "threshold" || v == "benefit" => opts.inline_model = Some(v.clone()),
-                    _ => {
-                        eprintln!("cinch: --inline-model needs `threshold` or `benefit`");
-                        return 2;
-                    }
-                }
-            }
-            "--case-of-case" => opts.case_of_case = true,
-            "--no-stack-alloc" => opts.no_stack_alloc = true,
-            "--no-reclaim" => opts.no_reclaim = true,
-            "--no-runtime-dispatch" => opts.no_runtime_dispatch = true,
-            "--target-cpu=native" => opts.target_cpu_native = true,
-            "--escape-report" => opts.escape_report = true,
-            "--stack-frame-limit" => {
-                i += 1;
-                match args.get(i).and_then(|n| n.parse::<u64>().ok()) {
-                    Some(n) => opts.stack_frame_limit = Some(n),
-                    None => {
-                        eprintln!("cinch core emit: --stack-frame-limit needs a byte count");
-                        return 2;
-                    }
-                }
-            }
-            other if other.starts_with("--stage=") => {
-                let name = &other["--stage=".len()..];
-                match crate::coretext::Stage::parse(name) {
-                    Some(parsed) => stage = parsed,
-                    None => {
-                        eprintln!(
-                            "cinch core emit: unknown stage `{name}`: one of {}",
-                            crate::coretext::Stage::spellings().join(", ")
-                        );
-                        return 2;
-                    }
-                }
-            }
-            other if other.starts_with("--") => {
-                eprintln!("cinch core emit: unknown flag {other}");
-                return 2;
-            }
-            other => {
-                if file.is_some() {
-                    eprintln!("cinch core emit: takes one source file");
-                    return 2;
-                }
-                file = Some(other);
-            }
-        }
-        i += 1;
-    }
-    let Some(file) = file else {
-        eprintln!("cinch core emit: needs a source file\n{}", core_usage());
-        return 2;
-    };
-    opts.dump_core = Some(stage);
-    opts.core_out = out.map(PathBuf::from);
-    opts.core_only = true;
-    // `EmitIr` is the cheapest mode that runs specialization and reference
-    // counting; with `core_only` the compile stops at the dump, so no IR and
-    // no binary are produced.
-    match driver_opts(Mode::EmitIr, Path::new(file), None, &opts) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("cinch: {error}");
-            1
-        }
-    }
-}
-
-fn core_verify(args: &[String]) -> i32 {
-    let Some(file) = args.iter().find(|arg| !arg.starts_with("--")) else {
-        eprintln!("cinch core verify: needs a `.core` file\n{}", core_usage());
-        return 2;
-    };
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("cinch core verify: {file}: {error}");
-            return 1;
-        }
-    };
-    match crate::coretext::verify(&text) {
-        Ok(report) => {
-            println!("{report}");
-            0
-        }
-        Err(errors) => {
-            for error in &errors {
-                eprintln!("{file}: {error}");
-            }
-            eprintln!(
-                "cinch core verify: {} error{}",
-                errors.len(),
-                if errors.len() == 1 { "" } else { "s" }
-            );
-            1
-        }
-    }
-}
-
-fn core_diff(args: &[String]) -> i32 {
-    let files: Vec<&String> = args.iter().filter(|arg| !arg.starts_with("--")).collect();
-    let (Some(left), Some(right)) = (files.first(), files.get(1)) else {
-        eprintln!("cinch core diff: needs two `.core` files\n{}", core_usage());
-        return 2;
-    };
-    let mut texts = Vec::new();
-    for file in [left, right] {
-        match std::fs::read_to_string(file) {
-            Ok(text) => texts.push(text),
-            Err(error) => {
-                eprintln!("cinch core diff: {file}: {error}");
-                return 1;
-            }
-        }
-    }
-    match crate::coretext::diff(&texts[0], &texts[1]) {
-        None => 0,
-        Some(divergence) => {
-            println!("{divergence}");
-            1
-        }
-    }
-}
-
 /// The triples this compiler emits for. `check` and `emit-ir` work for
 /// every one of them on any host, because the module header, type
 /// widths, and `when arch` body selection read the target rather than
@@ -8132,7 +7656,7 @@ impl<'a> CountedProgramView<'a> {
             return Err("checked call does not borrow its actual counted caller".into());
         }
         let result = crate::codegen::emitted_application_result(caller, site)?
-            .ok_or_else(|| format!("checked call has no retained result identity: caller={} site={site:?}", caller.id.0))?;
+            .ok_or_else(|| format!("checked call has no retained result identity: caller={} site={site:?}", caller.id.symbol()))?;
         Ok((self.checked_call_result(&caller.id, result)?, result))
     }
     pub(crate) fn checked_call_result(&self, caller: &crate::core::GlobalId, result: crate::core::LocalId)
@@ -8175,7 +7699,7 @@ impl<'a> CountedProgramView<'a> {
                 let original = self.source_header.checked_closure_value_origin(original_worker)?;
                 let expected_origin = checked.canonical_argument_origin(slot)?;
                 if original != expected_origin {
-                    return Err(format!("actual lambda creator differs from its ordered Source argument: worker={} actual={original:?} expected={expected_origin:?}", worker.0));
+                    return Err(format!("actual lambda creator differs from its ordered Source argument: worker={} actual={original:?} expected={expected_origin:?}", worker.symbol()));
                 }
                 let actual = self.source_header.checked_closure_type(original_worker)?;
                 if !self.source_header.unifier().conv_eq(actual, checked.parameter_type(slot)?) {
@@ -8183,13 +7707,13 @@ impl<'a> CountedProgramView<'a> {
                 }
                 return Ok(());
             }
-            return Err(format!("call argument has no retained actual source-local identity: caller={} slot={slot} argument={argument:?}", caller.id.0));
+            return Err(format!("call argument has no retained actual source-local identity: caller={} slot={slot} argument={argument:?}", caller.id.symbol()));
         };
         let (input, lowered) = self.origins.projection().source_local(&caller.id, *local)?;
         let original = self.source_header.checked_local_value_origin(input, lowered)?;
         let expected_origin = checked.canonical_argument_origin(slot)?;
         if expected_origin != original {
-            return Err(format!("actual ordered argument origin differs: caller={} runtime-slot={slot} actual={original:?} expected={expected_origin:?}", caller.id.0));
+            return Err(format!("actual ordered argument origin differs: caller={} runtime-slot={slot} actual={original:?} expected={expected_origin:?}", caller.id.symbol()));
         }
         let actual = self.source_header.checked_local_type(input, lowered)?;
         let expected = checked.parameter_type(slot)?;
@@ -8216,7 +7740,7 @@ impl<'a> CountedProgramView<'a> {
         if arguments.len() != callee.arity() && arguments.len() != checked.runtime_arity()
             && arguments.len().checked_add(checked.implicit_prefix()) != Some(checked.runtime_arity()) {
             return Err(format!("ordinary emitted argument telescope differs from its actual checked call: caller={} callee={} result={:?} emitted={} callee-arity={} checked-runtime={} implicit-prefix={} original-callee={:?} selected={:?}",
-                caller.id.0, callee.id.0, checked.original_result(), arguments.len(), callee.arity(),
+                caller.id.symbol(), callee.id.symbol(), checked.original_result(), arguments.len(), callee.arity(),
                 checked.runtime_arity(), checked.implicit_prefix(), checked.original_callee(),
                 checked.selected_method()));
         }
@@ -8274,10 +7798,10 @@ impl<'a> CountedProgramView<'a> {
     /// `None` is the actual closed-executable branch of `count_program`.
     pub fn boundary(&self) -> Option<&'a crate::rc::Boundary<'a>> { self.boundary }
     pub fn borrowed_parameters(&self, unit: &crate::core::GlobalId) -> Option<&'a [bool]> {
-        self.program.borrowed.get(unit.0.as_str()).map(Vec::as_slice)
+        self.program.borrowed.get(unit.as_str()).map(Vec::as_slice)
     }
     pub fn lent_entry(&self, unit: &crate::core::GlobalId) -> Option<&'a crate::core::LentEntry> {
-        self.program.lent_entries.get(unit.0.as_str())
+        self.program.lent_entries.get(unit.as_str())
     }
 }
 
@@ -8347,13 +7871,13 @@ fn linked_private_units(program: &crate::core::Program, foreign: impl Fn(&str) -
     let owned = |symbol: &str| foreign(symbol) && !provided(symbol);
     let mut private = vec!["Tuple".to_string(), "<builtin>".to_string()];
     for f in &program.fns {
-        if owned(&f.id.0) {
-            private.push(f.id.0.to_string());
+        if owned(&f.id.symbol()) {
+            private.push(f.id.to_string());
         }
     }
     for instance in &program.instances {
-        if foreign(&instance.id.0) && !provided(&format!("{}.mk", instance.id.0)) {
-            private.push(instance.id.0.to_string());
+        if foreign(&instance.id.symbol()) && !provided(&format!("{}.mk", instance.id.symbol())) {
+            private.push(instance.id.to_string());
         }
     }
     for plan in &program.prims {
@@ -8384,7 +7908,7 @@ fn statically_named_units(
     foreign: &impl Fn(&str) -> bool,
     private: &[String],
 ) -> Vec<String> {
-    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
     let mut quoted = Vec::new();
     for f in &program.fns {
         crate::simplify::units_quoted(&f.body, &mut quoted);
@@ -8396,19 +7920,19 @@ fn statically_named_units(
     let copied: HashSet<&str> = private.iter().chain(out.iter()).map(String::as_str).collect();
     let mut methods = Vec::new();
     for instance in &program.instances {
-        let local_copy = !foreign(&instance.id.0) || crate::core::symbol_in_modules(&instance.id.0, &copied);
+        let local_copy = !foreign(&instance.id.symbol()) || crate::core::symbol_in_modules(&instance.id.symbol(), &copied);
         if local_copy
             && instance
                 .methods
                 .iter()
-                .all(|m| !foreign(&m.0) || defined.contains(m.0.as_str()))
+                .all(|m| !foreign(&m.symbol()) || defined.contains(m.as_str()))
         {
             methods.extend(
                 instance
                     .methods
                     .iter()
-                    .filter(|m| foreign(&m.0))
-                    .map(|m| m.0.to_string()),
+                    .filter(|m| foreign(&m.symbol()))
+                    .map(|m| m.to_string()),
             );
         }
     }
@@ -8533,7 +8057,19 @@ fn package_lss_and_units(
                         Error::plain(format!("{}: malformed result class for {symbol}", object.display()))
                     })?),
                 };
-                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result });
+                let result_niche = unit.get("result_niche").and_then(|row| {
+                    let [empty, payload, tag, negative, magnitude] = row.as_array()?.as_slice() else { return None };
+                    let tag = tag.as_u64()?;
+                    if tag > 1 || result != Some(crate::repr::Class::Obj)
+                        || !params.iter().all(|c| matches!(c, crate::repr::Class::Raw | crate::repr::Class::Obj | crate::repr::Class::TObj))
+                    {
+                        return None;
+                    }
+                    let n = i128::from(magnitude.as_u64()?);
+                    let word = i64::try_from(if negative.as_bool()? { -n } else { n }).ok()?;
+                    Some((empty.as_str()?.to_owned(), payload.as_str()?.to_owned(), tag as usize, word))
+                });
+                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result, result_niche });
             }
             let Some(lss) = unit.get("lss").and_then(serde_json::Value::as_object) else {
                 continue;
@@ -9493,7 +9029,6 @@ fn driver_with_profile_opts_impl(
         captured_meta_diagnostics: sarif_cap.clone(),
         demand_elab_info: false,
         demand_core_tables: Default::default(),
-        meta_inspection: None,
     };
     let prelude_module_names: Vec<String> = prelude
         .modules
@@ -9718,7 +9253,7 @@ fn driver_with_profile_opts_impl(
         }
         for f in &program.fns {
             qstate.core_analysis_facts.insert(
-                (f.id.0.to_string(), query::CoreFactKind::Usage),
+                (f.id.to_string(), query::CoreFactKind::Usage),
                 format!("params={}", f.params.len()),
             );
         }
@@ -9778,9 +9313,11 @@ fn driver_with_profile_opts_impl(
             (iface.module.clone(), hash.clone(), body)
         })
         .collect();
-    let (ifaces, hashes, early_iface_assumptions) = {
-        let contract_hashes: std::collections::BTreeMap<&str, String> =
-            ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes.iter().cloned()).collect();
+    // Key by the module names retained for lowering. Executable builds
+    // release their interfaces before the manifest is written.
+    let contract_hashes: std::collections::BTreeMap<&str, String> =
+        lowered_against.iter().map(|(name, _, _)| name.as_str()).zip(hashes).collect();
+    let (ifaces, early_iface_assumptions) = {
         crate::interface::verify_chain_with(&ifaces, &contract_hashes)
             .map_err(|e| Error::plain(e.to_string()))?;
         crate::interface::check_coherence(&ifaces)
@@ -9805,17 +9342,13 @@ fn driver_with_profile_opts_impl(
                 foreign.extend(i.assumptions.foreign.iter().cloned());
                 declared.extend(i.assumptions.declared.iter().cloned());
             }
-            drop(contract_hashes);
             drop(ifaces);
             trim_allocator();
-            (Vec::new(), Vec::new(), Some((prims, foreign, declared)))
+            (Vec::new(), Some((prims, foreign, declared)))
         } else {
-            drop(contract_hashes);
-            (ifaces, hashes, None)
+            (ifaces, None)
         }
     };
-    let contract_hashes: std::collections::BTreeMap<&str, String> =
-        ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes).collect();
     trace_driver_phase(phase_trace, "contracts.end");
     trace_driver_phase(phase_trace, "interface_bodies.begin");
     // Interface optimisations (design/inline-unfolding-policy.md section
@@ -9849,7 +9382,7 @@ fn driver_with_profile_opts_impl(
                 None => crate::ifaceopt::load_package(&path)?.templates,
             };
             templates.extend(units.into_iter().filter(|t| {
-                crate::core::symbol_has_module_prefix(&t.id.0, &packages) && seen.insert(t.id.0.to_string())
+                crate::core::symbol_has_module_prefix(&t.id.symbol(), &packages) && seen.insert(t.id.to_string())
             }));
         }
         templates
@@ -9876,7 +9409,7 @@ fn driver_with_profile_opts_impl(
             // Constructor rows describe layout even when the linked
             // object owns the callable entry. A string literal, for
             // example, needs its descriptor without calling the unit.
-            let unit = f.id.0.as_ref();
+            let unit = f.id.as_str();
             f.ctor.is_some() || !crate::core::symbol_in_modules(unit, &packages)
                 || !crate::core::symbol_in_modules(unit.strip_suffix("#tail").unwrap_or(unit), &own)
         });
@@ -9914,7 +9447,7 @@ fn driver_with_profile_opts_impl(
                 .fns
                 .iter()
                 .chain(&foreign)
-                .map(|f| f.id.0.to_string())
+                .map(|f| f.id.to_string())
                 .collect();
             let mut present_prims: HashSet<String> = program
                 .prims
@@ -9927,7 +9460,7 @@ fn driver_with_profile_opts_impl(
                 if cpk_path.exists() {
                     if let Ok(table) = crate::ifaceopt::load_package(&cpk_path) {
                         for b in table.bodies {
-                            if present_fns.insert(b.id.0.to_string()) {
+                            if present_fns.insert(b.id.to_string()) {
                                 foreign.push(b);
                             }
                         }
@@ -9974,8 +9507,8 @@ fn driver_with_profile_opts_impl(
     .then(|| -> Result<crate::instantiate::Instantiator> {
         let own: HashSet<&str> = emit_modules.iter().map(String::as_str).collect();
         let mut source = program.clone();
-        source.fns.retain(|f| !crate::core::symbol_in_modules(&f.id.0, &own));
-        source.instances.retain(|i| !crate::core::symbol_in_modules(&i.id.0, &own));
+        source.fns.retain(|f| !crate::core::symbol_in_modules(&f.id.symbol(), &own));
+        source.instances.retain(|i| !crate::core::symbol_in_modules(&i.id.symbol(), &own));
         source.main = None;
         let mut contracts = Vec::new();
         for object in &opts.package_objects {
@@ -10282,7 +9815,7 @@ fn driver_with_profile_opts_impl(
         // These are the array producer's actual fusion records, not a body
         // diff or a name-based inference that an unchanged ID preserved locals.
         for fusion in &array_report.fusions {
-            let identity = crate::core::GlobalId(fusion.unit.clone().into());
+            let identity = crate::core::GlobalId::from_interned(fusion.unit.clone().into());
             let definition = program.fns.iter().find(|definition| definition.id == identity)
                 .ok_or_else(|| Error::plain("array fusion report lost its actual rewritten unit"))?;
             origins.projection_mut().invalidate_body_locals(&identity, definition.arity());
@@ -10436,14 +9969,14 @@ fn driver_with_profile_opts_impl(
         if !unselected.is_empty() {
             let owned_by_unselected = |unit: &str| crate::core::symbol_has_module_prefix(unit, &unselected);
             program.foreigns.retain(|unit, _| !owned_by_unselected(unit));
-            program.fns.retain(|f| !owned_by_unselected(&f.id.0));
+            program.fns.retain(|f| !owned_by_unselected(&f.id.symbol()));
         }
     }
     // The base object's ABI rows the pruned program still names. The rest
     // would only become declarations of units nothing here calls.
     if base_artifact.is_some() {
-        let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
-        present.extend(program.instances.iter().map(|i| format!("{}.mk", i.id.0)));
+        let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
+        present.extend(program.instances.iter().map(|i| format!("{}.mk", i.id.symbol())));
         present.extend(program.prims.iter().map(|p| p.unit.clone()));
         // A package or instantiation can be referenced without a local
         // definition. Only prune base declarations by local reachability.
@@ -10862,9 +10395,9 @@ pub(crate) fn build_instantiation(
     let (unit, classes) = demand;
     let name = crate::repr::spec_name(unit, classes);
     let mut program = inst.source.clone();
-    let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+    let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
     for template in &inst.templates {
-        if present.insert(template.id.0.to_string()) {
+        if present.insert(template.id.to_string()) {
             program.fns.push(template.clone());
         }
     }
@@ -10876,15 +10409,15 @@ pub(crate) fn build_instantiation(
             modules.insert(module.to_string());
         }
     };
-    program.fns.iter().for_each(|f| owner_of(&f.id.0));
-    program.instances.iter().for_each(|i| owner_of(&i.id.0));
+    program.fns.iter().for_each(|f| owner_of(&f.id.symbol()));
+    program.instances.iter().for_each(|i| owner_of(&i.id.symbol()));
     program.prims.iter().for_each(|p| owner_of(&p.unit));
     program.foreigns.values().for_each(|p| owner_of(&p.unit));
     crate::simplify::prune_excluding(&mut program, &[unit.clone()], &modules);
     let roots = [crate::specialize::ObjectRoot::Unit { symbol: unit.clone(), classes: classes.clone() }];
     let (mut program, _, families) =
         crate::specialize::optimize_object_with_foreign(&program, profile, &roots, &[], &opts.simplifier())?;
-    let mut emit: Vec<String> = program.fns.iter().filter(|f| inst.defines(&f.id.0)).map(|f| f.id.0.to_string()).collect();
+    let mut emit: Vec<String> = program.fns.iter().filter(|f| inst.defines(&f.id.symbol())).map(|f| f.id.to_string()).collect();
     emit.sort();
     if !emit.contains(&name) {
         return Err(Error::plain(format!("instantiating {name} from its template made no copy of it")));
@@ -11123,13 +10656,13 @@ fn write_object(
         .flat_map(|iface| iface.units.iter().filter(|u| u.meta_reachable).map(|u| u.target.as_str()))
         .collect();
     for f in &program.fns {
-        if meta_unit_targets.contains(f.id.0.as_str()) {
+        if meta_unit_targets.contains(f.id.as_str()) {
             let mut unit_fields: std::collections::BTreeMap<String, J> =
                 std::collections::BTreeMap::new();
-            unit_fields.insert("unit".into(), f.id.0.as_str().into());
-            unit_fields.insert("symbol".into(), f.id.0.as_str().into());
+            unit_fields.insert("unit".into(), f.id.as_str().into());
+            unit_fields.insert("symbol".into(), f.id.as_str().into());
             unit_fields.insert("params".into(), J::arr(&f.params, |p| p.as_str().into()));
-            if let Ok(graph) = program.total_bodies.closure([f.id.0.as_str()]) {
+            if let Ok(graph) = program.total_bodies.closure([f.id.as_str()]) {
                 unit_fields.insert("total_body".into(), J::PackedGraph(graph));
             }
             if let Some(core_body) = crate::ifaceopt::encode_core_with(&f.body, true) {
@@ -11198,301 +10731,6 @@ pub fn emit_scc_objects_parallel(
         out_paths.push(r?);
     }
     Ok(out_paths)
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum MetaGraphFormat {
-    Text,
-    Dot,
-    Json,
-    Strata,
-}
-
-/// Inspect relational meta rules, table dependencies, and module SCCs for `cinch meta graph`.
-pub fn run_meta_graph_for_file(path: &Path, dot: bool) -> Result<String> {
-    run_meta_graph_for_file_fmt(
-        path,
-        if dot { MetaGraphFormat::Dot } else { MetaGraphFormat::Text },
-    )
-}
-
-/// Everything `cinch meta` inspection needs from one checked file: the parsed
-/// project, its prelude, and a staging context wired to it.
-struct LoadedMetaProject {
-    prelude: PreludeSources,
-    modules: Vec<crate::ast::Module>,
-    hashes: HashMap<String, String>,
-    adapters: Vec<crate::interface::WitAdapter>,
-    scx: StagingCx,
-    module_preludes: HashMap<String, String>,
-    profile: crate::core::TargetProfile,
-    project: Project,
-}
-
-/// Parse `path`'s project once, exactly as `cinch check` would.
-fn load_meta_project(path: &Path) -> Result<LoadedMetaProject> {
-    let build = crate::core::BuildProfiles::of_target(&crate::core::TargetProfile::native());
-    let profile = build.target.clone();
-    let mut parse_tokens = HashMap::new();
-    let project = load_project_for(path, &build, Some(&mut parse_tokens), None, false)?;
-    let adapters = wit_for_source(path)?;
-    let prelude = parse_prelude(&adapters)?;
-    let prelude_fixities = prelude.base.clone();
-    let mut module_fixities: HashMap<String, FixityTable> = prelude.fixities.clone();
-    let mut exported_fixities = prelude.exported_fixities.clone();
-    let files_using_prelude: HashSet<String> = project
-        .module_file
-        .iter()
-        .filter(|(name, _)| !project.module_preludes.get(*name).is_some_and(String::is_empty))
-        .map(|(_, path)| path.display().to_string())
-        .collect();
-    let mut parsed_by_file: HashMap<String, HashMap<String, crate::ast::Module>> = HashMap::new();
-    let empty_fixities = FixityTable::default();
-    let mut modules: Vec<crate::ast::Module> = Vec::new();
-    for name in &project.order {
-        let file = &project.module_file[name];
-        let key = file.display().to_string();
-        let parsed = match parsed_by_file.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let key = entry.key();
-                let base = if files_using_prelude.contains(key) {
-                    &prelude_fixities
-                } else {
-                    &empty_fixities
-                };
-                let tokens = parse_tokens.remove(key).ok_or_else(|| {
-                    Error::plain(format!("{key}: missing token stream"))
-                })?;
-                let root_name = project.file_root.get(key.as_str()).map(String::as_str).unwrap_or("");
-                let allow_multi = project.file_allow_multi.get(key.as_str()).copied().unwrap_or(true);
-                let parsed = parse_source_tokens_with_root_opts(
-                    &tokens, key, root_name, allow_multi, base, &exported_fixities,
-                )?;
-                module_fixities.extend(parsed.fixities);
-                exported_fixities.extend(parsed.exported_fixities);
-                entry.insert(parsed.modules.into_iter().map(|m| (m.name.text.clone(), m)).collect())
-            }
-        };
-        if let Some(m) = parsed.remove(name) {
-            modules.push(m);
-        }
-    }
-    let mut hashes = HashMap::new();
-    let mut files = HashMap::new();
-    for name in &project.order {
-        let key = project.module_file[name].display().to_string();
-        hashes.insert(name.clone(), crate::interface::content_hash(&project.sources[&key]));
-        files.insert(name.clone(), key);
-    }
-    for (name, hash) in family_source_hashes() {
-        hashes.entry(name.clone()).or_insert(hash);
-        files.entry(name.clone()).or_insert_with(|| base_module_display(&name));
-    }
-    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-    let (meta_plugins, root_package) = project
-        .packages
-        .first()
-        .map(|(_, pkg, _)| (pkg.meta_plugins.clone(), pkg.name.clone()))
-        .unwrap_or_default();
-    let scx = StagingCx {
-        fixities: module_fixities,
-        files,
-        display_files: project.display.clone(),
-        provenance_files: provenance_files(&project),
-        imported: HashMap::new(),
-        prior_inputs: Vec::new(),
-        mode: StageMode::Refresh,
-        workdir: dir,
-        entry_modules: project.entry_modules.clone(),
-        schema_tool: std::env::var("CINCH_SCHEMA_TOOL").ok(),
-        machine_inspect_only: false,
-        machine_trace_query: None,
-        meta_plugins,
-        root_package,
-        module_owners: project.owner.clone(),
-        is_root_target: true,
-        active_meta_uses: HashMap::new(),
-        run_meta_tests: false,
-        linked_only: Default::default(),
-        captured_meta_diagnostics: None,
-        demand_elab_info: false,
-        demand_core_tables: Default::default(),
-        meta_inspection: None,
-    };
-    Ok(LoadedMetaProject {
-        prelude,
-        modules,
-        hashes,
-        adapters,
-        scx,
-        module_preludes: project.module_preludes.clone(),
-        profile: profile.clone(),
-        project,
-    })
-}
-
-/// Inspect relational meta rules, table dependencies, and module SCCs for `cinch meta graph`
-/// supporting `--dot`, `--json`, and `--strata` output formats.
-pub fn run_meta_graph_for_file_fmt(path: &Path, format: MetaGraphFormat) -> Result<String> {
-    let loaded = load_meta_project(path)?;
-    let LoadedMetaProject {
-        prelude,
-        modules,
-        hashes,
-        adapters,
-        scx,
-        module_preludes,
-        profile,
-        project,
-    } = loaded;
-    let (_program, ifaces, report, _) = check::check_program_multi_full_with_preludes(
-        &prelude.modules,
-        &modules,
-        &hashes,
-        &scx,
-        &adapters,
-        &profile,
-        &module_preludes,
-    )?;
-    if format == MetaGraphFormat::Dot {
-        let mut out = String::from("digraph MetaGraph {\n  rankdir=LR;\n");
-        for (i, scc) in project.sccs.iter().enumerate() {
-            let label = scc.join(", ");
-            out.push_str(&format!("  scc_{i} [label=\"SCC: {label}\"];\n"));
-        }
-        for iface in &ifaces {
-            for imp in &iface.imports {
-                if imp.iface_hash != "intra-family" {
-                    out.push_str(&format!(
-                        "  \"{}\" -> \"{}\" [label=\"{}\"];\n",
-                        iface.module,
-                        imp.module,
-                        if imp.in_scc { "scc" } else { "import" }
-                    ));
-                }
-            }
-            for r in &iface.meta_rules {
-                for src in &r.reads {
-                    for dst in &r.writes {
-                        out.push_str(&format!(
-                            "  \"{src}\" -> \"{dst}\" [label=\"{}.{}\"];\n",
-                            r.module, r.name
-                        ));
-                    }
-                }
-            }
-        }
-        out.push_str("}\n");
-        return Ok(out);
-    }
-    if format == MetaGraphFormat::Json {
-        let mut edges = Vec::new();
-        for iface in &ifaces {
-            for imp in &iface.imports {
-                if imp.iface_hash != "intra-family" {
-                    edges.push(serde_json::json!({
-                        "kind": if imp.in_scc { "scc_import" } else { "import" },
-                        "from": iface.module,
-                        "to": imp.module,
-                    }));
-                }
-            }
-            for r in &iface.meta_rules {
-                for src in &r.reads {
-                    for dst in &r.writes {
-                        edges.push(serde_json::json!({
-                            "kind": "meta_rule",
-                            "rule": format!("{}.{}", r.module, r.name),
-                            "step": r.step,
-                            "from": src,
-                            "to": dst,
-                        }));
-                    }
-                }
-            }
-        }
-        let mut tables = serde_json::Map::new();
-        let mut tnames: Vec<&String> = report.meta_tables.keys().collect();
-        tnames.sort();
-        for tn in tnames {
-            let count = report.meta_tables.get(tn).map_or(0, Vec::len);
-            if count > 0 || tn.starts_with("user/") || tn.starts_with("compiler/") {
-                tables.insert(tn.clone(), serde_json::json!(count));
-            }
-        }
-        let obj = serde_json::json!({
-            "sccs": project.sccs,
-            "edges": edges,
-            "tables": tables,
-        });
-        return Ok(serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string()));
-    }
-    let mut lines = Vec::new();
-    lines.push(format!("Module SCCs ({}):", project.sccs.len()));
-    for (i, scc) in project.sccs.iter().enumerate() {
-        lines.push(format!("  [{i}] {}", scc.join(" <-> ")));
-    }
-    if format == MetaGraphFormat::Strata {
-        lines.push("Meta Strata & Rule Edges:".to_string());
-        for iface in &ifaces {
-            for r in &iface.meta_rules {
-                lines.push(format!(
-                    "  [{}] {}.{} ({} -> {})",
-                    r.step,
-                    r.module,
-                    r.name,
-                    r.reads.join(", "),
-                    r.writes.join(", ")
-                ));
-            }
-        }
-    }
-    let mut tnames: Vec<&String> = report.meta_tables.keys().collect();
-    tnames.sort();
-    lines.push(format!("Populated Meta Tables ({}):", tnames.len()));
-    for tn in tnames {
-        let count = report.meta_tables.get(tn).map_or(0, Vec::len);
-        if count > 0 || tn.starts_with("user/") || tn.starts_with("compiler/") {
-            lines.push(format!("  {tn}: {count} rows"));
-        }
-    }
-    Ok(lines.join("\n"))
-}
-
-/// Check `path` once, retaining the converged meta fixed point in `capture`.
-///
-/// `cinch meta schema|query|inspect|explain|stats` all start here: the checker
-/// records the registry, rule plans, strata, converged rows and provenance
-/// arena through `StagingCx::meta_inspection` as it computes them, and the
-/// command reads them back instead of re-running evaluation.
-pub fn check_for_meta_inspection(
-    path: &Path,
-    capture: std::sync::Arc<
-        std::sync::Mutex<Option<crate::meta_cli::MetaInspection>>,
-    >,
-) -> Result<()> {
-    let LoadedMetaProject {
-        prelude,
-        modules,
-        hashes,
-        adapters,
-        mut scx,
-        module_preludes,
-        profile,
-        ..
-    } = load_meta_project(path)?;
-    scx.meta_inspection = Some(capture);
-    let _ = check::check_program_multi_full_with_preludes(
-        &prelude.modules,
-        &modules,
-        &hashes,
-        &scx,
-        &adapters,
-        &profile,
-        &module_preludes,
-    )?;
-    Ok(())
 }
 
 /// Compare two `CINCHPK1` `.cpk` artifacts for metadata/contract changes (`cinch meta diff`).
@@ -12601,8 +11839,8 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let pre_rc_dump = program
             .fns
             .iter()
-            .filter(|f| f.id.0.contains("optic") || f.id.0.starts_with("Main."))
-            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.0, f.params, f.body))
+            .filter(|f| f.id.as_str().contains("optic") || f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.symbol(), f.params, f.body))
             .collect::<Vec<_>>()
             .join("\n");
         let program = crate::rc::insert_closed(program, &profile)
@@ -12845,8 +12083,8 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let pre_rc_dump = program
             .fns
             .iter()
-            .filter(|f| f.id.0.contains("optic") || f.id.0.starts_with("Main."))
-            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.0, f.params, f.body))
+            .filter(|f| f.id.as_str().contains("optic") || f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.symbol(), f.params, f.body))
             .collect::<Vec<_>>()
             .join("\n");
         let program = crate::rc::insert_closed(program, &profile)
@@ -12854,8 +12092,8 @@ int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
         let core_dump = program
             .fns
             .iter()
-            .filter(|f| f.id.0.starts_with("Main."))
-            .map(|f| format!("fn {} = {:?}", f.id.0, f.body))
+            .filter(|f| f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} = {:?}", f.id.symbol(), f.body))
             .collect::<Vec<_>>()
             .join("\n");
         let program = stack_alloc(program, &profile, &DriverOptions::default());

@@ -19,7 +19,7 @@ fn resolved_record_contracts_keep_defining_fields_and_erasure() {
     assert!(resolved_ctor.scheme.contains(common::cinch_corpus::source("interface_nominals", "resolved_record_contracts_keep_defining_fields_and_erasure_2")), "{}", resolved_ctor.scheme);
     assert!(resolved_ctor.scheme.contains("count == count"), "{}", resolved_ctor.scheme);
     assert_eq!(resolved_ctor.nominals[0].identity, "Records.Packet");
-    for (name, owner) in [("keep", "Records.Packet"), ("secret-api", "Records.Secret")] {
+    for (name, owner) in [("keep", "Records.Packet"), ("secret-api", "Records.PrivateRecord")] {
         let value = interface.exports.values.iter().find(|row| row.name == name).unwrap();
         let resolved = value.resolved.as_ref().expect("checked record value scheme");
         assert_eq!(resolved.nominals.len(), 1);
@@ -27,7 +27,7 @@ fn resolved_record_contracts_keep_defining_fields_and_erasure() {
         assert_eq!(nominal.identity, owner);
         assert_eq!(nominal.constructors.as_deref(), Some([owner.to_owned()].as_slice()));
     }
-    assert!(interface.exports.types.iter().all(|row| row.identity != "Records.Secret"));
+    assert!(interface.exports.types.iter().all(|row| row.identity != "Records.PrivateRecord"));
     common::cleanup(&dir);
 }
 
@@ -59,7 +59,7 @@ fn resolved_schemes_preserve_definition_sites_and_private_contracts() {
     let pack = &container.ctors[0];
     assert_eq!(pack.symbol, "A.Boxed");
     let resolved = pack.resolved.as_ref().expect("resolved constructor");
-    assert!(resolved.scheme.contains("forall (a :: Type)."), "{}", resolved.scheme);
+    assert!(resolved.scheme.contains("forall (a: Type)."), "{}", resolved.scheme);
     assert!(resolved.scheme.contains("A.Box"));
     assert_eq!(resolved.nominals[0].constructors.as_deref(), Some(["A.Boxed".to_string()].as_slice()));
     let mut changed = facade.clone();

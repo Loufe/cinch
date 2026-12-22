@@ -80,9 +80,9 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn net_http_v3_manifest_registration_and_no_alloc_check() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
-        ("Net.Http.V3.Frame", "Net/Http/V3/Frame.cinch"),
-        ("Net.Http.V3.Conn", "Net/Http/V3/Conn.cinch"),
-        ("Net.Http.V3.Spec", "Net/Http/V3/Spec.cinch"),
+        ("net/http/v3/frame", "net/http/v3/frame.cinch"),
+        ("net/http/v3/conn", "net/http/v3/conn.cinch"),
+        ("net/http/v3/spec", "net/http/v3/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -131,7 +131,7 @@ fn formal_model_m9_http3_machine_verifies_uncapped_zero_violations() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let spec_path = manifest_dir.join("../packages/stdlib/net/http/v3/spec.cinch");
     let spec_str = spec_path.to_string_lossy().into_owned();
-    let cinch_bin = env!("CARGO_BIN_EXE_cinch");
+    let cinch_bin = common::stage3_cli::stage3_compiler();
 
     // 1. Check via `common::drive_with_profile_opts` with `model_fail_on_capped = true`
     let dir = fresh_dir("m9-spec-check");

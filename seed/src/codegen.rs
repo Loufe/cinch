@@ -78,6 +78,8 @@
 mod arrays_codegen;
 #[path = "slots_codegen.rs"]
 mod slots_codegen;
+#[path = "managed_codegen.rs"]
+mod managed_codegen;
 #[path = "mvar_codegen.rs"]
 mod mvar_codegen;
 #[path = "sync_codegen.rs"]
@@ -637,7 +639,7 @@ fn emit_module_cow(
     // units are roots. No callee is replaced by an opaque external declaration.
     if kind == EmissionKind::LibraryIr && !shipped_modules.is_empty() {
         for function in &program.fns {
-            if let Some((module, _)) = function.id.0.rsplit_once('.') {
+            if let Some((module, _)) = function.id.parts() {
                 defined.insert(module.to_string());
             }
         }
@@ -721,20 +723,25 @@ fn emit_module_cow(
                 f.prim.is_none()
                     && f.ctor.is_none()
                     && !f.meta.prim_body
-                    && !reg.tail_width.contains_key(f.id.0.as_str())
-                    && emitted_symbol(&f.id.0, emit_modules)
+                    && !reg.tail_width.contains_key(f.id.as_str())
+                    // A unit with a by-value parameter or result keeps its
+                    // own header under its own symbol, so it has no
+                    // separate body to wrap.
+                    && !reg.val_sigs.contains_key(f.id.as_str())
+                    && emitted_symbol(&f.id.symbol(), emit_modules)
             })
-            .map(|f| f.id.0.to_string())
+            .map(|f| f.id.to_string())
             .collect();
         if !profile.no_cpr {
             reg.products = product_ctors(program, &reg);
             reg.cpr = cpr_units(program, &reg);
             reg.sum_ctors = uniform_sum_ctors(program, &reg);
-            reg.csr = csr_units(program, &reg);
+            reg.csr = csr_units(program, &reg, emit_modules);
         }
         reg.tailcc = tail_units(program, &reg, &profile.arch);
     }
     reg.rc_debug = profile.rc_debug;
+    reg.native_typed_alloc = cx.native && reg.pointer_bytes == 8 && !reg.rc_debug;
     reg.convention = crate::cabi::Convention::of(profile);
     reg.reclaim = profile.reclaim;
     reg.emit_modules = emit_modules.clone();
@@ -768,7 +775,7 @@ fn emit_module_cow(
         }
     };
     if let Some(ref main_exit) = main_exit {
-        let main_unit = &main_exit.0;
+        let main_unit = &main_exit.symbol();
         let main_arity = reg.arity_of(main_unit)?;
         if main_arity != 0 {
             return err(format!(
@@ -963,6 +970,10 @@ fn emit_module_cow(
         crate::slots::DECLARES[5],
         crate::slots::DECLARES[6],
         crate::slots::DECLARES[7],
+        crate::managed::DECLARES[0],
+        crate::managed::DECLARES[1],
+        crate::managed::DECLARES[2],
+        crate::managed::DECLARES[3],
         "declare i64 @cinch_tensor_reshape(i64, i64)",
         "declare i64 @cinch_tensor_shape(i64)",
         "declare i64 @cinch_tensor_data(i64)",
@@ -1060,6 +1071,17 @@ fn emit_module_cow(
         "declare i64 @cinch_ev_entry_slot_aborts(ptr, i64)",
         "declare i64 @cinch_ev_entry_slot_mode(ptr, i64)",
         "declare i64 @cinch_ev_abort(i64, i64, i64)",
+        "declare i64 @cinch_ev_trace_index(ptr, i32)",
+        "declare i64 @cinch_ev_trace_tail(ptr, i32, i64)",
+        "declare i64 @cinch_ev_cleanup_index(ptr, i32)",
+        "declare i64 @cinch_ev_take_trace()",
+        "declare i64 @cinch_ev_restore_trace(i64)",
+        "declare i64 @cinch_ev_trace_prompt()",
+        "declare i64 @cinch_ev_begin_attachment()",
+        "declare i64 @cinch_ev_end_cleanup()",
+        "declare i64 @cinch_ev_attach(i64)",
+        "declare i64 @cinch_ev_enter_cause(i64)",
+        "declare i64 @cinch_ev_leave_cause()",
         "declare i64 @cinch_ev_capture(i64, i64, i64)",
         "declare i64 @cinch_ev_is_yielding()",
         "declare i64 @cinch_ev_is_caught(i64)",
@@ -1197,6 +1219,9 @@ fn emit_module_cow(
         out.push('\n');
     }
     out.push_str(&bytes_eq_helper_ir(size_ty));
+    if reg.native_typed_alloc {
+        out.push_str(&typed_alloc_ctor_helpers_ir(&reg));
+    }
     // Deterministic pure parallelism (design/parallel-evaluation.md
     // section 3; `seed/runtime/src/par.rs`): the work-stealing entries,
     // or their sequential readings on the cooperative backend
@@ -1439,35 +1464,35 @@ fn emit_module_cow(
     let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if !emit_modules.is_empty() {
         for f in &program.fns {
-            if emitted_symbol(&f.id.0, emit_modules) || primitive_symbols.contains(f.id.0.as_str()) {
+            if emitted_symbol(&f.id.symbol(), emit_modules) || primitive_symbols.contains(f.id.as_str()) {
                 continue;
             }
-            if !declared.insert(f.id.0.to_string()) {
+            if !declared.insert(f.id.to_string()) {
                 continue;
             }
             // A unit another module defines is declared with the
             // boundary its definition has, narrowed or not.
-            if let Some(vsig) = reg.val_sigs.get(f.id.0.as_str()) {
-                let sig = reg.narrow_sigs.get(f.id.0.as_str());
-                out.push_str(&format!("{}\n", fn_declare_val(&f.id.0, f.arity(), sig, vsig)));
+            if let Some(vsig) = reg.val_sigs.get(f.id.as_str()) {
+                let sig = reg.narrow_sigs.get(f.id.as_str());
+                out.push_str(&format!("{}\n", fn_declare_val(&f.id.symbol(), f.arity(), sig, vsig)));
             } else {
-                let sig = reg.narrow_sigs.get(f.id.0.as_str());
+                let sig = reg.narrow_sigs.get(f.id.as_str());
                 let params = (0..f.arity())
                     .map(|i| sig.map_or(Cross::WORD, |s| s.param(i)).ty())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let ret = sig.map_or(Cross::WORD, |s| s.ret).ty();
-                out.push_str(&format!("declare {ret} @{}({params})\n", quote(&f.id.0)));
+                out.push_str(&format!("declare {ret} @{}({params})\n", quote(&f.id.symbol())));
             }
             // Its worker, which this module's direct calls reach when the
             // unit is widened or lends parameters across the boundary.
-            if let Some(&width) = reg.tail_width.get(f.id.0.as_str()) {
+            if let Some(&width) = reg.tail_width.get(f.id.as_str()) {
                 let words = vec!["i64"; width].join(", ");
-                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(&f.id.0))));
+                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(&f.id.symbol()))));
             }
             out.push_str(&format!(
                 "declare i64 @{}()\n",
-                quote(&format!("{}.object-closure", f.id.0))
+                quote(&format!("{}.object-closure", f.id.symbol()))
             ));
         }
     }
@@ -1483,15 +1508,15 @@ fn emit_module_cow(
         ) {
             match e {
                 Core::Global(g, _) => {
-                    value_uses.insert(g.0.to_string());
+                    value_uses.insert(g.to_string());
                 }
                 Core::ClosureIs { fn_id, .. } => {
-                    value_uses.insert(fn_id.0.to_string());
+                    value_uses.insert(fn_id.to_string());
                 }
                 Core::App(head, args) => {
                     match &**head {
                         Core::Global(g, _) if !quoted => {
-                            direct_calls.insert((g.0.to_string(), args.len()));
+                            direct_calls.insert((g.to_string(), args.len()));
                         }
                         other => scan_prim_refs(other, quoted, direct_calls, value_uses),
                     }
@@ -1519,15 +1544,15 @@ fn emit_module_cow(
             if !f.meta.prim_body
                 && f.prim.is_none()
                 && f.ctor.is_none()
-                && (emit_modules.is_empty() || emitted_symbol(&f.id.0, emit_modules))
+                && (emit_modules.is_empty() || emitted_symbol(f.id.as_str(), emit_modules))
             {
                 scan_prim_refs(&f.body, false, &mut direct_calls, &mut imported_value_uses);
             }
         }
         for inst in &program.instances {
-            if emit_modules.is_empty() || emitted_symbol(&inst.id.0, emit_modules) {
+            if emit_modules.is_empty() || emitted_symbol(inst.id.as_str(), emit_modules) {
                 for m in &inst.methods {
-                    imported_value_uses.insert(m.0.to_string());
+                    imported_value_uses.insert(m.to_string());
                 }
             }
         }
@@ -1596,9 +1621,17 @@ fn emit_module_cow(
             ));
         }
     }
+    for sym in &declared {
+        if reg.csr.contains_key(sym) {
+            let arity = reg.arity[sym];
+            let entry = tailcc_body(&reg.tail_sig(sym, arity).0);
+            let words = vec!["i64"; arity].join(", ");
+            out.push_str(&format!("declare i64 @{}({words})\n", quote(&entry)));
+        }
+    }
     if !emit_modules.is_empty() {
         for inst in &program.instances {
-            let name = format!("{}.mk", inst.id.0);
+            let name = format!("{}.mk", inst.id.symbol());
             if emitted_symbol(&name, emit_modules) || !declared.insert(name.clone()) {
                 continue;
             }
@@ -1701,7 +1734,7 @@ fn emit_module_cow(
                 units.push(build_unit(
                     &cx,
                     &reg,
-                    &f.id.0,
+                    &f.id.symbol(),
                     f.arity(),
                     UnitBody::Prim(op),
                 )?);
@@ -1717,7 +1750,7 @@ fn emit_module_cow(
                 units.push(build_unit(
                     &cx,
                     &reg,
-                    &f.id.0,
+                    &f.id.symbol(),
                     f.arity(),
                     UnitBody::Ctor(fields),
                 )?);
@@ -1734,16 +1767,16 @@ fn emit_module_cow(
                     // arities runs its body in a worker of the group's
                     // width (`crate::core::tail_widths`); its own symbol
                     // stays the entry closures and exports call.
-                    if let Some(&width) = reg.tail_width.get(f.id.0.as_str()) {
+                    if let Some(&width) = reg.tail_width.get(f.id.as_str()) {
                         units.push(build_unit(
                             &cx,
                             &reg,
-                            &tail_worker(&f.id.0),
+                            &tail_worker(&f.id.symbol()),
                             width,
                             UnitBody::TailWorker(f),
                         )?);
                     }
-                    units.push(build_unit(&cx, &reg, &f.id.0, f.arity(), UnitBody::Fn(f))?);
+                    units.push(build_unit(&cx, &reg, &f.id.symbol(), f.arity(), UnitBody::Fn(f))?);
                 }
             }
         }
@@ -1781,9 +1814,9 @@ fn emit_module_cow(
     for inst in &program.instances {
         let info = reg
             .insts
-            .get(inst.id.0.as_str())
+            .get(inst.id.as_str())
             .expect("instance registered in Registry::build");
-        let name = format!("{}.mk", inst.id.0);
+        let name = format!("{}.mk", inst.id.symbol());
         units.push(build_unit(
             &cx,
             &reg,
@@ -1817,14 +1850,14 @@ fn emit_module_cow(
             .map(|unit| unit.name.as_str()).collect();
         Some(reachable_units(&units, &reg, program, None, &roots).into_iter().map(str::to_string).collect())
     } else if prune && !object && emit_modules.is_empty() {
-        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.0.as_str()), &[]).into_iter().map(str::to_string).collect())
+        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.as_str()), &[]).into_iter().map(str::to_string).collect())
     } else if !program.private_modules.is_empty() {
         let own: Vec<&str> = units
             .iter()
             .filter(|u| emitted_symbol(&u.name, &shipped_modules) && !private(&u.name))
             .map(|u| u.name.as_str())
             .collect();
-        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.0.as_str()), &own).into_iter().map(str::to_string).collect())
+        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.as_str()), &own).into_iter().map(str::to_string).collect())
     } else {
         None
     };
@@ -1868,6 +1901,10 @@ fn emit_module_cow(
     }
     for mut u in units {
         let primitive = primitive_symbols.contains(&u.name);
+        // A downstream specialization can introduce a runtime ISA check
+        // after LLVM has optimized away every use in this package. Keep
+        // these helpers in the object, coalescing copies at final link.
+        let exported_check = object && primitive && u.name.starts_with("__cinch.cpu_has_isa_");
         // A unit's tail worker (`name#tail`) is defined, and private, with
         // its unit: a private copy named by symbol covers its worker too.
         let owner = u.name.strip_suffix("#tail").unwrap_or(&u.name).to_string();
@@ -1908,7 +1945,7 @@ fn emit_module_cow(
                 // Calls within the recursive group bind in this link image.
                 // Its entry points stay externally visible in a static object.
                 Some("dso_local")
-            } else if odr(&owner) {
+            } else if exported_check || odr(&owner) {
                 Some("weak_odr")
             } else {
                 (object && primitive).then_some("linkonce_odr")
@@ -1930,7 +1967,7 @@ fn emit_module_cow(
             // that belongs to this module.
             out.push_str(&format!(
                 "define {}i64 @{}() {{\nentry:\n  ret i64 ptrtoint (ptr {} to i64)\n}}\n",
-                if primitive { "linkonce_odr " } else if odr(&u.name) { "weak_odr " } else { "" },
+                if exported_check || odr(&u.name) { "weak_odr " } else if primitive { "linkonce_odr " } else { "" },
                 quote(&format!("{}.object-closure", u.name)),
                 static_payload(&format!("{}.clo", u.name), reg.closure_desc(&u.name))
             ));
@@ -1994,7 +2031,7 @@ fn emit_module_cow(
     }
 
     if let Some(main_exit) = main_exit {
-        let main_unit = &main_exit.0;
+        let main_unit = &main_exit.symbol();
         let alloc_init = match &program.global_allocator {
             crate::core::GlobalAllocatorPlan::Default => String::new(),
             crate::core::GlobalAllocatorPlan::System => {
@@ -2208,7 +2245,7 @@ fn canonical_instance_info<'a>(instance: &crate::core::InstanceDef,
             function.repr.result.unwrap_or(Class::Raw)
         } else { Class::Obj });
         values.push(function.repr.dictionary_values.clone());
-        methods.push((function.id.0.to_string(), arity));
+        methods.push((function.id.to_string(), arity));
     }
     Ok(InstInfo { subdict_count: instance.subdict_count, method_count: instance.method_count,
         methods, fields, values })
@@ -2219,7 +2256,7 @@ fn canonical_instance_info<'a>(instance: &crate::core::InstanceDef,
 /// the units the instance's header gives.
 fn imported_instance_info(instance: &crate::core::InstanceDef, row: &crate::core::ImportedDictionaryAbi) -> Result<InstInfo> {
     let names_agree = row.methods.len() == instance.methods.len()
-        && row.methods.iter().zip(&instance.methods).all(|((name, _), id)| name.as_str() == &*id.0);
+        && row.methods.iter().zip(&instance.methods).all(|((name, _), id)| name.as_str() == &*id.symbol());
     if !names_agree || row.context_arity != instance.subdict_count || instance.methods.len() != instance.method_count {
         return err(format!("instance {} does not match the dictionary its package object publishes", instance.id));
     }
@@ -2270,7 +2307,7 @@ pub(crate) fn native_dictionary_emission(program: &Program, caller: &FnDef, site
     let mut defined: HashSet<String> = modules.iter().cloned().collect();
     if !defined.is_empty() { defined.extend(program.private_modules.iter().cloned()); }
     let direct_static = info.static_storage() && emitted_symbol(&format!("{id}.mk"), &defined);
-    let storage = info.static_storage().then(|| static_dict_name(&id.0));
+    let storage = info.static_storage().then(|| static_dict_name(&id.symbol()));
     Ok(NativeDictionaryEmission { instance: id.clone(), info, direct_static, storage,
         pointer_bytes: (profile.word_size / 8) as usize })
 }
@@ -2413,6 +2450,10 @@ struct Registry {
     /// Count operations call the out-of-line runtime entries
     /// ([`crate::core::TargetProfile::rc_debug`]).
     rc_debug: bool,
+    /// Native 64-bit non-debug modules route 8/16/24-byte constructor
+    /// allocations through `@cinch.typed.alloc.ctor.{8,16,24}` (inline
+    /// freelist pop + bump pointer).
+    native_typed_alloc: bool,
     /// The target's C convention for aggregates crossing by value
     /// ([`crate::cabi`]); `None` where this compiler has no rule, and a
     /// by-value crossing there is refused.
@@ -2559,7 +2600,7 @@ impl Registry {
         let mut results: HashMap<&str, Class> = p
             .fns
             .iter()
-            .filter_map(|f| f.repr.result.map(|result| (f.id.0.as_str(), result)))
+            .filter_map(|f| f.repr.result.map(|result| (f.id.as_str(), result)))
             .collect();
         for plan in &p.prims {
             results.insert(plan.unit.as_str(), inline_prim_class(&plan.res));
@@ -2625,6 +2666,19 @@ impl Registry {
                 ("params", classes(params)?),
                 ("result", result.map(class).transpose()?.unwrap_or(J::Null)),
             ];
+            // Offer the same word worker only when a consumer can call it
+            // with the published word parameters and C calling convention.
+            if let Some(csr) = self.csr.get(name.as_str()).filter(|_| {
+                !self.tailcc.contains(name.as_str()) && !self.narrow_sigs.contains_key(name.as_str())
+                    && params.iter().all(|c| matches!(c, Class::Raw | Class::Obj | Class::TObj))
+            }) {
+                if let Some((tag, sentinel)) = csr.niche {
+                    row.push(("result_niche", J::Arr(vec![
+                        csr.arms[tag].ctor.clone().into(), csr.arms[1 - tag].ctor.clone().into(),
+                        (tag as u64).into(), (sentinel < 0).into(), sentinel.unsigned_abs().into(),
+                    ])));
+                }
+            }
             // The lent convention a separately compiled caller may use
             // instead of the owned symbol: which parameters the worker only
             // borrows, and the worker's symbol and width.
@@ -2712,12 +2766,12 @@ impl Registry {
         }
         let mut dictionaries = BTreeMap::new();
         for inst in &p.instances {
-            if !emitted_symbol(&inst.id.0, modules) {
+            if !emitted_symbol(&inst.id.symbol(), modules) {
                 continue;
             }
-            let info = &self.insts[inst.id.0.as_str()];
+            let info = &self.insts[inst.id.as_str()];
             dictionaries.insert(
-                inst.id.0.to_string(),
+                inst.id.to_string(),
                 J::obj([
                     ("class", inst.class.as_str().into()),
                     ("context_arity", (info.subdict_count as u64).into()),
@@ -3012,35 +3066,35 @@ impl Registry {
         reg.deep_unique_spawn_closures = p.deep_unique_spawn_closures.clone();
         let mut fn_definitions: HashMap<&str, &FnDef> = HashMap::new();
         for f in &p.fns {
-            if fn_definitions.insert(f.id.0.as_str(), f).is_some() {
+            if fn_definitions.insert(f.id.as_str(), f).is_some() {
                 return err(format!("duplicate function unit {}", f.id));
             }
-            reg.add_unit(&f.id.0, f.arity())?;
+            reg.add_unit(&f.id.symbol(), f.arity())?;
         }
         for inst in &p.instances {
-            if reg.insts.contains_key(inst.id.0.as_str()) {
+            if reg.insts.contains_key(inst.id.as_str()) {
                 return err(format!("duplicate instance {}", inst.id));
             }
             // An instance checked against its package's interface has no
             // method units here; its object published the dictionary.
-            let imported = p.imported_dictionaries.get(inst.id.0.as_str())
-                .filter(|_| inst.methods.iter().any(|method| !fn_definitions.contains_key(method.0.as_str())));
+            let imported = p.imported_dictionaries.get(inst.id.as_str())
+                .filter(|_| inst.methods.iter().any(|method| !fn_definitions.contains_key(method.as_str())));
             let info = match imported {
                 Some(row) => imported_instance_info(inst, row)?,
                 None => canonical_instance_info(inst, |method| {
-                    fn_definitions.get(method.0.as_str()).copied().ok_or_else(||
+                    fn_definitions.get(method.as_str()).copied().ok_or_else(||
                         crate::Error::plain(format!("instance {} method {} is not a defined function", inst.id, method)))
                 })?,
             };
-            let name = format!("{}.mk", inst.id.0);
+            let name = format!("{}.mk", inst.id.symbol());
             reg.add_unit(&name, inst.subdict_count)?;
-            reg.insts.insert(inst.id.0.to_string(), info);
+            reg.insts.insert(inst.id.to_string(), info);
         }
         // Only the primitives the program mentions get synthesized units.
         for f in &p.fns {
             collect_prims(&f.body, &mut reg.prims, &mut reg.has_view_proxies);
             if let Some(spec) = f.ctor {
-                reg.ctors.insert(f.id.0.to_string(), spec);
+                reg.ctors.insert(f.id.to_string(), spec);
             }
         }
         let used: Vec<(String, usize)> = reg
@@ -3087,7 +3141,7 @@ impl Registry {
                 None => f.meta.contract.result_range,
             };
             if let Some(r) = r {
-                reg.ranges.insert(f.id.0.to_string(), r);
+                reg.ranges.insert(f.id.to_string(), r);
             }
         }
         // The narrowed boundary signatures, from the same contract the
@@ -3113,7 +3167,7 @@ impl Registry {
         // widened: its calls are ordinary calls, and a self tail call is
         // still a loop.
         let is_wide_unit = |f: &FnDef| f.repr.result == Some(Class::Wide) || f.repr.params.contains(&Class::Wide);
-        let wide_units: HashSet<&str> = p.fns.iter().filter(|f| is_wide_unit(f)).map(|f| f.id.0.as_str()).collect();
+        let wide_units: HashSet<&str> = p.fns.iter().filter(|f| is_wide_unit(f)).map(|f| f.id.as_str()).collect();
         if !wide_units.is_empty() {
             for (group, _) in groups() {
                 if group.members.iter().any(|m| wide_units.contains(m.as_str())) {
@@ -3126,7 +3180,7 @@ impl Registry {
         for f in p.fns.iter().filter(|f| is_wide_unit(f)) {
             let base = NarrowSig::of(&f.meta.contract, reg.pointer_bytes);
             let sig = base.with_wide(&f.repr.params, f.repr.result);
-            reg.narrow_sigs.insert(f.id.0.to_string(), sig);
+            reg.narrow_sigs.insert(f.id.to_string(), sig);
         }
         for (sym, u) in &p.imported_units {
             if !reg.narrow_sigs.contains_key(sym.as_str())
@@ -3199,10 +3253,10 @@ impl Registry {
                     })
                 });
             if params.iter().any(|v| v.is_some()) || ret.is_some() {
-                reg.val_sigs.insert(f.id.0.to_string(), ValueSig { params, ret });
-                reg.tail_width.remove(f.id.0.as_str());
-                reg.tailcc.remove(f.id.0.as_str());
-                reg.cpr.remove(f.id.0.as_str());
+                reg.val_sigs.insert(f.id.to_string(), ValueSig { params, ret });
+                reg.tail_width.remove(f.id.as_str());
+                reg.tailcc.remove(f.id.as_str());
+                reg.cpr.remove(f.id.as_str());
             }
         }
         for (sym, u) in &p.imported_units {
@@ -3300,8 +3354,8 @@ impl Registry {
                 }
             }
             for f in &p.fns {
-                if reg.owned_entry.contains(f.id.0.as_str()) && !matches!(p.lent_entries.get(f.id.0.as_str()), Some(crate::core::LentEntry::Imported { .. })) {
-                    reg.tail_width.entry(f.id.0.to_string()).or_insert(f.arity());
+                if reg.owned_entry.contains(f.id.as_str()) && !matches!(p.lent_entries.get(f.id.as_str()), Some(crate::core::LentEntry::Imported { .. })) {
+                    reg.tail_width.entry(f.id.to_string()).or_insert(f.arity());
                 }
             }
         }
@@ -3309,16 +3363,16 @@ impl Registry {
             if f.prim.is_some()
                 || f.ctor.is_some()
                 || f.meta.prim_body
-                || f.id.0.contains("$proxy_step")
-                || widened.contains(f.id.0.as_str())
+                || f.id.as_str().contains("$proxy_step")
+                || widened.contains(f.id.as_str())
                 || p.main.as_ref() == Some(&f.id)
-                || wide_units.contains(f.id.0.as_str())
+                || wide_units.contains(f.id.as_str())
             {
                 continue;
             }
             let sig = NarrowSig::of(&f.meta.contract, reg.pointer_bytes);
             if !sig.is_word() {
-                reg.narrow_sigs.insert(f.id.0.to_string(), sig);
+                reg.narrow_sigs.insert(f.id.to_string(), sig);
             }
         }
         // A recursive group's tail calls are `musttail` (decision D104),
@@ -3375,7 +3429,7 @@ impl Registry {
         // and must not collide with the runtime helpers.
         let mut globals: HashSet<String> = HashSet::new();
         for unit in reg.arity.keys() {
-            for suffix in ["", ".app", ".tapp", ".clo", ".blk", ".clo#h", ".blk#h", "#tail", "#cc"] {
+            for suffix in ["", ".app", ".tapp", ".clo", ".blk", ".clo#h", ".blk#h", "#tail", "#cc", "#borrow"] {
                 let full = format!("{unit}{suffix}");
                 for reserved in ["main", "__apply", "malloc", "memcpy"] {
                     if full == reserved {
@@ -3450,6 +3504,8 @@ impl Registry {
         // calls the C wrapper, which boxes it.
         if self.tailcc.contains(unit) && !self.cpr.contains_key(unit) && !self.csr.contains_key(unit) {
             (tailcc_body(unit), "tailcc ")
+        } else if self.partial_module && self.lent.contains_key(unit) {
+            (format!("{unit}#borrow"), "")
         } else {
             (sym, "")
         }
@@ -3472,13 +3528,13 @@ impl Registry {
             };
             // A constructor copied for a class vector (`Cons@T`) lays out
             // with its type at that vector.
-            let base = crate::repr::base_unit(&f.id.0);
-            let suffix = &f.id.0[base.len()..];
+            let base = crate::repr::base_unit(f.id.as_str());
+            let suffix = &f.id.symbol()[base.len()..];
             let key = match &f.repr.data {
                 Some(d) => format!("{d}{suffix}"),
-                None => f.id.0.to_string(),
+                None => f.id.to_string(),
             };
-            let map = match self.plan_of(&f.id.0) {
+            let map = match self.plan_of(&f.id.symbol()) {
                 Some(plan) => boundary_map(plan, &f.repr.fields),
                 // One class per payload word: a wide field is two raw
                 // words (design/wide-scalars.md section 2).
@@ -3487,23 +3543,23 @@ impl Registry {
                 // index family's): never counted.
                 None => vec![Class::Raw; fields],
             };
-            if !p.open_world_ctors.contains_key(f.id.0.as_str())
+            if !p.open_world_ctors.contains_key(f.id.as_str())
                 && types
                     .entry(key.clone())
                     .or_default()
-                    .insert(tag, (f.id.0.to_string(), map.clone()))
+                    .insert(tag, (f.id.to_string(), map.clone()))
                     .is_some()
             {
                 return err(format!(
                     "data type {key} has two constructor units of tag {tag}"
                 ));
             }
-            if let Some(ow) = p.open_world_ctors.get(f.id.0.as_str()) {
+            if let Some(ow) = p.open_world_ctors.get(f.id.as_str()) {
                 let desc = self
                     .descs
                     .borrow_mut()
                     .describe_open_external(ow.desc_sym.clone());
-                self.ctor_descs.insert(f.id.0.to_string(), desc);
+                self.ctor_descs.insert(f.id.to_string(), desc);
                 self.open_tag_syms_by_placeholder
                     .insert(tag, ow.tag_sym.clone());
                 self.open_tag_syms_by_placeholder
@@ -3638,10 +3694,12 @@ pub(crate) fn prim_result_class(op: PrimOp) -> Option<Class> {
         PrimOp::RwLock { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Channel { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Slots { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
+        PrimOp::Managed { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Alloc { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Ev { op, class } => Some(match op {
             crate::core::EvOp::VtableSlot
             | crate::core::EvOp::IdClosure
+            | crate::core::EvOp::TakeTrace
             | crate::core::EvOp::TakeYieldCont => Class::Obj,
             crate::core::EvOp::TakeYieldArg => class,
             _ => Class::Raw,
@@ -3692,6 +3750,14 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
                 .collect()
         }
         PrimOp::Slots { op, classes } => {
+            let params = op.params();
+            op.sig()
+                .0
+                .iter()
+                .map(|t| crate::repr::repr_of(t, &params, &SigTypes, &mut |_| {}).subst(&classes))
+                .collect()
+        }
+        PrimOp::Managed { op, classes } => {
             let params = op.params();
             op.sig()
                 .0
@@ -3754,7 +3820,8 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
             crate::core::EvOp::Push => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw],
             crate::core::EvOp::PushEx => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::Abort | crate::core::EvOp::Capture => vec![Class::Raw, Class::Raw, class],
-            crate::core::EvOp::YieldExtend => vec![Class::Obj],
+            crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
+            crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause => vec![Class::Obj],
             crate::core::EvOp::YieldRehandle | crate::core::EvOp::TakeYieldCont => {
                 vec![Class::Raw, Class::Obj, Class::Obj, Class::Raw, Class::Raw]
             }
@@ -3794,6 +3861,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Channel { op, .. } => op.consumes(i),
         PrimOp::Select(op) => op.consumes(i),
         PrimOp::Slots { op, .. } => op.consumes(i),
+        PrimOp::Managed { op, .. } => op.consumes(i),
         PrimOp::Array {
             op: crate::arrays::ArrayOp::Set
                 | crate::arrays::ArrayOp::EnsureUnique
@@ -3803,7 +3871,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => i == 0,
         PrimOp::Conc(operation) => operation.consumes(i),
         PrimOp::Ev { op: crate::core::EvOp::Abort | crate::core::EvOp::Capture, .. } => i == 2,
-        PrimOp::Ev { op: crate::core::EvOp::YieldExtend, .. } => i == 0,
+        PrimOp::Ev { op: crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause, .. } => i == 0,
         PrimOp::ViewProxyNew { .. } => i == 0,
         PrimOp::WordOp { op: crate::core::WordOp::TagOr | crate::core::WordOp::Untag } => true,
         _ => false,
@@ -3837,7 +3905,7 @@ fn prim_payload_classes(op: PrimOp) -> Vec<Class> {
     if let PrimOp::Channel { op, classes } = op {
         return if op.returns_option() { vec![classes[0]] } else { vec![] };
     }
-    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. }) {
+    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
         return vec![];
     }
     if op == PrimOp::Conc(ConcOp::IoRead) {
@@ -3913,7 +3981,7 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
             Some(op) if cs.len() != arity => prim_param_classes(op),
             _ => fit(cs, arity),
         };
-        out.insert(f.id.0.to_string(), classes);
+        out.insert(f.id.to_string(), classes);
     }
     for plan in &p.prims {
         out.insert(plan.unit.clone(), plan.args.iter().map(inline_prim_class).collect());
@@ -3928,7 +3996,7 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
     }
     for inst in &p.instances {
         out.insert(
-            format!("{}.mk", inst.id.0),
+            format!("{}.mk", inst.id.symbol()),
             vec![Class::Obj; inst.subdict_count],
         );
     }
@@ -3973,7 +4041,7 @@ fn builtin_constructor(f: &FnDef) -> Result<Option<(String, (String, usize, usiz
     let Some((tag, fields)) = f.ctor else {
         return Ok(None);
     };
-    let base = crate::repr::base_unit(&f.id.0);
+    let base = crate::repr::base_unit(f.id.as_str());
     let schema = BUILT_TYPES
         .iter()
         .find(|(data, _)| Some(*data) == f.repr.data.as_deref())
@@ -4061,7 +4129,7 @@ pub(crate) fn check_builtin_constructors(
         if inventory.get(&base) != Some(&actual) {
             return err(format!(
                 "prelude constructor {} differs from its original checked inventory: {actual:?}",
-                f.id.0
+                f.id.symbol()
             ));
         }
     }
@@ -4299,6 +4367,10 @@ fn ctor_alloc_call(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, des
     if desc_escaped(desc) {
         let sym = desc_symbol_for(&reg.descs.borrow(), desc);
         format!("{dst} = call ptr @cinch_alloc_ctor_desc(i64 {b}, ptr {sym})")
+    } else if reg.native_typed_alloc && matches!(b.as_str(), "8" | "16" | "24") {
+        format!("{dst} = call ptr @cinch.typed.alloc.ctor.{b}(i64 {})", desc_field(desc))
+    } else if reg.native_typed_alloc {
+        format!("{dst} = call ptr @cinch.typed.alloc.ctor(i64 {b}, i64 {})", desc_field(desc))
     } else if b == "8" {
         format!("{dst} = call ptr @cinch_alloc_ctor_8(i64 {})", desc_field(desc))
     } else if b == "16" {
@@ -4903,7 +4975,18 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         return Callee::Unit;
     }
     match sym {
-        "cinch_alloc_raw" | "cinch_alloc_ctor" | "cinch_alloc_ctor_8" | "cinch_alloc_ctor_16" | "cinch_alloc_ctor_24" | "cinch_alloc_shaped" => Callee::Alloc,
+        "cinch_alloc_raw"
+        | "cinch_alloc_ctor"
+        | "cinch_alloc_ctor_8"
+        | "cinch_alloc_ctor_16"
+        | "cinch_alloc_ctor_24"
+        | "cinch_alloc_shaped"
+        | "cinch.typed.alloc.ctor"
+        | "cinch.typed.alloc.closure"
+        | "cinch.typed.alloc.dict"
+        | "cinch.typed.alloc.ctor.8"
+        | "cinch.typed.alloc.ctor.16"
+        | "cinch.typed.alloc.ctor.24" => Callee::Alloc,
         "memcpy" => Callee::Copy,
         // A dup writes a header (design/reclamation.md section 11, item 9);
         // the uniqueness test reads one, and its unit also frees.
@@ -4989,7 +5072,11 @@ fn callee_symbol(line: &str) -> Option<String> {
         let end = rest.find('(')?;
         &rest[..end]
     };
-    Some(sym.strip_suffix("#cc").unwrap_or(sym).to_string())
+    let base = sym
+        .strip_suffix("#cc")
+        .or_else(|| sym.strip_suffix("#borrow"))
+        .unwrap_or(sym);
+    Some(base.to_string())
 }
 
 /// Every symbol `text` references: each `@name` or `@"name"` token, in
@@ -5462,6 +5549,7 @@ fn assemble_unit(
     // The function attribute group precedes metadata attachments on the
     // `define` line (`define ... #4 !immarg !0 {`).
     let header = match linkage {
+        _ if u.header.starts_with("define private ") => Cow::Borrowed(u.header.as_str()),
         Some(linkage) => Cow::Owned(u.header.replacen("define ", &format!("define {linkage} "), 1)),
         None => Cow::Borrowed(u.header.as_str()),
     };
@@ -5629,9 +5717,11 @@ impl Cpr {
 
 /// Small-sum constructed result: two uniform constructors with distinct tags
 /// (`0..=255`) and `0..=2` non-wide fields each, returned unboxed in registers
-/// as `{ i8, i64 }` or `{ i8, i64, i64 }`.
+/// as one niche word or a tag followed by one or two payload words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Csr {
+    /// Nullary constructor tag and its reserved payload word.
+    niche: Option<(usize, i64)>,
     arms: [Cpr; 2],
     words: usize,
 }
@@ -5648,15 +5738,37 @@ impl Csr {
         if !(1..=2).contains(&words) {
             return None;
         }
-        Some(Csr { arms: [a, b], words })
+        Some(Csr { niche: None, arms: [a, b], words })
     }
 
     fn ty(&self) -> &'static str {
-        if self.words == 1 {
+        if self.niche.is_some() {
+            "i64"
+        } else if self.words == 1 {
             "{ i8, i64 }"
         } else {
             "{ i8, i64, i64 }"
         }
+    }
+
+    // Keep ownership, matching and boxing common to both result layouts.
+    fn unpack(&self, b: &mut Builder, r: &str) -> (String, Vec<String>) {
+        let tag = b.reg();
+        if let Some((empty, sentinel)) = self.niche {
+            let high_tag = b.reg();
+            let cmp = if empty == 0 { "ne" } else { "eq" };
+            b.line(&format!("{high_tag} = icmp {cmp} i64 {r}, {sentinel}"));
+            b.line(&format!("{tag} = zext i1 {high_tag} to i8"));
+            return (tag, vec![r.to_string()]);
+        }
+        let ty = self.ty();
+        b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
+        let vals = (1..=self.words).map(|i| {
+            let word = b.reg();
+            b.line(&format!("{word} = extractvalue {ty} {r}, {i}"));
+            word
+        }).collect();
+        (tag, vals)
     }
 
     fn arm(&self, ctor: &str) -> Option<&Cpr> {
@@ -5691,7 +5803,7 @@ fn has_stack_param_on_aarch64(f: &FnDef, reg: &Registry, arch: &str) -> bool {
     if arch != "aarch64" {
         return false;
     }
-    let sig = reg.call_sig(&f.id.0);
+    let sig = reg.call_sig(&f.id.symbol());
     let mut regs = 0usize;
     for i in 0..f.arity() {
         let is_wide = sig.is_some_and(|s| s.param(i).is_wide())
@@ -5736,7 +5848,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
         .fns
         .iter()
         .filter(|f| has_stack_param_on_aarch64(f, reg, arch))
-        .map(|f| f.id.0.as_str())
+        .map(|f| f.id.as_str())
         .collect();
     fn result(reg: &Registry, unit: &str) -> (Option<String>, Option<(String, String)>, &'static str) {
         (
@@ -5752,14 +5864,14 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
         match e {
             Core::App(head, args) => match &**head {
                 Core::Global(g, _) => {
-                    if g.0 != unit
-                        && !blocked.contains(g.0.as_str())
-                        && !reg.val_sigs.contains_key(g.0.as_str())
-                        && reg.arity.get(g.0.as_str()) == Some(&args.len())
-                        && reg.fn_units.contains(g.0.as_str())
-                        && result(reg, &g.0) == result(reg, unit)
+                    if g.symbol() != unit
+                        && !blocked.contains(g.as_str())
+                        && !reg.val_sigs.contains_key(g.as_str())
+                        && reg.arity.get(g.as_str()) == Some(&args.len())
+                        && reg.fn_units.contains(g.as_str())
+                        && result(reg, &g.symbol()) == result(reg, unit)
                     {
-                        known.push(g.0.to_string());
+                        known.push(g.to_string());
                     }
                 }
                 Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) => {}
@@ -5792,7 +5904,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     }
     let mut edges: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
     for f in &p.fns {
-        if !reg.fn_units.contains(f.id.0.as_str()) || blocked.contains(f.id.0.as_str()) {
+        if !reg.fn_units.contains(f.id.as_str()) || blocked.contains(f.id.as_str()) {
             continue;
         }
         // A unit that passes or returns a value record keeps its own
@@ -5801,13 +5913,13 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
         // nor a callee a member can reach by a guaranteed tail call. Counting
         // it as one emitted the unit twice: once with its value signature
         // and once as a wrapper around a `#cc` body that does not exist.
-        if reg.val_sigs.contains_key(f.id.0.as_str()) {
+        if reg.val_sigs.contains_key(f.id.as_str()) {
             continue;
         }
         let (mut known, mut unknown) = (Vec::new(), false);
-        walk(&f.body, &f.id.0, reg, &blocked, &mut known, &mut unknown);
+        walk(&f.body, &f.id.symbol(), reg, &blocked, &mut known, &mut unknown);
         if unknown || !known.is_empty() {
-            edges.insert(f.id.0.as_str(), (known, unknown));
+            edges.insert(f.id.as_str(), (known, unknown));
         }
     }
     let mut out: HashSet<String> = edges.keys().map(|u| u.to_string()).collect();
@@ -5838,7 +5950,7 @@ fn product_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         .iter()
         .filter_map(|f| {
             f.ctor?;
-            let ctor = f.id.0.as_str();
+            let ctor = f.id.as_str();
             if p.open_world_ctors.contains_key(ctor) {
                 return None;
             }
@@ -5895,20 +6007,20 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
                 // Returning a bare i128 would settle the reuse token (freeing
                 // the cell), then box it again for every boxed caller. Keep the
                 // owned update in place. Fresh products can still use CPR.
-                if reg.unit_params.get(ctor.0.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
+                if reg.unit_params.get(ctor.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
                     return false;
                 }
-                out.push(Leaf::Ctor(ctor.0.to_string()));
-                reg.ctors.get(ctor.0.as_str()).map(|c| c.1) == Some(args.len())
+                out.push(Leaf::Ctor(ctor.to_string()));
+                reg.ctors.get(ctor.as_str()).map(|c| c.1) == Some(args.len())
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) if reg.ctors.get(id.0.as_str()).map(|c| c.1) == Some(args.len()) => {
-                    out.push(Leaf::Ctor(id.0.to_string()));
+                Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(args.len()) => {
+                    out.push(Leaf::Ctor(id.to_string()));
                     true
                 }
-                Core::Global(g, _) if reg.arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    if g.0 != unit {
-                        out.push(Leaf::Call(g.0.to_string()));
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if g.symbol() != unit {
+                        out.push(Leaf::Call(g.to_string()));
                     }
                     true
                 }
@@ -5922,7 +6034,7 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
     let mut out: HashMap<String, Cpr> = HashMap::new();
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
-        let name = &f.id.0;
+        let name = &f.id.symbol();
         if !reg.fn_units.contains(name.as_str()) || p.main.as_ref() == Some(&f.id) {
             continue;
         }
@@ -6019,12 +6131,12 @@ fn product_leaves(e: &Core, reg: &Registry) -> Option<Cpr> {
             Core::Join { body, rest, .. } => go(body, reg, found) && go(rest, reg, found),
             Core::Jump { .. } | Core::Fault => true,
             Core::Reuse { ctor, args, .. } => {
-                reg.products.get(ctor.0.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c))
+                reg.products.get(ctor.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c))
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) => reg.products.get(id.0.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c)),
+                Core::Ctor(id, _) => reg.products.get(id.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c)),
                 Core::Global(g, _) => {
-                    reg.arity.get(g.0.as_str()) == Some(&args.len()) && reg.cpr.get(g.0.as_str()).is_some_and(|c| agree(c))
+                    reg.arity.get(g.as_str()) == Some(&args.len()) && reg.cpr.get(g.as_str()).is_some_and(|c| agree(c))
                 }
                 _ => false,
             },
@@ -6121,7 +6233,7 @@ fn uniform_sum_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         .iter()
         .filter_map(|f| {
             f.ctor?;
-            let ctor = f.id.0.as_str();
+            let ctor = f.id.as_str();
             if p.open_world_ctors.contains_key(ctor) {
                 return None;
             }
@@ -6140,7 +6252,7 @@ fn uniform_sum_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
 /// Units whose every tail leaf builds one of two uniform constructors (with
 /// distinct tags and 0..=2 non-wide fields, at least one having >=1 field),
 /// returned unboxed in registers as `{ i8, i64 }` or `{ i8, i64, i64 }`.
-fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
+fn csr_units(p: &Program, reg: &Registry, emit_modules: &HashSet<String>) -> HashMap<String, Csr> {
     enum Leaf {
         Ctor(String),
         Call(String),
@@ -6154,22 +6266,22 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
             Core::Case { alts, .. } => alts.iter().all(|a| leaves(&a.body, unit, reg, out)),
             Core::Join { body, rest, .. } => leaves(body, unit, reg, out) && leaves(rest, unit, reg, out),
             Core::Jump { .. } | Core::Fault => true,
-            Core::Ctor(id, _) if reg.ctors.get(id.0.as_str()).map(|c| c.1) == Some(0) => {
-                out.push(Leaf::Ctor(id.0.to_string()));
+            Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(0) => {
+                out.push(Leaf::Ctor(id.to_string()));
                 true
             }
             Core::Reuse { ctor, args, .. } => {
-                out.push(Leaf::Ctor(ctor.0.to_string()));
-                reg.ctors.get(ctor.0.as_str()).map(|c| c.1) == Some(args.len())
+                out.push(Leaf::Ctor(ctor.to_string()));
+                reg.ctors.get(ctor.as_str()).map(|c| c.1) == Some(args.len())
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) if reg.ctors.get(id.0.as_str()).map(|c| c.1) == Some(args.len()) => {
-                    out.push(Leaf::Ctor(id.0.to_string()));
+                Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(args.len()) => {
+                    out.push(Leaf::Ctor(id.to_string()));
                     true
                 }
-                Core::Global(g, _) if reg.arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    if g.0 != unit {
-                        out.push(Leaf::Call(g.0.to_string()));
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if g.symbol() != unit {
+                        out.push(Leaf::Call(g.to_string()));
                     }
                     true
                 }
@@ -6181,10 +6293,33 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
     let mut calls: HashMap<String, Vec<String>> = HashMap::new();
     let mut single_ctor: HashMap<String, String> = HashMap::new();
     let mut out: HashMap<String, Csr> = HashMap::new();
+    // Import only explicitly advertised workers. The boxed closure entry is
+    // still used for partial applications and objects without this contract.
+    for (name, abi) in &p.imported_units {
+        let Some((empty, payload, tag, sentinel)) = &abi.result_niche else { continue };
+        if *tag < 2 && (reg.external_units.contains(name) || !emitted_symbol(name, emit_modules))
+            && reg.arity.get(empty) == Some(&0) && reg.arity.get(payload) == Some(&1)
+            && !reg.narrow_sigs.contains_key(name)
+            && reg.tail_width.get(name).is_none_or(|&w| w == abi.params.len())
+        {
+            let a = Cpr { ctor: empty.clone(), tag: *tag, fields: vec![] };
+            let b = Cpr { ctor: payload.clone(), tag: 1 - tag, fields: vec![Class::Raw] };
+            if let Some(mut csr) = Csr::from_pair(a, b) {
+                csr.niche = Some((*tag, *sentinel));
+                out.insert(name.clone(), csr);
+            }
+        }
+    }
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
-        let name = &f.id.0;
-        if !reg.fn_units.contains(name.as_str())
+        let name = &f.id.symbol();
+        let lent = emitted_symbol(name, emit_modules) && f.meta.contract.result_niche.is_some()
+            && reg.owned_entry.contains(name.as_str())
+            && reg.tail_width.get(name.as_str()) == Some(&f.arity())
+            && !reg.narrow_sigs.contains_key(name.as_str())
+            && !reg.val_sigs.contains_key(name.as_str())
+            && !matches!(p.lent_entries.get(name.as_str()), Some(crate::core::LentEntry::Imported { .. }));
+        if (!reg.fn_units.contains(name.as_str()) && !lent)
             || reg.cpr.contains_key(name.as_str())
             || p.main.as_ref() == Some(&f.id)
         {
@@ -6200,7 +6335,7 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
         fn has_nontail_self_call(e: &Core, unit: &str, in_tail: bool) -> bool {
             match e {
                 Core::App(head, args) => {
-                    let is_self = matches!(&**head, Core::Global(g, _) if g.0 == unit);
+                    let is_self = matches!(&**head, Core::Global(g, _) if g.symbol() == unit);
                     if is_self && !in_tail {
                         return true;
                     }
@@ -6286,9 +6421,13 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
                 let (Some(ca), Some(cb)) = (reg.sum_ctors.get(*a), reg.sum_ctors.get(*b)) else {
                     continue;
                 };
-                let Some(csr) = Csr::from_pair(ca.clone(), cb.clone()) else {
+                let Some(mut csr) = Csr::from_pair(ca.clone(), cb.clone()) else {
                     continue;
                 };
+                csr.niche = f.meta.contract.result_niche.filter(|&(tag, _)| {
+                    tag < 2 && csr.arms[0].tag == 0 && csr.arms[1].tag == 1
+                        && csr.arms[tag].fields.is_empty() && csr.arms[1 - tag].fields == [Class::Raw]
+                });
                 out.insert(name.to_string(), csr);
             }
             [a] if !called.is_empty() => {
@@ -6327,7 +6466,7 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
     loop {
         let bad: Vec<String> = out
             .iter()
-            .filter(|(u, csr)| calls[*u].iter().any(|g| out.get(g) != Some(csr)))
+            .filter(|(u, csr)| calls.get(*u).is_some_and(|gs| gs.iter().any(|g| out.get(g) != Some(csr))))
             .map(|(u, _)| u.clone())
             .collect();
         if bad.is_empty() {
@@ -6355,7 +6494,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
             Core::Case { alts, .. } => alts.iter().all(|a| go(&a.body, reg, ctors, csrs)),
             Core::Join { body, rest, .. } => go(body, reg, ctors, csrs) && go(rest, reg, ctors, csrs),
             Core::Jump { .. } | Core::Fault => true,
-            Core::Ctor(id, _) => match reg.sum_ctors.get(id.0.as_str()) {
+            Core::Ctor(id, _) => match reg.sum_ctors.get(id.as_str()) {
                 Some(c) if c.fields.is_empty() => {
                     if !ctors.iter().any(|k| k.ctor == c.ctor) {
                         ctors.push(c);
@@ -6364,7 +6503,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                 }
                 _ => false,
             },
-            Core::Reuse { ctor, args, .. } => match reg.sum_ctors.get(ctor.0.as_str()) {
+            Core::Reuse { ctor, args, .. } => match reg.sum_ctors.get(ctor.as_str()) {
                 Some(c) if c.fields.len() == args.len() => {
                     if !ctors.iter().any(|k| k.ctor == c.ctor) {
                         ctors.push(c);
@@ -6374,7 +6513,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                 _ => false,
             },
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) => match reg.sum_ctors.get(id.0.as_str()) {
+                Core::Ctor(id, _) => match reg.sum_ctors.get(id.as_str()) {
                     Some(c) if c.fields.len() == args.len() => {
                         if !ctors.iter().any(|k| k.ctor == c.ctor) {
                             ctors.push(c);
@@ -6383,11 +6522,11 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                     }
                     _ => false,
                 },
-                Core::Global(g, _) if reg.arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    if let Some(s) = reg.csr.get(g.0.as_str()) {
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if let Some(s) = reg.csr.get(g.as_str()) {
                         csrs.push(s);
                         true
-                    } else if let Some(c) = reg.cpr.get(g.0.as_str()).and_then(|p| reg.sum_ctors.get(&p.ctor)) {
+                    } else if let Some(c) = reg.cpr.get(g.as_str()).and_then(|p| reg.sum_ctors.get(&p.ctor)) {
                         if !ctors.iter().any(|k| k.ctor == c.ctor) {
                             ctors.push(c);
                         }
@@ -6497,9 +6636,7 @@ fn sum_uses_only_take_apart(body: &Core, x: LocalId, csr: &Csr) -> bool {
 
 /// Box a small-sum aggregate `{ i8, i64 }` / `{ i8, i64, i64 }` into its heap/static block.
 fn box_sum(b: &mut Builder, csr: &Csr, r: &str) -> String {
-    let ty = csr.ty();
-    let tag = b.reg();
-    b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
+    let (tag, vals) = csr.unpack(b, r);
     let is0 = b.reg();
     b.line(&format!("{is0} = icmp eq i8 {tag}, {}", csr.arms[0].tag));
     let l0 = b.label();
@@ -6508,12 +6645,7 @@ fn box_sum(b: &mut Builder, csr: &Csr, r: &str) -> String {
     b.line(&format!("br i1 {is0}, label %{l0}, label %{l1}"));
     let emit_arm = |b: &mut Builder, arm: &Cpr, lbl: &str| -> String {
         b.start(lbl);
-        let mut words = Vec::with_capacity(arm.fields.len());
-        for i in 0..arm.fields.len() {
-            let w = b.reg();
-            b.line(&format!("{w} = extractvalue {ty} {r}, {}", i + 1));
-            words.push(format!("i64 {w}"));
-        }
+        let words: Vec<_> = vals.iter().take(arm.fields.len()).map(|w| format!("i64 {w}")).collect();
         let blk = b.reg();
         b.line(&format!("{blk} = call i64 @{}({})", quote(&arm.ctor), words.join(", ")));
         b.line(&format!("br label %{lj}"));
@@ -6829,13 +6961,21 @@ fn build_unit(
         }
     }
     let fn_body = matches!(body, UnitBody::Fn(_));
+    let prim_borrow = reg.partial_module && matches!(body, UnitBody::Prim(_)) && reg.lent.contains_key(name);
     let tailcc = fn_body && reg.tailcc.contains(name);
     let cpr = if fn_body { reg.cpr.get(name) } else { None };
     let val_sig = reg.val_sigs.get(name);
-    let csr = if fn_body && cpr.is_none() && val_sig.is_none() { reg.csr.get(name) } else { None };
+    let csr = match body {
+        UnitBody::TailWorker(f) => reg.csr.get(f.id.as_str()),
+        UnitBody::Fn(_) if cpr.is_none() && val_sig.is_none() && !reg.tail_width.contains_key(name) => reg.csr.get(name),
+        _ => None,
+    };
     let cc = if tailcc { "tailcc " } else { "" };
     let header = if let Some(vsig) = val_sig {
         fn_header_val(name, arity, &noundef_params, narrow, vsig)
+    } else if prim_borrow {
+        fn_header(&format!("{name}#borrow"), arity, ret_range, &noundef_params, narrow)
+            .replacen("define ", "define private ", 1)
     } else {
         match (cpr, csr) {
             // A product result's body returns the constructor's fields: the
@@ -6855,7 +6995,28 @@ fn build_unit(
     // positions included: the object ABI, a foreign consumer and the JIT
     // call `@X` and never learn that the body moved.
     let cross = |i: usize| narrow.map_or(Cross::WORD, |s| s.param(i));
-    let wrapper = if let Some(cpr) = cpr {
+    let wrapper = if prim_borrow {
+        let ret = narrow.map_or(Cross::WORD, |s| s.ret).ty();
+        let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
+        let mut wb = Builder::new();
+        wb.pointer_bytes = reg.pointer_bytes;
+        wb.rc_debug = reg.rc_debug;
+        wb.reclaim = reg.reclaim;
+        wb.line(&format!("%r = call {ret} @{}({})", quote(&format!("{name}#borrow")), args.join(", ")));
+        if let Some(modes) = reg.lent.get(name) {
+            let classes = reg.unit_params.get(name);
+            for i in 0..arity {
+                if modes.get(i).copied().unwrap_or(false) {
+                    let class = classes.and_then(|cs| cs.get(i)).copied().unwrap_or(Class::Raw);
+                    if counted_class(class) {
+                        rc_op(&mut wb, reg.rc_debug, true, &format!("%p{i}"), class);
+                    }
+                }
+            }
+        }
+        wb.line(&format!("ret {ret} %r"));
+        format!("{} {{\nentry:\n{}{}}}\n\n", fn_header(name, arity, ret_range, &noundef_params, narrow), wb.allocas, wb.code)
+    } else if let Some(cpr) = cpr {
         // The C wrapper of a product result boxes it: it calls the body and
         // hands the fields to the constructor's own unit, which allocates
         // the block every C-side caller, closure and object consumer expects.
@@ -6881,28 +7042,11 @@ fn build_unit(
     } else if let Some(csr) = csr {
         let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
         let ty = csr.ty();
-        let mut text = format!(
-            "{} {{\nentry:\n  %r = call {cc}{ty} @{}({})\n  %tag = extractvalue {ty} %r, 0\n  %is0 = icmp eq i8 %tag, {}\n  br i1 %is0, label %a0, label %a1\n",
-            fn_header(name, arity, None, &noundef_params, narrow),
-            quote(&tailcc_body(name)),
-            args.join(", "),
-            csr.arms[0].tag
-        );
-        for (idx, arm) in csr.arms.iter().enumerate() {
-            text.push_str(&format!("a{idx}:\n"));
-            let mut words = Vec::with_capacity(arm.fields.len());
-            for i in 0..arm.fields.len() {
-                text.push_str(&format!("  %f{idx}_{i} = extractvalue {ty} %r, {}\n", i + 1));
-                words.push(format!("i64 %f{idx}_{i}"));
-            }
-            text.push_str(&format!(
-                "  %b{idx} = call i64 @{}({})\n  ret i64 %b{idx}\n",
-                quote(&arm.ctor),
-                words.join(", ")
-            ));
-        }
-        text.push_str("}\n\n");
-        text
+        let mut wrapper = Builder::new();
+        wrapper.line(&format!("%r = call {cc}{ty} @{}({})", quote(&tailcc_body(name)), args.join(", ")));
+        let boxed = box_sum(&mut wrapper, csr, "%r");
+        wrapper.line(&format!("ret i64 {boxed}"));
+        format!("{} {{\nentry:\n{}}}\n\n", fn_header(name, arity, None, &noundef_params, narrow), wrapper.code)
     } else if tailcc {
         let ret = narrow.map_or(Cross::WORD, |s| s.ret).ty();
         let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
@@ -6964,8 +7108,9 @@ fn build_unit(
         },
         wrapper,
         // The body's attributes describe the body. A boxing wrapper
-        // allocates where its body does not, so it carries none of them.
-        wrapper_group: cpr.is_none() && csr.is_none(),
+        // allocates where its body does not, and an owned wrapper over a
+        // `#borrow` primitive decrements reference counts and may free.
+        wrapper_group: cpr.is_none() && csr.is_none() && !prim_borrow,
         scan,
         lang_facts: lang,
         spill_offset: None,
@@ -7143,7 +7288,7 @@ fn fn_declare_val(
 fn has_self_tail_call(e: &Core, unit: &str, arity: usize) -> bool {
     match e {
         Core::App(head, args) => {
-            matches!(&**head, Core::Global(g, _) if g.0.as_str() == unit) && args.len() == arity
+            matches!(&**head, Core::Global(g, _) if g.as_str() == unit) && args.len() == arity
         }
         Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => has_self_tail_call(b, unit, arity),
         Core::Release(rel) => has_self_tail_call(&rel.body, unit, arity),
@@ -7499,7 +7644,7 @@ impl NarrowSig {
         if !op.touches_wide() {
             return None;
         }
-        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Array { packed: None, .. }) {
+        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Array { packed: None, .. }) {
             let cross = |c| if c == Class::Wide { Cross::WIDE } else { Cross::WORD };
             return Some(NarrowSig { params: prim_param_classes(op).into_iter().map(cross).collect(),
                 ret: cross(prim_result_class(op).unwrap_or(Class::Raw)) });
@@ -7547,7 +7692,7 @@ fn call_unit(b: &mut Builder, reg: &Registry, name: &str, args: &[String]) -> St
         drop_lent(b, reg, name, args);
         return box_product(b, cpr, &r);
     }
-    if let Some(csr) = reg.csr.get(name) {
+    if let Some(csr) = reg.csr.get(name).filter(|_| !reg.owned_entry.contains(name)) {
         let cc = if reg.tailcc.contains(name) { "tailcc " } else { "" };
         let r = b.reg();
         b.line(&format!("{r} = call {cc}{} @{}({})", csr.ty(), quote(&tailcc_body(name)), typed.join(", ")));
@@ -8448,7 +8593,7 @@ fn int_ty(s: Scalar) -> &'static str {
 /// constructor fields are later increments.
 fn refuse_unlowered_wide(program: &Program) -> Result<()> {
     for f in &program.fns {
-        let unit = crate::repr::base_unit(&f.id.0);
+        let unit = crate::repr::base_unit(f.id.as_str());
         let refuse = |what: &str| {
             err(format!(
                 "`{unit}` holds an `I128` or `U128` value in {what}, which code generation does not lower yet (design/wide-scalars.md, phase 1)"
@@ -8456,11 +8601,18 @@ fn refuse_unlowered_wide(program: &Program) -> Result<()> {
         };
         if f.ctor.is_some()
             && f.repr.fields.contains(&Class::Wide)
-            && (program.plans.contains_key(f.id.0.as_str()) || program.plans.contains_key(unit.as_ref()))
+            && (program.plans.contains_key(f.id.as_str()) || program.plans.contains_key(unit.as_ref()))
         {
             return refuse("a boundary-layout (`repr(C)`) field");
         }
         if let Some(op) = f.prim {
+            if let PrimOp::Managed { op, classes } = op {
+                if let Some(reason) = op.refusals(classes) {
+                    return err(format!(
+                        "`{unit}` cannot hold {reason}"
+                    ));
+                }
+            }
             let val_cell = match op {
                 PrimOp::Stm { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("a `TVar` cell"),
                 PrimOp::MVar { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("an `MVar` cell"),
@@ -8950,6 +9102,12 @@ fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op:
     if let Slots { op: slot_op, classes } = op {
         slots_codegen::emit(b, reg, slot_op, classes);
         return Ok(());
+    }
+    if let Managed { op: managed_op, .. } = op {
+        return err(format!(
+            "`{}` cannot hold an `I128`/`U128` value (design/wide-scalars.md section 10)",
+            managed_op.name()
+        ));
     }
     if let Array { op: array_op, classes, packed: None } = op {
         // A columnar zip synthesizes tuple fields inside the word-only
@@ -9964,6 +10122,136 @@ ret_false:\n\
     )
 }
 
+/// Emit `@CINCH_FAST_SOLE_HEAP_V2`, `@cinch.typed.alloc.ctor.{8,16,24}`, and
+/// variable-size `@cinch.typed.alloc.{ctor,dict}`: once-per-module (`noinline`)
+/// freelist pop (`Page.free`) + inline bump-pointer (`Page.bump < Page.end`)
+/// fast path with full `noalias nonnull align 8` / `dereferenceable` / `nounwind`
+/// return contracts before falling back to `@cinch_alloc_ctor*` / `@cinch_alloc_shaped`.
+fn typed_alloc_ctor_helpers_ir(reg: &Registry) -> String {
+    use std::fmt::Write;
+    let prof_likely = reg.prof_likely();
+    let tbaa_hdr = reg.tbaa_hdr();
+    let mut out = String::from("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null\n");
+    for &(bytes, pg_off, total) in &[(8usize, 8usize, 16usize), (16, 16, 24), (24, 24, 32)] {
+        let _ = write!(
+            out,
+            "define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind {{\n\
+entry:\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %hok = icmp ne ptr %h, null\n\
+  br i1 %hok, label %has_heap, label %slow, !prof {prof_likely}\n\
+has_heap:\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cr = load i64, ptr %cp, align 8\n\
+  %cok = icmp uge i64 %cr, {total}\n\
+  br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
+has_credit:\n\
+  %pgp = getelementptr inbounds i8, ptr %h, i64 {pg_off}\n\
+  %pg = load ptr, ptr %pgp, align 8\n\
+  %blk = load ptr, ptr %pg, align 8\n\
+  %bok = icmp ne ptr %blk, null\n\
+  br i1 %bok, label %pop, label %try_bump\n\
+pop:\n\
+  %nxt = load ptr, ptr %blk, align 8\n\
+  store ptr %nxt, ptr %pg, align 8\n\
+  br label %commit\n\
+try_bump:\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
+  %b = load ptr, ptr %bp, align 8\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
+  %e = load ptr, ptr %ep, align 8\n\
+  %can_bump = icmp ult ptr %b, %e\n\
+  br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
+bump:\n\
+  %bnxt = getelementptr inbounds i8, ptr %b, i64 {total}\n\
+  store ptr %bnxt, ptr %bp, align 8\n\
+  br label %commit\n\
+commit:\n\
+  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
+  %cr1 = sub i64 %cr, {total}\n\
+  store i64 %cr1, ptr %cp, align 8\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %u = load i32, ptr %up, align 4\n\
+  %u1 = add i32 %u, 1\n\
+  store i32 %u1, ptr %up, align 4\n\
+  %sh = shl i64 %shape, 40\n\
+  %hdr = or i64 %sh, 34359738369\n\
+  store i64 %hdr, ptr %blk_out, align 8, !tbaa {tbaa_hdr}\n\
+  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n\
+  ret ptr %res\n\
+slow:\n\
+  %fb = tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)\n\
+  ret ptr %fb\n\
+}}\n"
+        );
+    }
+    for &(suffix, hdr_base, fallback) in &[
+        ("ctor", 34359738369u64, "@cinch_alloc_ctor(i64 %bytes, i64 %shape)"),
+        ("closure", 68719476737u64, "@cinch_alloc_shaped(i64 %bytes, i64 2, i64 %shape)"),
+        ("dict", 103079215105u64, "@cinch_alloc_shaped(i64 %bytes, i64 3, i64 %shape)"),
+    ] {
+        let _ = write!(
+            out,
+            "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind {{\n\
+entry:\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %hok = icmp ne ptr %h, null\n\
+  %b_sub = add i64 %bytes, -8\n\
+  %in_range = icmp ult i64 %b_sub, 504\n\
+  %rem = and i64 %bytes, 7\n\
+  %aligned = icmp eq i64 %rem, 0\n\
+  %ok0 = and i1 %hok, %in_range\n\
+  %ok1 = and i1 %ok0, %aligned\n\
+  br i1 %ok1, label %has_heap, label %slow, !prof {prof_likely}\n\
+has_heap:\n\
+  %tot = add nuw nsw i64 %bytes, 8\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cr = load i64, ptr %cp, align 8\n\
+  %cok = icmp uge i64 %cr, %tot\n\
+  br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
+has_credit:\n\
+  %pgp = getelementptr inbounds i8, ptr %h, i64 %bytes\n\
+  %pg = load ptr, ptr %pgp, align 8\n\
+  %blk = load ptr, ptr %pg, align 8\n\
+  %bok = icmp ne ptr %blk, null\n\
+  br i1 %bok, label %pop, label %try_bump\n\
+pop:\n\
+  %nxt = load ptr, ptr %blk, align 8\n\
+  store ptr %nxt, ptr %pg, align 8\n\
+  br label %commit\n\
+try_bump:\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
+  %b = load ptr, ptr %bp, align 8\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
+  %e = load ptr, ptr %ep, align 8\n\
+  %can_bump = icmp ult ptr %b, %e\n\
+  br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
+bump:\n\
+  %bnxt = getelementptr inbounds i8, ptr %b, i64 %tot\n\
+  store ptr %bnxt, ptr %bp, align 8\n\
+  br label %commit\n\
+commit:\n\
+  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
+  %cr1 = sub i64 %cr, %tot\n\
+  store i64 %cr1, ptr %cp, align 8\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %u = load i32, ptr %up, align 4\n\
+  %u1 = add i32 %u, 1\n\
+  store i32 %u1, ptr %up, align 4\n\
+  %sh = shl i64 %shape, 40\n\
+  %hdr = or i64 %sh, {hdr_base}\n\
+  store i64 %hdr, ptr %blk_out, align 8, !tbaa {tbaa_hdr}\n\
+  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n\
+  ret ptr %res\n\
+slow:\n\
+  %fb = tail call ptr {fallback}\n\
+  ret ptr %fb\n\
+}}\n"
+        );
+    }
+    out
+}
+
 /// Read or update a validated byte-buffer payload directly. Null/wrong-kind
 /// buffers, read-only writes, invalid indices and invalid byte values retain
 /// the runtime's checked fault path. The ABI layout is an i64 length followed
@@ -10396,7 +10684,7 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
             b.reclaim = true;
             rc_inline(&mut b, drop, "%w", class, frame, concurrent);
             b.line("ret void");
-            out.push_str(&format!("define internal void @{}(i64 %w) inlinehint {{\n{}}}\n", name, b.code));
+            out.push_str(&format!("define internal void @{}(i64 %w) inlinehint nounwind {{\n{}}}\n", name, b.code));
         }
     }
     // A drop specialisation's test (`Core::Release`): a nonzero word whose
@@ -10426,7 +10714,7 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
     }
     b.start(&lno);
     b.line("ret i1 false");
-    out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline {{\n{}}}\n", b.code));
+    out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline nounwind {{\n{}}}\n", b.code));
     out
 }
 
@@ -10673,6 +10961,10 @@ fn shaped_alloc_call(reg: &Registry, dst: &str, size: impl std::fmt::Display, ki
     if desc_escaped(desc) {
         let sym = desc_symbol_for(&reg.descs.borrow(), desc);
         format!("{dst} = call ptr @cinch_alloc_shaped_desc(i64 {size}, i64 {kind}, ptr {sym})")
+    } else if reg.native_typed_alloc && kind == block::KIND_CLOSURE {
+        format!("{dst} = call ptr @cinch.typed.alloc.closure(i64 {size}, i64 {})", desc_field(desc))
+    } else if reg.native_typed_alloc && kind == block::KIND_DICT {
+        format!("{dst} = call ptr @cinch.typed.alloc.dict(i64 {size}, i64 {})", desc_field(desc))
     } else {
         format!("{dst} = call ptr @cinch_alloc_shaped(i64 {size}, i64 {kind}, i64 {})", desc_field(desc))
     }
@@ -10847,6 +11139,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             arrays_codegen::emit_compute(b, reg, name, op, compute_op)
         }
         Slots { op: slot_op, classes } => slots_codegen::emit(b, reg, slot_op, classes),
+        Managed { op: managed_op, classes } => managed_codegen::emit(b, reg, managed_op, classes),
         Alloc { op: alloc_op, classes } => {
             use crate::core::AllocOp::*;
             let ret_code = scan_code(classes[0]);
@@ -11792,6 +12085,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
+                TraceSite | TraceTail | CleanupSite => unreachable!("site literals are lowered in the containing unit"),
                 Abort | Capture => {
                     let r = rt_call(
                         b,
@@ -11800,7 +12094,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsCaught | YieldExtend => {
+                IsCaught | YieldExtend | RestoreTrace | Attach | EnterCause => {
                     let r = rt_call(b, ev_op.extern_name(), &["i64 %p0".to_string()]);
                     ret(b, &r);
                 }
@@ -11818,7 +12112,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsYielding | YieldSlot | TakeYieldArg | IdClosure => {
+                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace | TracePrompt | BeginAttachment | EndCleanup | LeaveCause => {
                     let r = rt_call(b, ev_op.extern_name(), &[]);
                     ret(b, &r);
                 }
@@ -14149,14 +14443,16 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
     // The registry's answer, never the contract's directly: a widened
     // unit's worker runs this same body under a word-typed header, and
     // the registry is what leaves it out.
-    let narrow = reg.call_sig(&f.id.0);
+    let narrow = reg.call_sig(&f.id.symbol());
     let cross = |i: usize| narrow.map_or(Cross::WORD, |s| s.param(i));
-    let vsig = reg.val_sigs.get(f.id.0.as_str()).cloned();
+    let vsig = reg.val_sigs.get(f.id.as_str()).cloned();
     let val_ret = vsig.as_ref().and_then(|s| s.ret);
     let mut e = CoreEmitter {
         b,
         reg,
-        unit: f.id.0.to_string(),
+        unit: f.id.to_string(),
+        call_sites: Vec::new(),
+        tail_trace: None,
         arity: f.arity(),
         width,
         ret: narrow.map_or(Cross::WORD, |s| s.ret),
@@ -14167,11 +14463,11 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         wide: wide_locals(f),
         raw: raw_locals(f),
         joins: HashMap::new(),
-        frame: reg.frame.get(f.id.0.as_str()),
+        frame: reg.frame.get(f.id.as_str()),
         frame_bases: HashMap::new(),
         pending: Vec::new(),
-        cpr: reg.cpr.get(f.id.0.as_str()).cloned(),
-        csr: reg.csr.get(f.id.0.as_str()).cloned(),
+        cpr: reg.cpr.get(f.id.as_str()).cloned(),
+        csr: reg.csr.get(f.id.as_str()).cloned(),
         virt: HashMap::new(),
         ptr_slots: HashMap::new(),
         ptr_vals: HashMap::new(),
@@ -14179,14 +14475,14 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         val_ret,
         has_local_alloca: val_ret.is_some(),
         virt_sum: HashMap::new(),
-        unique_releases: reg.unique_releases.get(f.id.0.as_str()),
+        unique_releases: reg.unique_releases.get(f.id.as_str()),
         unique_tokens: HashSet::new(),
         case_ctors: HashMap::new(),
         token_ctors: HashMap::new(),
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
         deep_unique_lam_locals: HashSet::new(),
         trmc: None,
-        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.0.as_str(), f.arity()),
+        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.as_str(), f.arity()),
         val_tail_dst: None,
     };
     for i in 0..f.arity() {
@@ -14225,7 +14521,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         if (ty == "i128") != cross(i).is_wide() {
             return err(format!(
                 "{}: parameter {i}'s class and its boundary disagree about width (design/wide-scalars.md)",
-                f.id.0
+                f.id.symbol()
             ));
         }
         if cross(i).is_ptr() {
@@ -14301,11 +14597,39 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         e.b.line(&format!("store ptr null, ptr {hole_slot}"));
         e.trmc = Some((root_slot, hole_slot));
     }
+    #[crate::grows_stack]
+    fn traces_tail(node: &Core) -> bool {
+        // each_child visits the arguments of a saturated application.
+        // Its primitive head belongs to the application itself.
+        if matches!(node, Core::App(head, _) if matches!(head.as_ref(),
+            Core::Prim(PrimOp::Ev { op: crate::core::EvOp::TraceTail, .. }))) {
+            return true;
+        }
+        let mut found = false;
+        crate::core::each_child(node, &mut |child| found = found || traces_tail(child));
+        found
+    }
+    if traces_tail(&f.body) {
+        let site = e.b.alloca_ty("i32");
+        let trips = e.b.alloca_i64();
+        e.b.line(&format!("store i32 0, ptr {site}"));
+        e.b.line(&format!("store i64 0, ptr {trips}"));
+        e.tail_trace = Some((site, trips));
+    }
     let loop_label = e.b.label();
     e.b.line(&format!("br label %{loop_label}"));
     e.b.start(&loop_label);
     e.loop_label = loop_label;
-    e.emit_tail(&f.body)
+    e.emit_tail(&f.body)?;
+    if !e.call_sites.is_empty() {
+        // A widened tail worker has a different link symbol. Its private
+        // constants use the original function identity at both ends.
+        e.b.global(format!(
+            "@{} = private unnamed_addr constant [{} x {{ ptr, i32, i32 }}] [{}]",
+            quote(&format!("{}.callsites", e.unit)), e.call_sites.len(), e.call_sites.join(", "),
+        ));
+    }
+    Ok(())
 }
 
 /// The locals of `f` whose class is `Wide`: its wide parameters and every
@@ -14373,7 +14697,8 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
         if let Core::Prim(op) = node {
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
-            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }) {
+            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. }) {
                 out.insert(*op);
             }
         }
@@ -14554,6 +14879,9 @@ struct CoreEmitter<'a, 'b> {
     reg: &'a Registry,
     /// The unit's name, for unique private constant names.
     unit: String,
+    call_sites: Vec<String>,
+    // Per loop activation, including when a fiber suspends in a nested handler.
+    tail_trace: Option<(String, String)>,
     /// The unit's declared arity (parameters are `LocalId(0..arity)`).
     arity: usize,
     /// The unit's parameter count (its arity, or the group width of a
@@ -14897,7 +15225,7 @@ impl CoreEmitter<'_, '_> {
         let (size, align) = sa;
         if self.val_self_loop && self.val_tail_dst.as_deref() == Some(dst) {
             if let Core::App(f, args) = e {
-                if matches!(&**f, Core::Global(g, _) if g.0.as_str() == self.unit) && args.len() == self.arity {
+                if matches!(&**f, Core::Global(g, _) if g.as_str() == self.unit) && args.len() == self.arity {
                     // The result of this call is the result of the unit:
                     // nothing of this turn is read again, so the call is a
                     // turn of the loop.
@@ -15496,7 +15824,7 @@ impl CoreEmitter<'_, '_> {
             }
             ValOp::RawCellBorrowMut => {
                 let p = self.b.reg();
-                self.b.line(&format!("{p} = call ptr @cinch_alloc_ctor_8(i64 0)"));
+                self.b.line(&ctor_alloc_call(self.reg, &p, 8, 0));
                 let init_w = self.emit_expr(&args[0])?;
                 self.b.line(&format!("store i64 {init_w}, ptr {p}, align 8"));
                 let w = Cross::PTR.widen(self.b, &p);
@@ -15827,7 +16155,7 @@ impl CoreEmitter<'_, '_> {
         self.b.line(&format!("store {ty} {v}, ptr {slot}"));
         match e {
             Core::Lam { fn_id, .. }
-                if self.reg.deep_unique_spawn_closures.contains(fn_id.0.as_str()) =>
+                if self.reg.deep_unique_spawn_closures.contains(fn_id.as_str()) =>
             {
                 self.deep_unique_lam_locals.insert(x);
             }
@@ -15955,17 +16283,82 @@ impl CoreEmitter<'_, '_> {
     fn known_unit(&self, f: &Core) -> Option<(String, usize)> {
         match f {
             Core::Global(id, _) | Core::Ctor(id, _) => {
-                self.reg.arity.get(id.0.as_str()).map(|a| (id.0.to_string(), *a))
+                self.reg.arity.get(id.as_str()).map(|a| (id.to_string(), *a))
             }
             Core::Prim(
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
-                | PrimOp::ViewProxyCarrier { .. },
+                | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
             Core::Foreign(n) => self.reg.foreigns.get(n).map(|p| (n.clone(), p.arity())),
             _ => None,
         }
+    }
+
+    fn string_address(&mut self, ctor: &crate::core::GlobalId, bytes: &[u8]) -> Result<String> {
+        // The runtime `String` constant (a string literal's
+        // value): ONE shared read-only data-section object, the
+        // representation constructor's block wrapping a static
+        // buffer, referenced directly (no construction, no
+        // allocation). `String` is immutable and its backing is
+        // never handed out mutably, so the shared object is
+        // semantics-transparent. The object is
+        // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
+        // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
+        // its tag in its header's layout id), words 3-4 the
+        // `Bytes` box (`Bytes { len; data }`, the runtime's
+        // `repr(C)` pair), the data bytes inline. Words 0 and 2
+        // are the two blocks' immortal headers, so both are
+        // addressed one word past their header like any block
+        // (an escaped `StrBuf` descriptor adds its word first).
+        // The buffer's header kind is `KIND_BYTES_STATIC`: a
+        // mutation attempt takes the defined read-only fault
+        // instead of writing to constant data.
+        let fields = self.reg.ctors.get(ctor.as_str()).map(|(_, f)| *f).ok_or_else(|| {
+            crate::Error::plain(format!("unknown constructor {ctor}"))
+        })?;
+        if fields != 1 {
+            return err(format!(
+                "the string constant's constructor {ctor} takes {fields} fields, expected 1"
+            ));
+        }
+        let desc = self.reg.ctor_desc(&ctor.symbol())?;
+        let field = desc_field(desc);
+        let unit = self.unit.clone();
+        let name = self.b.dec_name(&unit);
+        let qname = quote(&name);
+        let mut parts: Vec<(String, String)> = Vec::new();
+        if desc_escaped(desc) {
+            parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
+        }
+        let at = parts.len();
+        let data_ty = format!("[{} x i8]", bytes.len());
+        let ty = {
+            let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
+            t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
+            format!("{{ {} }}", t.join(", "))
+        };
+        let gep = |i: usize, tail: &str| {
+            format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
+        };
+        let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
+        let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
+        let data = if bytes.is_empty() {
+            "[0 x i8] zeroinitializer".to_string()
+        } else {
+            format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
+        };
+        parts.push((String::new(), format!("i64 {str_hdr}")));
+        parts.push((String::new(), format!("ptr {}", gep(3, ""))));
+        parts.push((String::new(), format!("i64 {buf_hdr}")));
+        parts.push((String::new(), format!("i64 {}", bytes.len())));
+        parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
+        parts.push((String::new(), data));
+        let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
+        self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+        Ok(gep(1, ""))
     }
 
     /// Emit `e`; the result is the name of an `i64`-valued operand (an SSA
@@ -16071,68 +16464,9 @@ impl CoreEmitter<'_, '_> {
                 Ok(r)
             }
             Core::ConstString { ctor, bytes } => {
-                // The runtime `String` constant (a string literal's
-                // value): ONE shared read-only data-section object, the
-                // representation constructor's block wrapping a static
-                // buffer, referenced directly (no construction, no
-                // allocation). `String` is immutable and its backing is
-                // never handed out mutably, so the shared object is
-                // semantics-transparent. The object is
-                // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
-                // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
-                // its tag in its header's layout id), words 3-4 the
-                // `Bytes` box (`Bytes { len; data }`, the runtime's
-                // `repr(C)` pair), the data bytes inline. Words 0 and 2
-                // are the two blocks' immortal headers, so both are
-                // addressed one word past their header like any block
-                // (an escaped `StrBuf` descriptor adds its word first).
-                // The buffer's header kind is `KIND_BYTES_STATIC`: a
-                // mutation attempt takes the defined read-only fault
-                // instead of writing to constant data.
-                let fields = self.reg.ctors.get(ctor.0.as_str()).map(|(_, f)| *f).ok_or_else(|| {
-                    crate::Error::plain(format!("unknown constructor {ctor}"))
-                })?;
-                if fields != 1 {
-                    return err(format!(
-                        "the string constant's constructor {ctor} takes {fields} fields, expected 1"
-                    ));
-                }
-                let desc = self.reg.ctor_desc(&ctor.0)?;
-                let field = desc_field(desc);
-                let unit = self.unit.clone();
-                let name = self.b.dec_name(&unit);
-                let qname = quote(&name);
-                let mut parts: Vec<(String, String)> = Vec::new();
-                if desc_escaped(desc) {
-                    parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
-                }
-                let at = parts.len();
-                let data_ty = format!("[{} x i8]", bytes.len());
-                let ty = {
-                    let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
-                    t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
-                    format!("{{ {} }}", t.join(", "))
-                };
-                let gep = |i: usize, tail: &str| {
-                    format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
-                };
-                let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
-                let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
-                let data = if bytes.is_empty() {
-                    "[0 x i8] zeroinitializer".to_string()
-                } else {
-                    format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
-                };
-                parts.push((String::new(), format!("i64 {str_hdr}")));
-                parts.push((String::new(), format!("ptr {}", gep(3, ""))));
-                parts.push((String::new(), format!("i64 {buf_hdr}")));
-                parts.push((String::new(), format!("i64 {}", bytes.len())));
-                parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
-                parts.push((String::new(), data));
-                let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
-                self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+                let address = self.string_address(ctor, bytes)?;
                 let r = self.b.reg();
-                self.b.line(&format!("{r} = ptrtoint ptr {} to i64", gep(1, "")));
+                self.b.line(&format!("{r} = ptrtoint ptr {address} to i64"));
                 Ok(r)
             }
             Core::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
@@ -16154,7 +16488,7 @@ impl CoreEmitter<'_, '_> {
                 self.b.line(&format!("{r} = load {ty}, ptr {slot}"));
                 Ok(r)
             }
-            Core::Global(id, _) => self.unit_value(&id.0),
+            Core::Global(id, _) => self.unit_value(&id.symbol()),
             // A zero-field constructor's value is its static block, which is
             // the whole body of its unit (`ptrtoint @"U.blk"`): emitting the
             // address is the same word without a call, a frame and a return.
@@ -16163,11 +16497,11 @@ impl CoreEmitter<'_, '_> {
             // and takes the closure path.
             Core::Ctor(id, _)
                 if !self.reg.partial_module
-                    && matches!(self.reg.ctors.get(id.0.as_str()), Some((_, 0))) =>
+                    && matches!(self.reg.ctors.get(id.as_str()), Some((_, 0))) =>
             {
-                self.ctor_block(&id.0)
+                self.ctor_block(&id.symbol())
             }
-            Core::Ctor(id, _) => self.unit_value(&id.0),
+            Core::Ctor(id, _) => self.unit_value(&id.symbol()),
             Core::Prim(op) => self.unit_value(&op.symbol()),
             Core::Foreign(n) => self.unit_value(n),
             // A projection hands out an owned reference to the loaded
@@ -16187,22 +16521,22 @@ impl CoreEmitter<'_, '_> {
                 let p = self.b.reg();
                 self.b.line(&format!("{p} = inttoptr i64 {cv} to ptr"));
                 let code = self.b.load_at(&p, 0);
-                let is_external = self.reg.external_units.contains(fn_id.0.as_str())
+                let is_external = self.reg.external_units.contains(fn_id.as_str())
                     || (!self.reg.emit_modules.is_empty()
-                        && !emitted_symbol(&fn_id.0, &self.reg.emit_modules)
-                        && !self.reg.prims.iter().any(|op| op.symbol() == fn_id.0));
+                        && !emitted_symbol(&fn_id.symbol(), &self.reg.emit_modules)
+                        && !self.reg.prims.iter().any(|op| op.symbol() == fn_id.symbol()));
                 let want = if is_external {
                     let ext_clo = self.b.reg();
                     self.b.line(&format!(
                         "{ext_clo} = call i64 @{}()",
-                        quote(&format!("{}.object-closure", fn_id.0))
+                        quote(&format!("{}.object-closure", fn_id.symbol()))
                     ));
                     let ep = self.b.reg();
                     self.b.line(&format!("{ep} = inttoptr i64 {ext_clo} to ptr"));
                     self.b.load_at(&ep, 0)
                 } else {
                     let r = self.b.reg();
-                    let app = quote(&format!("{}.app", fn_id.0));
+                    let app = quote(&format!("{}.app", fn_id.symbol()));
                     self.b.line(&format!("{r} = ptrtoint ptr @{app} to i64"));
                     r
                 };
@@ -16284,6 +16618,14 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::Bubble => {
+                if let Some((site, trips)) = &self.tail_trace {
+                    let id = self.b.reg();
+                    let n = self.b.reg();
+                    self.b.line(&format!("{id} = load i32, ptr {site}"));
+                    self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                    let table = quote(&format!("{}.callsites", self.unit));
+                    rt_call(self.b, "cinch_ev_trace_tail", &[format!("ptr @{table}"), format!("i32 {id}"), format!("i64 {n}")]);
+                }
                 self.settle_tokens(0);
                 if let Some((sz, al)) = self.val_ret {
                     match ValueAbi::of_size_align(sz, al) {
@@ -16311,7 +16653,7 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::InstDict(id, subs, _) => {
-                let base = id.0.strip_suffix("#self").unwrap_or(&id.0);
+                let base = id.as_str().strip_suffix("#self").unwrap_or(id.as_str());
                 let info = self
                     .reg
                     .insts
@@ -16347,7 +16689,7 @@ impl CoreEmitter<'_, '_> {
             }
             Core::App(f, args) => self.emit_app(f, args),
             Core::Lam { fn_id, env, .. } => {
-                let arity = self.reg.arity_of(&fn_id.0)?;
+                let arity = self.reg.arity_of(&fn_id.symbol())?;
                 if env.len() > arity {
                     return err(format!(
                         "lambda over {} captures {} values, above its arity {arity}",
@@ -16356,10 +16698,10 @@ impl CoreEmitter<'_, '_> {
                     ));
                 }
                 if env.is_empty() && arity > 0 {
-                    return self.unit_value(&fn_id.0);
+                    return self.unit_value(&fn_id.symbol());
                 }
-                let vsig = self.reg.val_sigs.get(fn_id.0.as_str()).cloned();
-                let arity_words = closure_word_classes(self.reg, &fn_id.0, arity).len();
+                let vsig = self.reg.val_sigs.get(fn_id.as_str()).cloned();
+                let arity_words = closure_word_classes(self.reg, &fn_id.symbol(), arity).len();
                 enum CapVal {
                     Word(String),
                     ValBytes { ptr: String, size: u64, words: usize },
@@ -16379,7 +16721,7 @@ impl CoreEmitter<'_, '_> {
                 }
                 let bytes = (3 + env_words) * 8;
                 let c = self.b.reg();
-                self.b.line(&shaped_alloc_call(self.reg, &c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.0)));
+                self.b.line(&shaped_alloc_call(self.reg, &c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.symbol())));
                 let cw = self.b.reg();
                 self.b.line(&format!(
                     "{cw} = ptrtoint ptr @{app} to i64",
@@ -16564,7 +16906,7 @@ impl CoreEmitter<'_, '_> {
                 self.emit_expr(body)
             }
             Core::Reuse { token, ctor, args, already_set } => {
-                self.emit_reuse(*token, &ctor.0, args, already_set)
+                self.emit_reuse(*token, &ctor.symbol(), args, already_set)
             }
             Core::Release(rel) => {
                 let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
@@ -16948,7 +17290,7 @@ impl CoreEmitter<'_, '_> {
     #[crate::grows_stack]
     fn emit_let(&mut self, x: LocalId, e: &Core) -> Result<String> {
         let is_immortal = match e {
-            Core::Ctor(g, _) => self.reg.ctors.get(g.0.as_str()).is_some_and(|(_, fields)| *fields == 0),
+            Core::Ctor(g, _) => self.reg.ctors.get(g.as_str()).is_some_and(|(_, fields)| *fields == 0),
             Core::Var(y) => self.immortal.contains(y),
             _ => false,
         };
@@ -16972,8 +17314,8 @@ impl CoreEmitter<'_, '_> {
     fn emit_frame_alloc(&mut self, site: &crate::stack::Site, e: &Core) -> Result<String> {
         use crate::stack::Shape;
         let (desc, kind) = match &site.shape {
-            Shape::Ctor { ctor, .. } => (self.reg.ctor_desc(&ctor.0)?, block::KIND_CTOR),
-            Shape::Closure { fn_id, .. } => (self.reg.closure_desc(&fn_id.0), block::KIND_CLOSURE),
+            Shape::Ctor { ctor, .. } => (self.reg.ctor_desc(&ctor.symbol())?, block::KIND_CTOR),
+            Shape::Closure { fn_id, .. } => (self.reg.closure_desc(&fn_id.symbol()), block::KIND_CLOSURE),
         };
         // The values first: an argument may allocate or release, and the
         // slot's header must describe a block nothing can reach yet.
@@ -17003,7 +17345,7 @@ impl CoreEmitter<'_, '_> {
         if let Shape::Closure { fn_id, env } = &site.shape {
             // `{ code; arity; nfilled; saved... }`: the same prefix the
             // heap closure has (`Core::Lam` above).
-            let arity = self.reg.arity_of(&fn_id.0)?;
+            let arity = self.reg.arity_of(&fn_id.symbol())?;
             let cw = self.b.reg();
             self.b.line(&format!(
                 "{cw} = ptrtoint ptr @{app} to i64",
@@ -17123,7 +17465,7 @@ impl CoreEmitter<'_, '_> {
                 let step_w = self.b.reg();
                 self.b.line(&format!(
                     "{step_w} = ptrtoint ptr @{} to i64",
-                    quote(&step_id.0)
+                    quote(&step_id.symbol())
                 ));
                 let desc = self.reg.shape_desc(&[carrier_class, Class::Obj, Class::Raw], VIEW_PROXY_TAG);
                 Ok(ctor_block_word(self.b, self.reg, desc, &[carrier_w, "0".to_string(), step_w]))
@@ -17163,7 +17505,7 @@ impl CoreEmitter<'_, '_> {
                 let sraw = self.b.reg();
                 self.b.line(&format!("{sraw} = load i64, ptr {sptr}, align 8"));
                 let exp = self.b.reg();
-                self.b.line(&format!("{exp} = ptrtoint ptr @{} to i64", quote(&step_id.0)));
+                self.b.line(&format!("{exp} = ptrtoint ptr @{} to i64", quote(&step_id.symbol())));
                 let matched = self.b.reg();
                 self.b.line(&format!("{matched} = icmp eq i64 {sraw}, {exp}"));
                 let res_i64 = self.b.reg();
@@ -17209,7 +17551,7 @@ impl CoreEmitter<'_, '_> {
         };
         let outer = match f {
             Core::Prim(op) => Some(*op),
-            Core::Global(id, _) => prim_machine_global_op(&id.0),
+            Core::Global(id, _) => prim_machine_global_op(&id.symbol()),
             _ => None,
         };
         let Some(PrimOp::Cmp { ty: Scalar::I64, mut op }) = outer else { return Ok(None) };
@@ -17281,6 +17623,31 @@ impl CoreEmitter<'_, '_> {
         if let Some(result) = self.immediate_comparison(f, args)? {
             return Ok(result);
         }
+        if let Core::Prim(PrimOp::Ev { op: op @ (crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite), .. }) = f {
+            let [Core::ConstString { ctor, bytes }, Core::Int(line), Core::Int(column)] = args else {
+                return err("trace site requires a constant name and source position");
+            };
+            let id = u32::try_from(self.call_sites.len())
+                .map_err(|_| crate::Error::plain("too many trace sites in one unit"))?;
+            let address = self.string_address(ctor, bytes)?;
+            self.call_sites.push(format!(
+                "{{ ptr, i32, i32 }} {{ ptr {address}, i32 {line}, i32 {column} }}"
+            ));
+            if *op == crate::core::EvOp::TraceTail {
+                let Some((site, trips)) = &self.tail_trace else {
+                    return err("tail trace outside a loop worker");
+                };
+                let n = self.b.reg();
+                let next = self.b.reg();
+                self.b.line(&format!("store i32 {id}, ptr {site}"));
+                self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                self.b.line(&format!("{next} = add i64 {n}, 1"));
+                self.b.line(&format!("store i64 {next}, ptr {trips}"));
+                return Ok("0".to_string());
+            }
+            let table = quote(&format!("{}.callsites", self.unit));
+            return Ok(rt_call(self.b, op.extern_name(), &[format!("ptr @{table}"), format!("i32 {id}")]));
+        }
         if let Core::Prim(PrimOp::Value(op)) = f {
             return self.emit_val_op(*op, args);
         }
@@ -17288,11 +17655,11 @@ impl CoreEmitter<'_, '_> {
             return self.emit_view_proxy_op(*op, args);
         }
         let is_spawn_op = matches!(f, Core::Prim(PrimOp::Conc(ConcOp::Spawn)))
-            || matches!(f, Core::Global(gid, _) if gid.0.as_str() == "cinch.runtime.spawn");
+            || matches!(f, Core::Global(gid, _) if gid.as_str() == "cinch.runtime.spawn");
         if is_spawn_op && args.len() == 2 {
             let is_deep_unique_clos = match &args[1] {
                 Core::Lam { fn_id, .. } => {
-                    self.reg.deep_unique_spawn_closures.contains(fn_id.0.as_str())
+                    self.reg.deep_unique_spawn_closures.contains(fn_id.as_str())
                 }
                 Core::Var(x) => self.deep_unique_lam_locals.contains(x),
                 _ => false,
@@ -17311,9 +17678,9 @@ impl CoreEmitter<'_, '_> {
         if args.is_empty() {
             if let Core::Ctor(id, _) = f {
                 if !self.reg.partial_module
-                    && matches!(self.reg.ctors.get(id.0.as_str()), Some((_, 0)))
+                    && matches!(self.reg.ctors.get(id.as_str()), Some((_, 0)))
                 {
-                    return self.ctor_block(&id.0);
+                    return self.ctor_block(&id.symbol());
                 }
             }
         }
@@ -17440,17 +17807,22 @@ impl CoreEmitter<'_, '_> {
         if args.iter().any(|a| self.expr_val_size_align(a).is_some()) {
             return self.emit_indirect_apply(f, args, None);
         }
-        // Batch chained indirect applications `(f a1) a2 a3` when the outer
-        // arguments are pure atomic words (no side effects, allocations, or
-        // RC ops): `@__apply` applies stages left-to-right if `f` saturates
-        // early, and invokes multi-argument closures directly in one call.
+        // Batch indirect applications when the remaining arguments are
+        // atomic words. A retained read is also atomic: its local is live
+        // across the earlier application and emit_expr still performs the
+        // retain for the callee. Do not move drops or arbitrary Dup bodies.
+        // __apply handles early saturation in left-to-right order.
         let mut head = f;
         let mut arg_groups: Vec<&[Core]> = vec![args];
         while let Core::App(inner_f, inner_args) = head {
             let outer_atomic = arg_groups.last().is_some_and(|g| {
                 g.iter().all(|a| {
-                    matches!(a, Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit)
-                        && !self.rep_wide(a)
+                    let atomic = match a {
+                        Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit => true,
+                        Core::Dup(x, _, body) => matches!(&**body, Core::Var(y) if x == y),
+                        _ => false,
+                    };
+                    atomic && !self.rep_wide(a)
                         && self.expr_val_size_align(a).is_none()
                 })
             });
@@ -17526,6 +17898,47 @@ impl CoreEmitter<'_, '_> {
         } else {
             None
         }
+    }
+
+    fn match_scalar_eq_lit(&self, cond: &Core) -> Option<(LocalId, i64)> {
+        let Core::App(head, args) = cond else { return None };
+        let Core::Prim(PrimOp::Cmp { ty, op: CmpOp::Eq }) = &**head else { return None };
+        if !ty.is_int_like() || ty.width() > 64 || args.len() != 2 {
+            return None;
+        }
+        let (v, k) = match (&args[0], &args[1]) {
+            (Core::Var(v), Core::Int(k)) | (Core::Int(k), Core::Var(v)) => (*v, *k),
+            _ => return None,
+        };
+        if self.wide.contains(&v) || self.val_slots.contains_key(&v) || self.ptr_slots.contains_key(&v) {
+            return None;
+        }
+        Some((v, k))
+    }
+
+    fn collect_scalar_switch<'a>(&self, e: &'a Core) -> Option<(LocalId, Vec<(i64, &'a Core)>, &'a Core)> {
+        let Core::If(c0, t0, f0) = e else { return None };
+        if t0.weight.is_some() || f0.weight.is_some() {
+            return None;
+        }
+        let (scrut, k0) = self.match_scalar_eq_lit(c0)?;
+        let mut arms: Vec<(i64, &'a Core)> = vec![(k0, &t0.body)];
+        let mut seen: HashSet<i64> = HashSet::from([k0]);
+        let mut cur: &'a Core = &f0.body;
+        while let Core::If(ci, ti, fi) = cur {
+            if ti.weight.is_some() || fi.weight.is_some() {
+                break;
+            }
+            let Some((v, ki)) = self.match_scalar_eq_lit(ci) else { break };
+            if v != scrut {
+                break;
+            }
+            if seen.insert(ki) {
+                arms.push((ki, &ti.body));
+            }
+            cur = &fi.body;
+        }
+        (arms.len() >= 4).then_some((scrut, arms, cur))
     }
 
     /// Emit `e` as a value: a destination slot the structured forms store
@@ -17687,8 +18100,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Sum { .. }) => {
                 let Dest::Sum { csr, .. } = dest else { unreachable!() };
-                let Some(arm) = csr.arm(&ctor.0).cloned() else {
-                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected ctor {}", self.unit, ctor.0));
+                let Some(arm) = csr.arm(&ctor.symbol()).cloned() else {
+                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected ctor {}", self.unit, ctor.symbol()));
                 };
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -17700,8 +18113,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Ctor(id, _) if matches!(dest, Dest::Sum { .. }) => {
                 let Dest::Sum { csr, .. } = dest else { unreachable!() };
-                let Some(arm) = csr.arm(&id.0).cloned() else {
-                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected nullary ctor {}", self.unit, id.0));
+                let Some(arm) = csr.arm(&id.symbol()).cloned() else {
+                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected nullary ctor {}", self.unit, id.symbol()));
                 };
                 self.settle_tokens(dest.base());
                 dest.settle_sum(self.b, arm.tag, &[]);
@@ -17725,15 +18138,7 @@ impl CoreEmitter<'_, '_> {
                     }
                     Some((unit, _)) if self.reg.csr.get(&unit) == Some(csr) => {
                         let r = self.call_sum(&unit, args)?;
-                        let ty = csr.ty();
-                        let tag = self.b.reg();
-                        self.b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
-                        let mut vals = Vec::with_capacity(csr.words);
-                        for i in 0..csr.words {
-                            let w = self.b.reg();
-                            self.b.line(&format!("{w} = extractvalue {ty} {r}, {}", i + 1));
-                            vals.push(w);
-                        }
+                        let (tag, vals) = csr.unpack(self.b, &r);
                         self.settle_tokens(dest.base());
                         if let Dest::Sum { tag_slot, slots, label, .. } = dest {
                             self.b.line(&format!("store i8 {tag}, ptr {tag_slot}"));
@@ -17769,8 +18174,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Ctor(id, _) if matches!(dest, Dest::Ret) && self.csr.is_some() => {
                 let csr = self.csr.clone().unwrap();
-                let Some(arm) = csr.arm(&id.0) else {
-                    return err(format!("internal error: small-sum {} returns unexpected nullary ctor {}", self.unit, id.0));
+                let Some(arm) = csr.arm(&id.symbol()) else {
+                    return err(format!("internal error: small-sum {} returns unexpected nullary ctor {}", self.unit, id.symbol()));
                 };
                 self.settle_tokens(dest.base());
                 self.ret_sum(arm.tag, &[]);
@@ -17778,8 +18183,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Ret) && self.csr.is_some() => {
                 let csr = self.csr.clone().unwrap();
-                let Some(arm) = csr.arm(&ctor.0) else {
-                    return err(format!("internal error: small-sum {} reuses unexpected ctor {}", self.unit, ctor.0));
+                let Some(arm) = csr.arm(&ctor.symbol()) else {
+                    return err(format!("internal error: small-sum {} reuses unexpected ctor {}", self.unit, ctor.symbol()));
                 };
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -17792,8 +18197,8 @@ impl CoreEmitter<'_, '_> {
             // A product result's leaf never needs the cell: the fields are
             // the result, and the kept cell is freed with the other tokens.
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Ret) && self.cpr.is_some() => {
-                if self.cpr.as_ref().is_some_and(|c| c.ctor != ctor.0) {
-                    return err(format!("internal error: a product result of {} reuses a cell for {}", self.unit, ctor.0));
+                if self.cpr.as_ref().is_some_and(|c| c.ctor != ctor.symbol()) {
+                    return err(format!("internal error: a product result of {} reuses a cell for {}", self.unit, ctor.symbol()));
                 }
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -17804,7 +18209,7 @@ impl CoreEmitter<'_, '_> {
                 Ok(())
             }
             Core::Reuse { token, ctor, args, already_set } => {
-                let w = self.emit_reuse(*token, &ctor.0, args, already_set)?;
+                let w = self.emit_reuse(*token, &ctor.symbol(), args, already_set)?;
                 self.settle_tokens(dest.base());
                 if matches!(dest, Dest::Ret) {
                     self.finish_ret_word(&w);
@@ -17833,6 +18238,28 @@ impl CoreEmitter<'_, '_> {
                         dest.settle(self.b, &sel, self.ret);
                         return Ok(());
                     }
+                }
+                if let Some((scrut, arms, default_body)) = self.collect_scalar_switch(e) {
+                    let sv = self.emit_expr(&Core::Var(scrut))?;
+                    let ldefault = self.b.label();
+                    let mut sw = format!("switch i64 {sv}, label %{ldefault} [");
+                    let mut arm_labels = Vec::with_capacity(arms.len());
+                    for (k, _) in &arms {
+                        let l = self.b.label();
+                        sw.push_str(&format!("\n  i64 {k}, label %{l}"));
+                        arm_labels.push(l);
+                    }
+                    sw.push_str("\n]");
+                    self.b.line(&sw);
+                    let depth = self.pending.len();
+                    for ((_, body), l) in arms.into_iter().zip(arm_labels) {
+                        self.pending.truncate(depth);
+                        self.b.start(&l);
+                        self.emit_to(body, dest)?;
+                    }
+                    self.pending.truncate(depth);
+                    self.b.start(&ldefault);
+                    return self.emit_to(default_body, dest);
                 }
                 let cv = self.emit_expr(c)?;
                 let cmp = self.b.reg();
@@ -18197,6 +18624,7 @@ impl CoreEmitter<'_, '_> {
                             vals.push(self.emit_expr(a)?);
                         }
                         let (sym, width) = self.reg.tail_sig(&unit, arity);
+                        let (sym, _) = self.reg.direct(&unit, sym);
                         let args = match self.reg.call_sig(&unit) {
                             None => padded_args(&vals, width),
                             Some(sig) => {
@@ -18443,7 +18871,7 @@ impl CoreEmitter<'_, '_> {
             | Core::Global(..)
             | Core::ConstSym(_)
             | Core::ConstString { .. } => true,
-            Core::Ctor(id, _) => self.reg.ctors.get(id.0.as_str()).is_some_and(|(_, fields)| *fields == 0),
+            Core::Ctor(id, _) => self.reg.ctors.get(id.as_str()).is_some_and(|(_, fields)| *fields == 0),
             _ => false,
         }
     }
@@ -18574,13 +19002,13 @@ impl CoreEmitter<'_, '_> {
                 let Core::Ctor(cid, _) = &**cf else {
                     return None;
                 };
-                Some((None, cid.0.to_string(), cargs))
+                Some((None, cid.to_string(), cargs))
             }
             Core::Reuse { token, ctor, args: cargs, already_set } => {
                 if !self.bound.contains(token) {
                     return None;
                 }
-                Some((Some((*token, already_set)), ctor.0.to_string(), cargs))
+                Some((Some((*token, already_set)), ctor.to_string(), cargs))
             }
             _ => None,
         }
@@ -18788,6 +19216,11 @@ impl CoreEmitter<'_, '_> {
     /// Return `(tag, vals)` as this small-sum result's aggregate.
     fn ret_sum(&mut self, tag: usize, vals: &[String]) {
         let Some(csr) = self.csr.clone() else { return };
+        if let Some((empty, sentinel)) = csr.niche {
+            let word = if tag == empty { sentinel.to_string() } else { vals[0].clone() };
+            self.b.line(&format!("ret i64 {word}"));
+            return;
+        }
         let ty = csr.ty();
         let mut agg = self.b.reg();
         self.b.line(&format!("{agg} = insertvalue {ty} poison, i8 {tag}, 0"));
@@ -18817,7 +19250,7 @@ impl CoreEmitter<'_, '_> {
         let ty = self.reg.csr[unit].ty();
         let cc = if self.reg.tailcc.contains(unit) { "tailcc " } else { "" };
         let r = self.b.reg();
-        self.b.line(&format!("{r} = call {cc}{ty} @{}({})", quote(&tailcc_body(unit)), typed.join(", ")));
+        self.b.line(&format!("{r} = call {cc}{ty} @{}({})", quote(&tailcc_body(&self.reg.tail_sig(unit, args.len()).0)), typed.join(", ")));
         Ok(r)
     }
 
@@ -19376,7 +19809,7 @@ mod tests {
     }
 
     fn gid(s: &str) -> GlobalId {
-        GlobalId(s.into())
+        GlobalId::from_interned(s.into())
     }
 
     fn fndef(id: &str, ps: &[&str], body: Core) -> FnDef {
@@ -19518,7 +19951,7 @@ mod tests {
     fn builtin_inventory_distinguishes_pruning_from_incomplete_untrusted_core() {
         let mut checked = option_inventory();
         checked.certify_builtin_constructors().unwrap();
-        checked.fns.retain(|unit| unit.id.0 == "data/core.None");
+        checked.fns.retain(|unit| unit.id.symbol() == "data/core.None");
         Registry::build(&checked, 8, Some("x86_64"), &OnceCell::new()).unwrap();
         let dump = crate::coretext::print(
             &checked,
@@ -19541,7 +19974,7 @@ mod tests {
         let mut missing_zero_tag = option_inventory();
         missing_zero_tag
             .fns
-            .retain(|unit| unit.id.0 == "data/core.Some");
+            .retain(|unit| unit.id.symbol() == "data/core.Some");
         assert!(check_builtin_constructors(&missing_zero_tag).is_err());
     }
 
@@ -19562,7 +19995,7 @@ mod tests {
                 .contains("complete constructor inventory required"),
             "{error}"
         );
-        assert!(program.fns.iter().any(|unit| unit.id.0 == "data/core.Some"));
+        assert!(program.fns.iter().any(|unit| unit.id.symbol() == "data/core.Some"));
     }
 
     /// Valid declaration provenance never excuses a later counterfeit name,
@@ -19575,7 +20008,7 @@ mod tests {
             let mut changed = checked.clone();
             let some = &mut changed.fns[1];
             match variant {
-                0 => some.id.0 = "data/core.Impostor".into(),
+                0 => some.id = crate::core::GlobalId::from_parts("data/core", "Impostor"),
                 1 => some.repr.data = Some("Main.Impostor".into()),
                 2 => some.ctor = Some((0, 1)),
                 3 => *some = builtin_ctor("data/core.Some", crate::known::OPTION, 1, 2),
@@ -19588,7 +20021,7 @@ mod tests {
             );
         }
         let mut representation_copy = checked.clone();
-        representation_copy.fns[1].id.0 = crate::core::InternedStr::intern(&format!("{}@W", representation_copy.fns[1].id.0));
+        representation_copy.fns[1].id = crate::core::GlobalId::new(format!("{}@W", representation_copy.fns[1].id));
         representation_copy.fns[1].repr.fields = vec![Class::Wide];
         representation_copy.fns[1].repr.params = vec![Class::Wide];
         Registry::build(&representation_copy, 8, Some("x86_64"), &OnceCell::new()).unwrap();
@@ -19665,8 +20098,8 @@ mod tests {
             let (mut p, _) = crate::specialize::optimize(&checked, &profile).unwrap();
             // This fixture has no library dependencies: retain the actual
             // checked user units rather than shipping the embedded prelude.
-            p.fns.retain(|f| f.id.0.starts_with("Library.") || (f.id.0.starts_with("<builtin>.") && f.ctor.is_some()));
-            p.instances.retain(|i| i.id.0.starts_with("Library."));
+            p.fns.retain(|f| f.id.as_str().starts_with("Library.") || (f.id.as_str().starts_with("<builtin>.") && f.ctor.is_some()));
+            p.instances.retain(|i| i.id.as_str().starts_with("Library."));
             // The object holds the library's own units, so the foreign
             // contracts of the modules trimmed above go too, as the driver's
             // object path drops an unselected backend's (`driver.rs`): left
@@ -19857,7 +20290,7 @@ int main(void) {
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
             std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_explicit_roots_and_method_families_link")).unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
             let opts = crate::driver::DriverOptions { object_roots: roots.clone(), ..Default::default() };
             let out = dir.join("library.o");
@@ -19871,12 +20304,12 @@ int main(void) {
             assert_eq!(choose, ["Library.choose@R", "Library.choose@T"]);
             let family = m["method_families"].as_array().unwrap().iter().find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly").unwrap().as_object().unwrap();
             assert_eq!(family["declared_methods"].as_num().unwrap(), 1);
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"O\",\"physical\":1},{\"logical\":0,\"own\":\"T\",\"physical\":2}]");
             let dictionaries = m["dictionaries"].as_object().unwrap();
             for name in ["Library.PolyInt", "Library.PolyBool"] {
                 let d = dictionaries[name].as_object().unwrap();
                 assert_eq!(d["class"].as_str().unwrap(), "Library.Poly");
-                assert_eq!(d["methods"].as_array().unwrap().len(), 2);
+                assert_eq!(d["methods"].as_array().unwrap().len(), 3);
             }
             // Blocks describe themselves: the consumer registers no table.
             let mut consumer = "declare void @cinch_reclaim_enable()\n".to_string();
@@ -19918,7 +20351,7 @@ int main(void) {{
   cinch_drop(big);
   return cinch_exit_check(0);
 }}
-"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+1)).unwrap();
+"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+2)).unwrap();
             let clang = std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".into());
             let link = Command::new(&clang).arg(dir.join("consumer.ll")).arg(dir.join("main.c")).arg(&out).arg(runtime_lib()).arg("-o").arg(dir.join("program")).output().unwrap();
             assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
@@ -19952,7 +20385,7 @@ int main(void) {{
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
             std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "method_root_publishes_its_family_without_a_rooted_dictionary")).unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"RO"}]}"#).unwrap();
             let profile = crate::core::TargetProfile::native();
             let opts = crate::driver::DriverOptions { object_roots: roots, ..Default::default() };
             let out = dir.join("library.o");
@@ -19961,7 +20394,20 @@ int main(void) {{
             let family = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
                 .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly")
                 .expect("a rooted method publishes its class's family").as_object().unwrap();
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            let slots = family["slots"].as_array().unwrap();
+            let layouts = slots.iter().enumerate().map(|(index, slot)| {
+                let slot = slot.as_object().unwrap();
+                assert_eq!(slot["logical"].as_num().unwrap(), 0);
+                assert_eq!(slot["physical"].as_num().unwrap() as usize, index);
+                slot["own"].as_str().unwrap()
+            }).collect::<Vec<_>>();
+            assert_eq!(layouts, ["RR", "RO", "RT", "OR", "OO", "OT", "TR", "TO", "TT"]);
+            let higher = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
+                .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Higher")
+                .expect("an uncalled method publishes its valid layouts").as_object().unwrap();
+            let layouts = higher["slots"].as_array().unwrap().iter()
+                .map(|s| s.as_object().unwrap()["own"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(layouts, ["OR", "OO", "OT"]);
             let _ = std::fs::remove_dir_all(&dir);
         }).unwrap().join().unwrap();
     }
@@ -20513,6 +20959,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
             InstanceDef {
                 id: gid("Main.Add_Maybe"),
@@ -20522,6 +20969,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
         ];
         assert_eq!(run("instance_dictionary_and_method_call", &prog), 42);
@@ -22348,7 +22796,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            let arity = reg.arity_of(&fn_id.0)?;
+            let arity = reg.arity_of(&fn_id.symbol())?;
             if env.len() > arity {
                 return err(format!(
                     "reified lambda {fn_id} captures {} values but its unit has arity {arity}",
@@ -22356,8 +22804,8 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::LAM);
-            out.words.push(QWord::Addr(quote(&format!("{}.app", fn_id.0))));
-            q_desc(out, reg, reg.closure_desc(&fn_id.0));
+            out.words.push(QWord::Addr(quote(&format!("{}.app", fn_id.symbol()))));
+            q_desc(out, reg, reg.closure_desc(&fn_id.symbol()));
             q_imm(out, arity as u64);
             q_imm(out, env.len() as u64);
             for a in env {
@@ -22416,7 +22864,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
             q_imm(out, q_counted(f.class));
         }
         Core::InstDict(id, subs, _) => {
-            let base = id.0.strip_suffix("#self").unwrap_or(&id.0);
+            let base = id.as_str().strip_suffix("#self").unwrap_or(id.as_str());
             let info = reg
                 .insts
                 .get(base)
@@ -22471,12 +22919,12 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
         // specialisation (`crate::rc`), so the evaluator has no form for it.
         Core::Release(_) => return err("internal error: a quotation body holds a drop specialisation"),
         Core::Global(g, _) => {
-            let arity = reg.arity_of(&g.0)?;
-            reify_unit_value(out, reg, &g.0, arity);
+            let arity = reg.arity_of(&g.symbol())?;
+            reify_unit_value(out, reg, &g.symbol(), arity);
         }
         Core::Ctor(g, _) => {
-            let arity = reg.arity_of(&g.0)?;
-            reify_unit_value(out, reg, &g.0, arity);
+            let arity = reg.arity_of(&g.symbol())?;
+            reify_unit_value(out, reg, &g.symbol(), arity);
         }
         Core::Prim(op) => reify_unit_value(out, reg, &op.symbol(), op.arity()),
         Core::Foreign(n) => {
@@ -22497,7 +22945,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
             // literal is the shared data-section constant instead).
             let fields = reg
                 .ctors
-                .get(ctor.0.as_str())
+                .get(ctor.as_str())
                 .map(|(_, f)| *f)
                 .ok_or_else(|| crate::Error::plain(format!("unknown constructor {ctor}")))?;
             if fields != 1 {
@@ -22506,7 +22954,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::CTOR);
-            q_desc(out, reg, reg.ctor_desc(&ctor.0)?);
+            q_desc(out, reg, reg.ctor_desc(&ctor.symbol())?);
             q_imm(out, 1);
             q_imm(out, quote_op::CONST_BYTES);
             q_imm(out, bytes.len() as u64);
@@ -22532,7 +22980,7 @@ fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
 /// foreign binding), or `None` for a computed expression.
 fn reify_unit_arity(e: &Core, reg: &Registry) -> Result<Option<usize>> {
     Ok(match e {
-        Core::Global(g, _) | Core::Ctor(g, _) => Some(reg.arity_of(&g.0)?),
+        Core::Global(g, _) | Core::Ctor(g, _) => Some(reg.arity_of(&g.symbol())?),
         Core::Prim(op) => Some(op.arity()),
         Core::Foreign(n) => Some(
             reg.foreigns
@@ -23355,7 +23803,7 @@ fn prim_decl_units(
     let plan = program
         .prims
         .iter()
-        .find(|p| p.unit == f.id.0)
+        .find(|p| p.unit == f.id.symbol())
         .ok_or_else(|| {
             crate::Error::plain(format!("internal error: no prim plan for unit {}", f.id))
         })?;
@@ -23849,7 +24297,8 @@ mod counted_primitive_occurrence_tests {
         ).unwrap();
         assert_eq!(status, 0);
         let ir = std::fs::read_to_string(&ll).unwrap();
-        let start = ir.find("define i64 @\"Main.bump-left\"")
+        let start = ir.find("define i64 @\"Main.bump-left#tail\"")
+            .or_else(|| ir.find("define i64 @\"Main.bump-left\""))
             .or_else(|| ir.find("define i64 @\"Main.bump-left$lss"))
             .or_else(|| ir.find("Main$2ebump$2dleft"))
             .expect("bump-left definition in emitted IR");
@@ -23863,8 +24312,10 @@ mod counted_primitive_occurrence_tests {
             "same-constructor reuse must elide header store on reuse hit:\n{body}"
         );
         let hot_start = body.find("\nbb11:\n").or_else(|| {
-            // Find the second target of the `br i1 ..., label %lhot, label %lcold` after `cinch_alloc_ctor_24`.
-            body.find("@cinch_alloc_ctor_24").and_then(|alloc_pos| {
+            // Find the second target of the `br i1 ..., label %lhot, label %lcold` after the ctor_24 alloc call.
+            body.find("@cinch.typed.alloc.ctor.24")
+                .or_else(|| body.find("@cinch_alloc_ctor_24"))
+                .and_then(|alloc_pos| {
                 let after_alloc = &body[alloc_pos..];
                 after_alloc.find("br label %").and_then(|br| after_alloc[br..].find(":\n").map(|c| alloc_pos + br + c))
             })
@@ -23914,5 +24365,70 @@ mod counted_primitive_occurrence_tests {
                 "streaming spilled unit Main.main must not be marked noreturn: {attr_line}"
             );
         }
+    }
+
+    #[test]
+    fn typed_alloc_ctor_helpers_emit_inline_bump_fast_path_and_rc_debug_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Main.cinch");
+        let ll_fast = dir.path().join("Main.fast.ll");
+        let ll_dbg = dir.path().join("Main.dbg.ll");
+        std::fs::write(
+            &src,
+            crate::cinch_corpus::source(
+                "src_codegen",
+                "same_constructor_reuse_elides_header_and_already_set_stores",
+            ),
+        )
+        .unwrap();
+
+        let mut fast_profile = crate::core::TargetProfile::native();
+        fast_profile.reclaim = true;
+        fast_profile.rc_debug = false;
+        let status = crate::driver::driver_with_profile_opts(
+            Mode::EmitIr,
+            crate::check::StageMode::Live,
+            &src,
+            Some(&ll_fast),
+            &fast_profile,
+            &DriverOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let ir = std::fs::read_to_string(&ll_fast).unwrap();
+        assert!(ir.contains("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null"));
+        for (bytes, pg_off, total) in [(8, 8, 16), (16, 16, 24), (24, 24, 32)] {
+            let name = format!("define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind");
+            let start = ir.find(&name).unwrap_or_else(|| panic!("missing {name}"));
+            let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
+            assert!(body.contains(&format!("i64 {pg_off}")));
+            assert!(body.contains(&format!("icmp uge i64 %cr, {total}")));
+            assert!(body.contains("try_bump:"));
+            assert!(body.contains("icmp ult ptr %b, %e"));
+            assert!(body.contains("commit:"));
+            assert!(body.contains("%blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]"));
+            assert!(body.contains(&format!("tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)")));
+        }
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.ctor(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.closure(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.dict(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("call ptr @cinch.typed.alloc.ctor.24("));
+
+        let mut dbg_profile = crate::core::TargetProfile::native();
+        dbg_profile.reclaim = true;
+        dbg_profile.rc_debug = true;
+        let status_dbg = crate::driver::driver_with_profile_opts(
+            Mode::EmitIr,
+            crate::check::StageMode::Live,
+            &src,
+            Some(&ll_dbg),
+            &dbg_profile,
+            &DriverOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(status_dbg, 0);
+        let ir_dbg = std::fs::read_to_string(&ll_dbg).unwrap();
+        assert!(!ir_dbg.contains("@cinch.typed.alloc.ctor.24"));
+        assert!(ir_dbg.contains("call ptr @cinch_alloc_ctor_24("));
     }
 }

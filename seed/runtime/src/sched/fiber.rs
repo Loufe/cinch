@@ -62,6 +62,7 @@ struct Locals {
     allocator: *mut crate::allocator::ScopedAllocator,
     eval: crate::eval::State,
     effects: crate::effects::EffectState,
+    trace: crate::effects::TraceState,
 }
 
 impl Locals {
@@ -74,6 +75,7 @@ impl Locals {
             allocator: std::ptr::null_mut(),
             eval: crate::eval::State::IDLE,
             effects: crate::effects::EffectState::IDLE,
+            trace: crate::effects::TraceState::default(),
         }
     }
 
@@ -86,6 +88,7 @@ impl Locals {
             allocator: crate::allocator::replace_current(self.allocator),
             eval: crate::eval::swap_state(self.eval),
             effects: crate::effects::swap_state(self.effects),
+            trace: crate::effects::swap_trace(self.trace),
         }
     }
 }

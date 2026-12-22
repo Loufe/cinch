@@ -1,23 +1,13 @@
--- Checked physical library objects. Source visibility still comes exclusively
--- from the independently loaded interface set, never from this unit inventory.
-import cinch/load (LoadedInterface, ImportedValue, load-object-interfaces-with-known, load-object-interface-sources)
-import cinch/load (ValidatedInterfaces, validated-interface-sources-match, validated-interface-references-match, load-referenced-object-interfaces, known-contract-end)
-import cinch/load (load-validated-package-contracts)
-import cinch/interface (fnv-source-hash, sha256-hex)
-import cinch/package (PackageSnapshot, authenticated-snapshot-abi, packaged-abi, read-package-source, decode-package-snapshot)
-import cinch/target (TargetProfile, profile-of-triple)
-import cinch/runtime-abi (runtime-abi-int, SelectedRuntimeArtifact, read-selected-runtime-artifact)
-import cinch/builtin (scalar-intrinsic)
-import cinch/scalar-contract (scalar-interface-contract-matches)
+-- Runtime object layouts and codegen queries. No source checker is
+-- required to consume an admitted ABI or to lower a call against it.
+import cinch/soa/index (nat-to-u64-clamped)
+import cinch/load (LoadedInterface, ImportedValue)
 import cinch/nominal (interface-global, raw-interface-global, global-data-string-string)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import cinch/document
-import data/machine (max-bound-u64, wrapping-i64-to-u64)
-import data/nat (nat-from-int, nat-to-i64, checked-nat-to-i64)
-import data/bytes-builder (BytesBuilder, bb-with-capacity, bb-push-bytes-slice, bb-push-u8, bb-finish)
-import text/json (json-space-end, json-value-end)
+import data/nat (nat-from-int)
 import text/lex (bytes-slice)
-import text/parse (ParseOutcome, Parsed, Failed)
+import text/parse (ParseOutcome, Parsed)
 import algebra/semigroup
 import data/path (path-from-string)
 import effect/fs (fs-read)
@@ -25,16 +15,10 @@ import effect/sequencing (ResultSequencing, OptionSequencing)
 import data/list (any, zip-with, foldl, find, map)
 import data/string (string-concat-all)
 
-export RuntimeObject (..), RuntimeUnit (..), LentContract (..), parse-runtime-object, read-runtime-object, extend-runtime-object
-export read-runtime-object-document, read-runtime-object-mode, admit-runtime-object-mode
-export read-runtime-object-client-mode, admit-runtime-object-client-mode
-export read-runtime-object-publication
-export RuntimeObjectConfig (..), read-runtime-object-config, runtime-object-input-files, admit-runtime-object
-export read-object-runtime-artifact
-export admit-runtime-object-package-client
-export PackedClient (..), read-packed-client, packed-client-key, admit-packed-client
+export RuntimeObject (..), RuntimeUnit (..), LentContract (..), extend-runtime-object
+export runtime-inventory, byte-at, field
 export object-unit, object-lent-fns, object-lent-methods, object-non-escape-fns
-export LssTarget (..), LssUnitSummary (..), object-lss-summaries, object-exported-units
+export LssTarget (..), LssUnitSummary (..), object-lss-summaries, object-exported-units, object-exported-unit
 export read-object-unit-roots
 export encode-val-class
 export llvm-object-symbol
@@ -54,6 +38,7 @@ data LssTarget = {
   fn-symbol: String,
   env-len: Nat,
   arity: Nat,
+  capture-params: List Nat,
 }
 data LssUnitSummary = {
   ret-closed: Bool,
@@ -68,6 +53,7 @@ data RuntimeUnit = {
   result: Option Nat,
   lent: Option LentContract,
   non-escape: Option (List Bool),
+  result-niche: Option (String, String, Nat, Int),
 }
 data RuntimeObject = {
   units: HashMap String RuntimeUnit,
@@ -92,6 +78,12 @@ object-lss-summaries: RuntimeObject -> HashMap String LssUnitSummary
 object-lss-summaries value = value.lss-summaries
 object-exported-units: RuntimeObject -> List RuntimeUnit
 object-exported-units value = value.exported-unit-list
+-- Point lookup with the same authority as exported-unit-list. Variants
+-- and raw aliases must not become defining interface identities.
+object-exported-unit: String -> RuntimeObject -> Option RuntimeUnit
+object-exported-unit name obj = case object-unit name obj of
+  Some u | base-unit-symbol (u.symbol) == u.symbol && interface-global (u.symbol) == name -> Some u
+  other -> None
 -- Keep output collision checks separate from source export authorization.
 object-has-unit-symbol: String -> RuntimeObject -> Bool
 object-has-unit-symbol symbol value = case hash-map-lookup symbol value.units of
@@ -223,7 +215,7 @@ unit-root-fields doc = case doc of
         (case value of JArrEnd -> Ok more; other -> Err "explicit dictionary and method specialization roots are not implemented")
       else Err "unknown object roots field"
   other -> Err "object roots must be a JSON object"
-read-object-unit-roots: forall r. String -> [IO r] Result String (List (String, List Nat))
+read-object-unit-roots: String -> [IO] Result String (List (String, List Nat))
 read-object-unit-roots path = case fs-read (path-from-string path) of
   Err error -> Err "cannot read object roots"
   Ok bytes -> case parse-json path bytes of
@@ -379,8 +371,26 @@ parse-non-escape-mask params doc = case doc of
       if any (\b -> b) mask then Ok (Some mask) else Ok None
     other2 -> Err "malformed runtime object non_escape mask"
 
-units: Json -> HashMap String RuntimeUnit -> Result String (HashMap String RuntimeUnit)
-units doc table = case doc of
+result-niche-contract: Json -> Option (String, String, Nat, Int)
+result-niche-contract row = case field "result_niche" row of
+  JArr (JStr empty) (JArr (JStr payload) (JArr (JNum tag) (JArr (JBool neg) (JArr (JNum n) JArrEnd)))) | (tag == 0 || tag == 1) && n >= 0 && n <= (if neg then 9223372036854775808 else 9223372036854775807) ->
+    Some (interface-global (base-unit-symbol empty), interface-global (base-unit-symbol payload), nat-from-int tag, if neg then 0 - n else n)
+  other -> None
+
+-- Keep the unit table and its public indexes in lockstep. Each layer
+-- starts fresh variant masks and extends the provider's finished tables.
+data UnitInventory = {
+  functions: HashMap String RuntimeUnit,
+  borrowed: (List String, HashMap String LentAccum),
+  non-escaping: (List String, HashMap String LentAccum),
+  summaries: Result String (HashMap String LssUnitSummary),
+  public-units: List RuntimeUnit,
+}
+
+units: Json -> HashMap String () -> HashMap String RuntimeUnit ->
+  (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum) ->
+  Result String (HashMap String LssUnitSummary) -> List RuntimeUnit -> Result String UnitInventory
+units doc exports table borrowed non-escaping summaries public-units = case doc of
   JArr row rest -> (case unit-fields row of
     (JStr name, JStr closure, JNum arity, arguments, result, lent-doc, lent-entry-doc, lent-width-doc, lss-doc, non-esc-doc) ->
       (case classes arguments of
@@ -400,9 +410,20 @@ units doc table = case doc of
                 Ok res-code -> (case (parse-lent-contract params res-code lent-doc lent-entry-doc lent-width-doc, parse-non-escape-mask params non-esc-doc) of
                   (Err message, _) -> Err message
                   (_, Err message) -> Err message
-                  (Ok lent-opt, Ok non-esc-opt) -> units rest (hash-map-insert name (RuntimeUnit name closure params res-code lent-opt non-esc-opt) table)))))
+                  (Ok lent-opt, Ok non-esc-opt) ->
+                    let unit = RuntimeUnit name closure params res-code lent-opt non-esc-opt (result-niche-contract row)
+                        next = hash-map-insert name unit table
+                        base = base-unit-symbol name
+                    in if has base exports then
+                      let key = interface-global base in
+                      units rest exports next
+                        (accum-lent-unit key params lent-opt borrowed)
+                        (accum-non-esc-unit key params non-esc-opt non-escaping)
+                        (add-unit-summary name params lss-doc summaries)
+                        (if base == name then unit : public-units else public-units)
+                    else units rest exports next borrowed non-escaping summaries public-units))))
     other -> Err "malformed runtime object unit")
-  JArrEnd -> Ok table
+  JArrEnd -> Ok (UnitInventory table borrowed non-escaping summaries public-units)
   other -> Err "malformed runtime object units"
 
 -- Sound cross-object borrow-mode indexing over all variants in the object.
@@ -421,16 +442,11 @@ find-at-byte bs index =
     if bytes-get bs index == 64 then Some index else find-at-byte bs (index + 1)
   else None
 
-object-nat-to-u64: Nat -> U64
-object-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
-
 base-unit-symbol: String -> String
 base-unit-symbol sym =
   let bs = string-to-bytes sym in
   case find-at-byte bs 0 of
-    Some at | at <= bytes-len bs -> (case string-from-bytes (bytes-slice bs 0 (object-nat-to-u64 at)) of Some prefix -> prefix; None -> sym)
+    Some at | at <= bytes-len bs -> (case string-from-bytes (bytes-slice bs 0 (nat-to-u64-clamped at)) of Some prefix -> prefix; None -> sym)
     other -> sym
 
 lent-mode-at: List Bool -> Nat -> Bool
@@ -505,25 +521,8 @@ finalize-lent-table keys accums out = case keys of
           None -> out) in
     finalize-lent-table rest accums next
 
-collect-lent-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
-collect-lent-fns rows units-map exports state = case rows of
-  JArr row rest ->
-    let next = (case unit-fields row of
-          (JStr name, _, _, _, _, _, _, _, _, _) ->
-            let base = base-unit-symbol name in
-            if has base exports then
-              (case hash-map-lookup name units-map of
-                Some unit -> accum-lent-unit (interface-global base) (unit.params) (unit.lent) state
-                None -> state)
-            else state
-          other -> state) in
-    collect-lent-fns rest units-map exports next
-  other -> state
-
-index-lent-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String (List Bool)
-index-lent-fns units-doc units-map exports =
-  case collect-lent-fns units-doc units-map exports ([], hash-map-empty) of
-    (keys, accums) -> finalize-lent-table keys accums hash-map-empty
+finish-mask: (List String, HashMap String LentAccum) -> HashMap String (List Bool) -> HashMap String (List Bool)
+finish-mask (keys, accums) out = finalize-lent-table keys accums out
 
 unit-non-escape-at: Option (List Bool) -> Nat -> Bool
 unit-non-escape-at non-esc-opt idx = case non-esc-opt of
@@ -571,26 +570,6 @@ accum-non-esc-unit key params ne-opt state = case state of
             else LentAccum (merge-non-esc-allowed params old-allowed ne-opt 0) (merge-non-esc-seen params old-seen ne-opt 0) in
       (keys, hash-map-insert key entry accums)
 
-collect-non-esc-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> (List String, HashMap String LentAccum) -> (List String, HashMap String LentAccum)
-collect-non-esc-fns rows units-map exports state = case rows of
-  JArr row rest ->
-    let next = (case unit-fields row of
-          (JStr name, _, _, _, _, _, _, _, _, _) ->
-            let base = base-unit-symbol name in
-            if has base exports then
-              (case hash-map-lookup name units-map of
-                Some unit -> accum-non-esc-unit (interface-global base) (unit.params) (unit.non-escape) state
-                None -> state)
-            else state
-          other -> state) in
-    collect-non-esc-fns rest units-map exports next
-  other -> state
-
-index-non-escape-fns: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String (List Bool)
-index-non-escape-fns units-doc units-map exports =
-  case collect-non-esc-fns units-doc units-map exports ([], hash-map-empty) of
-    (keys, accums) -> finalize-lent-table keys accums hash-map-empty
-
 parse-nats: Json -> Option (List Nat)
 parse-nats doc = case doc of
   JArr (JNum n) rest | n >= 0 ->
@@ -604,10 +583,22 @@ parse-lss-targets: Json -> Option (List LssTarget)
 parse-lss-targets doc = case doc of
   JArr (JArr (JStr sym) (JArr (JNum elen) (JArr (JNum ar) JArrEnd))) rest | elen >= 0 && ar >= 0 ->
     (case parse-lss-targets rest of
-      Some more -> Some (LssTarget sym (nat-from-int elen) (nat-from-int ar) : more)
+      Some more -> Some (LssTarget sym (nat-from-int elen) (nat-from-int ar) [] : more)
       None -> None)
   JArrEnd -> Some []
   other -> None
+
+-- Legacy target triples have no projection. Positional rows are
+-- accepted only as a complete vector, one per target in wire order.
+attach-captures: Nat -> List LssTarget -> Json -> Option (List LssTarget)
+attach-captures count targets rows = case (targets, rows) of
+  ([], JArrEnd) -> Some []
+  (target : rest, JArr row more) -> case (parse-nats row, attach-captures count rest more) of
+    (Some slots, Some tail) | list-length slots == target.env-len && target.env-len < target.arity
+        && not (any (\i -> i >= count) slots) ->
+      Some (LssTarget { ..target, capture-params = slots } : tail)
+    _ -> None
+  _ -> None
 
 parse-lss-summary: List Nat -> Json -> Result String (Option LssUnitSummary)
 parse-lss-summary params doc = case doc of
@@ -619,38 +610,22 @@ parse-lss-summary params doc = case doc of
     let cp-opt = case field "called_params" doc of JNull -> Some []; arr -> parse-bools arr in
     case (rc-opt, rp-opt, rt-opt, cp-opt) of
       (Some rc, Some rp, Some rt, Some cp) ->
-        Ok (Some (LssUnitSummary rc rp rt cp))
+        (case field "ret_capture_params" doc of
+          JNull -> Ok (Some (LssUnitSummary rc rp rt cp))
+          rows -> case attach-captures (list-length params) rt rows of
+            Some targets | rc && list-length cp == list-length params -> Ok (Some (LssUnitSummary rc rp targets cp))
+            _ -> Ok None)
       other2 -> Err "malformed runtime object lss summary"
 
-index-lss-summaries: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String LssUnitSummary -> Result String (HashMap String LssUnitSummary)
-index-lss-summaries rows units-map exports acc = case rows of
-  JArr row rest -> (case unit-fields row of
-    (JStr name, _, _, _, _, _, _, _, lss-doc, _) ->
-      let base = base-unit-symbol name in
-      if not (has base exports) then index-lss-summaries rest units-map exports acc
-      else case hash-map-lookup name units-map of
-        None -> index-lss-summaries rest units-map exports acc
-        Some unit -> case parse-lss-summary (unit.params) lss-doc of
-          Err message -> Err message
-          Ok None -> index-lss-summaries rest units-map exports acc
-          Ok (Some sum) ->
-            let acc1 = hash-map-insert name sum (hash-map-insert (interface-global name) sum acc) in
-            index-lss-summaries rest units-map exports acc1
-    other -> index-lss-summaries rest units-map exports acc)
-  other -> Ok acc
-
-collect-exported-units: Json -> HashMap String RuntimeUnit -> HashMap String () -> List RuntimeUnit -> List RuntimeUnit
-collect-exported-units rows units-map exports acc = case rows of
-  JArr row rest -> (case unit-fields row of
-    (JStr name, _, _, _, _, _, _, _, _, _) ->
-      let base = base-unit-symbol name in
-      if base == name && has name exports then
-        (case hash-map-lookup name units-map of
-          Some unit -> collect-exported-units rest units-map exports (unit : acc)
-          None -> collect-exported-units rest units-map exports acc)
-      else collect-exported-units rest units-map exports acc
-    other -> collect-exported-units rest units-map exports acc)
-  other -> acc
+-- Preserve the first summary error, but report it only after checking
+-- every unit and the interface identity, as in the admission protocol.
+add-unit-summary: String -> List Nat -> Json -> Result String (HashMap String LssUnitSummary) -> Result String (HashMap String LssUnitSummary)
+add-unit-summary name params doc current = case current of
+  Err _ -> current
+  Ok acc -> case parse-lss-summary params doc of
+    Err message -> Err message
+    Ok None -> current
+    Ok (Some sum) -> Ok (hash-map-insert name sum (hash-map-insert (interface-global name) sum acc))
 
 family-logical-slot: Nat -> List (Nat, Nat, List Nat) -> Option Nat
 family-logical-slot phys slots =
@@ -694,10 +669,15 @@ collect-lent-methods rows units-map instances families state = case rows of
     collect-lent-methods rest units-map instances families next
   other -> state
 
-index-lent-methods: Json -> HashMap String RuntimeUnit -> HashMap String () -> HashMap String Json -> HashMap String (List Bool)
-index-lent-methods dicts-doc units-map instances families =
-  case collect-lent-methods dicts-doc units-map instances families ([], hash-map-empty) of
-    (keys, accums) -> finalize-lent-table keys accums hash-map-empty
+finish-inventory: UnitInventory -> Json -> RuntimeObject -> Result String RuntimeObject
+finish-inventory (UnitInventory functions borrowed non-escaping summaries public-units) dicts-doc base =
+  case summaries of
+    Err message -> Err message
+    Ok lss ->
+      let methods = collect-lent-methods dicts-doc functions (base.instances) (base.families) ([], hash-map-empty) in
+      Ok (RuntimeObject functions (base.exports) (base.instances) (base.dictionaries) (base.families) (base.constructors)
+        (finish-mask borrowed (base.lent-fns)) (finish-mask methods (base.lent-methods))
+        (finish-mask non-escaping (base.non-escape-fns)) lss public-units)
 -- The first row for a key wins, as in an ordered metadata lookup.
 index-dictionaries: Json -> HashMap String Json
 index-dictionaries rows = merge-dictionaries rows hash-map-empty
@@ -718,136 +698,26 @@ merge-json-objects newer older = case newer of
   JObj key value rest -> JObj key value (merge-json-objects rest older)
   other -> older
 
--- Incrementally extend a pre-loaded `RuntimeObject` (e.g. the pinned base
--- library) with topologically ordered module `(LoadedInterface, delta)` layers
--- in O(|delta|) time, avoiding re-decoding all ~20k base units per module.
-extend-runtime-object: RuntimeObject -> List (LoadedInterface, Json) -> Result String RuntimeObject
-extend-runtime-object base layers = case layers of
-  [] -> Ok base
-  (iface, delta) : rest ->
-    let
-      exports1 = exported-symbols [iface] (base.exports)
-      instances1 = exported-instances [iface] (base.instances)
-      units-doc = field "units" delta
-      dicts-doc = field "dictionaries" delta
-      families1 = merge-families (field "method_families" delta) (base.families)
-      dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
-      ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
-    in case units units-doc (base.units) of
-      Err message -> Err message
-      Ok units1 ->
-        let
-          lent-fns1 = case collect-lent-fns units-doc units1 exports1 ([], hash-map-empty) of
-            (keys, accums) -> finalize-lent-table keys accums (base.lent-fns)
-          lent-methods1 = case collect-lent-methods dicts-doc units1 instances1 families1 ([], hash-map-empty) of
-            (keys, accums) -> finalize-lent-table keys accums (base.lent-methods)
-          non-esc1 = case collect-non-esc-fns units-doc units1 exports1 ([], hash-map-empty) of
-            (keys, accums) -> finalize-lent-table keys accums (base.non-escape-fns)
-          exp-units1 = collect-exported-units units-doc units1 exports1 (base.exported-unit-list)
-        in case index-lss-summaries units-doc units1 exports1 (base.lss-summaries) of
-          Err message -> Err message
-          Ok lss1 ->
-            extend-runtime-object
-              (RuntimeObject units1 exports1 instances1 dicts1 families1 ctors1 lent-fns1 lent-methods1 non-esc1 lss1 exp-units1)
-              rest
--- The contracts the object carries, as the documents it already parsed:
--- canonicalising each one and parsing it back derived nothing the document
--- does not state, and the load derives its identity from the document
--- itself (`load-interface-from-document`).
-interface-files: Json -> Result String (List (String, String, Json))
-interface-files doc = case doc of
-  JArr row rest -> (case (field "module" row, field "iface_hash" row, field "interface" row) of
-    (JStr name, JStr hash, JObj key value tail) -> (case interface-files rest of
-      Err message -> Err message
-      Ok more -> Ok ((name, hash, field "interface" row) : more))
-    other -> Err "malformed object interface closure")
-  JArrEnd -> Ok []
-  other -> Err "missing object interface closure"
--- A C import has no implementation in the Cinch provider object. Permit
--- separately admitted foreign-only contracts, including facade aliases,
--- while retaining exact object identities for every represented module.
--- This only classifies physical dependencies: Infer independently checks
--- the defining foreign scheme, effects and complete ABI before any call.
-foreign-symbol-row: String -> String -> Json -> Bool
-foreign-symbol-row symbol owner rows = case rows of
-  JArr row rest -> (case (field "symbol" row, field "kind" row, field "abi" row, field "external" row) of
-    (JStr name, JStr direction, JStr abi, JStr external) ->
-      (symbol == owner <> "." <> name && direction == "import" && abi == "ccall" && string-length external > 0) || foreign-symbol-row symbol owner rest
-    other -> foreign-symbol-row symbol owner rest)
-  other -> False
-foreign-symbol: String -> List LoadedInterface -> Bool
-foreign-symbol symbol interfaces = any (\first -> foreign-symbol-row symbol ((first: LoadedInterface).name) (field "foreign" (field "exports" (first.doc)))) interfaces
-foreign-values-only: Json -> List LoadedInterface -> Bool
-foreign-values-only rows interfaces = case rows of
-  JArr row rest -> (case (field "symbol" row, field "resolved" row, field "total_body" row) of
-    (JStr symbol, JNull, JNull) -> foreign-symbol symbol interfaces && foreign-values-only rest interfaces
-    other -> False)
-  JArrEnd -> True
-  other -> False
-opaque-types-only: Json -> Bool
-opaque-types-only rows = case rows of
-  JArr row rest -> (case (field "kind" row, field "ctors" row, field "fields" row, field "refinement" row) of
-    (JStr kind, JArrEnd, JArrEnd, JNull) -> kind == "opaque" && opaque-types-only rest
-    other -> False)
-  JArrEnd -> True
-  other -> False
-foreign-interface-only: LoadedInterface -> List LoadedInterface -> Bool
-foreign-interface-only wanted interfaces = let exports = field "exports" (wanted.doc) in
-  case (field "instances" exports, field "signatures" exports) of
-    (JArrEnd, JArrEnd) -> opaque-types-only (field "types" exports) && foreign-values-only (field "values" exports) interfaces
-    other -> False
--- | Ignore only the local alias spelling when comparing an exact represented value contract.
-scalar-reexport-contract: Json -> Json
-scalar-reexport-contract row = case row of
-  JObj key value rest -> if key == "name" then scalar-reexport-contract rest
-    else JObj key value (scalar-reexport-contract rest)
-  other -> other
--- | Find a pure supported scalar declaration under its exact represented defining identity.
-scalar-reexport-foreign: String -> Json -> String -> Json -> Bool
-scalar-reexport-foreign identity value owner rows = case rows of
-  JArr row rest -> (case (field "symbol" row, field "kind" row, field "abi" row, field "effects" row, field "type" row, field "external" row) of
-    (JStr local, JStr category, JStr abi, JStr effects, JStr actual, JStr opcode) ->
-      (identity == owner <> "." <> local && category == "intrinsic" && abi == "ccall" && effects == ""
-        && scalar-interface-contract-matches value row && (case scalar-intrinsic opcode of Some operation -> True; None -> False))
-        || scalar-reexport-foreign identity value owner rest
-    other -> scalar-reexport-foreign identity value owner rest)
-  other -> False
--- | Match every non-name field against an actual value in the same represented defining module.
-scalar-reexport-row: Json -> LoadedInterface -> Json -> Bool
-scalar-reexport-row wanted defining rows = case rows of
-  JArr row rest ->
-    (case (field "symbol" row, field "scheme" row, field "resolved" row, field "total_body" row) of
-      (JStr identity, JStr scheme, JObj key value tail, JNull) ->
-        bytes-compare (canonical-bytes (scalar-reexport-contract wanted)) (canonical-bytes (scalar-reexport-contract row)) == 0
-          && scalar-reexport-foreign identity row (defining.name) (field "foreign" (field "exports" (defining.doc)))
-      other -> False) || scalar-reexport-row wanted defining rest
-  other -> False
--- | Resolve a scalar alias only through the provider's already checked interface inventory.
-scalar-reexport-value: Json -> List LoadedInterface -> Bool
-scalar-reexport-value wanted represented = any (\defining -> scalar-reexport-row wanted defining (field "values" (field "exports" ((defining: LoadedInterface).doc)))) represented
--- | Require exact represented contracts for every scalar exported by a code-free facade.
-scalar-reexport-values: Json -> List LoadedInterface -> Bool
-scalar-reexport-values rows represented = case rows of
-  JArr row rest -> scalar-reexport-value row represented && scalar-reexport-values rest represented
-  JArrEnd -> True
-  other -> False
--- | Admit only implementation-free scalar aliases; ordinary values and new defining contracts still require an object.
-scalar-reexport-only: LoadedInterface -> List LoadedInterface -> Bool
-scalar-reexport-only wanted represented = let doc = wanted.doc in let exports = field "exports" doc in
-  case (field "types" exports, field "instances" exports, field "signatures" exports, field "foreign" exports, field "units" doc) of
-    (JArrEnd, JArrEnd, JArrEnd, JArrEnd, JArrEnd) -> scalar-reexport-values (field "values" exports) represented
-    other -> False
--- | Preserve represented module hashes and separately classify code-free external aliases.
-matching-interfaces: List LoadedInterface -> List LoadedInterface -> Bool
-matching-interfaces wanted actual =
-  matching-interface-list wanted (index-object-interfaces (reverse actual) hash-map-empty) wanted actual
-index-object-interfaces: List LoadedInterface -> HashMap String LoadedInterface -> HashMap String LoadedInterface
-index-object-interfaces actual indexed = foldl (\acc first -> hash-map-insert ((first: LoadedInterface).name) first acc) indexed actual
-matching-interface-list: List LoadedInterface -> HashMap String LoadedInterface -> List LoadedInterface -> List LoadedInterface -> Bool
-matching-interface-list remaining indexed wanted actual =
-  all (\first -> case hash-map-lookup ((first: LoadedInterface).name) indexed of
-    Some represented -> first.hash == represented.hash
-    None -> foreign-interface-only first wanted || scalar-reexport-only first actual) remaining
+-- Apply one delta in dependency order. The worker retains the resulting
+-- persistent indexes for the next request sharing this exact prefix.
+extend-runtime-object: RuntimeObject -> LoadedInterface -> Json -> Result String RuntimeObject
+extend-runtime-object base iface delta =
+  let
+    exports1 = exported-symbols [iface] (base.exports)
+    instances1 = exported-instances [iface] (base.instances)
+    units-doc = field "units" delta
+    dicts-doc = field "dictionaries" delta
+    families1 = merge-families (field "method_families" delta) (base.families)
+    dicts1 = merge-dictionaries dicts-doc (base.dictionaries)
+    ctors1 = merge-json-objects (field "constructors" delta) (base.constructors)
+  in case units units-doc exports1 (base.units) ([], hash-map-empty) ([], hash-map-empty)
+            (Ok (base.lss-summaries)) (base.exported-unit-list) of
+    Err message -> Err message
+    Ok inventory ->
+      let updated = RuntimeObject { ..base, exports = exports1, instances = instances1,
+            dictionaries = dicts1, families = families1, constructors = ctors1 } in
+      finish-inventory inventory dicts-doc updated
+
 exported-symbols: List LoadedInterface -> HashMap String () -> HashMap String ()
 exported-symbols interfaces symbols = foldl (\acc first -> type-ctor-symbols (field "types" (field "exports" ((first: LoadedInterface).doc))) (value-symbols (first.values) acc)) symbols interfaces
 type-ctor-symbols: Json -> HashMap String () -> HashMap String ()
@@ -862,391 +732,30 @@ ctor-row-symbols rows symbols = case rows of
   other -> symbols
 value-symbols: List ImportedValue -> HashMap String () -> HashMap String ()
 value-symbols values symbols = foldl (\acc first -> hash-map-insert ((first: ImportedValue).symbol) () acc) symbols values
--- The runtime object a manifest document states. The caller parses the
--- manifest once and passes the document on, because the same bytes are also
--- the artifact it returns: parsing them a second time to recover them was
--- one whole manifest parse per compile.
-parse-runtime-object: String -> List LoadedInterface -> Bytes -> Json -> Result String RuntimeObject
-parse-runtime-object = parse-runtime-object-mode True
-parse-runtime-object-mode: Bool -> String -> List LoadedInterface -> Bytes -> Json -> Result String RuntimeObject
-parse-runtime-object-mode reclaim expected-triple interfaces code doc = parse-runtime-object-contracts reclaim expected-triple interfaces code doc EmbeddedContracts
-data ObjectContracts
-  | EmbeddedContracts: ObjectContracts
-  | CarvedContracts: ValidatedInterfaces -> Bytes -> List (Nat, Nat, Nat) -> ObjectContracts
-  | ReferencedContracts: ValidatedInterfaces -> ObjectContracts
-parse-runtime-object-contracts: Bool -> String -> List LoadedInterface -> Bytes -> Json -> ObjectContracts -> Result String RuntimeObject
-parse-runtime-object-contracts reclaim expected-triple interfaces code doc contracts =
-  if not (case (field "schema" doc, field "runtime_abi" doc, field "word_size" doc, field "endian" doc, field "reclaim" doc, field "target" doc, field "self_describing" doc) of
-    (JNum 1, JNum actual-abi, JNum bits, JStr endian, JBool counted, JStr actual, JBool True) -> counted == reclaim && actual-abi == runtime-abi-int && expected-triple == actual
-      && (case profile-of-triple actual of
-        Ok profile -> endian == profile.endian && bits == nat-to-int (profile.word-size)
-        Err message -> False)
-    other -> False) then Err "runtime object target, ownership or block ABI mismatch" else
-    (case field "object_content_hash" doc of
-      JStr hash -> if hash /= fnv-source-hash code then Err "runtime object code identity mismatch" else
-        (let units-doc = field "units" doc in
-         let dicts-doc = field "dictionaries" doc in
-         case (units units-doc hash-map-empty, object-contracts-match interfaces doc contracts) of
-          (Ok functions, Ok matches) ->
-            if matches then
-              let exports = exported-symbols interfaces hash-map-empty
-                  instances = exported-instances interfaces hash-map-empty
-                  families = index-families (field "method_families" doc)
-                  lent-fns = index-lent-fns units-doc functions exports
-                  lent-methods = index-lent-methods dicts-doc functions instances families
-                  non-esc-fns = index-non-escape-fns units-doc functions exports
-              in case index-lss-summaries units-doc functions exports hash-map-empty of
-                Err message -> Err message
-                Ok lss-sums ->
-                  let exp-units = collect-exported-units units-doc functions exports [] in
-                  Ok (RuntimeObject functions exports instances (index-dictionaries dicts-doc) families (field "constructors" doc) lent-fns lent-methods non-esc-fns lss-sums exp-units)
-            else Err "runtime object checked interface identity mismatch"
-          (Err message, other-files) -> Err message
-          (other-units, Err message) -> Err message)
-      other -> Err "runtime object has no code identity")
 
--- Exact membership and bytes give the same closed interface set, including
--- its dependency, nominal and body checks, regardless of the row order.
-object-contracts-match: List LoadedInterface -> Json -> ObjectContracts -> Result String Bool
-object-contracts-match interfaces doc contracts = case contracts of
-  EmbeddedContracts -> (case interface-files (field "interfaces" doc) of
-    Err message -> Err message
-    Ok files -> (case load-object-interfaces-with-known interfaces files of
-      Err message -> Err message
-      Ok checked -> Ok (matching-interfaces interfaces checked)))
-  CarvedContracts validated src spans -> (case interface-sources src (field "interfaces" doc) 0 spans of
-    Err message -> Err message
-    Ok sources -> if validated-interface-sources-match validated sources then Ok True
-      else (case load-object-interface-sources interfaces sources of
-        Err message -> Err message
-        Ok checked -> Ok (matching-interfaces interfaces checked)))
-  ReferencedContracts validated -> (case field "interfaces" doc of
-    JNull -> (case referenced-interface-rows (field "interface_refs" doc) (field "private_interfaces" doc) of
-      Err message -> Err message
-      Ok refs -> if validated-interface-references-match validated refs then Ok True
-        else (case load-referenced-object-interfaces validated refs of
-          Some actual -> Ok (matching-interfaces interfaces actual)
-          None -> Ok False))
-    other -> Err "runtime object contains both interface references and embedded public contracts")
+-- Materialize the ABI tables after the admission layer has checked the
+-- target, code identity and producer contracts. Propagate both errors
+-- in the same order as the unit decoder.
+runtime-inventory: List LoadedInterface -> Json -> Result String Bool -> Result String RuntimeObject
+runtime-inventory interfaces doc matched =
+  (let units-doc = field "units" doc in
+   let dicts-doc = field "dictionaries" doc in
+   let exports = exported-symbols interfaces hash-map-empty in
+   case (units units-doc exports hash-map-empty ([], hash-map-empty) ([], hash-map-empty) (Ok hash-map-empty) [], matched) of
+    (Ok inventory, Ok matches) ->
+      if matches then
+        let instances = exported-instances interfaces hash-map-empty
+            families = index-families (field "method_families" doc)
+            base = RuntimeObject hash-map-empty exports instances (index-dictionaries dicts-doc) families (field "constructors" doc)
+              hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
+        in finish-inventory inventory dicts-doc base
+      else Err "runtime object checked interface identity mismatch"
+    (Err message, other-files) -> Err message
+    (other-units, Err message) -> Err message)
 
-referenced-interface-rows: Json -> Json -> Result String (List (String, String, Option Json))
-referenced-interface-rows refs private = case private of
-  JNull -> read-interface-references refs None
-  other -> (case interface-files private of
-    Ok [] -> read-interface-references refs None
-    Ok [entry] -> read-interface-references refs (Some entry)
-    Err message -> Err message
-    other -> Err "runtime object has multiple private interface contracts")
-
-read-interface-references: Json -> Option (String, String, Json) -> Result String (List (String, String, Option Json))
-read-interface-references refs private = case refs of
-  JArr row rest -> (case (field "module" row, field "iface_hash" row, field "interface" row) of
-    (JStr name, JStr hash, JNull) -> (case private of
-      Some (owner, identity, doc) | (name == owner) ->
-        if hash == identity then prepend-interface-reference name hash (Some doc) (read-interface-references rest None)
-        else Err "runtime object private interface identity mismatch"
-      other -> prepend-interface-reference name hash None (read-interface-references rest private))
-    other -> Err "malformed runtime object interface reference")
-  JArrEnd -> (case private of None -> Ok []; other -> Err "runtime object private interface has no reference")
-  other -> Err "missing runtime object interface references"
-
-prepend-interface-reference: String -> String -> Option Json -> Result String (List (String, String, Option Json)) -> Result String (List (String, String, Option Json))
-prepend-interface-reference name hash doc rest = case rest of
-  Err message -> Err message
-  Ok refs -> Ok ((name, hash, doc) : refs)
--- Each row of a carved manifest with the bytes of the contract it held.
--- A row and a span belong together by the row's position, so a row whose
--- contract was not carved (it was not an object) is a mismatch here and
--- the caller reads the manifest whole.
-interface-sources: Bytes -> Json -> Nat -> List (Nat, Nat, Nat) -> Result String (List (String, String, Bytes))
-interface-sources src rows ordinal spans = case rows of
-  JArr row rest -> (case (field "module" row, field "iface_hash" row, field "interface" row, spans) of
-    (JStr name, JStr hash, JNull, (at, start, end) : more) | at == ordinal && end <= bytes-len src ->
-      (case interface-sources src rest (ordinal + 1) more of
-        Err message -> Err message
-        Ok others -> Ok ((name, hash, bytes-slice src (object-nat-to-u64 start) (object-nat-to-u64 end)) : others))
-    other -> Err "carved contract does not match its row")
-  JArrEnd -> (case spans of [] -> Ok []; other -> Err "carved contract has no row")
-  other -> Err "missing object interface closure"
-
--- The manifest embeds, beside each interface's hash, the whole interface
--- document: four fifths of its bytes, and for a client compile they are
--- the bytes of the files its own manifest named, already read and parsed.
--- A client therefore reads the manifest in two parts. `carve-contracts`
--- walks the bytes, finds each row's embedded contract, and yields the
--- manifest with `null` in its place and the contract's span. The reduced
--- manifest is parsed as ever, and each span goes to
--- `cinch/load.read-known-source`, which takes the interface already
--- loaded when the bytes are the same and parses the span when they are
--- not.
---
--- The walk decides nothing about validity. It finds where values end
--- (`Text.Json.json-value-end`) and gives up on anything it does not
--- expect, and a client that cannot carve, or whose carved read fails for
--- any reason, reads the manifest whole: every refusal comes from the path
--- that has always produced it. A carved read that succeeds accepted the
--- same document, because the reduced manifest and every span parsed, or
--- were bytes that had, and a value in place of `null` is the original.
-data Carved = {
-  pieces: BytesBuilder,
-  copied: Nat,
-  spans: List (Nat, Nat, Nat),
-}
--- The byte at an offset, or 256 past the end.
 byte-at: Bytes -> Nat -> Nat
 byte-at src i = if i < bytes-len src then bytes-get src i else 256
 #[diverges]
-spells: Bytes -> Nat -> Bytes -> Nat -> Bool
-spells src at word i = if i < bytes-len word then byte-at src (at + i) == bytes-get word i && spells src at word (i + 1) else True
--- Whether the quoted key at `at`, ending before `end`, is `word`.
-key-spells: Bytes -> Nat -> Nat -> Bytes -> Bool
-key-spells src at end word = end == at + bytes-len word && spells src at word 0
--- The offset of the bracket that opens the top-level `interfaces` member, or 0.
-contract-table: Bytes -> Nat
-contract-table src = let open = json-space-end src 0 in
-  if byte-at src open == 123 then contract-table-from src (json-space-end src (open + 1)) (string-to-bytes "\"interfaces\"") else 0
-#[diverges]
-contract-table-from: Bytes -> Nat -> Bytes -> Nat
-contract-table-from src at word =
-  if byte-at src at == 34 then
-    let key-end = json-value-end src at
-        colon = json-space-end src key-end
-    in if key-end == 0 || byte-at src colon /= 58 then 0 else
-      let value = json-space-end src (colon + 1) in
-      if key-spells src at key-end word then (if byte-at src value == 91 then value else 0)
-      else let after = json-value-end src value in
-        let next = json-space-end src after in
-        if after == 0 || byte-at src next /= 44 then 0 else contract-table-from src (json-space-end src (next + 1)) word
-  else 0
--- From an element's first byte to the offset after the table's closing
--- bracket, or 0.
-#[diverges]
-carve-rows: Bytes -> Nat -> Nat -> Bytes -> (String -> Bytes -> Nat -> Option Nat) -> Carved -> (Nat, Carved)
-carve-rows src at ordinal word known carved =
-  case (if byte-at src at == 123 then carve-row src (json-space-end src (at + 1)) ordinal word known "" carved else (json-value-end src at, carved)) of
-    (after, next) -> if after == 0 then (0, next) else
-      let close = json-space-end src after in
-      if byte-at src close == 44 then carve-rows src (json-space-end src (close + 1)) (ordinal + 1) word known next
-      else if byte-at src close == 93 then (close + 1, next)
-      else (0, next)
--- From a member's opening quotation mark to the offset after the row's
--- closing brace, or 0.
-#[diverges]
-carve-row: Bytes -> Nat -> Nat -> Bytes -> (String -> Bytes -> Nat -> Option Nat) -> String -> Carved -> (Nat, Carved)
-carve-row src at ordinal word known hint carved =
-  if byte-at src at == 125 then (at + 1, carved)
-  else if byte-at src at == 34 then
-    let key-end = json-value-end src at
-        colon = json-space-end src key-end
-    in if key-end == 0 || byte-at src colon /= 58 then (0, carved) else
-      let value = json-space-end src (colon + 1) in
-      let is-contract = key-spells src at key-end word && byte-at src value == 123 in
-      let after = if is-contract then (case known hint src value of Some end -> end; None -> json-value-end src value) else json-value-end src value in
-      if after == 0 then (0, carved) else
-        let next = if is-contract then carve-span src value after ordinal carved else carved
-            close = json-space-end src after
-        in if byte-at src close == 44 then
-          let hash = if key-spells src at key-end (string-to-bytes "\"iface_hash\"") then literal-contract-hash src value after else hint in
-          carve-row src (json-space-end src (close + 1)) ordinal word known hash next
-        else if byte-at src close == 125 then (close + 1, next)
-        else (0, next)
-  else (0, carved)
--- An escaped or otherwise unusual spelling simply misses the index.
--- The reduced manifest parser still checks the complete row.
-literal-contract-hash: Bytes -> Nat -> Nat -> String
-literal-contract-hash src start end =
-  if end <= bytes-len src && start + 1 < end && byte-at src start == 34 && byte-at src (end - 1) == 34 then
-    case string-from-bytes (bytes-slice src (object-nat-to-u64 (start + 1)) (object-nat-to-u64 (end - 1))) of Some hash -> hash; None -> ""
-  else ""
-
-nat-to-i64-clamped: Nat -> I64
-nat-to-i64-clamped n = if n <= 9223372036854775807 then nat-to-i64 n else 0
-
-carve-span: Bytes -> Nat -> Nat -> Nat -> Carved -> Carved
-carve-span src value after ordinal carved = case carved of
-  Carved pieces copied spans ->
-    if value <= bytes-len src then
-      let off = nat-to-i64-clamped copied
-          len = if copied <= value then nat-to-i64-clamped (value - copied) else 0
-          p1 = bb-push-bytes-slice pieces src off len
-          p2 = bb-push-u8 (bb-push-u8 (bb-push-u8 (bb-push-u8 p1 110) 117) 108) 108
-      in Carved p2 after ((ordinal, value, after) : spans)
-    else carved
-carve-contracts: ValidatedInterfaces -> Bytes -> Option (Bytes, List (Nat, Nat, Nat))
-carve-contracts validated src = let table = contract-table src in
-  if table == 0 then None else
-    (case carve-rows src (json-space-end src (table + 1)) 0 (string-to-bytes "\"interface\"") (known-contract-end validated) (Carved (bb-with-capacity 4096) 0 []) of
-      (after, Carved pieces copied spans) -> if after == 0 then None else
-        (case spans of
-          [] -> None
-          other -> let end = bytes-len src in
-            if end <= bytes-len src then
-              let off = nat-to-i64-clamped copied
-                  len = if copied <= end then nat-to-i64-clamped (end - copied) else 0
-              in Some (bb-finish (bb-push-bytes-slice pieces src off len), reverse spans)
-            else None))
-
--- The build driver supplies cryptographic identities for both artifacts.
--- Paths remain individual words; no shell expansion participates in loading.
-read-runtime-object: forall r. (seq: ResultSequencing String) => List LoadedInterface -> String -> [IO r] Result String RuntimeObject
-read-runtime-object interfaces path = do
-  loaded <- read-runtime-object-document interfaces path
-  case loaded of
-    (provider, _, _, _) -> Ok provider
-
--- Keep the manifest and object bytes from the same authenticated read.
--- Object production must not reopen unchecked metadata after admission.
-read-runtime-object-document: forall r. List LoadedInterface -> String -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-read-runtime-object-document = read-runtime-object-mode True
-read-runtime-object-mode: forall r. (seq: ResultSequencing String) => Bool -> List LoadedInterface -> String -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-read-runtime-object-mode reclaim interfaces path = do
-  configuration <- read-runtime-object-config path
-  admit-runtime-object-mode reclaim interfaces configuration
-
--- A client compile's read. The manifest it returns has `null` for each
--- embedded contract when the read was carved, which is all a client asks
--- of it (its target). A library build, which writes the closure back out,
--- uses `read-runtime-object-document`.
-read-runtime-object-client-mode: forall r. (seq: ResultSequencing String) => Bool -> ValidatedInterfaces -> String -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-read-runtime-object-client-mode reclaim interfaces path = do
-  configuration <- read-runtime-object-config path
-  admit-runtime-object-client-mode reclaim interfaces configuration
-
--- Object publication needs the original rows, including the private root.
-read-runtime-object-publication: forall r. (seq: ResultSequencing String) => ValidatedInterfaces -> String -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-read-runtime-object-publication validated path = do
-  configuration <- read-runtime-object-config path
-  admit-runtime-object-artifacts (Some validated) False True validated.interfaces-members configuration
-
-data RuntimeObjectConfig = {
-  triple: String,
-  object-file: String,
-  object-metadata-file: String,
-  object-hash: String,
-  metadata-hash: String,
-  runtime-file: Option String,
-}
-runtime-object-input-files: RuntimeObjectConfig -> List String
-runtime-object-input-files configuration = [configuration.object-file, configuration.object-metadata-file] <> (case configuration.runtime-file of Some file -> [file]; None -> [])
-read-runtime-object-config: forall r. String -> [IO r] Result String RuntimeObjectConfig
-read-runtime-object-config path = case fs-read (path-from-string path) of
-  Err error -> Err "cannot read runtime object configuration"
-  Ok bytes -> case parse-json path bytes of
-    Parsed doc [] -> (case (field "schema" doc, field "target" doc, field "object" doc, field "metadata" doc, field "object_sha256" doc, field "metadata_sha256" doc) of
-      (JNum 1, JStr expected-triple, JStr object-file, JStr metadata-file, JStr object-hash, JStr metadata-hash) ->
-        Ok (RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash (case field "runtime_archive" doc of JStr file -> Some file; other -> None))
-      other -> Err "malformed runtime object configuration")
-    other -> Err "runtime object configuration is not valid JSON"
-
-read-object-runtime-artifact: forall r. TargetProfile -> RuntimeObjectConfig -> [IO r] Option SelectedRuntimeArtifact
-read-object-runtime-artifact profile configuration = case configuration.runtime-file of
-  Some file -> read-selected-runtime-artifact profile file
-  None -> None
-
--- Bind the receipt lookup and, on a miss, admission to the same verified
--- bytes. The source archive can be atomically replaced after this read.
-data PackedClient = {
-  triple: String,
-  file: String,
-  object-hash: String,
-  package-hash: String,
-  client-code: Bytes,
-  package: Bytes,
-
-}
-read-packed-client: forall r. RuntimeObjectConfig -> [IO r] Result String PackedClient
-read-packed-client configuration = case configuration of
-  RuntimeObjectConfig triple object-file package-file object-hash package-hash runtime-file ->
-    case read-package-source package-file of
-      Err message -> Err ("bootstrap.interfaces: " <> message)
-      Ok package -> case fs-read (path-from-string object-file) of
-        Err error -> Err "bootstrap.object: cannot read runtime object artifacts"
-        Ok code -> if sha256-hex package == package-hash && sha256-hex code == object-hash then
-          Ok (PackedClient triple object-file object-hash package-hash code package)
-          else Err "bootstrap.object: runtime object artifact digest mismatch"
-
-packed-client-key: PackedClient -> (String, String, String)
-packed-client-key packed = (packed.triple, packed.object-hash, packed.package-hash)
-
-admit-packed-client: forall r. PackedClient -> Bool -> [IO r] Result String (ValidatedInterfaces, RuntimeObject, Json)
-admit-packed-client packed reclaim = case packed of
-  PackedClient triple file object-hash package-hash code package ->
-    case decode-package-snapshot package of
-      Err message -> Err ("bootstrap.interfaces: " <> message)
-      Ok (rows, package-snapshot) -> case load-validated-package-contracts rows of
-        Err message -> Err ("bootstrap.interfaces: " <> message)
-        Ok checked -> case authenticated-snapshot-abi package-hash package-snapshot of
-          Err message -> Err ("bootstrap.object: " <> message)
-          Ok artifact -> case parse-runtime-abi (Some checked) reclaim triple (checked.interfaces-members) file code artifact of
-            Err message -> Err ("bootstrap.object: " <> message)
-            Ok (provider, document, path, bytes) -> Ok (checked, provider, document)
-
-admit-runtime-object: forall r. List LoadedInterface -> RuntimeObjectConfig -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-admit-runtime-object = admit-runtime-object-mode True
-admit-runtime-object-mode: forall r. Bool -> List LoadedInterface -> RuntimeObjectConfig -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-admit-runtime-object-mode reclaim interfaces configuration = admit-runtime-object-artifacts None False reclaim interfaces configuration
-
-admit-runtime-object-artifacts: forall r. Option ValidatedInterfaces -> Bool -> Bool -> List LoadedInterface -> RuntimeObjectConfig -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-admit-runtime-object-artifacts validated carve reclaim interfaces configuration = case configuration of
-  RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash runtime-file ->
-    (case (fs-read (path-from-string object-file), fs-read (path-from-string metadata-file)) of
-      (Ok code, Ok metadata) -> if sha256-hex code == object-hash && sha256-hex metadata == metadata-hash then
-        parse-runtime-object-bytes validated carve reclaim expected-triple interfaces object-file metadata-file code metadata
-        else Err "runtime object artifact digest mismatch"
-      other -> Err "cannot read runtime object artifacts")
-
-parse-runtime-object-bytes: forall r. Option ValidatedInterfaces -> Bool -> Bool -> String -> List LoadedInterface -> String -> String -> Bytes -> Bytes -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-parse-runtime-object-bytes validated carve reclaim expected-triple interfaces object-file metadata-file code metadata =
-  case packaged-abi metadata of
-    Err message -> Err message
-    Ok (Some artifact) -> parse-runtime-abi validated reclaim expected-triple interfaces object-file code artifact
-    Ok None -> (case validated of
-      Some checked | carve -> (case admit-carved reclaim expected-triple checked code metadata-file metadata of
-        Some (provider, artifact) -> Ok (provider, artifact, object-file, code)
-        None -> parse-runtime-abi-json validated reclaim expected-triple interfaces object-file metadata-file code metadata)
-      other -> parse-runtime-abi-json validated reclaim expected-triple interfaces object-file metadata-file code metadata)
-
-parse-runtime-abi-json: Option ValidatedInterfaces -> Bool -> String -> List LoadedInterface -> String -> String -> Bytes -> Bytes -> Result String (RuntimeObject, Json, String, Bytes)
-parse-runtime-abi-json validated reclaim expected-triple interfaces object-file metadata-file code abi =
-  case parse-json metadata-file abi of
-    Parsed artifact [] -> parse-runtime-abi validated reclaim expected-triple interfaces object-file code artifact
-    other -> Err "runtime object manifest is not valid JSON"
-
-parse-runtime-abi: Option ValidatedInterfaces -> Bool -> String -> List LoadedInterface -> String -> Bytes -> Json -> Result String (RuntimeObject, Json, String, Bytes)
-parse-runtime-abi validated reclaim expected-triple interfaces object-file code artifact =
-  case (field "interface_refs" artifact, validated) of
-    (JNull, other) -> parsed-runtime-interface reclaim expected-triple interfaces object-file code artifact EmbeddedContracts
-    (refs, Some checked) -> parsed-runtime-interface reclaim expected-triple interfaces object-file code artifact (ReferencedContracts checked)
-    other -> Err "runtime object interface references require a checked interface set"
-
-parsed-runtime-interface: (seq: ResultSequencing String) => Bool -> String -> List LoadedInterface -> String -> Bytes -> Json -> ObjectContracts -> Result String (RuntimeObject, Json, String, Bytes)
-parsed-runtime-interface reclaim triple interfaces object-file code artifact contracts = do
-  provider <- parse-runtime-object-contracts reclaim triple interfaces code artifact contracts
-  Ok (provider, artifact, object-file, code)
-
-admit-runtime-object-client-mode: forall r. Bool -> ValidatedInterfaces -> RuntimeObjectConfig -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-admit-runtime-object-client-mode reclaim validated configuration =
-  admit-runtime-object-artifacts (Some validated) True reclaim (validated.interfaces-members) configuration
-
-admit-runtime-object-package-client: forall r. Bool -> ValidatedInterfaces -> RuntimeObjectConfig -> PackageSnapshot -> [IO r] Result String (RuntimeObject, Json, String, Bytes)
-admit-runtime-object-package-client reclaim validated configuration package-snapshot = case configuration of
-  RuntimeObjectConfig expected-triple object-file metadata-file object-hash metadata-hash runtime-file ->
-    (case fs-read (path-from-string object-file) of
-      Err error -> Err "cannot read runtime object artifacts"
-      Ok code -> if sha256-hex code /= object-hash then Err "runtime object artifact digest mismatch" else
-        (case authenticated-snapshot-abi metadata-hash package-snapshot of
-          Err message -> Err message
-          Ok artifact -> parse-runtime-abi (Some validated) reclaim expected-triple
-            (validated.interfaces-members) object-file code artifact))
--- The carved read, or `None` for the whole one.
-admit-carved: Bool -> String -> ValidatedInterfaces -> Bytes -> String -> Bytes -> Option (RuntimeObject, Json)
-admit-carved reclaim expected-triple validated code metadata-file metadata = case carve-contracts validated metadata of
-  None -> None
-  Some (reduced, spans) -> (case parse-json metadata-file reduced of
-    Parsed artifact [] -> (case parse-runtime-object-contracts reclaim expected-triple (validated.interfaces-members) code artifact (CarvedContracts validated metadata spans) of
-      Ok provider -> Some (provider, artifact)
-      Err message -> None)
-    other -> None)
 
 -- Encode every UTF-8 byte, so source operators and non-ASCII names cannot
 -- become LLVM syntax. No platform-specific alias spellings are assumed.

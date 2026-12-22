@@ -61,7 +61,7 @@ fn cycle_paths(body: &str, before_operation: bool) -> Option<Vec<&str>> {
             let lines = blocks.get_mut(label)?;
             if lines
                 .iter()
-                .any(|line| symbol(line) == Some("cinch.runtime.evLookup"))
+                .any(|line| matches!(symbol(line), Some("cinch.runtime.evLookup" | "cinch_ev_lookup")))
             {
                 lines.clear();
             } else {
@@ -332,6 +332,7 @@ fn check_against_manual(
 // callee back to a vtable load. An ordinary callback is still forbidden.
 fn direct_callbacks(body: &str) -> bool {
     let mut handler_values = BTreeSet::new();
+    let mut handler_ptrs = BTreeSet::new();
     let mut slots = BTreeSet::new();
     for line in body.lines().map(str::trim) {
         // The seed spills the vtable entry to a local slot. Trace only
@@ -351,6 +352,19 @@ fn direct_callbacks(body: &str) -> bool {
         if let Some((result, slot)) = line.split_once(" = load i64, ptr ") {
             if slots.contains(slot) {
                 handler_values.insert(result);
+            }
+        }
+        // The seed can tail-call the second application of a handler.
+        // Its first argument is the closure pointer from the vtable path.
+        if let Some((ptr, cast)) = line.split_once(" = inttoptr i64 ") {
+            if cast.strip_suffix(" to ptr").is_some_and(|v| handler_values.contains(v)) {
+                handler_ptrs.insert(ptr);
+            }
+        }
+        if let Some((_, call)) = line.split_once(" = musttail call tailcc i64 %") {
+            let closure = call.split_once("(ptr ").and_then(|(_, args)| args.split(',').next());
+            if closure.is_some_and(|ptr| handler_ptrs.contains(ptr)) {
+                continue;
             }
         }
         if !line.contains("call ") {
@@ -383,6 +397,12 @@ fn handler_dispatch_does_not_mask_indirect_callbacks() {
                     %partial = call i64 @__apply(i64 %h, i64 1, ptr %a)\n\
                     %r = call i64 @__apply(i64 %partial, i64 1, ptr %b)";
     assert!(direct_callbacks(dispatch));
+    let tail = "%closure = inttoptr i64 %partial to ptr\n\
+                %v = musttail call tailcc i64 %entry(ptr %closure, i64 1)";
+    assert!(direct_callbacks(&format!("{dispatch}\n{tail}")));
+    assert!(!direct_callbacks(&format!(
+        "{dispatch}\n{}", tail.replace("%partial", "%arg0")
+    )));
     let spill = "%h = call i64 @cinch_ev_vtable_slot(ptr %e, i64 1)\nstore i64 %h, ptr %s";
     let reload = "%f = load i64, ptr %s\n%r = call i64 @__apply(i64 %f, i64 2, ptr %a)";
     assert!(direct_callbacks(&format!("{spill}\n{reload}")));
@@ -975,23 +995,38 @@ fn product_inside_a_comparison() {
 fn product_under_a_handler() {
     let (exit, output, ir) = run_fixture("product_checked");
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_operation_cycles(&ir, &["$2ereduce"]);
     if common::external_frontend::configured().unwrap().is_some() {
-        require_direct_comparisons(
-            &ir,
-            &["$2ereduce"],
-            &[("eq", 0, 1), ("eq", 1, 1), ("eq", 9999, 1)],
-        );
+        check_resumable_cycle(&ir, "$2ereduce", &[("eq", 0, 1), ("eq", 1, 1), ("eq", 9999, 1)]);
     }
+}
+
+// A generic operation site has both a dispatch path and an ordinary
+// path back to the header. Check every non-operation path as before,
+// and independently check the full cycle for indirect callbacks.
+fn check_resumable_cycle(ir: &str, driver: &str, comparisons: &[(&str, u64, usize)]) {
+    let body = driver_body(ir, driver);
+    assert!(direct_callbacks(body), "indirect callback in {driver}");
+    let full = cycle_calls(&cycle_lines(body).unwrap());
+    assert!(full.contains(&"cinch_ev_lookup"));
+    for callee in full {
+        for forbidden in [driver, ".visit", ".checked", "alloc", "cinch_nat_cmp", "cinch_int_cmp",
+                          "instance-method", "cinch_ev_yield_extend"] {
+            assert!(!callee.contains(forbidden), "{driver}: {callee}");
+        }
+    }
+    let ordinary = cycle_paths(body, true).expect("missing operation-free back edge");
+    for callee in cycle_calls(&ordinary) {
+        assert!(!callee.contains("cinch_ev_"), "{driver}: {callee}");
+    }
+    require_cycle_comparisons(driver, &ordinary, comparisons);
 }
 
 #[test]
 fn conditional_operation_preserves_multiple_resumptions() {
     let (exit, output, ir) = run_fixture("operation_let");
     assert_eq!((exit, output.as_str()), (0, ""));
-    check_operation_cycles(&ir, &[".walk"]);
     if common::external_frontend::configured().unwrap().is_some() {
-        require_direct_comparisons(&ir, &[".walk"], &[("eq", 0, 1), ("eq", 2, 1)]);
+        check_resumable_cycle(&ir, ".walk", &[("eq", 0, 1), ("eq", 2, 1)]);
     }
 }
 
@@ -999,23 +1034,8 @@ fn conditional_operation_preserves_multiple_resumptions() {
 // The last guarded loop in a large module still needs a bounded stack.
 #[test]
 fn guarded_loops_do_not_compete_for_stack_safety() {
-    use std::fmt::Write;
-    let mut source = String::from(
-        "import data/nat\nimport data/int\nimport data/result\nimport effect/throw\n\n",
-    );
-    let mut result = String::from("0");
-    for i in 1..=8 {
-        writeln!(
-            source,
-            "#[decreases(n)]\nwalk{i}: Nat -> [Throw Nat] Nat\n\
-             walk{i} n = if n == 0 then throw {i} else walk{i} (n - 1)\n\n\
-             check{i}: Nat -> Int\n\
-             check{i} n = case catch (walk{i} n) of\n  Err x -> if x == {i} then 0 else 1\n  Ok _ -> 1\n"
-        ).unwrap();
-        result = format!("{result} + check{i} 250000");
-    }
-    writeln!(source, "main: Int\nmain = {result}").unwrap();
-    let (exit, output) = run_project_source_io(&source, b"", &[]).unwrap();
+    let source = common::cinch_corpus::source("fold_loops", "guarded_loops_do_not_compete_for_stack_safety");
+    let (exit, output) = run_project_source_io(source, b"", &[]).unwrap();
     assert_eq!((exit, output.as_str()), (0, ""));
 }
 
@@ -1033,6 +1053,575 @@ fn guarded_constructor_under_separate_compilation() {
     for call in cycle_calls(&cycle) {
         for forbidden in [".next-item", ".Yield", ".checked", ".More", ".Halt", "alloc", "apply"] {
             assert!(!call.contains(forbidden), "{call} survived on the ordinary path");
+        }
+    }
+}
+
+fn branching_tree_executable(fixture: &str) -> std::path::PathBuf {
+    let source = common::cinch_corpus::source("fold_loops", fixture);
+    let dir = common::project(fixture, &[("Main.cinch", source)]);
+    let exe = dir.join("program");
+    let profile = cinch::core::TargetProfile::native();
+    assert_eq!(
+        common::build_executable_with_profile(&dir, "Main.cinch", &exe, &profile).unwrap(),
+        0
+    );
+    exe
+}
+
+fn check_tree_loops(ir: &str, workers: &[&str]) {
+    // The argument dispatcher reaches the workers through run and check.
+    let defs = definitions(ir);
+    let mut pending: Vec<_> = entry_calls(&defs).into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut loops = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        let Some(body) = defs.get(name) else { continue };
+        if !seen.insert(name) {
+            continue;
+        }
+        pending.extend(calls(body));
+        for &mode in workers {
+            if name.contains(mode) {
+                if let Some(cycle) = cycle_lines(body) {
+                    assert!(cycle_calls(&cycle).iter().all(|callee| {
+                        !callee.contains(mode) && !callee.contains("cinch_ev_yield_extend")
+                    }), "{name}");
+                    assert!(!cycle.iter().any(|line| line.contains(" = alloca ")), "{name}");
+                    loops.insert(mode);
+                }
+            }
+        }
+    }
+    assert_eq!(loops, workers.iter().copied().collect());
+}
+
+#[test]
+fn branching_tree_on_a_small_stack() {
+    let exe = branching_tree_executable("branching_tree");
+    let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+    check_tree_loops(&ir, &[".machine", ".manual"]);
+    assert!(std::process::Command::new(&exe).status().unwrap().success());
+    for shape in ["left", "right", "balanced"] {
+        let mut allocated = BTreeMap::new();
+        for mode in ["machine", "manual", "original"] {
+            if mode == "original" && shape != "balanced" {
+                continue;
+            }
+            let out = std::process::Command::new(&exe)
+                .args([mode, shape])
+                .env("CINCH_STACK_SIZE", "256K")
+                .env("CINCH_LEAK_CHECK", "1")
+                .env("CINCH_ALLOC_STATS", "1")
+                .output()
+                .unwrap();
+            let stats = String::from_utf8_lossy(&out.stderr);
+            eprintln!("{mode} {shape} {stats}");
+            assert!(
+                out.status.success(),
+                "{mode} {shape} {:?}: {stats}",
+                out.status
+            );
+            let bytes = stats
+                .lines()
+                .find(|line| line.starts_with("cinch-alloc:"))
+                .and_then(|line| {
+                    line.split_whitespace()
+                        .find_map(|s| s.strip_prefix("bytes="))
+                })
+                .expect("runtime did not report allocation")
+                .parse::<u64>()
+                .unwrap();
+            allocated.insert(mode, bytes);
+        }
+        // Both totals include building exactly the same tree.
+        assert!(
+            allocated["machine"] <= allocated["manual"],
+            "{shape}: {allocated:?}"
+        );
+    }
+    common::cleanup(exe.parent().unwrap());
+}
+
+#[test]
+#[ignore = "paired native timing experiment"]
+fn branching_tree_timings() {
+    use std::{process::Command, time::Instant};
+    let exe = branching_tree_executable("branching_tree");
+    for shape in ["left", "right", "balanced"] {
+        let mut order = ["machine", "manual"];
+        for round in 0..=20 {
+            let mut row = BTreeMap::new();
+            for mode in order {
+                let start = Instant::now();
+                let status = Command::new(&exe)
+                    .args([mode, shape])
+                    .env("CINCH_STACK_SIZE", "256K")
+                    .status()
+                    .unwrap();
+                let micros = start.elapsed().as_micros();
+                assert!(status.success(), "{mode} {shape}: {status}");
+                row.insert(mode, micros);
+            }
+            if round > 0 {
+                println!("microseconds {shape} {row:?}");
+            }
+            order.reverse();
+        }
+    }
+    common::cleanup(exe.parent().unwrap());
+}
+
+#[test]
+fn branching_tree_effects_discard_or_replay_pending_frames() {
+    let exe = branching_tree_executable("branching_tree_effects");
+    let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+    let scalar = if ir.contains(".ask$2dmany") { ".ask$2dmany" } else { ".ask-many" };
+    check_tree_loops(&ir, &[".machine", scalar, ".counted$handled"]);
+    let out = std::process::Command::new(&exe)
+        .env("CINCH_STACK_SIZE", "256K")
+        .env("CINCH_RC_DEBUG", "1")
+        .env("CINCH_LEAK_CHECK", "1")
+        .output()
+        .unwrap();
+    common::cleanup(exe.parent().unwrap());
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[test]
+fn imported_callback_capture_relations() {
+    let source = common::cinch_corpus::source("fold_loops", "dispatch_client");
+    let files = common::cinch_corpus::project_files("fold_loops", source);
+    for rename in [false, true] {
+        let inputs: Vec<_> = files
+            .iter()
+            .map(|(path, src)| {
+                let code = if rename {
+                    src.replace("choose-step", "select-action")
+                        .replace("shift", "offset-by")
+                        .replace("scale", "multiply-by")
+                        .replace("walk-values", "consume-values")
+                } else {
+                    src.to_string()
+                };
+                (*path, code)
+            })
+            .collect();
+        let refs: Vec<_> = inputs
+            .iter()
+            .map(|(path, src)| (*path, src.as_str()))
+            .collect();
+        let (exit, output, _) =
+            common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+        assert_eq!((exit, output.as_str()), (0, "xyxyxyxy"));
+    }
+}
+
+#[test]
+fn imported_callback_capture_summary() {
+    use common::external_frontend;
+    use serde_json::json;
+    let Some(frontend) = external_frontend::configured().unwrap() else {
+        return;
+    };
+    let source = common::cinch_corpus::source("fold_loops", "dispatch_factory");
+    let dir = common::project("callback-summary", &[("Main.cinch", source)]);
+    let obj = dir.join("factory.o");
+    // Reuse both paths. Only which parameter is captured changes.
+    for (original, slots) in [(true, json!([[2], [1]])), (false, json!([[1], [2]]))] {
+        if !original {
+            let changed = common::cinch_corpus::source("fold_loops", "dispatch_factory_changed");
+            assert_ne!(changed, source);
+            std::fs::write(dir.join("Main.cinch"), changed).unwrap();
+        }
+        let status = external_frontend::drive(
+            &frontend,
+            cinch::driver::Mode::EmitObject,
+            &dir,
+            "Main.cinch",
+            Some(obj.clone()),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let doc: serde_json::Value = serde_json::from_str(&common::object_metadata(&obj)).unwrap();
+        let units = doc["units"].as_array().unwrap();
+        let lookup = |symbol: &str| units.iter().find(|u| u["symbol"] == symbol).unwrap();
+        let factory = lookup("Main.choose-step");
+        assert_eq!(factory["lss"]["ret_closed"], true, "{factory}");
+        assert_eq!(
+            factory["lss"]["ret_targets"],
+            json!([["Main.scale", 1, 2], ["Main.shift", 1, 2]])
+        );
+        assert_eq!(factory["lss"]["ret_capture_params"], slots);
+        let reversed = lookup("Main.reversed");
+        assert_eq!(
+            reversed["lss"]["ret_targets"],
+            json!([["Main.blend", 2, 3]])
+        );
+        assert_eq!(reversed["lss"]["ret_capture_params"], json!([[1, 0]]));
+        for symbol in ["Main.ambiguous", "Main.computed", "Main.apply-unknown"] {
+            let unit = lookup(symbol);
+            assert_ne!(unit["lss"]["ret_closed"], true, "{unit}");
+            assert!(unit["lss"]["ret_capture_params"].is_null(), "{unit}");
+        }
+    }
+    common::cleanup(&dir);
+}
+
+// Object unit names are byte-escaped LLVM globals. Check the actual call
+// (including a possible borrowed entry), ignoring the closure address getter.
+fn check_layout_arm(body: &str, module: &str, target: &str, slots: usize) -> bool {
+    let symbol = format!("fixture/layout_{module}.{target}");
+    let encode = |name: &str| {
+        name.bytes()
+            .map(|b| format!("\\{b:02X}"))
+            .collect::<String>()
+    };
+    let owned = encode(&symbol);
+    let lent = encode(&format!("{symbol}.lent"));
+    let lines: Vec<_> = body.lines().collect();
+    let Some(position) = lines
+        .iter()
+        .position(|line| calls(line).any(|c| c == owned || c == lent))
+    else {
+        return false;
+    };
+    let mut reads: Vec<_> = lines[..position]
+        .iter()
+        .rev()
+        .take_while(|line| !line.ends_with(':'))
+        .filter(|line| line.contains("getelementptr i64"))
+        .map(|line| {
+            line.split_whitespace()
+                .last()
+                .unwrap()
+                .parse::<usize>()
+                .unwrap()
+        })
+        .collect();
+    reads.reverse();
+    assert_eq!(
+        reads,
+        (3..3 + slots).collect::<Vec<_>>(),
+        "wrong closure layout for {symbol} in {body}"
+    );
+    true
+}
+
+#[test]
+fn imported_layout_join() {
+    use common::cinch_corpus::{project_files, source};
+    for (case, expected) in [
+        ("layout_client", "abab"),
+        ("layout_empty", "abab"),
+        ("layout_wide", ""),
+    ] {
+        let files = project_files("fold_loops", source("fold_loops", case));
+        for renamed in [false, true] {
+            let inputs: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let code = if renamed {
+                        src.replace("make-short", "single-factory")
+                            .replace("make-long", "pair-factory")
+                            .replace("make-empty", "plain-factory")
+                            .replace("double-value", "twice")
+                            .replace("add-offset", "translate")
+                            .replace("weighted", "score")
+                    } else {
+                        src.to_string()
+                    };
+                    (*path, code)
+                })
+                .collect();
+            let refs: Vec<_> = inputs
+                .iter()
+                .map(|(path, src)| (*path, src.as_str()))
+                .collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+            assert_eq!((exit, output.as_str()), (0, expected));
+            if common::external_frontend::configured().unwrap().is_some() {
+                let key = if case != "layout_wide" {
+                    ".check$2dlayout"
+                } else {
+                    ".widened"
+                };
+                let defs = definitions(&ir);
+                let mut workers = defs
+                    .iter()
+                    .filter(|(name, _)| {
+                        (name.contains(key) || (case != "layout_wide" && name.contains(".trial")))
+                            && !name.contains(".app")
+                            && !name.contains("$ll")
+                    })
+                    .peekable();
+                assert!(
+                    workers.peek().is_some(),
+                    "missing {key} in {:?}",
+                    defs.keys()
+                );
+                // Partial evaluation may inline the join into a trial worker.
+                // Inspect every surviving arm and require both across the set.
+                let mut seen = (false, false);
+                for (name, body) in workers {
+                    let indirect = calls(body).any(|callee| callee == "__apply");
+                    assert_eq!(indirect, case == "layout_wide", "{name}: {body}");
+                    if case != "layout_wide" {
+                        let (short, slots) = match (case, renamed) {
+                            ("layout_empty", true) => ("twice", 0),
+                            ("layout_empty", false) => ("double-value", 0),
+                            (_, true) => ("translate", 1),
+                            (_, false) => ("add-offset", 1),
+                        };
+                        seen.0 |= check_layout_arm(body, "short", short, slots);
+                        seen.1 |= check_layout_arm(
+                            body,
+                            "long",
+                            if renamed { "score" } else { "weighted" },
+                            2,
+                        );
+                    }
+                }
+                if case != "layout_wide" {
+                    assert_eq!(seen, (true, true), "{case} lost a worker");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn recursive_callback_shape() {
+    use common::cinch_corpus::{project_files, source};
+    for case in [
+        "shape_values",
+        "shape_change",
+        "shape_mixed",
+        "shape_switch",
+        "choice_consumer",
+        "computed_prefix",
+    ] {
+        let fixture = if case == "computed_prefix" {
+            "choice_consumer"
+        } else {
+            case
+        };
+        let files = project_files("fold_loops", source("fold_loops", fixture));
+        for renamed in [false, true] {
+            let inputs: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let src = if case == "computed_prefix" {
+                        src.replace("add-offset k else", "add-offset (k + 1) else")
+                            .replace("== 752", "== 784")
+                    } else {
+                        src.to_string()
+                    };
+                    let code = if renamed {
+                        src.replace("make-short", "create-step")
+                            .replace("add-offset", "translate")
+                            .replace("make-long", "build-step")
+                            .replace("weighted", "score")
+                            .replace("fold-count", "drain")
+                            .replace("rotate", "advance")
+                            .replace("choose", "select-step")
+                            .replace("scaled", "multiply")
+                    } else {
+                        src
+                    };
+                    (*path, code)
+                })
+                .collect();
+            let refs: Vec<_> = inputs
+                .iter()
+                .map(|(path, src)| (*path, src.as_str()))
+                .collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+            assert_eq!((exit, output.as_str()), (0, ""));
+            if common::external_frontend::configured().unwrap().is_none() {
+                continue;
+            }
+
+            let key = match (!matches!(case, "shape_change" | "shape_switch"), renamed) {
+                (true, false) => ".fold$2dcount",
+                (true, true) => ".drain",
+                (false, false) => ".rotate",
+                (false, true) => ".advance",
+            };
+            let defs = definitions(&ir);
+            let loops: Vec<_> = defs
+                .iter()
+                .filter(|(name, _)| name.contains(key))
+                .filter_map(|(_, body)| cycle_lines(body).map(|lines| (*body, lines)))
+                .collect();
+            let split = matches!(case, "shape_mixed" | "choice_consumer");
+            assert_eq!(
+                loops.len(),
+                if split { 2 } else { 1 },
+                "{case}: {:?}",
+                defs.keys()
+            );
+            let slot = |line: &str, index| {
+                line.contains("getelementptr i64") && line.ends_with(&format!(", i64 {index}"))
+            };
+            let comparison = |line: &str| line.contains("%cloeq") && line.contains("icmp eq");
+            if split {
+                let guards = defs
+                    .iter()
+                    .filter(|(name, _)| name.contains(key))
+                    .flat_map(|(_, body)| body.lines())
+                    .filter(|line| comparison(line))
+                    .count();
+                assert_eq!(guards, 1, "{case}");
+            }
+            let mut wide = 0;
+            for (body, lines) in loops {
+                let generic = case == "computed_prefix";
+                assert_eq!(
+                    cycle_calls(&lines).contains(&"__apply"),
+                    generic,
+                    "{case}: {body}"
+                );
+                assert_eq!(
+                    lines.iter().any(|line| comparison(line)),
+                    case == "shape_switch",
+                    "{body}"
+                );
+                if generic {
+                    continue;
+                }
+                let reads = if case == "shape_switch" { 2 } else { 1 };
+                assert_eq!(
+                    body.lines().filter(|line| slot(line, 3)).count(),
+                    reads,
+                    "{body}"
+                );
+                let changing = matches!(case, "shape_change" | "shape_switch");
+                assert_eq!(
+                    lines.iter().filter(|line| slot(line, 3)).count(),
+                    if changing { reads } else { 0 },
+                    "{body}"
+                );
+                wide += body.lines().filter(|line| slot(line, 4)).count();
+                assert_eq!(
+                    lines.iter().any(|line| slot(line, 4)),
+                    case == "shape_switch",
+                    "{body}"
+                );
+            }
+            assert_eq!(
+                wide,
+                usize::from(matches!(case, "shape_mixed" | "shape_switch"))
+            );
+        }
+    }
+}
+
+#[test]
+fn recursive_callback_shape_rebuild() {
+    use common::cinch_corpus::{project_files, source};
+    let files = project_files("fold_loops", source("fold_loops", "choice_consumer"));
+    let dir = common::project("choice_rebuild", &files);
+    let exe = dir.join("program");
+    let profile = cinch::core::TargetProfile::native();
+    let factory = dir.join("fixture/dispatch_source.cinch");
+    let original = std::fs::read_to_string(&factory).unwrap();
+    // Same module, signature, consumer bytes and build directory. The conditional
+    // prefix preserves these outputs but can no longer be projected from k.
+    let computed = original.replace("add-offset k else", "add-offset (if k == 0 then 1 else k) else");
+    assert_ne!(original, computed);
+    for code in [&original, &computed, &original] {
+        std::fs::write(&factory, code).unwrap();
+        assert_eq!(
+            common::build_executable_with_profile(&dir, "Main.cinch", &exe, &profile).unwrap(),
+            0
+        );
+        assert!(std::process::Command::new(&exe)
+            .env("CINCH_LEAK_CHECK", "1")
+            .env("CINCH_RC_DEBUG", "1")
+            .status()
+            .unwrap()
+            .success());
+        if common::external_frontend::configured().unwrap().is_some() {
+            let ir = std::fs::read_to_string(exe.with_extension("ll")).unwrap();
+            let defs = definitions(&ir);
+            let generic = code == &computed;
+            let loops: Vec<_> = defs.iter()
+                .filter(|(name, _)| name.contains(".fold$2dcount"))
+                .filter_map(|(_, body)| cycle_lines(body))
+                .collect();
+            assert_eq!(loops.len(), if generic { 1 } else { 2 });
+            for lines in loops {
+                assert_eq!(cycle_calls(&lines).contains(&"__apply"), generic);
+            }
+        }
+    }
+    common::cleanup(&dir);
+}
+
+#[test]
+fn versioned_callback() {
+    use common::cinch_corpus::{project_files, source};
+    for (case, changing) in [("version_pair", false), ("version_transfer", true)] {
+        let files = project_files("fold_loops", source("fold_loops", case));
+        for renamed in [false, true] {
+            let inputs: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let code = if renamed {
+                        src.replace("consume", "walk")
+                            .replace("choose", "select-step")
+                            .replace("add-offset", "shift")
+                            .replace("scaled", "multiply")
+                    } else {
+                        src.to_string()
+                    };
+                    (*path, code)
+                })
+                .collect();
+            let refs: Vec<_> = inputs.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_ir_at_scope(&refs, true).unwrap();
+            assert_eq!((exit, output.as_str()), (0, ""));
+            if common::external_frontend::configured().unwrap().is_none() {
+                continue;
+            }
+
+            let key = if renamed { ".walk" } else { ".consume" };
+            let defs = definitions(&ir);
+            let mut pending: Vec<_> = entry_calls(&defs).into_iter().collect();
+            let mut seen = BTreeSet::new();
+            let mut headers = 0;
+            let mut guards = 0;
+            while let Some(name) = pending.pop() {
+                if !seen.insert(name) {
+                    continue;
+                }
+                let Some(body) = defs.get(name) else { continue };
+                pending.extend(calls(body));
+                let comparison = |line: &str| line.contains("%cloeq") && line.contains("icmp eq");
+                guards += body.lines().filter(|line| comparison(line)).count();
+                if !name.contains(key) {
+                    continue;
+                }
+                if let Some(lines) = cycle_lines(body) {
+                    headers += 1;
+                    assert!(!cycle_calls(&lines).contains(&"__apply"), "{name}");
+                    assert_eq!(lines.iter().any(|line| comparison(line)), changing, "{name}");
+                    if !changing {
+                        assert!(!lines.iter().any(|line| line.contains("getelementptr i64") &&
+                            line.ends_with(", i64 3")), "{name}");
+                    }
+                }
+            }
+            // One or two caller contexts, each eligible for at most two versions.
+            assert!((1..=4).contains(&headers), "{case} {headers}");
+            if !changing {
+                assert!((1..=2).contains(&guards), "{case} {guards}");
+                assert_eq!(headers, 2 * guards);
+            }
         }
     }
 }

@@ -1,0 +1,83 @@
+-- Code-generation only. A resumption is source-pure but its direct
+-- application can transfer control to the active continuation driver.
+-- Mark every such application or keep the entire handler synchronous.
+import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CHandler, CHandlerEnd, CHandlerOperation, CIf, CLambda, CLet, CLocal, CPVar, CPrimitive, CTuple, CoreTerm, handler-closure-classify, handler-escapes-k)
+import cinch/ownership (term-uses-id)
+import cinch/type/syntax (UArg, UEnd, UFun, URow, UType)
+import cinch/runtime-ir/plan (row-can-yield)
+
+export prepare-resumptions
+
+-- Reuse the evidence emitter's existing ANF, bubble and capture paths.
+-- No source scheme, effect inference result or interface is changed.
+mark: UType -> Nat -> CoreTerm -> Option CoreTerm
+mark row k t = if not (term-uses-id k t) then Some t else
+  case t of
+    CApply sp ty (CLocal loc ft key name []) x | key == k ->
+      (case mark row k x of
+        Some arg -> Some (CApplyEff sp ty row (CLocal loc ft key name []) arg)
+        None -> None)
+    CApply sp ty f x -> (case (mark row k f, mark row k x) of
+      (Some a, Some b) -> Some (CApply sp ty a b)
+      _ -> None)
+    CApplyEff sp ty r f x -> (case (mark row k f, mark row k x) of
+      (Some a, Some b) -> Some (CApplyEff sp ty r a b)
+      _ -> None)
+    CLet sp ty id name sc rhs body -> (case (mark row k rhs, mark row k body) of
+      (Some a, Some b) -> Some (CLet sp ty id name sc a b)
+      _ -> None)
+    CIf sp ty test yes no -> (case (mark row k test, mark row k yes, mark row k no) of
+      (Some c, Some a, Some b) -> Some (CIf sp ty c a b)
+      _ -> None)
+    CCase sp ty value arms -> (case (mark row k value, mark row k arms) of
+      (Some a, Some b) -> Some (CCase sp ty a b)
+      _ -> None)
+    CAlternative sp pat body rest -> (case (mark row k body, mark row k rest) of
+      (Some a, Some b) -> Some (CAlternative sp pat a b)
+      _ -> None)
+    CArgument sp x rest -> (case (mark row k x, mark row k rest) of
+      (Some a, Some b) -> Some (CArgument sp a b)
+      _ -> None)
+    CPrimitive sp ty op args -> (case mark row k args of
+      Some a -> Some (CPrimitive sp ty op a)
+      None -> None)
+    CTuple sp ty args -> (case mark row k args of
+      Some a -> Some (CTuple sp ty a)
+      None -> None)
+    -- In particular, never turn an escaped closure into a driver thunk.
+    _ -> None
+
+resume-lambda: UType -> CoreTerm -> Option CoreTerm
+resume-lambda row t = case t of
+  CLambda sp ty pat body -> case body of
+    CLambda _ _ _ _ -> (case resume-lambda row body of
+      Some nested -> Some (CLambda sp ty pat nested)
+      None -> None)
+    _ -> case pat of
+      CPVar _ (UFun _ _) id _ | term-uses-id id body -> (case mark row id body of
+        Some result -> Some (CLambda sp ty pat result)
+        None -> None)
+      _ -> None
+  _ -> None
+
+prepare-ops: UType -> CoreTerm -> Option CoreTerm
+prepare-ops row ops = case ops of
+  CHandlerEnd _ -> Some ops
+  CHandlerOperation _ 0 _ _ _ _ -> None
+  CHandlerOperation sp slot openings r closure rest ->
+    let mapped = if handler-closure-classify closure == 0 then resume-lambda row closure else Some closure in
+    (case (mapped, prepare-ops row rest) of
+      (Some f, Some more) -> Some (CHandlerOperation sp slot openings r f more)
+      _ -> None)
+  _ -> None
+
+-- Slot zero is the return clause and never an operation. The runtime
+-- uses this bit as an opt-in to transfer only during nested dispatch.
+prepare-resumptions: UType -> Nat -> CoreTerm -> (CoreTerm, Nat)
+prepare-resumptions label mask handled =
+  let row = URow (UArg label UEnd) in
+  if mask == 0 || handler-escapes-k handled || not (row-can-yield row) then (handled, mask) else case handled of
+    CHandler sp ty ret ops -> (case prepare-ops row ops of
+      Some prepared -> (CHandler sp ty ret prepared, mask + 1)
+      None -> (handled, mask))
+    _ -> (handled, mask)

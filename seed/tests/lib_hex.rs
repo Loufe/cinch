@@ -221,7 +221,7 @@ fn hexadecimal_dump_kernels_compile_for_word_widths_and_byte_orders() {
             p
         });
         let project = directory.path().join(arch);
-        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(project.join("text")).unwrap();
         std::fs::write(
             project.join("text/hex.cinch"),
             include_str!("../../packages/stdlib/text/hex.cinch"),
@@ -277,12 +277,15 @@ fn hexadecimal_dump_kernels_compile_for_word_widths_and_byte_orders() {
 #[test]
 fn hexadecimal_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/text/hex.cinch");
-    let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Text.Hex"), "Text.Hex", None, false).unwrap();
+    // A headerless module's file preamble has no declaration to attach to.
+    let (preamble, declarations) = source.split_once("\n\n").unwrap();
+    assert!(preamble.starts_with("-- | "));
+    let parsed = common::stage3_cli::doc_extract(declarations, Some("text/hex"), "text/hex.cinch")
+    .unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for item in declarations {
         let doc = item
             .doc

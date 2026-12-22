@@ -24,7 +24,7 @@ fn profiles_travel_between_lanes_but_training_paths_do_not() {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, name).unwrap();
         }
-        let (path, hash) = ctx.pgo_workload().unwrap();
+        let (path, hash) = ctx.pgo_workload("seed").unwrap();
         assert!(fs::read_to_string(&path).unwrap().contains(ctx.root.to_str().unwrap()));
         (path, hash)
     };
@@ -34,7 +34,16 @@ fn profiles_travel_between_lanes_but_training_paths_do_not() {
     assert_eq!(first, second);
     let src = ctx.root.join(format!("packages/stdlib/{}.cinch", pgo::TOOLKIT[0]));
     fs::write(src, "changed workload").unwrap();
-    assert_ne!(first, ctx.pgo_workload().unwrap().1);
+    let local = ctx.pgo_workload("seed").unwrap().1;
+    assert_ne!(first, local);
+
+    ctx.override_library_snapshot = Some(dir.path().join("build-a"));
+    ctx.override_library_lock = Some(Json::Null);
+    let (manifest, pinned) = ctx.pgo_workload("cinch").unwrap();
+    assert_eq!(pinned, first);
+    assert_eq!(manifest, a);
+    ctx.library_artifact = Some(dir.path().join("checkout-provider.json"));
+    assert_eq!(ctx.pgo_workload("cinch").unwrap().1, local);
 }
 
 #[test]
@@ -263,7 +272,7 @@ fn stage3_fails_fast_before_clang_link_when_ir_diverges_from_stage2() {
         false,
         None,
         None,
-        Some(&stage2_dir),
+        Some(bootstrap::PreviousStage::Compare(&stage2_dir)),
     );
     std::env::remove_var("CINCH_CLANG");
     let err = res.unwrap_err();

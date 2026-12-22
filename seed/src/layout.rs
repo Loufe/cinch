@@ -251,6 +251,7 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
     let mut with_paren_pending = false;
     let mut explicit_in_pending = false;
     let mut handle_stack: Vec<(usize, u32)> = Vec::new();
+    let mut try_stack: Vec<(usize, u32)> = Vec::new();
     let mut at_root = root_block;
     let mut open_at_eof = false;
 
@@ -288,7 +289,8 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
                 || pending.is_some()
                 || header_pending.is_some()
                 || do_provider_end.is_some()
-                || !handle_stack.is_empty();
+                || !handle_stack.is_empty()
+                || !try_stack.is_empty();
         }
 
         // Check `HeaderPending` before `with_paren_pending` / delimiter handling.
@@ -429,6 +431,9 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
                 while handle_stack.last().is_some_and(|(d, _)| *d > stack.len()) {
                     handle_stack.pop();
                 }
+                while try_stack.last().is_some_and(|(d, _)| *d > stack.len()) {
+                    try_stack.pop();
+                }
                 if matches!(delimiter_flag, 2 | 3) {
                     explicit_in_pending = true;
                 }
@@ -484,6 +489,50 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
                 prev = Some(span);
                 prev_tok = Some(Tok::In);
                 continue;
+            }
+            Tok::Try => {
+                if check && prev.is_some_and(|p| span.line() != p.line()) {
+                    while let Some(Frame::Implicit { col, .. }) = stack.last() {
+                        if span.col() < *col {
+                            stack.pop();
+                            out.push(virtual_tok(Tok::RBrace, span));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let enclosing_col = stack
+                    .iter()
+                    .rev()
+                    .find_map(|f| match f {
+                        Frame::Implicit { col, .. } => Some(*col),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                try_stack.push((stack.len(), enclosing_col));
+            }
+            Tok::Catch => {
+                let Some((depth, _)) = try_stack.pop() else {
+                    return Err(Error::at(span, "`catch` without a matching `try`. Use `try-result` to return a Result"));
+                };
+                if span.col() == 1 {
+                    return Err(Error::at(span, "indent `catch` inside the enclosing equation"));
+                }
+                while stack.len() > depth {
+                    match stack.last() {
+                        Some(Frame::Implicit { .. }) => {
+                            stack.pop();
+                            out.push(virtual_tok(Tok::RBrace, span));
+                        }
+                        _ => {
+                            return Err(Error::at(
+                                span,
+                                "`catch` cannot close an explicit delimiter opened inside `try`",
+                            ));
+                        }
+                    }
+                }
+                check = false;
             }
             Tok::Handle => {
                 if check && prev.is_some_and(|p| span.line() != p.line()) {
@@ -604,12 +653,20 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
                 Tok::Instance
                     if !is_field_keyword && !matches!(prev_tok, Some(Tok::TypeKw)) =>
                 {
-                    let hcol = match &last_word_pos {
-                        Some((w, w_span)) if w == "named" && w_span.line() == span.line() => {
+                    let mut hcol = match &last_word_pos {
+                        Some((w, w_span)) if (w == "named" || w == "resolve") && w_span.line() == span.line() => {
                             w_span.col()
                         }
                         _ => span.col(),
                     };
+                    // `named resolve instance`: the header column is `named`.
+                    let mut back = idx;
+                    while back > 0 {
+                        let t = &tokens[back - 1];
+                        if t.span.line() != span.line() { break; }
+                        if matches!(&t.tok, Tok::VarId(w) if w == "named") { hcol = t.span.col(); }
+                        back -= 1;
+                    }
                     Some((hcol, false))
                 }
                 Tok::Effect if !is_field_keyword => {
@@ -676,6 +733,8 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
             }
         } else if opens_layout {
             pending = Some((span, tok_kind == Tok::Let));
+        } else if matches!(tok_kind, Tok::Try | Tok::Catch) {
+            pending = Some((span, false));
         } else if is_open_delim {
             let d = match tok_kind {
                 Tok::LParen => Delim::Paren,
@@ -697,7 +756,8 @@ fn layout_inner(tokens: Vec<Token>, root_block: bool) -> Result<(Vec<Token>, boo
         || pending.is_some()
         || header_pending.is_some()
         || do_provider_end.is_some()
-        || !handle_stack.is_empty();
+        || !handle_stack.is_empty()
+        || !try_stack.is_empty();
     Ok((out, open_layout))
 }
 

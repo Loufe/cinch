@@ -1,0 +1,215 @@
+-- | cinch/pkg/cli: self-hosted `cinch pkg` CLI.
+--
+-- Subcommands:
+--   cinch pkg info <name> [--project DIR] [--target <triple>] [--target-version <ver>]
+--   cinch pkg add NAME@VERSION | PATH_DIR | --path DIR | --git URL --git-rev REV
+--   cinch pkg install [--locked] [--project DIR]
+--   cinch pkg verify [--slsa] [--project DIR]
+--   cinch pkg publish [--registry URL] [--token TOKEN] [--visibility public|private]
+--   cinch pkg licenses [--project DIR] [--json] [--check] [--allow "..."] [--deny "..."]
+--   cinch pkg sbom [--project DIR] [--format spdx|cyclonedx] [-o PATH]
+
+import algebra/semigroup ((<>))
+import cinch/pkg/install (PkgFlags, parse-pkg-flags, run-pkg-add, run-pkg-install, run-pkg-publish)
+import cinch/pkg/licenses (run-licenses-cli, run-sbom-cli)
+import cinch/pkg/lock (LockEntry, VerifyReport, read-lock-entries, verify-lock, verify-lock-slsa)
+import cinch/pkg/manifest (format-pkg-info, parse-package-manifest, target-facts-of)
+import data/bytes (bytes-len)
+import data/list (List, reverse)
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
+import data/nat (nat-to-i64, saturating-sub)
+import data/option (Option, None, Some)
+import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/string (string-from-bytes, string-join, string-to-bytes)
+import effect/env (env-lookup)
+import effect/fs (fs-read)
+import effect/process (command, process-run)
+import prim/sys (sys-write)
+import text/scan (string-contains, string-strip)
+import text/show (nat-to-string)
+
+export run-pkg-cli
+
+pkg-usage: String
+pkg-usage =
+  "usage:\n"
+  <> "  cinch pkg add NAME@VERSION | PATH_DIR | --path DIR | --git URL --git-rev REV\n"
+  <> "  cinch pkg install [--locked] [--project DIR]\n"
+  <> "  cinch pkg info <namespace/name | cinch/stdlib> [--target TRIPLE] [--target-version VER]\n"
+  <> "  cinch pkg verify [--slsa] [--project DIR]\n"
+  <> "  cinch pkg publish [--registry URL] [--token TOKEN] [--visibility public|private]\n"
+  <> "  cinch pkg licenses [--project DIR] [--json] [--check] [--allow \"...\"] [--deny \"...\"]\n"
+  <> "  cinch pkg sbom [--project DIR] [--format spdx|cyclonedx] [-o PATH]\n"
+
+write-stdout: String -> [IO] Unit
+write-stdout s = case ioWrite (string-to-bytes s) of _ -> ()
+
+#[diverges]
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
+write-fd-loop fd buf i =
+  let len = nat-to-i64 (bytes-len buf) in
+  case i < len of
+    False -> ()
+    True -> case sys-write fd buf i (wrapping-sub-i64 len i) of
+      Err _ -> ()
+      Ok 0 -> ()
+      Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
+
+write-stderr: String -> [IO] Unit
+write-stderr s = write-fd-loop 2 (string-to-bytes s) 0
+
+fail-pkg: String -> [IO] Int
+fail-pkg msg = do
+  _ <- write-stderr ("cinch pkg: " <> msg <> "\n")
+  2
+
+is-builtin-stdlib: String -> Bool
+is-builtin-stdlib name =
+  name == "cinch/stdlib" || name == "stdlib" || name == "cinch/base" || name == "cinch-base"
+
+#[diverges]
+ancestor-stdlib-paths: String -> Nat -> List String -> List String
+ancestor-stdlib-paths dir depth acc =
+  if depth == 0 then reverse acc
+  else
+    let c1 = path-to-string (path-join (path-from-string dir) (path-from-string "packages/stdlib/package.toml"))
+        c2 = path-to-string (path-join (path-from-string dir) (path-from-string "package.toml"))
+        next-acc = c2 : c1 : acc
+    in if dir == "." || dir == "/" || dir == "" then reverse next-acc
+       else
+         let up = path-dirname (path-from-string dir) in
+         if up == dir then reverse next-acc
+         else ancestor-stdlib-paths up (saturating-sub depth 1) next-acc
+
+find-first-readable: List String -> [IO] Option String
+find-first-readable xs = case xs of
+  [] -> None
+  p : rest -> case fs-read (path-from-string p) of
+    Ok bs -> case string-from-bytes bs of
+      Some txt -> Some txt
+      None -> find-first-readable rest
+    Err _ -> find-first-readable rest
+
+exe-stdlib-candidates: [IO] List String
+exe-stdlib-candidates =
+  case process-run (command (path-from-string "/bin/sh") ["-c", "readlink /proc/$PPID/exe 2>/dev/null || ps -o comm= -p $PPID"]) "" of
+    Ok (0, bs) -> case string-from-bytes bs of
+      Some raw ->
+        let exe = string-strip raw in
+        if exe == "" then [] else ancestor-stdlib-paths (path-dirname (path-from-string exe)) 8 []
+      None -> []
+    _ -> []
+
+load-stdlib-manifest: [IO] Result String String
+load-stdlib-manifest = do
+  e-base <- env-lookup "CINCH_BASE"
+  e-std <- env-lookup "CINCH_STDLIB"
+  exe-cands <- exe-stdlib-candidates
+  let from-base = case e-base of Ok (Some b) | b /= "" -> [b <> "/package.toml"]; _ -> []
+      from-std = case e-std of Ok (Some s) | s /= "" -> [s <> "/package.toml"]; _ -> []
+      cands = from-base <> from-std <> ["packages/stdlib/package.toml", "../packages/stdlib/package.toml"] <> exe-cands
+  found <- find-first-readable cands
+  case found of
+    Some txt -> Ok txt
+    None -> Err "cannot locate cinch/stdlib package.toml"
+
+find-lock-entry: String -> List LockEntry -> Option LockEntry
+find-lock-entry name xs = case xs of
+  [] -> None
+  e : rest -> if e.le-name == name then Some e else find-lock-entry name rest
+
+read-pkg-manifest-for-info: String -> String -> [IO] Result String String
+read-pkg-manifest-for-info project name =
+  if is-builtin-stdlib name then load-stdlib-manifest
+  else do
+    lres <- read-lock-entries project
+    let locked-opt = case lres of
+          Ok entries -> find-lock-entry name entries
+          Err _ -> None
+    case locked-opt of
+      Some e ->
+        let mp = path-to-string (path-join (path-from-string project) (path-from-string (e.le-source-dir <> "/package.toml"))) in
+        case fs-read (path-from-string mp) of
+          Ok bs -> case string-from-bytes bs of Some t -> Ok t; None -> Err ("invalid UTF-8 in `" <> mp <> "`")
+          Err _ -> Err ("cannot read `" <> mp <> "`")
+      None ->
+        let root-mp = path-to-string (path-join (path-from-string project) (path-from-string "package.toml")) in
+        case fs-read (path-from-string root-mp) of
+          Ok bs -> case string-from-bytes bs of
+            Some t -> case parse-package-manifest t of
+              Ok mf | mf.pkg-name == name -> Ok t
+              _ ->
+                if not (string-contains "/" name) then Err (name <> ": a package name is namespace/name")
+                else Err (name <> " is not installed in this project")
+            None -> Err ("invalid UTF-8 in `" <> root-mp <> "`")
+          Err _ ->
+            if not (string-contains "/" name) then Err (name <> ": a package name is namespace/name")
+            else Err (name <> " is not installed in this project")
+
+run-info: List String -> [IO] Int
+run-info args = do
+  fres <- parse-pkg-flags args False
+  case fres of
+    Err e -> fail-pkg e
+    Ok (fl, pos) -> case pos of
+      None -> fail-pkg "cinch pkg info needs a package name"
+      Some name -> do
+        mres <- read-pkg-manifest-for-info fl.pf-project name
+        case mres of
+          Err e -> fail-pkg e
+          Ok txt -> case parse-package-manifest txt of
+            Err e -> fail-pkg e
+            Ok mf ->
+              let facts = target-facts-of fl.pf-target fl.pf-target-version
+                  out = format-pkg-info mf facts
+              in do
+                _ <- write-stdout out
+                0
+
+format-verify-report: VerifyReport -> String
+format-verify-report rep =
+  let hdr = "verified " <> nat-to-string rep.vr-packages <> " package(s)\n"
+      lvls = case rep.vr-levels of
+        [] -> ""
+        xs -> string-join (prefix-prov xs) "\n" <> "\n"
+  in hdr <> lvls
+
+prefix-prov: List String -> List String
+prefix-prov xs = case xs of
+  [] -> []
+  l : rest -> ("  provenance: " <> l) : prefix-prov rest
+
+run-verify: List String -> [IO] Int
+run-verify args = do
+  fres <- parse-pkg-flags args False
+  case fres of
+    Err e -> fail-pkg e
+    Ok (fl, _) -> do
+      vres <- if fl.pf-slsa then verify-lock-slsa fl.pf-project else verify-lock fl.pf-project
+      case vres of
+        Err e -> fail-pkg e
+        Ok rep -> do
+          _ <- write-stdout (format-verify-report rep)
+          0
+
+run-result: (Unit -> [IO] Result String String) -> [IO] Int
+run-result act = do
+  res <- act ()
+  case res of
+    Err e -> fail-pkg e
+    Ok out -> do
+      _ <- write-stdout out
+      0
+
+-- | Entry point for `cinch pkg ...`.
+run-pkg-cli: List String -> [IO] Int
+run-pkg-cli args = case args of
+  [] -> fail-pkg pkg-usage
+  "info" : rest -> run-info rest
+  "add" : rest -> run-result (\_ -> run-pkg-add rest)
+  "install" : rest -> run-result (\_ -> run-pkg-install rest)
+  "verify" : rest -> run-verify rest
+  "publish" : rest -> run-result (\_ -> run-pkg-publish rest)
+  "licenses" : rest -> run-licenses-cli rest
+  "sbom" : rest -> run-sbom-cli rest
+  other : _ -> fail-pkg ("unknown subcommand `" <> other <> "`\n" <> pkg-usage)

@@ -724,13 +724,18 @@ fn test_runtime_abi_preparation_and_source_identity() {
         lock_m.insert("runtime_abi".into(), Json::Int(abi as i128));
         custom.override_library_lock = Some(Json::Object(lock_m));
         let prep = custom.collect_compiler_sources(None).unwrap();
-        let expected_prefix = bootstrap::runtime_abi_source_for_root(&ctx.root, abi).unwrap();
-        assert!(
-            prep["cinch/runtime-abi.cinch"].starts_with(&expected_prefix),
-            "cinch/runtime-abi.cinch missing runtime_abi_source_for_root prefix for ABI {abi}"
-        );
-        assert!(prep["cinch/runtime-abi.cinch"].starts_with(&runtime_abi_source(abi).unwrap()));
+        assert_eq!(prep["cinch/runtime-abi.cinch"], runtime_abi_source(abi).unwrap());
+        let artifact = &prep["cinch/runtime-artifact.cinch"];
+        assert_eq!(artifact, &bootstrap::runtime_artifact_source(&ctx.root, abi).unwrap());
         hashes.insert(source_hash(&prep));
+        let graph = cinch_bootstrap::module_build::module_graph(prep).unwrap();
+        assert!(graph.imports["cinch/runtime-abi"].is_empty());
+        assert!(graph.imports["cinch/runtime-artifact"].iter().any(|m| m == "cinch/runtime-abi"));
+        for module in ["cinch/builtin/names", "cinch/nominal", "cinch/type/syntax"] {
+            let imports = &graph.closure[module];
+            assert!(imports.iter().any(|m| m == "cinch/runtime-abi"), "{module}");
+            assert!(!imports.iter().any(|m| m == "cinch/runtime-artifact"), "{module}");
+        }
     }
     assert_eq!(hashes.len(), RUNTIME_ABIS.len());
     for invalid in [0, 4, 99] {
@@ -1082,21 +1087,36 @@ fn test_nix_and_workflow_cover_all_compiler_prelude_sources_and_prebuilt_distinc
     assert!(workflow_text.contains("compiler/cinch/**"));
     let nix_covers_all_prelude = nix_text.contains("(src + \"/packages/stdlib\")");
     let workflow_covers_all_prelude = workflow_text.contains("\"packages/stdlib/**\"");
+    let nix_covers_terminal_ui = nix_text.contains("(src + \"/packages/terminal-ui\")");
+    let workflow_covers_terminal_ui = workflow_text.contains("\"packages/terminal-ui/**\"");
     let ctx = BootstrapContext::from_env();
     for name in ctx.collect_compiler_sources(None).unwrap().keys() {
         if name.starts_with("cinch/") || name == "Main.cinch" || !name.ends_with(".cinch") {
             continue;
         }
-        let rel = format!("packages/stdlib/{name}");
-        assert!(root.join(&rel).is_file(), "missing prelude file {rel}");
-        assert!(
-            nix_covers_all_prelude || nix_text.contains(&format!("/{rel}\"")),
-            "{rel} missing from tooling/nix/default.nix"
-        );
-        assert!(
-            workflow_covers_all_prelude || workflow_text.contains(&format!("\"{rel}\"")),
-            "{rel} missing from .github/workflows/ladder-cache.yml"
-        );
+        let stdlib_rel = format!("packages/stdlib/{name}");
+        let tui_rel = format!("packages/terminal-ui/src/{name}");
+        if root.join(&stdlib_rel).is_file() {
+            assert!(
+                nix_covers_all_prelude || nix_text.contains(&format!("/{stdlib_rel}\"")),
+                "{stdlib_rel} missing from tooling/nix/default.nix"
+            );
+            assert!(
+                workflow_covers_all_prelude || workflow_text.contains(&format!("\"{stdlib_rel}\"")),
+                "{stdlib_rel} missing from .github/workflows/ladder-cache.yml"
+            );
+        } else if root.join(&tui_rel).is_file() {
+            assert!(
+                nix_covers_terminal_ui || nix_text.contains(&format!("/{tui_rel}\"")),
+                "{tui_rel} missing from tooling/nix/default.nix"
+            );
+            assert!(
+                workflow_covers_terminal_ui || workflow_text.contains(&format!("\"{tui_rel}\"")),
+                "{tui_rel} missing from .github/workflows/ladder-cache.yml"
+            );
+        } else {
+            panic!("missing prelude file {stdlib_rel} (also checked {tui_rel})");
+        }
     }
 
     assert!(nix_text.contains("${seedLock.source_sha256}/cinch"));
@@ -1518,7 +1538,7 @@ fn ladder_snapshot_contains_generated_modules_and_no_neighboring_programs() {
         .unwrap();
     let result = collect();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    for name in ["cinch/epoch.cinch", "cinch/host.cinch", "cinch/runtime-abi.cinch", "cinch/parse.cinch"] {
+    for name in ["cinch/epoch.cinch", "cinch/host.cinch", "cinch/runtime-abi.cinch", "cinch/runtime-artifact.cinch", "cinch/parse.cinch"] {
         assert!(dir.join(name).is_file(), "{name}");
     }
     assert_eq!(

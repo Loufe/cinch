@@ -1,0 +1,53 @@
+-- expect: run 0
+import data/machine
+
+foreign import ccall "cinch_engine_thread_alloc_count" allocation-count: [IO] I64
+foreign import ccall "cinch_engine_thread_counters_reset" reset-counters: [IO] I64
+
+data Shard = {
+  base: I64,
+  ops: U64,
+}
+
+#[repr(C, value)]
+data Span = {
+  off: U32,
+  size: U32,
+}
+
+#[inline(never)]
+load-span: I64 -> U32 -> [IO] Span
+load-span p i = do
+  v <- allocation-count
+  Span (wrapping-i64-to-u32 v) i
+
+#[inline(never)]
+find: Shard -> I64 -> U32 -> [IO] U32
+find sh p n = do
+  v <- allocation-count
+  wrapping-add-u32 n (wrapping-i64-to-u32 (wrapping-add-i64 (wrapping-add-i64 sh.base p) v))
+
+#[inline(never)]
+step: Shard -> I64 -> U32 -> U8 -> [IO] U32
+step sh p n cmd =
+  if eq-u8 cmd 1 then 7
+  else if eq-u8 cmd 2 then
+    if ne-u32 n 2 then 9
+    else do
+      sp <- load-span p (wrapping-add-u32 n 1)
+      -- The middle argument applies a function to a field read, so the call
+      -- is elaborated through an alias of `find sh`.
+      g <- find sh (u32-to-i64 sp.off) n
+      if ne-u32 g 0 then g else 0
+  else 11
+
+#[inline(never)]
+measure: Shard -> [IO] Int
+measure sh = do
+  _ <- reset-counters
+  r <- step sh 0 2 2
+  allocations <- allocation-count
+  if ne-i64 allocations 0 then 2 else if ne-u32 r 4 then 1 else 0
+
+main: [IO] Int
+main = measure (Shard 2 0)

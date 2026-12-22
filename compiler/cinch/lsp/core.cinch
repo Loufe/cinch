@@ -1,0 +1,408 @@
+-- | cinch/lsp/core: `.core` document analysis for the Stage 3 LSP server.
+--
+-- Backs diagnostics (via `cinch/core/verify`), semantic tokens, hover,
+-- intra-file definition, document symbols, folding ranges, and workspace
+-- symbols over open `.core` documents.
+
+import algebra/semigroup ((<>))
+import cinch/core/verify (format-verify-error, verify-core-document)
+import cinch/document (Json, JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr)
+import data/bool (not)
+import data/list (List, find, foldl, map, reverse)
+import data/nat (nat-to-int, saturating-sub)
+import data/option (Option, None, Some)
+import data/path (path-basename, path-from-string)
+import data/string (string-compare, string-length)
+import prim/machine (le-i64)
+import text/scan (string-contains, string-drop, string-index-of, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/show (nat-to-string)
+
+export is-core-uri, core-diagnostics-json, core-semantic-tokens-json
+export core-hover-json, core-definition-json
+export core-document-symbols-json, core-folding-ranges-json
+export core-workspace-symbols-json
+
+data CoreUnitInfo = {
+  cu-name: String,
+  cu-type: String,
+  cu-line: Nat,       -- 0-based
+  cu-col: Nat,        -- 0-based
+  cu-end-line: Nat,   -- 0-based
+  cu-span: String,
+  cu-stage: String,
+  cu-params: List String,
+  cu-body-forms: List (String, Nat),
+}
+
+is-core-uri: String -> Bool
+is-core-uri key =
+  let parts = string-split-on "." key
+  in last-str parts "" == "core"
+
+last-str: List String -> String -> String
+last-str xs best = case xs of
+  [] -> best
+  x : rest -> last-str rest x
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+jobj-of: List (String, Json) -> Json
+jobj-of xs = case xs of
+  [] -> JObjEnd
+  (k, v) : rest -> JObj k v (jobj-of rest)
+
+pos-json: Nat -> Nat -> Json
+pos-json line col = jobj-of [("line", JNum (nat-to-int line)), ("character", JNum (nat-to-int col))]
+
+range-json-c: Nat -> Nat -> Nat -> Nat -> Json
+range-json-c sl sc el ec = jobj-of [("start", pos-json sl sc), ("end", pos-json el ec)]
+
+find-substr-col: String -> String -> Option Nat
+find-substr-col needle hay = find-substr-at needle hay 0
+
+#[diverges]
+find-substr-at: String -> String -> Nat -> Option Nat
+find-substr-at needle hay col =
+  if string-length needle > string-length hay then None
+  else if string-starts-with needle hay then Some col
+  else find-substr-at needle (string-drop 1 hay) (col + 1)
+
+leading-spaces: String -> Nat
+leading-spaces s = count-sp s 0
+
+#[diverges]
+count-sp: String -> Nat -> Nat
+count-sp s acc =
+  if string-starts-with " " s then count-sp (string-drop 1 s) (acc + 1)
+  else acc
+
+-- ---------------------------------------------------------------------------
+-- Lightweight `.core` unit scanner for LSP navigation & symbols
+-- ---------------------------------------------------------------------------
+
+parse-core-units: String -> List CoreUnitInfo
+parse-core-units text = scan-core-lines (string-lines text) 0 None []
+
+scan-core-lines: List String -> Nat -> Option CoreUnitInfo -> List CoreUnitInfo -> List CoreUnitInfo
+scan-core-lines lines ln cur acc = case lines of
+  [] -> case cur of
+    Some u -> reverse (CoreUnitInfo u.cu-name u.cu-type u.cu-line u.cu-col ln u.cu-span u.cu-stage (reverse u.cu-params) (reverse u.cu-body-forms) : acc)
+    None -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+        ind = leading-spaces raw
+    in if string-starts-with "unit " t then
+      let after = string-drop 5 t
+          (nm, ty) = case string-split-on " :: " after of
+            n : ty-s : more -> (string-strip n, string-strip (string-join " :: " (ty-s : more)))
+            _ -> (string-strip after, "")
+          col = ind + 5
+          u = CoreUnitInfo nm ty ln col ln "" "" [] []
+      in scan-core-lines rest (ln + 1) (Some u) acc
+    else if t == "end" then case cur of
+      Some u ->
+        let done = CoreUnitInfo u.cu-name u.cu-type u.cu-line u.cu-col ln u.cu-span u.cu-stage (reverse u.cu-params) (reverse u.cu-body-forms)
+        in scan-core-lines rest (ln + 1) None (done : acc)
+      None -> scan-core-lines rest (ln + 1) None acc
+    else case cur of
+      None -> scan-core-lines rest (ln + 1) None acc
+      Some u ->
+        let sp = if string-starts-with "@span " t then string-strip (string-drop 6 t) else u.cu-span
+            stg = if string-starts-with "@stage(" t then
+                    let s0 = string-drop 7 t
+                    in case string-split-on ")" s0 of a : _ -> a; _ -> u.cu-stage
+                  else u.cu-stage
+            ps = if string-starts-with "@params " t then string-strip (string-drop 8 t) : u.cu-params else u.cu-params
+            bf = if string-starts-with "body (" t then
+                   let form = case string-split-on " " (string-drop 6 t) of f : _ -> f; _ -> "body"
+                   in (form, ln) : u.cu-body-forms
+                 else u.cu-body-forms
+            u1 = CoreUnitInfo u.cu-name u.cu-type u.cu-line u.cu-col u.cu-end-line sp stg ps bf
+        in scan-core-lines rest (ln + 1) (Some u1) acc
+
+-- ---------------------------------------------------------------------------
+-- Diagnostics (backed by `cinch/core/verify`)
+-- ---------------------------------------------------------------------------
+
+core-diagnostics-json: String -> Json
+core-diagnostics-json text =
+  case verify-core-document text of
+    Ok _ ->
+      let missing = find-missing-span-warnings (parse-core-units text)
+      in jarr-of missing
+    Err errs ->
+      jarr-of (map (\err ->
+        let msg = format-verify-error err
+            (line, col, end-col, code) = locate-core-error text msg
+        in jobj-of
+            [ ("range", range-json-c line col line end-col)
+            , ("severity", JNum 1)
+            , ("code", JStr code)
+            , ("source", JStr "cinch-core")
+            , ("message", JStr msg)
+            ]) errs)
+
+find-missing-span-warnings: List CoreUnitInfo -> List Json
+find-missing-span-warnings units = case units of
+  [] -> []
+  u : rest ->
+    let tail = find-missing-span-warnings rest
+    in if u.cu-span == "" then
+      jobj-of
+        [ ("range", range-json-c u.cu-line u.cu-col u.cu-line (u.cu-col + string-length u.cu-name))
+        , ("severity", JNum 2)
+        , ("code", JStr "core/span-missing")
+        , ("source", JStr "cinch-core")
+        , ("message", JStr (u.cu-name <> ": missing @span annotation"))
+        ] : tail
+    else tail
+
+locate-core-error: String -> String -> (Nat, Nat, Nat, String)
+locate-core-error text msg =
+  if string-contains "unbound local" msg || string-contains "is not in scope" msg then
+    let vname = extract-local-name msg
+        needle = "(local " <> vname <> ")"
+    in case find-line-col (string-lines text) 0 needle of
+      Some (l, c) -> (l, c, c + string-length needle, "core/unbound-local")
+      None -> (0, 0, 1, "core/unbound-local")
+  else if string-contains "expected `core 1`" msg || string-contains "core 1" msg || string-contains "header" msg || string-contains "unexpected" msg || string-contains "parse" msg then
+    (0, 0, 1, "core/parse")
+  else (0, 0, 1, "core/verify")
+
+extract-local-name: String -> String
+extract-local-name msg =
+  if string-contains "local `" msg then
+    case string-split-on "local `" msg of
+      _ : after : _ -> case string-split-on "`" after of
+        nm : _ -> string-strip nm
+        _ -> ""
+      _ -> ""
+  else case string-split-on "unbound local" msg of
+    _ : after : _ ->
+      let t = string-strip after
+      in case string-split-on " " t of
+        w : _ -> string-strip (strip-punct w)
+        _ -> ""
+    _ -> ""
+
+strip-punct: String -> String
+strip-punct s =
+  let a = string-join "" (string-split-on "`" s)
+      b = string-join "" (string-split-on "'" a)
+      c = string-join "" (string-split-on ")" b)
+  in string-join "" (string-split-on ":" c)
+
+find-line-col: List String -> Nat -> String -> Option (Nat, Nat)
+find-line-col lines ln needle = case lines of
+  [] -> None
+  raw : rest -> case find-substr-col needle raw of
+    Some c -> Some (ln, c)
+    None -> find-line-col rest (ln + 1) needle
+
+-- ---------------------------------------------------------------------------
+-- Semantic tokens (delta-encoded 5-tuples; namespace=8, property=7)
+-- ---------------------------------------------------------------------------
+
+data SemTok = {
+  st-line: Nat,
+  st-col: Nat,
+  st-len: Nat,
+  st-kind: Nat,
+}
+
+collect-core-tokens: List String -> Nat -> List SemTok -> List SemTok
+collect-core-tokens lines ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+        ind = leading-spaces raw
+        t1 = if string-starts-with "unit " t then
+               let nm = case string-split-on " :: " (string-drop 5 t) of n : _ -> string-strip n; _ -> ""
+               in SemTok ln (ind + 5) (string-length nm) 8 : acc
+             else if string-starts-with "@span " t then
+               SemTok ln (ind + 1) 4 7 : acc
+             else acc
+    in collect-core-tokens rest (ln + 1) t1
+
+delta-encode-tokens: List SemTok -> Nat -> Nat -> List Json -> List Json
+delta-encode-tokens toks prev-l prev-c acc = case toks of
+  [] -> reverse acc
+  tok : rest ->
+    let dl = saturating-sub tok.st-line prev-l
+        dc = if dl == 0 then saturating-sub tok.st-col prev-c else tok.st-col
+        entry = [JNum (nat-to-int tok.st-kind), JNum 0]
+        head = [JNum (nat-to-int dl), JNum (nat-to-int dc), JNum (nat-to-int tok.st-len)]
+    in delta-encode-tokens rest tok.st-line tok.st-col (reverse (head <> entry) <> acc)
+
+core-semantic-tokens-json: String -> Json
+core-semantic-tokens-json text =
+  let toks = collect-core-tokens (string-lines text) 0 []
+  in jobj-of [("data", jarr-of (delta-encode-tokens toks 0 0 []))]
+
+-- ---------------------------------------------------------------------------
+-- Hover & Definition
+-- ---------------------------------------------------------------------------
+
+line-at-idx: List String -> Nat -> String
+line-at-idx lines target = case lines of
+  [] -> ""
+  l : rest -> if target == 0 then l else line-at-idx rest (target - 1)
+
+find-unit-by-name: List CoreUnitInfo -> String -> Option CoreUnitInfo
+find-unit-by-name units nm = case units of
+  [] -> None
+  u : rest -> if u.cu-name == nm then Some u else find-unit-by-name rest nm
+
+find-unit-containing: List CoreUnitInfo -> Nat -> Option CoreUnitInfo
+find-unit-containing units ln = case units of
+  [] -> None
+  u : rest ->
+    if ln >= u.cu-line && ln <= u.cu-end-line then Some u
+    else find-unit-containing rest ln
+
+find-param-for-local: List String -> String -> Option String
+find-param-for-local params vname = case params of
+  [] -> None
+  p : rest ->
+    if string-starts-with (vname <> " ") p then Some p
+    else find-param-for-local rest vname
+
+extract-between: String -> String -> String -> Option String
+extract-between start-tok end-tok s = case string-split-on start-tok s of
+  _ : after : _ -> case string-split-on end-tok after of
+    mid : _ -> Some (string-strip mid)
+    _ -> None
+  _ -> None
+
+hover-markdown: String -> Json
+hover-markdown md =
+  jobj-of [("contents", jobj-of [("kind", JStr "markdown"), ("value", JStr md)])]
+
+core-hover-json: String -> Nat -> Nat -> Json
+core-hover-json text line0 col0 =
+  let lines = string-lines text
+      raw = line-at-idx lines line0
+      units = parse-core-units text
+  in if string-starts-with "unit " (string-strip raw) then
+    case find-unit-containing units line0 of
+      Some u ->
+        let md = "```cinch\n" <> u.cu-name <> " :: " <> u.cu-type <> "\n```\ntype: `" <> u.cu-type <> "`\nstage: `" <> u.cu-stage <> "`\n" <> u.cu-span
+        in hover-markdown md
+      None -> JNull
+  else case extract-between "(global " ")" raw of
+    Some gname -> case find-unit-by-name units gname of
+      Some u -> hover-markdown ("`" <> u.cu-name <> " :: " <> u.cu-type <> "`")
+      None -> JNull
+    None -> case extract-between "(local " ")" raw of
+      Some vname -> case find-unit-containing units line0 of
+        Some u -> case find-param-for-local u.cu-params vname of
+          Some p -> hover-markdown ("local `" <> p <> "`")
+          None -> hover-markdown ("local `" <> vname <> "`")
+        None -> JNull
+      None -> JNull
+
+core-definition-json: String -> String -> Nat -> Nat -> Json
+core-definition-json uri text line0 _ =
+  let raw = line-at-idx (string-lines text) line0
+      units = parse-core-units text
+  in case extract-between "(global " ")" raw of
+    Some gname -> case find-unit-by-name units gname of
+      Some u -> jobj-of [("uri", JStr uri), ("range", range-json-c u.cu-line u.cu-col u.cu-line (u.cu-col + string-length u.cu-name))]
+      None -> JNull
+    None -> JNull
+
+-- ---------------------------------------------------------------------------
+-- Document symbols, folding ranges, workspace symbols
+-- ---------------------------------------------------------------------------
+
+core-document-symbols-json: String -> Json
+core-document-symbols-json text =
+  let units = parse-core-units text
+  in jarr-of (map (\u ->
+    let children = map (\(fn, fl) ->
+          jobj-of
+            [ ("name", JStr fn)
+            , ("kind", JNum 12)
+            , ("range", range-json-c fl 0 fl 1)
+            , ("selectionRange", range-json-c fl 0 fl 1)
+            ]) u.cu-body-forms
+    in jobj-of
+      [ ("name", JStr u.cu-name)
+      , ("kind", JNum 12)
+      , ("range", range-json-c u.cu-line u.cu-col u.cu-end-line 3)
+      , ("selectionRange", range-json-c u.cu-line u.cu-col u.cu-line (u.cu-col + string-length u.cu-name))
+      , ("children", jarr-of children)
+      ]) units)
+
+core-folding-ranges-json: String -> Json
+core-folding-ranges-json text =
+  let lines = string-lines text
+      units = parse-core-units text
+      unit-folds = map (\u -> jobj-of [("startLine", JNum (nat-to-int u.cu-line)), ("endLine", JNum (nat-to-int u.cu-end-line))]) units
+      inner-folds = collect-inner-folds lines 0 []
+  in jarr-of (unit-folds <> inner-folds)
+
+collect-inner-folds: List String -> Nat -> List Json -> List Json
+collect-inner-folds lines ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+        next = if string-contains "(lam (" t || string-starts-with "((" t then
+                 jobj-of [("startLine", JNum (nat-to-int ln)), ("endLine", JNum (nat-to-int (ln + 1)))] : acc
+               else acc
+    in collect-inner-folds rest (ln + 1) next
+
+core-workspace-symbols-json: List (String, String) -> String -> Json
+core-workspace-symbols-json docs query =
+  let core-docs = sort-docs-by-base (filter-core-docs docs [])
+      syms = collect-ws-syms core-docs query []
+  in jarr-of syms
+
+filter-core-docs: List (String, String) -> List (String, String) -> List (String, String)
+filter-core-docs docs acc = case docs of
+  [] -> acc
+  (k, t) : rest ->
+    if is-core-uri k then filter-core-docs rest ((k, t) : acc)
+    else filter-core-docs rest acc
+
+sort-docs-by-base: List (String, String) -> List (String, String)
+sort-docs-by-base docs = foldl insert-doc-sorted [] docs
+
+insert-doc-sorted: List (String, String) -> (String, String) -> List (String, String)
+insert-doc-sorted sorted item = case sorted of
+  [] -> [item]
+  x : rest ->
+    let ba = path-basename (path-from-string (case item of (k, _) -> k))
+        bb = path-basename (path-from-string (case x of (k, _) -> k))
+    in if le-i64 (string-compare ba bb) 0 then item : sorted else x : insert-doc-sorted rest item
+
+collect-ws-syms: List (String, String) -> String -> List Json -> List Json
+collect-ws-syms docs query acc = case docs of
+  [] -> acc
+  (key, text) : rest ->
+    let base = path-basename (path-from-string key)
+        uri = if string-starts-with "file://" key then key else "file://" <> key
+        units = parse-core-units text
+        matching = filter-ws-units base uri query units []
+    in collect-ws-syms rest query (acc <> matching)
+
+filter-ws-units: String -> String -> String -> List CoreUnitInfo -> List Json -> List Json
+filter-ws-units base uri query units acc = case units of
+  [] -> reverse acc
+  u : rest ->
+    let label = base <> ": " <> u.cu-name
+        ok = query == "" || string-contains query label
+        next = if ok then
+                 jobj-of
+                   [ ("name", JStr label)
+                   , ("kind", JNum 12)
+                   , ("location", jobj-of
+                       [ ("uri", JStr uri)
+                       , ("range", range-json-c u.cu-line u.cu-col u.cu-line (u.cu-col + string-length u.cu-name))
+                       ])
+                   ] : acc
+               else acc
+    in filter-ws-units base uri query rest next

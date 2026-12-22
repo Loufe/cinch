@@ -55,7 +55,7 @@ impl Relation<'_> {
         let Core::Global(id, ts) = head else {
             return false;
         };
-        let Some(f) = self.defs.get(id.0.as_str()) else {
+        let Some(f) = self.defs.get(id.as_str()) else {
             return false;
         };
         known.insert(id.clone());
@@ -81,7 +81,7 @@ impl Relation<'_> {
         let Core::Global(id, classes) = &**f else {
             return false;
         };
-        let Some(d) = self.defs.get(id.0.as_str()) else {
+        let Some(d) = self.defs.get(id.as_str()) else {
             return false;
         };
         if d.params.len() != args.len() || d.prim.is_some() || d.meta.prim_body || d.ctor.is_some()
@@ -137,10 +137,10 @@ impl Relation<'_> {
             .map(|c| c.subst(self.types))
             .collect();
         if let Some((id, ts, fields)) = self.split {
-            let Some(d) = self.defs.get(id.0.as_str()) else {
+            let Some(d) = self.defs.get(id.as_str()) else {
                 return false;
             };
-            if is_identity_bearing(&id.0)
+            if is_identity_bearing(&id.symbol())
                 || !d
                     .repr
                     .fields
@@ -298,7 +298,7 @@ impl Machine<'_, '_> {
                     .rel
                     .tables
                     .ctors
-                    .get(id.0.as_str())
+                    .get(id.as_str())
                     .ok_or(Cut::Unknown)?;
                 if n != fields.len() {
                     return Err(Cut::Unknown);
@@ -362,7 +362,7 @@ impl Machine<'_, '_> {
                         return Err(Cut::Jump(xs));
                     }
                     Core::Global(id, ts) => {
-                        if let Some(d) = self.rel.defs.get(id.0.as_str()) {
+                        if let Some(d) = self.rel.defs.get(id.as_str()) {
                             if xs.len() < d.params.len() {
                                 return Ok(Core::App(Box::new(head), xs));
                             }
@@ -382,7 +382,7 @@ impl Machine<'_, '_> {
                             if self
                                 .rel
                                 .defs
-                                .get(id.0.as_str())
+                                .get(id.as_str())
                                 .is_some_and(|f| f.meta.no_evidence_yield) => {}
                         _ => return Err(Cut::Unknown),
                     }
@@ -404,7 +404,7 @@ mod tests {
 
     fn function(name: &str, body: Core) -> FnDef {
         FnDef {
-            id: GlobalId(name.to_owned().into()),
+            id: GlobalId::new(name),
             params: vec!["x".into(), "y".into()],
             repr: UnitRepr {
                 params: vec![Class::Raw; 2],
@@ -421,7 +421,7 @@ mod tests {
 
     fn call(name: &str, args: Vec<Core>) -> Core {
         Core::App(
-            Box::new(Core::Global(GlobalId(name.to_owned().into()), vec![])),
+            Box::new(Core::Global(GlobalId::new(name), vec![])),
             args,
         )
     }

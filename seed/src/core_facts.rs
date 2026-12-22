@@ -88,7 +88,7 @@ impl Step3Demand {
             "meta/machine-states" => self.machine_states = true,
             "meta/machine-transitions" => self.machine_transitions = true,
             "meta/elab-info" => self.elab_info = true,
-            "meta/calls" | "meta/method-calls" | "meta/effect-ops" | "meta/handler-bindings"
+            "meta/calls" | "meta/method-calls" | "meta/resolved-instances" | "meta/effect-ops" | "meta/handler-bindings"
             | "meta/param-calls" | "meta/arg-fns" | "meta/fn-effects" | "meta/fn-allocs" => {
                 self.reads_body_facts = true;
             }
@@ -874,7 +874,7 @@ impl<'a> FnExtractCx<'a> {
                 eid
             }
             Core::Global(gid, _) => {
-                let gid_s = meta_symbol(gid.0.as_str());
+                let gid_s = meta_symbol(gid.as_str());
                 self.alloc_expr(
                     parent,
                     block,
@@ -884,7 +884,7 @@ impl<'a> FnExtractCx<'a> {
                 )
             }
             Core::Ctor(gid, _) => {
-                let gid_s = meta_symbol(gid.0.as_str());
+                let gid_s = meta_symbol(gid.as_str());
                 self.alloc_expr(
                     parent,
                     block,
@@ -943,7 +943,7 @@ impl<'a> FnExtractCx<'a> {
                 eid
             }
             Core::Lam { fn_id, env, .. } => {
-                let fid_s = meta_symbol(fn_id.0.as_str());
+                let fid_s = meta_symbol(fn_id.as_str());
                 let eid = self.alloc_expr(
                     parent,
                     block,
@@ -962,8 +962,8 @@ impl<'a> FnExtractCx<'a> {
             }
             Core::App(head, args) => {
                 let (callee_kind, callee_sym, is_ctor) = match head.as_ref() {
-                    Core::Global(gid, _) => ("Direct", Some(meta_symbol(gid.0.as_str())), false),
-                    Core::Ctor(gid, _) => ("Direct", Some(meta_symbol(gid.0.as_str())), true),
+                    Core::Global(gid, _) => ("Direct", Some(meta_symbol(gid.as_str())), false),
+                    Core::Ctor(gid, _) => ("Direct", Some(meta_symbol(gid.as_str())), true),
                     Core::DictProj(_, idx, site, _) => {
                         let s = site
                             .as_ref()
@@ -1061,7 +1061,7 @@ impl<'a> FnExtractCx<'a> {
                 eid
             }
             Core::Reuse { ctor, args, .. } => {
-                let ctor_s = meta_symbol(ctor.0.as_str());
+                let ctor_s = meta_symbol(ctor.as_str());
                 let eid = self.alloc_expr(
                     parent,
                     block,
@@ -1515,11 +1515,11 @@ mod tests {
         assert!(!d_active.core_exprs);
 
         let fn_def = FnDef {
-            id: GlobalId("app.test_fn".into()),
+            id: GlobalId::new("app.test_fn"),
             params: vec!["x".to_string()],
             body: Core::If(
                 Box::new(Core::App(
-                    Box::new(Core::Global(GlobalId("check".into()), vec![])),
+                    Box::new(Core::Global(GlobalId::new("check"), vec![])),
                     vec![Core::Var(LocalId(0))],
                 )),
                 CBranch::new(Core::Jump {

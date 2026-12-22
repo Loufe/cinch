@@ -37,10 +37,6 @@ class-slab-new cap =
     (fm-new (sh-max cap 256))
     (buf-new 64)
 
-cl-mix-key : Int -> Int -> Int
-cl-mix-key a b =
-  bxor-u64 (a * 0x9e3779b97f4a7c15) (b + 0x517cc1b727220a95)
-
 cl-find-word : TokSlab -> Int -> Int -> Int -> Int
 cl-find-word toks p e target =
   if p >= e then -1
@@ -76,11 +72,11 @@ cl-scan-inst-assoc cs toks p e head-h =
       _ = if k == tk-word && h == sh-hash-str "type" then
         let
           aname = u64v-get toks.ts-hash (p + 1)
-          eq-p = tc-find-top-arrow toks (p + 2) e 0 (sh-hash-str "=")
+          eq-p = tc-find-top-operator toks (p + 2) e (sh-hash-str "=")
         in if eq-p >= 0 && eq-p + 1 < e then
           let
             rhs-h = u64v-get toks.ts-hash (eq-p + 1)
-            _ = fm-insert cs.cl-assoc-map (cl-mix-key aname head-h) rhs-h
+            _ = fm-insert cs.cl-assoc-map (sh-mix-key aname head-h) rhs-h
           in u64v-set cs.cl-stats 3 (u64v-get cs.cl-stats 3 + 1)
         else 0
       else 0
@@ -100,22 +96,30 @@ cl-index-one-sig cs toks cname s e =
     _ = if wh >= 0 then cl-scan-sig-methods cs toks (wh + 1) e cid else 0
   in 0
 
--- Skip optional constraint prefix `(Eq a) =>` inside `instance` header
-cl-inst-head-pos : TokSlab -> Int -> Int -> Int
-cl-inst-head-pos toks s e =
-  let
-    fat = tc-find-top-arrow toks s e 0 (sh-hash-str "=>")
-  in if fat >= 0 then fat + 1 else s
+-- Resolve each nominal occurrence once, including nested type arguments.
+-- A qualified reference consumes the alias and slash as part of one name.
+data ClassScope = {
+  scope-imports: ImportSlab,
+  scope-head: Int,
+}
 
--- Hash all type tokens in an instance head `[p .. hdr-e)` (distinguishing `Eq (List a)` vs `Eq (Option a)`!)
-cl-hash-head-toks : TokSlab -> Int -> Int -> Int -> Int
-cl-hash-head-toks toks p e acc =
-  if p >= e then acc
+cl-head : ClassScope -> Int -> TokSlab -> Int -> Int -> Int
+cl-head scope owner ts p e =
+  if p >= e then 0
   else
     let
-      th = u64v-get toks.ts-hash p
-      next = cl-mix-key acc th
-    in cl-hash-head-toks toks (p + 1) e next
+      im = scope.scope-imports
+      name = u64v-get ts.ts-hash p
+      nominal = buf-get-u8 ts.ts-kind p == tk-con
+      alias = if nominal then im-qualifier im ts owner p e else -1
+      key = if nominal then im-reference im ts owner p alias else name
+      _ = u64v-push scope.scope-head key
+    in cl-head scope owner ts (if alias /= (-1) then p + 3 else p + 1) e
+
+cl-hash-head : Int -> Int -> Int -> Int -> Int
+cl-hash-head head p e acc =
+  if p >= e then acc
+  else cl-hash-head head (p + 1) e (sh-mix-key acc (u64v-get head p))
 
 -- Parse flat SoA premise constraints in `[p .. fat)` into `cl-ctx-cls` / `cl-ctx-arg`.
 cl-parse-ctx-premises : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
@@ -166,7 +170,7 @@ cl-resolve-tabled cs cls-h arg-h depth =
   if depth > 64 then 2
   else
     let
-      goal-key = cl-mix-key cls-h arg-h
+      goal-key = sh-mix-key cls-h arg-h
       act-len = u64v-len cs.cl-active
     in if cl-active-contains cs.cl-active 0 act-len goal-key then
       3
@@ -192,20 +196,26 @@ cl-resolve-tabled cs cls-h arg-h depth =
             _ = if res /= 3 then fm-insert cs.cl-dict-table goal-key res else 0
           in res
 
-cl-index-one-inst : ClassSlab -> TokSlab -> Int -> Int -> Int
-cl-index-one-inst cs toks s e =
+cl-index-one-inst : ClassScope -> ClassSlab -> TokSlab -> Int -> Int -> Int
+cl-index-one-inst scope cs toks s e =
   let
     wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
     hdr-e = if wh >= 0 then wh else e
-    fat = tc-find-top-arrow toks (s + 1) hdr-e 0 (sh-hash-str "=>")
-    hp = if fat >= 0 then fat + 1 else s + 1
+    fat = tc-find-top-operator toks (s + 1) hdr-e (sh-hash-str "=>")
+    -- A dictionary name is not part of the class head.
+    hp = if fat >= 0 then fat + 1 else if s + 2 < hdr-e && tok-is-colon toks (s + 2) then s + 3 else s + 1
   in if hp >= hdr-e then 0
   else
     let
-      cls-h = u64v-get toks.ts-hash hp
-      full-head-h = cl-hash-head-toks toks (hp + 1) hdr-e cls-h
-      t0-h = if hp + 1 < hdr-e then u64v-get toks.ts-hash (hp + 1) else 0
-      t1-h = if hp + 2 < hdr-e then u64v-get toks.ts-hash (hp + 2) else 0
+      owner = im-module scope.scope-imports toks s
+      head = scope.scope-head
+      start = u64v-len head
+      _ = cl-head scope owner toks hp hdr-e
+      end = u64v-len head
+      cls-h = u64v-get head start
+      full-head-h = cl-hash-head head (start + 1) end cls-h
+      t0-h = if start + 1 < end then u64v-get head (start + 1) else 0
+      t1-h = if start + 2 < end then u64v-get head (start + 2) else 0
       prev = fm-get cs.cl-inst-map full-head-h
       iid = u64v-get cs.cl-stats 1
       _ = u64v-set cs.cl-stats 1 (iid + 1)
@@ -225,7 +235,7 @@ cl-index-one-inst cs toks s e =
       cid = fm-get cs.cl-map cls-h
       _ = if cid >= 0 && cid < buf-len cs.cl-fundep && buf-get-u8 cs.cl-fundep cid /= 0 && t1-h /= 0 then
         let
-          fd-key = cl-mix-key (bxor-u64 cls-h 0xfeed) t0-h
+          fd-key = sh-mix-key (bxor-u64 cls-h 0xfeed) t0-h
           prev-det = fm-get cs.cl-fd-map fd-key
         in if prev-det /= (-1) && prev-det /= t1-h then
           let
@@ -236,7 +246,7 @@ cl-index-one-inst cs toks s e =
           fm-insert cs.cl-fd-map fd-key t1-h
       else 0
       -- `Represent` zero-cost coercion registration
-      _ = if cls-h == sh-hash-str "Represent" && t0-h /= 0 && t1-h /= 0 then
+      _ = if u64v-get toks.ts-hash hp == sh-hash-str "Represent" && t0-h /= 0 && t1-h /= 0 then
         let
           _ = fm-insert cs.cl-rep-map t0-h t1-h
         in u64v-set cs.cl-stats 4 (u64v-get cs.cl-stats 4 + 1)
@@ -244,8 +254,8 @@ cl-index-one-inst cs toks s e =
       _ = if wh >= 0 then cl-scan-inst-assoc cs toks (wh + 1) e t0-h else 0
     in 0
 
-cl-process-decls : ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
-cl-process-decls cs toks aslab i n =
+cl-process-decls : ClassScope -> ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+cl-process-decls scope cs toks aslab i n =
   if i >= n then 0
   else
     let
@@ -253,10 +263,10 @@ cl-process-decls cs toks aslab i n =
       dh = u64v-get aslab.as-dname i
       s = u32v-get aslab.as-droot i
       e = u32v-get aslab.as-darity i
-      _ = if dk == dk-signature then cl-index-one-sig cs toks dh s e
-          else if dk == dk-instance then cl-index-one-inst cs toks s e
+      _ = if dk == dk-signature then cl-index-one-sig cs toks (im-key (GlobalId (im-module scope.scope-imports toks s) dh)) s e
+          else if dk == dk-instance then cl-index-one-inst scope cs toks s e
           else 0
-    in cl-process-decls cs toks aslab (i + 1) n
+    in cl-process-decls scope cs toks aslab (i + 1) n
 
 -- Count devirtualizable method call sites across `AstSlab`
 cl-count-devirts : ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
@@ -273,11 +283,12 @@ cl-count-devirts cs toks aslab i nn =
       else 0
     in cl-count-devirts cs toks aslab (i + 1) nn
 
-run-classes-pass : TokSlab -> AstSlab -> ClassSlab
-run-classes-pass toks aslab =
+run-classes-pass : TokSlab -> AstSlab -> ImportSlab -> ClassSlab
+run-classes-pass toks aslab im =
   let
     ndecls = buf-len aslab.as-dkind
     cs = class-slab-new 64
-    _ = cl-process-decls cs toks aslab 0 ndecls
+    scope = ClassScope im (buf-new 512)
+    _ = cl-process-decls scope cs toks aslab 0 ndecls
     _ = cl-count-devirts cs toks aslab 1 (buf-len aslab.as-tag)
   in cs

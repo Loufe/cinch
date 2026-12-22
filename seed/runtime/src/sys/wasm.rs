@@ -100,7 +100,9 @@ pub(super) fn getenv(_name: &[u8]) -> *const u8 {
 /// There is no process to leave. The generated `main` returns its status
 /// to the host, so no correct program reaches this; one that does has a
 /// runtime invariant broken, and a trap is the only honest answer.
-pub(super) fn exit(_code: i32) -> ! {
+/// Generated fault paths call the C symbol directly on freestanding wasm.
+#[no_mangle]
+pub(super) extern "C" fn exit(_code: i32) -> ! {
     core::arch::wasm32::unreachable()
 }
 

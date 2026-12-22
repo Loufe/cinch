@@ -207,6 +207,8 @@ const _: () = {
     assert!(std::mem::offset_of!(Heap, pages) == 0);
     assert!(std::mem::offset_of!(Heap, tally) + std::mem::offset_of!(crate::heap::Tally, credit) == 544);
     assert!(std::mem::offset_of!(Page, free) == 0);
+    assert!(std::mem::offset_of!(Page, bump) == 8);
+    assert!(std::mem::offset_of!(Page, end) == 16);
     assert!(std::mem::offset_of!(Page, used) == 24);
 };
 
@@ -618,9 +620,12 @@ const SOLE_RETIRED: usize = 4;
 /// process while `HOT.sole_thread` remains valid for the main thread.
 static FAST_SOLE_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Exported sole-thread heap pointer for generated code's inline freelist
+/// Exported sole-thread heap pointer for generated code's inline allocator
 /// fast path (`@cinch.typed.alloc.ctor.{8,16,24}`, v2 with `Tally.credit`
-/// accounting at offset 544). Non-null ONLY while the process is
+/// accounting at offset 544, per-page freelist pop at offset 0, and inline
+/// bump-pointer `bump < end` allocation at offsets 8/16 — see Chris Wellons,
+/// "Arena allocator tips and tricks", and Travis Downs / Paul Khuong on hot
+/// single-cache-line page headers). Non-null ONLY while the process is
 /// single-threaded in `BATCHED` mode with no active allocation hooks,
 /// explicit heap limit, leak check, RC debug, or alloc stats.
 #[unsafe(no_mangle)]
@@ -1040,6 +1045,39 @@ mod tests {
         drop(txs);
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn page_abi_offsets_and_empty_sentinel_match_inline_bump_ir() {
+        // Must match `@cinch.typed.alloc.ctor.{8,16,24}` in compiler/cinch/runtime-ir/post-pass.cinch
+        // and seed/src/codegen.rs (`typed_alloc_ctor_helpers_ir`).
+        assert_eq!(std::mem::offset_of!(Heap, pages), 0);
+        assert_eq!(
+            std::mem::offset_of!(Heap, tally) + std::mem::offset_of!(crate::heap::Tally, credit),
+            544
+        );
+        assert_eq!(std::mem::offset_of!(Page, free), 0);
+        assert_eq!(std::mem::offset_of!(Page, bump), 8);
+        assert_eq!(std::mem::offset_of!(Page, end), 16);
+        assert_eq!(std::mem::offset_of!(Page, used), 24);
+
+        let emp = empty();
+        unsafe {
+            assert!((*emp).free.is_null());
+            assert!((*emp).bump.is_null());
+            assert!((*emp).end.is_null());
+            assert!((*emp).bump >= (*emp).end);
+            assert_eq!((*emp).used, 0);
+        }
+
+        // Fill an entire 64 KiB page for class 2 (24B: 8B hdr + 16B payload) + rollover onto next page.
+        let blocks_per_page = (PAGE - PAGE_HEADER) / 24;
+        let ptrs: Vec<*mut u8> = (0..(blocks_per_page + 10)).map(|_| take(24)).collect();
+        assert_eq!(ptrs.len(), blocks_per_page + 10);
+        for p in ptrs {
+            give(p);
         }
     }
 }

@@ -21,6 +21,7 @@ pub mod cinch_corpus;
 pub mod cpk;
 pub mod external_frontend;
 pub mod source_frontend;
+pub mod stage3_cli;
 pub mod kafka_broker;
 mod release_seed;
 
@@ -187,7 +188,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     }
     // Use the selected provider's inventory for implicit dependencies.
     // Explicit project files above, including overrides, always stay put.
-    let base_modules: HashSet<String> = match external_frontend::configured()
+    let mut base_modules: HashSet<String> = match external_frontend::configured()
         .expect("selected fixture frontend")
     {
         Some(frontend) => external_frontend::validate_interfaces(&frontend.interfaces)
@@ -215,7 +216,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
                         return true;
                     }
                     if matches!(dep.as_str(),
-                        "cinch/runtime-abi" | "cinch/index" | "cinch/core-body" | "cinch/total")
+                        "cinch/runtime-abi" | "cinch/runtime-artifact" | "cinch/index" | "cinch/core-body" | "cinch/total")
                     {
                         return true;
                     }
@@ -223,6 +224,16 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
                 }));
                 provided.insert(module);
             }
+        }
+    }
+    // Only compiler fixtures enqueue transitive imports. Their staged
+    // provider may include more modules than the seed's minimal base.
+    if !pending.is_empty() {
+        if let Ok(Some(frontend)) = external_frontend::configured() {
+            base_modules.extend(
+                external_frontend::validate_interfaces(&frontend.interfaces)
+                    .expect("read selected compiler's interface directory"),
+            );
         }
     }
     let bootstrap_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler");
@@ -237,7 +248,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         }
         let source = if module == "cinch/host" {
             host_module(&dir)
-        } else if module == "cinch/runtime-abi" {
+        } else if matches!(module.as_str(), "cinch/runtime-abi" | "cinch/runtime-artifact") {
             let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let lock_text = std::fs::read_to_string(repo_root.join("compiler/pins/library-provider.lock.json"))
                 .expect("read library-provider.lock.json");
@@ -245,13 +256,12 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
             let runtime_abi = lock["runtime_abi"]
                 .as_i64()
                 .expect("runtime_abi integer in library-provider.lock.json");
-            let mut src = String::from_utf8(
-                cinch_bootstrap::bootstrap::runtime_abi_source_for_root(&repo_root, runtime_abi)
-                    .expect("generate cinch/runtime-abi from actual runtime source"),
-            )
-            .expect("RuntimeABI UTF-8");
-            src.push_str(&cinch_bootstrap::bootstrap::runtime_abi_manifest::cinch_selected_runtime_declarations(None, None));
-            src
+            let source = if module == "cinch/runtime-abi" {
+                cinch_bootstrap::bootstrap::runtime_abi_source(runtime_abi)
+            } else {
+                cinch_bootstrap::bootstrap::runtime_artifact_source(&repo_root, runtime_abi)
+            };
+            String::from_utf8(source.expect("generate runtime module")).expect("runtime source UTF-8")
         } else if module.starts_with("cinch/") {
             match std::fs::read_to_string(bootstrap_dir.join(&name)) {
                 Ok(source) => source,
@@ -488,6 +498,12 @@ pub fn project_interfaces(dir: &Path, entry: &str) -> Result<Vec<cinch::interfac
     let name = Path::new(entry).file_stem().expect("fixture entry name");
     let mut path = dir.join("build").join(name);
     path.as_mut_os_string().push(".cpk");
+    // A selected compiler that only checked wrote no package: ask it for one.
+    if !path.is_file() {
+        if let Some(frontend) = external_frontend::configured()? {
+            external_frontend::publish_interfaces(&frontend, dir, entry)?;
+        }
+    }
     cinch::interface::read_package(&path)
         .map(|rows| rows.into_iter().map(|(iface, _)| iface).collect())
         .map_err(|error| error.to_string())
@@ -608,16 +624,49 @@ pub fn cleanup(dir: &Path) {
 /// another language's standard library.
 #[allow(dead_code)]
 pub fn assert_documented(name: &str, source: &str) {
-    let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+    let parsed = stage3_cli::doc_extract(source, Some(name), name).unwrap();
     assert!(parsed.doc.is_some(), "{name}: missing module documentation");
     assert!(parsed.diagnostics.is_empty(), "{name}: {:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{name}: orphaned documentation");
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration.doc.as_ref().unwrap_or_else(|| panic!("{name}: {} has no documentation", declaration.id));
         assert!(!doc.legacy, "{name}: {} uses legacy documentation", declaration.id);
         let text = doc.markdown.to_lowercase();
         assert!(!text.contains("golang") && !text.contains("go's") && !text.contains(" go "), "{name}: {} names another standard library", declaration.id);
     }
+}
+
+/// Check source consumption with every frontend. Where the driver supports
+/// emit_modules and package_objects, require the client to run with only the
+/// producer's compiled package available.
+pub fn run_package_client(module: &str, library: &str, app: &str) -> i32 {
+    let file = format!("{module}.cinch");
+    if external_frontend::configured().expect("frontend").is_some()
+        || release_seed::configured().expect("release seed").is_some()
+    {
+        let dir = project(module, &[(&file, library), ("Main.cinch", app)]);
+        return drive_opts(Mode::Run, &dir, "Main.cinch", None, &DriverOptions::default())
+            .expect("run multi-module client");
+    }
+    let producer = project(module, &[(&file, library)]);
+    let object = producer.join(format!("{module}.o"));
+    let emit = DriverOptions {
+        emit_modules: vec![module.into()],
+        ..Default::default()
+    };
+    drive_opts(Mode::EmitObject, &producer, &file, Some(object.clone()), &emit)
+        .expect("emit provider object");
+    std::fs::rename(producer.join(&file), producer.join("source.hidden")).unwrap();
+    let consumer = project("package-client", &[("Main.cinch", app)]);
+    let opts = DriverOptions {
+        package_objects: vec![object],
+        ..Default::default()
+    };
+    let code = drive_opts(Mode::Run, &consumer, "Main.cinch", None, &opts)
+        .expect("load the provider from its package");
+    cleanup(&consumer);
+    cleanup(&producer);
+    code
 }

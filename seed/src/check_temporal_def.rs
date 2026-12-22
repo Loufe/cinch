@@ -198,7 +198,7 @@ impl Checker {
         let module = self.current_module.clone();
         let facts = collect_termination_facts(
             &module,
-            id.0.rsplit_once('.').map(|(_, n)| n).unwrap_or(&id.0),
+            id.parts().map(|(_, n)| n).unwrap_or(&id.symbol()),
             &eq_refs,
             &|head, site| self.termination_vocab(&module, head, Some(site)),
         );
@@ -339,7 +339,7 @@ impl Checker {
     ) {
         let assumptions: Vec<String> = Vec::new();
         self.contract_facts
-            .entry(id.0.to_string())
+            .entry(id.to_string())
             .or_default()
             .push(crate::interface::ContractFact {
                 name: claim.display.clone(),
@@ -503,6 +503,19 @@ impl Checker {
                 }
                 flag = join;
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                flag = self.recur_walk(body, flag, calls, establishes, predicate, formula, display)?;
+                let mut join = true;
+                for arm in arms {
+                    let mut arm_flag = flag;
+                    if let Some(guard) = &arm.guard {
+                        arm_flag = self.recur_walk(guard, arm_flag, calls, establishes, predicate, formula, display)?;
+                    }
+                    arm_flag = self.recur_walk(&arm.body, arm_flag, calls, establishes, predicate, formula, display)?;
+                    join = join && arm_flag;
+                }
+                flag = join;
+            }
             ast::Term::Lam(_, body, _) => {
                 // The body runs on its own cycles: a fresh segment.
                 let _ = self.recur_walk(body, false, calls, establishes, predicate, formula, display)?;
@@ -533,6 +546,12 @@ impl Checker {
                         | ast::DoStmt::Expr { term, .. }
                         | ast::DoStmt::Splice { body: term, .. } => {
                             flag = self.recur_walk(term, flag, calls, establishes, predicate, formula, display)?;
+                        }
+                        ast::DoStmt::Using { term, close, .. } => {
+                            flag = self.recur_walk(term, flag, calls, establishes, predicate, formula, display)?;
+                            if let Some(close) = close {
+                                flag = self.recur_walk(close, flag, calls, establishes, predicate, formula, display)?;
+                            }
                         }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {

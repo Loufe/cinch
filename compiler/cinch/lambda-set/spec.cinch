@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/analysis (LssCtorKnown, LssCtorTop, LssCtx, LssDictSet, LssLam, LssLamKnown, LssSingleCtor, LssState, LssStats, LssVal, lss-bind-all-top, lss-is-trivial-arg)
 import cinch/lambda-set/analysis (lss-bind-pat, lss-bind-pat-list, lss-bot, lss-closure-env-info, lss-empty-stats, lss-env-set, lss-eval-defs, lss-fixpoint, lss-fun-chain, lss-index-defs-info, lss-init-state, lss-join)
 import cinch/lambda-set/analysis (lss-parse-slot-idx, lss-rec-env, lss-stats-add, lss-tkey, lss-top, lss-ty-has-arrow)
@@ -143,7 +144,7 @@ lss-unbox-check-term: LssCtx -> LssState -> HashMap String LssCtorOwner -> HashM
 lss-unbox-check-term ctx st ctor-owners env gdicts comp-map cplan fname adt-ty sid term umaps = case term of
   CApply _ _ _ _ -> lss-unbox-check-app ctx st ctor-owners env gdicts comp-map cplan fname adt-ty sid term umaps
   CApplyEff _ _ _ _ _ -> lss-unbox-check-app ctx st ctor-owners env gdicts comp-map cplan fname adt-ty sid term umaps
-  CUse _ cty cname "constructor" actuals ->
+  CUse _ cty (GlobalSymbol cname) "constructor" actuals ->
     (case hash-map-lookup cname (ctx.ctors) of
       Some 0 ->
         if lss-ty-has-arrow cty || any lss-ty-has-arrow actuals then
@@ -323,7 +324,7 @@ lss-unbox-check-app ctx st ctor-owners env gdicts comp-map cplan fname adt-ty si
             None -> None
             Some (u1, sid1) ->
               (case head of
-                CUse _ cty cname "constructor" actuals ->
+                CUse _ cty (GlobalSymbol cname) "constructor" actuals ->
                   (case hash-map-lookup cname (ctx.ctors) of
                     Some ar | list-length args == ar ->
                       if ar == 0 then Some (u1, sid1)
@@ -343,7 +344,7 @@ lss-unbox-check-app ctx st ctor-owners env gdicts comp-map cplan fname adt-ty si
                     other ->
                       if lss-vals-intersect comp-map avals || lss-vals-ctor-intersect (cplan.cp-sids) avals then None
                       else Some (u1, sid1))
-                CUse _ _ gname "value" gactuals ->
+                CUse _ _ (GlobalSymbol gname) "value" gactuals ->
                   let any-arg-lam = lss-vals-intersect comp-map avals
                       any-arg-ctr = lss-vals-ctor-intersect (cplan.cp-sids) avals
                   in if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
@@ -511,7 +512,7 @@ lss-build-web-plans ctx st sid-limit datas ctor-owners flattened-ctors opaque-se
                 Some cty ->
                   let single-fn = case raw-lams of s : _ -> s.fn-name; [] -> "" in
                   let k = lss-tkey single-fn 1
-                      st1 = LssStats 0 0 0 0 0 1 0 0 0 0 0 0 0 0
+                      st1 = LssStats 0 0 0 0 0 1 0 0 0 0 0 0 0 0 None
                   in lss-build-web-plans ctx st sid-limit datas ctor-owners flattened-ctors opaque-set inst-method-set closure-target-set defs def-map wg data-map rest next-idx next-uid nid (hash-map-insert k (LssWebObj single-fn cty) plans) umaps extra-datas extra-workers (lss-stats-add stats-acc st1)
                 None ->
                   case lss-fresh-adt-name data-map next-idx of
@@ -529,12 +530,12 @@ lss-build-web-plans ctx st sid-limit datas ctor-owners flattened-ctors opaque-se
                           let (dd, is-unboxed, umaps1, mono-datas, next-uid1, st1) = case unbox-res of
                                 Some (u-next, m-datas, uid1) ->
                                   if is-raw-cand then
-                                    (with-data-layout (UnboxedData "val" 0 8 8) bare-dd, True, u-next, m-datas, uid1, LssStats 0 0 0 0 0 0 1 0 0 np nd nf 0 0)
+                                    (with-data-layout (UnboxedData "val" 0 8 8) bare-dd, True, u-next, m-datas, uid1, LssStats 0 0 0 0 0 0 1 0 0 np nd nf 0 0 None)
                                   else
                                     let nctors = lss-make-raw-niche-ctors 0 ctors in
-                                    (with-data-layout (NicheData 0 nctors) bare-dd, True, u-next, m-datas, uid1, LssStats 0 0 0 0 0 0 0 1 0 np nd nf 0 0)
+                                    (with-data-layout (NicheData 0 nctors None) bare-dd, True, u-next, m-datas, uid1, LssStats 0 0 0 0 0 0 0 1 0 np nd nf 0 0 None)
                                 None ->
-                                  (bare-dd, False, umaps, [], next-uid, LssStats 0 0 0 0 0 0 0 (if is-enum then 1 else 0) (if is-enum then 0 else 1) np nd nf 0 0) in
+                                  (bare-dd, False, umaps, [], next-uid, LssStats 0 0 0 0 0 0 0 (if is-enum then 1 else 0) (if is-enum then 0 else 1) np nd nf 0 0 None) in
                           let plans1 = lss-insert-web-variants items adt-name adt-ty ordered is-unboxed plans
                               data-map1 = lss-insert-datas-map mono-datas (hash-map-insert adt-name dd data-map)
                               datas1 = datas <> mono-datas
@@ -607,7 +608,7 @@ lss-resolve-plan-reps-go sp idx keep-map splans fvars = case splans of
       case lss-split-terms k fvars of
         (sub-vs, fvrest) ->
           let rty = pe-unit-ty in
-          let cuse = CUse sp (lss-fun-chain sub-tys rty) sctor "constructor" [] in
+          let cuse = CUse sp (lss-fun-chain sub-tys rty) (GlobalSymbol sctor) "constructor" [] in
           let fallback = case pe-rebuild-spine sp cuse sub-vs of Some t -> t; None -> CUnit sp pe-unit-ty in
           case lss-resolve-plan-reps-go sp (idx + 1) keep-map prest fvrest of
             (reps, fvs) -> (fallback : reps, (Some sub-vs) : fvs)
@@ -641,17 +642,17 @@ lss-rw-flat-worker-calls: Nat -> String -> String -> UType -> Nat -> List (Optio
 lss-rw-flat-worker-calls cid fn-name wname wty env-len flat-slots term = case term of
   CApply sp rty _ _ ->
     (case pe-spine term [] of
-      (CUse _ _ g "value" [], args) | g == fn-name && list-length args >= env-len ->
+      (CUse _ _ (GlobalSymbol g) "value" [], args) | g == fn-name && list-length args >= env-len ->
         let (env-args, tail-args) = lss-split-terms env-len args in
         let tail1 = lss-rw-flat-list cid fn-name wname wty env-len flat-slots tail-args in
         (case lss-splice-flat-env-args 0 cid env-args flat-slots of
           Some spliced ->
-            (case pe-rebuild-spine sp (CUse sp wty wname "value" []) (spliced <> tail1) of
+            (case pe-rebuild-spine sp (CUse sp wty (GlobalSymbol wname) "value" []) (spliced <> tail1) of
               Some rebuilt -> rebuilt
               None -> term)
           None ->
             let args1 = lss-rw-flat-list cid fn-name wname wty env-len flat-slots args in
-            lss-rebuild-app-fallback term (CUse sp rty g "value" []) args1)
+            lss-rebuild-app-fallback term (CUse sp rty (GlobalSymbol g) "value" []) args1)
       (head, args) ->
         let h1 = lss-rw-flat-worker-calls cid fn-name wname wty env-len flat-slots head
             args1 = lss-rw-flat-list cid fn-name wname wty env-len flat-slots args
@@ -683,7 +684,7 @@ lss-unwrap-flat-ctor: String -> Nat -> CoreTerm -> Option (List CoreTerm)
 lss-unwrap-flat-ctor sctor arity term = case term of
   CCast _ _ inner -> lss-unwrap-flat-ctor sctor arity inner
   other -> case pe-spine term [] of
-    (CUse _ _ cn "constructor" _, cargs) | cn == sctor && list-length cargs == arity -> Some cargs
+    (CUse _ _ (GlobalSymbol cn) "constructor" _, cargs) | cn == sctor && list-length cargs == arity -> Some cargs
     other2 -> None
 
 lss-pack-flat-args: Span -> List LssSlotPlan -> List CoreTerm -> Nat -> (List CoreTerm, List (CoreTerm, String, CorePattern), Nat)
@@ -717,7 +718,7 @@ lss-wrap-flat-unpacks sp res-ty wraps inner = case wraps of
 
 lss-extract-trivial-web-env: HashMap String LssWebTargetPlan -> CoreTerm -> Option (List CoreTerm)
 lss-extract-trivial-web-env plans term = case pe-spine term [] of
-  (CUse _ _ gname "value" [], args) | all lss-is-trivial-arg args ->
+  (CUse _ _ (GlobalSymbol gname) "value" [], args) | all lss-is-trivial-arg args ->
     let k = lss-tkey gname (list-length args) in
     (case hash-map-lookup k plans of
       Some _ -> Some args
@@ -835,9 +836,9 @@ lss-rw-unboxed-pat ctor-owners umaps fname expect-ty cplan-opt pat = case pat of
 
 lss-unbox-head-use: LssUnboxMaps -> CoreTerm -> (CoreTerm, Bool)
 lss-unbox-head-use umaps head = case head of
-  CUse sp _ gname "value" [] ->
+  CUse sp _ (GlobalSymbol gname) "value" [] ->
     (case hash-map-lookup gname (umaps.um-schemes) of
-      Some new-ty -> (CUse sp new-ty gname "value" [], True)
+      Some new-ty -> (CUse sp new-ty (GlobalSymbol gname) "value" [], True)
       None -> (head, False))
   other -> (head, False)
 
@@ -933,7 +934,7 @@ lss-rw-web-h-ops ctx st ctor-owners env gdicts plans umaps fname known-wenv nid 
 lss-rw-web-app: LssCtx -> LssState -> HashMap String LssCtorOwner -> HashMap Nat LssVal -> HashMap String LssDictSet -> HashMap String LssWebTargetPlan -> LssUnboxMaps -> String -> HashMap Nat (List CoreTerm) -> Nat -> Nat -> CoreTerm -> (CoreTerm, LssVal, Nat, Nat, Bool)
 lss-rw-web-app ctx st ctor-owners env gdicts plans umaps fname known-wenv nid osid term = case pe-spine term [] of
   (head, args) -> case head of
-    CUse sp _ cname "constructor" _ ->
+    CUse sp _ (GlobalSymbol cname) "constructor" _ ->
       let (orig-val, _) = lss-eval-ro-at ctx st env gdicts osid term in
       case lss-rw-web-list ctx st ctor-owners env gdicts plans umaps fname known-wenv nid osid args of
         (args1, _, nid1, osid1, rw1) ->
@@ -942,7 +943,7 @@ lss-rw-web-app ctx st ctor-owners env gdicts plans umaps fname known-wenv nid os
               let next-osid = osid1 + 1 in
               (case hash-map-lookup osid1 (umaps.um-ctor-rewrites) of
                 Some (LssCtorUnboxSite new-cname new-ty new-actuals) ->
-                  let new-head = CUse sp new-ty new-cname "constructor" new-actuals in
+                  let new-head = CUse sp new-ty (GlobalSymbol new-cname) "constructor" new-actuals in
                   let rebuilt = case pe-rebuild-spine sp new-head args1 of
                         Some r -> r
                         None -> lss-rebuild-app-fallback term new-head args1 in
@@ -953,7 +954,7 @@ lss-rw-web-app ctx st ctor-owners env gdicts plans umaps fname known-wenv nid os
             other ->
               let rebuilt = if rw1 then lss-rebuild-app-fallback term head args1 else term in
               (rebuilt, orig-val, nid1, osid1, rw1))
-    CUse sp _ gname "value" [] ->
+    CUse sp _ (GlobalSymbol gname) "value" [] ->
       let (orig-val, _) = lss-eval-ro-at ctx st env gdicts osid term in
       let n = list-length args
           k = lss-tkey gname n
@@ -967,7 +968,7 @@ lss-rw-web-app ctx st ctor-owners env gdicts plans umaps fname known-wenv nid os
             (args1, _, nid1, osid1, _) ->
               case lss-pack-flat-args sp splans args1 nid1 of
                 (kept-args, wraps, nid2) ->
-                  let ctor-use = CUse sp (lss-fun-chain kept-ftys adt-ty) cname "constructor" [] in
+                  let ctor-use = CUse sp (lss-fun-chain kept-ftys adt-ty) (GlobalSymbol cname) "constructor" [] in
                   (case pe-rebuild-spine sp ctor-use kept-args of
                     Some built ->
                       let out-ty = if is-unboxed then adt-ty else core-type term
@@ -1023,27 +1024,27 @@ lss-rw-web-term ctx st ctor-owners env gdicts plans umaps fname known-wenv nid o
   case term of
     CApply _ _ _ _ -> lss-rw-web-app ctx st ctor-owners env gdicts plans umaps fname known-wenv nid osid term
     CApplyEff _ _ _ _ _ -> lss-rw-web-app ctx st ctor-owners env gdicts plans umaps fname known-wenv nid osid term
-    CUse sp cty cname "constructor" actuals ->
+    CUse sp cty (GlobalSymbol cname) "constructor" actuals ->
       (case hash-map-lookup cname (ctx.ctors) of
         Some 0 ->
           if lss-ty-has-arrow cty || any lss-ty-has-arrow actuals then
             let next-osid = osid + 1 in
             (case hash-map-lookup osid (umaps.um-ctor-rewrites) of
               Some (LssCtorUnboxSite new-cname new-ty new-actuals) ->
-                (CUse sp new-ty new-cname "constructor" new-actuals, orig-val, nid, next-osid, True)
+                (CUse sp new-ty (GlobalSymbol new-cname) "constructor" new-actuals, orig-val, nid, next-osid, True)
               None -> (term, orig-val, nid, next-osid, False))
           else (term, orig-val, nid, osid, False)
         other -> (term, orig-val, nid, osid, False))
-    CUse sp _ gname "value" [] ->
+    CUse sp _ (GlobalSymbol gname) "value" [] ->
       let k = lss-tkey gname 0 in
       (case hash-map-lookup k plans of
         Some (LssWebCtor _ adt-ty cname _ _ _ _ _ is-unboxed) ->
-          let ctor-use = CUse sp adt-ty cname "constructor" []
+          let ctor-use = CUse sp adt-ty (GlobalSymbol cname) "constructor" []
               built = if is-unboxed then ctor-use else CCast sp (core-type term) ctor-use
           in (built, orig-val, nid, osid, True)
         other ->
           case hash-map-lookup gname (umaps.um-schemes) of
-            Some new-ty -> (CUse sp new-ty gname "value" [], orig-val, nid, osid, True)
+            Some new-ty -> (CUse sp new-ty (GlobalSymbol gname) "value" [], orig-val, nid, osid, True)
             None -> (term, orig-val, nid, osid, False))
     CLocal sp _ lid lname [] ->
       (case hash-map-lookup (string-concat fname (string-concat "|" (nat-to-string lid))) (umaps.um-lets) of
@@ -1245,34 +1246,36 @@ lss-run-webs datas opaque-set inst-method-set ctors non-words inst-methods nulla
     let def-map = lss-index-defs defs hash-map-empty in
     let ctor-owners = lss-index-ctor-owners datas hash-map-empty in
     let ctx = LssCtx ctors defs-info non-words inst-methods nullary-ctors single-ctors (hash-map-insert "__web_run" True hash-map-empty) hash-map-empty in
-    let empty-st = LssState hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty False in
+    let empty-st = LssState hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty hash-map-empty False "" None in
     let init-st = lss-init-state opaque-set defs-info defs empty-st in
     let settled = lss-fixpoint ctx defs init-st 8 in
-    let sid-limit = case lss-eval-defs ctx defs (LssState (settled.fn-params) (settled.fn-ret) (settled.ctor-tag) (settled.ctor-fields) hash-map-empty hash-map-empty False) 0 of (_, n) -> n in
-    let wg0 = lss-wg-seed-sites settled 0 sid-limit lss-wg-empty
-        wg1 = lss-wg-seed-defs ctx settled defs wg0
-        wg2 = lss-wg-taint-ineligible opaque-set inst-method-set ctx settled (wg1.wg-keys) wg1
-        comps = lss-all-comps wg2 (wg2.wg-keys) hash-map-empty
-        closure-target-set = lss-collect-closure-target-set wg2 (wg2.wg-keys) hash-map-empty
-        data-map = lss-index-datas datas hash-map-empty
-        flattened-ctors = lss-precollect-flattened-ctors ctx def-map wg2 data-map comps hash-map-empty
-        start-nid = pe-defs-max-id defs + 1
-    in case lss-build-web-plans ctx settled sid-limit datas ctor-owners flattened-ctors opaque-set inst-method-set closure-target-set defs def-map wg2 data-map comps 0 0 start-nid hash-map-empty lss-empty-unbox-maps [] [] lss-empty-stats of
-      (plans, umaps, extra-datas, extra-workers, nid-after, web-stats) ->
-        (case extra-datas of
-          [] ->
-            -- Still could have Tier 2 ObjPassthrough plans!
-            (case lss-rw-web-defs ctx settled ctor-owners plans umaps nid-after 0 defs of
-              (defs4, did-web) ->
-                let final-defs = if did-web && not (is-empty extra-workers) then defs4 <> extra-workers else defs4 in
-                ([], final-defs, did-prev || did-web, if did-web then web-stats else lss-empty-stats))
-          other ->
-            (case lss-rw-web-defs ctx settled ctor-owners plans umaps nid-after 0 defs of
-              (defs4, did-web) ->
-                if did-web then
-                  let final-defs = if is-empty extra-workers then defs4 else defs4 <> extra-workers in
-                  (extra-datas, final-defs, True, web-stats)
-                else ([], defs, did-prev, lss-empty-stats)))
+    if settled.changed then ([], defs, did-prev, lss-empty-stats)
+    else
+      let sid-limit = case lss-eval-defs ctx defs (LssState (settled.fn-params) (settled.fn-ret) (settled.ctor-tag) (settled.ctor-fields) hash-map-empty hash-map-empty False "" None) 0 of (_, n) -> n in
+      let wg0 = lss-wg-seed-sites settled 0 sid-limit lss-wg-empty
+          wg1 = lss-wg-seed-defs ctx settled defs wg0
+          wg2 = lss-wg-taint-ineligible opaque-set inst-method-set ctx settled (wg1.wg-keys) wg1
+          comps = lss-all-comps wg2 (wg2.wg-keys) hash-map-empty
+          closure-target-set = lss-collect-closure-target-set wg2 (wg2.wg-keys) hash-map-empty
+          data-map = lss-index-datas datas hash-map-empty
+          flattened-ctors = lss-precollect-flattened-ctors ctx def-map wg2 data-map comps hash-map-empty
+          start-nid = pe-defs-max-id defs + 1
+      in case lss-build-web-plans ctx settled sid-limit datas ctor-owners flattened-ctors opaque-set inst-method-set closure-target-set defs def-map wg2 data-map comps 0 0 start-nid hash-map-empty lss-empty-unbox-maps [] [] lss-empty-stats of
+        (plans, umaps, extra-datas, extra-workers, nid-after, web-stats) ->
+          (case extra-datas of
+            [] ->
+              -- Still could have Tier 2 ObjPassthrough plans!
+              (case lss-rw-web-defs ctx settled ctor-owners plans umaps nid-after 0 defs of
+                (defs4, did-web) ->
+                  let final-defs = if did-web && not (is-empty extra-workers) then defs4 <> extra-workers else defs4 in
+                  ([], final-defs, did-prev || did-web, if did-web then web-stats else lss-empty-stats))
+            other ->
+              (case lss-rw-web-defs ctx settled ctor-owners plans umaps nid-after 0 defs of
+                (defs4, did-web) ->
+                  if did-web then
+                    let final-defs = if is-empty extra-workers then defs4 else defs4 <> extra-workers in
+                    (extra-datas, final-defs, True, web-stats)
+                  else ([], defs, did-prev, lss-empty-stats)))
 
 -- ---------------------------------------------------------------------------
 -- Entry point

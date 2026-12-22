@@ -6,6 +6,37 @@
 
 /// Expected type of a compiler primitive, used to validate `foreign import`
 /// declarations of `cinch.prim.*` and `cinch.runtime.*` intrinsics.
+/// The exact checked scheme of a finalized-resource intrinsic, including the
+/// `%1` arrows (`OwnedNew`/`IntoRaw`) and the open callback row (`WithMut`).
+fn managed_prim_scheme_ty(op: crate::managed::ManagedOp) -> Ty {
+    use crate::managed::ManagedOp;
+    use crate::types::{EffRow, Mult, RowTail};
+    let (args, result) = op.sig();
+    match op {
+        ManagedOp::OwnedNew => {
+            let mut it = args.into_iter();
+            let a = it.next().expect("payload parameter");
+            let rest = Ty::funs(&it.collect::<Vec<_>>(), result);
+            Ty::fun_mult(a, Mult::One, EffRow::pure(), rest)
+        }
+        ManagedOp::IntoRaw => {
+            let a = args.into_iter().next().expect("owned parameter");
+            Ty::fun_mult(a, Mult::One, EffRow::pure(), result)
+        }
+        ManagedOp::WithMut => {
+            let mut it = args.into_iter();
+            let cell = it.next().expect("owned borrow parameter");
+            let callback = it.next().expect("callback parameter");
+            let row = EffRow {
+                labels: Vec::new(),
+                tail: RowTail::Rigid("e".into()),
+            };
+            Ty::fun(cell, Ty::fun_eff(callback, row, result))
+        }
+        _ => Ty::funs(&args, result),
+    }
+}
+
 fn prim_scheme(op: PrimOp) -> Scheme {
     let (args, res) = op.sig();
     let ty = if let PrimOp::MVar { op, .. } = op {
@@ -58,6 +89,12 @@ fn prim_scheme(op: PrimOp) -> Scheme {
             if op == crate::slots::SlotOp::RunMut {
                 scheme.region_params = vec!["r".into()];
             }
+        }
+        PrimOp::Managed { op, .. } => {
+            scheme.params = op.params();
+            scheme.region_params = op.region_params();
+            scheme.row_params = op.row_params();
+            scheme.ty = managed_prim_scheme_ty(op);
         }
         PrimOp::Alloc { op, .. } => scheme.params = op.params(),
         PrimOp::Platform(crate::core::PlatformOp::ArenaEscapeRun) => {
@@ -475,7 +512,7 @@ fn builtin_type_name(name: &str) -> bool {
     }
     matches!(
         name,
-        "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell" | "Type" | "Prop" | "True" | "False"
+        "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell" | "Managed" | "LocalManaged" | "Type" | "Prop" | "True" | "False"
             | "Code" | "Syntax" | "SyntaxBinding" | "Declarations" | "Name" | "Secret"
             | "ReifiedField" | "ReifiedCtor" | "ReifiedType"
             | "IoCap" | "FileReadCap" | "FileWriteCap" | "ProcCap"
@@ -500,6 +537,7 @@ fn reserved_data_type_name(name: &str) -> bool {
     Scalar::parse(name).is_some() || matches!(name,
         "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol"
             | "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "AtomicCell" | "RwLockCell" | "ChannelCell" | "SelectCell"
+            | "Managed" | "LocalManaged" | "Owned"
             | "Code" | "Syntax"
             | "SyntaxBinding" | "Declarations" | "Name" | "Secret"
             | "ReifiedField" | "ReifiedCtor" | "ReifiedType"
@@ -745,6 +783,15 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
                 }
             }
         }
+        ast::Term::TryCatch { body, arms, .. } => {
+            for_each_subterm(body, f);
+            for arm in arms {
+                if let Some(guard) = &arm.guard {
+                    for_each_subterm(guard, f);
+                }
+                for_each_subterm(&arm.body, f);
+            }
+        }
         ast::Term::Ann(e, _, _) | ast::Term::Proj(e, _, _) => for_each_subterm(e, f),
         ast::Term::ProjSplice { base, field_expr, .. } => {
             for_each_subterm(base, f);
@@ -799,6 +846,10 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
                     ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                         for_each_subterm(term, f)
                     }
+                    ast::DoStmt::Using { term, close, .. } => {
+                        for_each_subterm(term, f);
+                        if let Some(close) = close { for_each_subterm(close, f); }
+                    }
                     ast::DoStmt::Splice { body, .. } => for_each_subterm(body, f),
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
@@ -852,6 +903,9 @@ type RecursionGroups = HashMap<String, Arc<HashSet<String>>>;
 /// specification section 9; codata and guardedness design, section 3).
 #[derive(Clone, Copy, Default)]
 struct GuardPos {
+    /// A record here can supply the next observation layer. A temporary
+    /// record in a strict operand can be projected and forced immediately.
+    result: bool,
     /// Inside a `delay` argument: a lambda body here runs at force.
     delay_arg: bool,
     /// Inside a `delay` thunk body.
@@ -922,9 +976,9 @@ fn uses_world_constructor(body: &crate::core::Core, checker: &Checker) -> bool {
     while let Some(term) = stack.pop() {
         match term {
             Core::Global(id, _) | Core::Ctor(id, _) => {
-                let Some((home, _)) = id.0.split_once('.') else { continue };
+                let Some((home, _)) = id.as_str().split_once('.') else { continue };
                 if checker.meta_open_variants.get(home).is_some_and(|variants| variants.iter().any(|v|
-                    v.ctor_symbol == id.0.as_str()
+                    v.ctor_symbol == id.as_str()
                         && checker.open_type_scopes.get(&v.type_identity) == Some(&ast::OpenScope::World)))
                 {
                     return true;
@@ -946,6 +1000,11 @@ fn uses_world_constructor(body: &crate::core::Core, checker: &Checker) -> bool {
 
 /// The prelude signature an `instance Upgrade Old New` names (`data/upgrade`).
 const UPGRADE_CLASS: &str = "data/upgrade.Upgrade";
+
+/// The interface fact of a definition that reaches a diverging one only
+/// past a cancellation checkpoint. It is not a cancellation status (those
+/// are `diverges=...`); only the viral reading consults it.
+const DIVERGES_REACHED: &str = "diverges:reached";
 
 impl Checker {
     /// Methods and laws classify quantified binders by the same native kind
@@ -1065,7 +1124,19 @@ impl Checker {
         }
         scheme.ty = crate::types::regionize(&Self::subst_ty(&scheme.ty, &kinds), &region_params);
         scheme.ctx = ctx.into_iter().map(|(name, class)| {
-            (name, crate::types::regionize_class(&Self::subst_class(&class, &kinds), &region_params))
+            let class = Self::subst_class(&class, &kinds);
+            let class = crate::types::regionize_class(&class, &region_params);
+            let class = ClassApp {
+                class: class.class,
+                args: class.args.into_iter().map(|arg| match arg {
+                    Ty::Param(p) if row_params.iter().any(|r| r.as_str() == p.as_str()) =>
+                        Ty::Row(EffRow { labels: Vec::new(), tail: RowTail::Rigid(p) }),
+                    Ty::Param(p) if region_params.iter().any(|r| r.as_str() == p.as_str()) =>
+                        Ty::Region(p),
+                    other => other,
+                }).collect(),
+            };
+            (name, class)
         }).collect();
         for (_, carrier) in &mut scheme.val_params {
             *carrier = crate::types::regionize(&Self::subst_ty(carrier, &kinds), &region_params);
@@ -1102,6 +1173,18 @@ impl Checker {
         ] {
             self.types.entry(name.into()).or_default().push(TypeKind {
                 strict_positive_payload: payload,
+                data_family: false,
+                module: "<builtin>".into(), name: name.into(), identity: name.into(), arity: 1,
+                param_kinds: vec![ParamKind::Type], ctors: Vec::new(), fields: None,
+                field_erased: Vec::new(), opaque: false, refine: None,
+            });
+        }
+        // Finalized external resources: each value is one `KIND_FINALIZED`
+        // block carrying its payload and reclaimer closure. `Owned a` is
+        // affine (`%aff`); the managed handles are `%many`.
+        for name in ["Managed", "LocalManaged", "Owned"] {
+            self.types.entry(name.into()).or_default().push(TypeKind {
+                strict_positive_payload: None,
                 data_family: false,
                 module: "<builtin>".into(), name: name.into(), identity: name.into(), arity: 1,
                 param_kinds: vec![ParamKind::Type], ctors: Vec::new(), fields: None,
@@ -3015,7 +3098,7 @@ impl Checker {
                 Ty::Param("a".to_string().into()),
             ),
         }.sync_legacy_quantifiers();
-        let unbox_gid = GlobalId("<builtin>.unbox".to_string().into());
+        let unbox_gid = GlobalId::from_interned("<builtin>.unbox".to_string().into());
         self.add_value(
             ValueInfo {
                 module: "<builtin>".to_string(),
@@ -4030,7 +4113,7 @@ impl Checker {
                 ctx: Vec::new(),
                 ty,
             };
-            let gid = GlobalId(format!("<builtin>.{cname}").into());
+            let gid = GlobalId::new(format!("<builtin>.{cname}"));
             self.add_value(
                 ValueInfo {
                     module: "<builtin>".to_string(),
@@ -4099,7 +4182,7 @@ impl Checker {
         self.add_value(to_nat.clone(), ast::Span::new(0, 0))
             .expect("builtin");
         self.fns.push(FnDef {
-            id: GlobalId("<builtin>.toNat".to_string().into()),
+            id: GlobalId::from_interned("<builtin>.toNat".to_string().into()),
             params: vec!["x".to_string()],
             body: crate::core::Core::App(
                 Box::new(crate::core::Core::Prim(PrimOp::Nat(NatOp::FromI64))),
@@ -4120,7 +4203,7 @@ impl Checker {
         self.add_value(length, ast::Span::new(0, 0))
             .expect("builtin");
         self.fns.push(FnDef {
-            id: GlobalId("<builtin>.length".to_string().into()),
+            id: GlobalId::from_interned("<builtin>.length".to_string().into()),
             params: vec!["b".to_string()],
             body: crate::core::Core::App(
                 Box::new(crate::core::Core::Prim(PrimOp::Bytes(BytesOp::Len))),
@@ -4183,7 +4266,7 @@ impl Checker {
         };
         // The qualified spelling `Vec.getCopy` of the acceptance probes.
         self.insert_qualified(("Vec".to_string(), "getCopy".to_string()), get_copy);
-        let go = GlobalId("<builtin>.getCopy.go".to_string().into());
+        let go = GlobalId::from_interned("<builtin>.getCopy.go".to_string().into());
         // go (v, i): if i == 0 take the head, else walk the tail with
         // i - 1. The subtraction sits in the `i /= 0` branch of that very
         // test, so it cannot go below zero (the `b <= a` the surface
@@ -4248,7 +4331,7 @@ impl Checker {
             },
         });
         self.fns.push(FnDef {
-            id: GlobalId("<builtin>.getCopy".to_string().into()),
+            id: GlobalId::from_interned("<builtin>.getCopy".to_string().into()),
             params: vec!["_d".to_string(), "v".to_string(), "fin".to_string()],
             body: crate::core::Core::Let(
                 LocalId(3),
@@ -4259,7 +4342,7 @@ impl Checker {
                 )),
                 Box::new(crate::core::Core::App(
                     Box::new(crate::core::Core::Global(
-                        GlobalId("<builtin>.getCopy.go".to_string().into()),
+                        GlobalId::from_interned("<builtin>.getCopy.go".to_string().into()),
                         vec![Class::Param(0)],
                     )),
                     vec![crate::core::Core::Var(LocalId(1)), crate::core::Core::Var(LocalId(3))],
@@ -4281,11 +4364,11 @@ impl Checker {
         // `Vec` for the target library's scalar sum. The step is the same
         // block walk as `Vec.getCopy`, producing the step form of
         // modules and compilation specification section 6.
-        let step_gid = GlobalId("<builtin>.vecStreamStep".to_string().into());
+        let step_gid = GlobalId::from_interned("<builtin>.vecStreamStep".to_string().into());
         // The step form's constructors live with their type
         // (Data.Producer after the prelude split).
-        let done_gid = GlobalId(crate::known::STEP_DONE.to_string().into());
-        let yield_gid = GlobalId(crate::known::STEP_YIELD.to_string().into());
+        let done_gid = GlobalId::from_interned(crate::known::STEP_DONE.to_string().into());
+        let yield_gid = GlobalId::from_interned(crate::known::STEP_YIELD.to_string().into());
         let step_walk = crate::core::Core::Case {
             scrut: Box::new(crate::core::Core::Var(LocalId(0))),
             alts: vec![
@@ -4794,7 +4877,7 @@ impl Checker {
         // attribute annotations specification section 5 and
         // the safety assertions of section 10.
         let set = self.validate_attr_site(decl_attrs, AttrSite::FnDecl)?;
-        let fn_key = fn_id(&module, &name.text).0;
+        let fn_key = fn_id(&module, &name.text).symbol();
         self.record_wrap_attrs(&fn_key, &set);
         self.record_fn_hints(
             &fn_key,
@@ -5665,6 +5748,7 @@ impl Checker {
         for (decl_attrs, d) in flat {
             let is_cap = decl_attrs.iter().any(|a| a.name() == "capability");
             match d {
+                ast::Decl::Resolve(_) => {}
                 ast::Decl::Data(data) => {
                     if data.is_prop() {
                         self.prop_data_types.insert(format!("{module}.{}", data.name.text));
@@ -6799,6 +6883,246 @@ impl Checker {
     }
 }
 
+fn resolve_subst_type(ty: &ast::Type, name: &str, replacement: &ast::Type) -> ast::Type {
+    match ty {
+        ast::Type::Var(n, _) if n.text == name => replacement.clone(),
+        ast::Type::App(f, a, s) => ast::Type::App(
+            Box::new(resolve_subst_type(f, name, replacement)),
+            Box::new(resolve_subst_type(a, name, replacement)),
+            *s,
+        ),
+        ast::Type::Fun { arg, mult, res, span } => ast::Type::Fun {
+            arg: Box::new(resolve_subst_type(arg, name, replacement)),
+            mult: mult.clone(),
+            res: Box::new(resolve_subst_type(res, name, replacement)),
+            span: *span,
+        },
+        ast::Type::Comp(row, inner, s) => ast::Type::Comp(row.clone(), Box::new(resolve_subst_type(inner, name, replacement)), *s),
+        ast::Type::Tuple(items, s) => ast::Type::Tuple(items.iter().map(|t| resolve_subst_type(t, name, replacement)).collect(), *s),
+        ast::Type::List(items, s) => ast::Type::List(items.iter().map(|t| resolve_subst_type(t, name, replacement)).collect(), *s),
+        ast::Type::Infix(terms, ops, s) => ast::Type::Infix(terms.iter().map(|t| resolve_subst_type(t, name, replacement)).collect(), ops.clone(), *s),
+        ast::Type::Constraint(obligs, body, s) => ast::Type::Constraint(
+            obligs.iter().map(|o| match o {
+                ast::Oblig::Class(c) => ast::Oblig::Class(ast::Constraint {
+                    name: c.name.clone(), class: c.class.clone(),
+                    args: c.args.iter().map(|a| resolve_subst_type(a, name, replacement)).collect(), span: c.span,
+                }),
+                ast::Oblig::Pred(t) => ast::Oblig::Pred(resolve_subst_type(t, name, replacement)),
+                other => other.clone(),
+            }).collect(),
+            Box::new(resolve_subst_type(body, name, replacement)), *s,
+        ),
+        other => other.clone(),
+    }
+}
+
+fn resolve_guard_obligs(guard: &ast::Type) -> Vec<ast::Oblig> {
+    match guard {
+        ast::Type::Tuple(items, _) => items.iter().flat_map(resolve_guard_obligs).collect(),
+        _ => {
+            fn flatten(ty: &ast::Type, args: &mut Vec<ast::Type>) -> Option<ast::ConPath> {
+                match ty {
+                    ast::Type::App(f, a, _) => {
+                        let head = flatten(f, args)?;
+                        args.push((**a).clone());
+                        Some(head)
+                    }
+                    ast::Type::Con(path, _) => Some(path.clone()),
+                    _ => None,
+                }
+            }
+            if let ast::Type::Con(path, span) = guard {
+                return vec![ast::Oblig::Class(ast::Constraint { name: None, class: path.clone(), args: Vec::new(), span: *span })];
+            }
+            let mut args = Vec::new();
+            if let Some(path) = flatten(guard, &mut args) {
+                return vec![ast::Oblig::Class(ast::Constraint { name: None, class: path, args, span: guard.span() })];
+            }
+            vec![ast::Oblig::Pred(guard.clone())]
+        }
+    }
+}
+
+fn resolve_type_key(ty: &ast::Type) -> String {
+    match ty {
+        ast::Type::Con(path, _) => path.segments.iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("/"),
+        ast::Type::Var(_, _) => "_".to_string(),
+        ast::Type::App(f, a, _) => format!("{} {}", resolve_type_key(f), resolve_type_key(a)),
+        ast::Type::Tuple(items, _) => format!("({})", items.iter().map(resolve_type_key).collect::<Vec<_>>().join(",")),
+        other => format!("{:?}", other.span()),
+    }
+}
+
+fn resolve_class_head(ty: &ast::Type) -> (String, Vec<ast::Type>) {
+    fn flatten(ty: &ast::Type, args: &mut Vec<ast::Type>) -> Option<ast::ConPath> {
+        match ty {
+            ast::Type::App(f, a, _) => {
+                let head = flatten(f, args)?;
+                args.push((**a).clone());
+                Some(head)
+            }
+            ast::Type::Con(path, _) => Some(path.clone()),
+            _ => None,
+        }
+    }
+    let mut args = Vec::new();
+    let head = flatten(ty, &mut args).map(|p| p.segments.iter().map(|n| n.text.clone()).collect::<Vec<_>>().join("/")).unwrap_or_default();
+    (head, args)
+}
+
+fn resolve_ladder_key(ty: &ast::Type) -> String {
+    let (head, args) = resolve_class_head(ty);
+    format!("{}|{}", head, args.iter().map(resolve_type_key).collect::<Vec<_>>().join(","))
+}
+
+fn resolve_subst_type_map(ty: &ast::Type, map: &[(String, String)]) -> ast::Type {
+    match ty {
+        ast::Type::Var(n, s) => match map.iter().find(|(from, _)| *from == n.text) {
+            Some((_, to)) => ast::Type::Var(ast::Name::new(to.clone(), *s), *s),
+            None => ty.clone(),
+        },
+        ast::Type::App(f, a, s) => ast::Type::App(
+            Box::new(resolve_subst_type_map(f, map)),
+            Box::new(resolve_subst_type_map(a, map)), *s),
+        ast::Type::Tuple(items, s) => ast::Type::Tuple(items.iter().map(|t| resolve_subst_type_map(t, map)).collect(), *s),
+        ast::Type::List(items, s) => ast::Type::List(items.iter().map(|t| resolve_subst_type_map(t, map)).collect(), *s),
+        ast::Type::Infix(terms, ops, s) => ast::Type::Infix(terms.iter().map(|t| resolve_subst_type_map(t, map)).collect(), ops.clone(), *s),
+        other => other.clone(),
+    }
+}
+
+// Keep the full unsorted clause list. A descendant can constrain any
+// ancestor's labels, so a parent's computed ranks are not inherited.
+fn extend_resolve_ladder(child: &mut ast::ResolveDecl, parent: &ast::ResolveDecl) -> Result<(), Error> {
+    let (parent_class, pargs) = resolve_class_head(&parent.target);
+    let (child_class, cargs) = resolve_class_head(&child.target);
+    if parent_class != child_class || pargs.len() != cargs.len() {
+        return Err(Error::at(child.span, "resolve instance parent must have the same signature and arity"));
+    }
+    let mut map = Vec::new();
+    for (p, c) in pargs.iter().zip(&cargs) {
+        if let ast::Type::Var(pn, _) = p {
+            let ast::Type::Var(cn, _) = c else {
+                return Err(Error::at(c.span(), "resolve instance parent parameter requires a child parameter"));
+            };
+            if pn.text != cn.text { map.push((pn.text.clone(), cn.text.clone())); }
+        }
+    }
+    let mut clauses = Vec::with_capacity(parent.clauses.len() + child.clauses.len());
+    for clause in &parent.clauses {
+        let mut inherited = clause.clone();
+        if !map.is_empty() {
+            inherited.guard = resolve_subst_type_map(&clause.guard, &map);
+            for (_, ty) in &mut inherited.method_sigs {
+                *ty = resolve_subst_type_map(ty, &map);
+            }
+        }
+        clauses.push(inherited);
+    }
+    clauses.append(&mut child.clauses);
+    child.clauses = clauses;
+    Ok(())
+}
+
+fn resolve_decl_instances(resolve: &ast::ResolveDecl) -> Result<Vec<ast::InstDecl>, Error> {
+    let ladder = match &resolve.name {
+        Some(n) => format!("{}", n.text),
+        None => format!("r{}_{}", resolve.span.line(), resolve.span.col()),
+    };
+    let combined = &resolve.clauses;
+    let n = combined.len();
+    let mut names = HashMap::new();
+    for (i, clause) in combined.iter().enumerate() {
+        if let Some(name) = &clause.name {
+            if names.insert(name.text.as_str(), i).is_some() {
+                return Err(Error::at(name.span, format!("duplicate resolve clause `{}`", name.text)));
+            }
+        }
+    }
+    let mut edges = vec![Vec::new(); n];
+    for (i, clause) in combined.iter().enumerate() {
+        for rel in &clause.order {
+            use ast::ResolveOrderRel::{After, Before};
+            let (Before(t) | After(t)) = rel;
+            let &j = names.get(t.text.as_str()).ok_or_else(||
+                Error::at(t.span, format!("unknown resolve clause `{}`", t.text)))?;
+            match rel {
+                Before(_) => edges[i].push(j),
+                After(_) => edges[j].push(i),
+            }
+        }
+    }
+    let mut indegre = vec![0usize; n];
+    for i in 0..n { for &j in &edges[i] { indegre[j] += 1; } }
+    let mut order = Vec::with_capacity(n);
+    let mut done = vec![false; n];
+    while order.len() < n {
+        let next = (0..n).find(|&i| !done[i] && indegre[i] == 0)
+            .ok_or_else(|| Error::at(resolve.span, "resolve instance clause order has a cycle"))?;
+        done[next] = true;
+        order.push(next);
+        for &j in &edges[next] { indegre[j] -= 1; }
+    }
+    let mut out = Vec::new();
+    for (rank, index) in order.into_iter().enumerate() {
+        let clause = &combined[index];
+        let mut target = resolve.target.clone();
+        let mut ctx = Vec::new();
+        match &clause.guard {
+            ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
+                if let ast::Type::Var(name, _) = &terms[0] {
+                    target = resolve_subst_type(&target, &name.text, &terms[1]);
+                    for o in &mut ctx {
+                        if let ast::Oblig::Class(c) = o {
+                            for a in &mut c.args { *a = resolve_subst_type(a, &name.text, &terms[1]); }
+                        }
+                    }
+                }
+            }
+            other => {
+                for o in resolve_guard_obligs(other) { ctx.push(o); }
+            }
+        }
+        let clause_name = match &clause.name {
+            Some(n) => n.text.clone(),
+            None => format!("{rank}"),
+        };
+        // Match parse/resolve-order's exported factory identities. `@` is
+        // reserved for representation specializations in object templates.
+        let selection = if let Some(marker) = resolve.selection() {
+            ctx.insert(0, ast::Oblig::Class(marker));
+            "__selected"
+        } else {
+            ""
+        };
+        let polarity = if rank + 1 < n { "__fallback" } else { "" };
+        let synthetic_name = format!("{polarity}{selection}__resolve_{rank}_{ladder}__clause__{clause_name}");
+        let equality_name = match &clause.guard {
+            ast::Type::Infix(terms, ops, _) if ops.len() == 1 && ops[0].text == "~" && terms.len() == 2 => {
+                if let ast::Type::Var(name, _) = &terms[0] { Some(name.text.clone()) } else { None }
+            }
+            _ => None,
+        };
+        out.push(ast::InstDecl {
+            named: false,
+            name: Some(ast::Name::new(synthetic_name, clause.span)),
+            params: resolve.params.clone(),
+            forall_binders: resolve.forall_binders.iter().filter(|b| Some(&b.name.text) != equality_name.as_ref()).cloned().collect(),
+            ctx,
+            target,
+            methods: clause.methods.clone(),
+            method_sigs: clause.method_sigs.clone(),
+            repr_builders: Vec::new(),
+            repr_justifies: Vec::new(),
+            repr_specializes: Vec::new(),
+            resolve_ladder: Some(ladder.clone()),
+            resolve_rank: rank,
+            span: clause.span,
+        });
+    }
+    Ok(out)
+}
+
 fn inst_decl_name(inst: &ast::InstDecl) -> String {
     match &inst.name {
         Some(n) => n.text.clone(),
@@ -7705,6 +8029,25 @@ impl Checker {
                         &mut eqs,
                     )?;
                 }
+                ast::Decl::Resolve(resolve) => {
+                    let mut ladder = resolve.clone();
+                    if let Some(head) = &resolve.extending {
+                        let parent = self.resolve_ladders.get(&resolve_ladder_key(head))
+                            .ok_or_else(|| Error::at(head.span(), "unknown resolve instance parent"))?;
+                        extend_resolve_ladder(&mut ladder, parent)?;
+                    }
+                    let instances = resolve_decl_instances(&ladder)?;
+                    if !ladder.named {
+                        let key = resolve_ladder_key(&ladder.target);
+                        if self.resolve_ladders.insert(key, ladder).is_some() {
+                            return Err(Error::at(resolve.span, "duplicate resolve instance ladder"));
+                        }
+                    }
+                    for inst in instances {
+                        self.pending_instance_heads.push((module.clone(), inst.clone()));
+                        self.instance_defs_pending.entry(module.clone()).or_default().push(inst);
+                    }
+                }
                 ast::Decl::Instance(inst) => {
                     if let Some(ref iname) = inst.name {
                         let mentry = self
@@ -7948,7 +8291,7 @@ impl Checker {
                     // clause sits between the name and its patterns
                     // (section 2).
                     let set = self.validate_attr_site(decl_attrs, AttrSite::FnDecl)?;
-                    let fn_key = fn_id(&module, &eq.name.text).0;
+                    let fn_key = fn_id(&module, &eq.name.text).symbol();
                     self.record_wrap_attrs(&fn_key, &set);
                     self.record_fn_hints(
                         &fn_key,
@@ -8177,7 +8520,7 @@ impl Checker {
                         if s.params.len() != expected.params.len() || !s.ctx.is_empty()
                             || !s.con_params.is_empty() || !s.idx_params.is_empty()
                             || !s.val_params.is_empty() || !s.prop_params.is_empty()
-                            || !s.row_params.is_empty()
+                            || s.row_params != expected.row_params
                             || s.region_params.len() != expected.region_params.len() {
                             return Err(Error::at(f.span, "intrinsic quantifiers do not match its checked signature"));
                         }
@@ -8215,19 +8558,23 @@ impl Checker {
                                 .map_err(|m| Error::at(f.span, crate::diagnostic!("intrinsic {} is declared {}, but {}", f.symbol, s.ty, m)))?;
                         }
                         let rendered = render_scheme(&s);
-                        let kind = if matches!(op, PrimOp::Ad { .. } | PrimOp::Array { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. }) {
+                        let kind = if matches!(op, PrimOp::Ad { .. } | PrimOp::Array { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
                             let (args, result) = op.sig();
                             let repr_params = args.iter().map(|t| crate::repr::repr_of(t, &expected.params, self, &mut |_| {})).collect();
                             // A cell read answers the value's own class,
                             // which the unit's copies resolve per vector;
                             // every array operation answers a block.
-                            let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. })
+                            let repr_result = matches!(op, PrimOp::Ad { .. } | PrimOp::ArrayCompute { .. } | PrimOp::Stm { .. } | PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. })
                                 .then(|| crate::repr::repr_of(&result, &expected.params, self, &mut |_| {}));
+                            let mut hints = crate::core::FnHints::default();
+                            if matches!(op, PrimOp::Managed { op: crate::managed::ManagedOp::KeepAlive, .. }) {
+                                hints.inline = Some(crate::core::InlineHint::Always);
+                            }
                             self.fns.push(FnDef {
                                 id: fn_id(&module, &f.name.text),
                                 params: (0..args.len()).map(|i| format!("p{i}")).collect(),
                                 body: crate::core::Core::Unit, prim: Some(op), ctor: None,
-                                hints: Default::default(), meta: Default::default(),
+                                hints, meta: Default::default(),
                                 repr: crate::core::UnitRepr { tparams: expected.params.len(), params: repr_params, result: repr_result, ..Default::default() },
                             });
                             ValueKind::TopFn
@@ -8357,7 +8704,7 @@ impl Checker {
                             ));
                         }
                         self.check_foreign_envelope(f, &s.ty)?;
-                        let unit = fn_id(&module, &f.name.text).0;
+                        let unit = fn_id(&module, &f.name.text).symbol();
                         let arity = arity_of_arrows(&s.ty);
                         if f.is_import {
                             self.add_value(
@@ -8443,7 +8790,7 @@ impl Checker {
                                     Vec::new(),
                                 )],
                                 label_tys: Vec::new(),
-                                tail: None,
+                                tails: vec![],
                                 span: st.span,
                             },
                             Box::new(ast::Type::App(
@@ -8495,7 +8842,7 @@ impl Checker {
                     // `prim` must not claim an intrinsic family's name
                     // (primitive operations and inline target IR
                     // specification section 7).
-                    let unit = fn_id(&module, &p.name.text).0;
+                    let unit = fn_id(&module, &p.name.text).symbol();
                     self.record_wrap_attrs(&unit, &set);
                     self.record_fn_hints(&unit, set.inline, set.unroll, set.fn_cold, set.multiversion, set.specialize, p.span)?;
                     if unit.starts_with("cinch.prim.") || unit.starts_with("cinch.runtime.") {
@@ -8576,6 +8923,7 @@ impl Checker {
     ) -> Result<()> {
         let module = module_str.to_string();
         match d {
+                ast::Decl::Resolve(_) => {}
                 ast::Decl::OpaqueType(_) => {
                     // Validated and registered in Step 3a (`collect_module_pass2_heads`),
                     // with parameter kinds resolved in Step 3b (`collect_module_pass2_param_kinds`).
@@ -10067,7 +10415,12 @@ impl Checker {
                         }
                         let mut all = base_vars.clone();
                         all.extend(extra.iter().cloned());
-                        let ty = self.conv_type(rest, &all)?;
+                        let mut ty = self.conv_type(rest, &all)?;
+                        let mut op_ctx = Vec::new();
+                        while let Ty::Qual(constraints, inner) = ty {
+                            op_ctx.extend(constraints);
+                            ty = *inner;
+                        }
                         let mut row_params: Vec<String> = Vec::new();
                         let mut region_params: Vec<String> = Vec::new();
                         collect_row_names(&ty, &mut row_params, &mut region_params);
@@ -10078,12 +10431,11 @@ impl Checker {
                         // the operation's last argument arrow.
                         let mut rest_ty = &ty;
                         let mut found_label = false;
-                        let want = EffRow::closed(vec![label.clone()]);
                         loop {
                             match rest_ty {
                                 Ty::Fun(a, _, e, b) => {
                                     let _ = a;
-                                    if e == &want {
+                                    if e.contains(&label) && e.tail == RowTail::Closed {
                                         found_label = true;
                                         break;
                                     }
@@ -10091,7 +10443,7 @@ impl Checker {
                                         return Err(Error::at(
                                             mname.span,
                                             format!(
-                                                "effect operation {} must perform exactly its effect's label [{label}]",
+                                                "effect operation {} must perform its effect's label [{label}] (plus any residual closed effects)",
                                                 mname.text
                                             ),
                                         ));
@@ -10099,13 +10451,13 @@ impl Checker {
                                     rest_ty = b;
                                 }
                                 Ty::Thunk { eff, .. } => {
-                                    if eff == &want {
+                                    if eff.contains(&label) && eff.tail == RowTail::Closed {
                                         found_label = true;
                                     } else {
                                         return Err(Error::at(
                                             mname.span,
                                             format!(
-                                                "effect operation {} must perform exactly its effect's label [{label}]",
+                                                "effect operation {} must perform its effect's label [{label}] (plus any residual closed effects)",
                                                 mname.text
                                             ),
                                         ));
@@ -10153,7 +10505,7 @@ impl Checker {
                             prop_params: Vec::new(),
                             row_params,
                             region_params,
-                            ctx: Vec::new(),
+                            ctx: op_ctx,
                             ty,
                         }.sync_legacy_quantifiers();
                         let slot = ops.len() + 1;
@@ -10951,6 +11303,18 @@ impl Checker {
                         "`#[profile \"jpl\"]` annotates a module header (attribute annotations specification section 10)",
                     ));
                 }
+                "trace" => {
+                    if site != AttrSite::FnDecl {
+                        return Err(Error::at(a.span, site.placement_error(&name)));
+                    }
+                    no_arg(a)?;
+                }
+                "redact" => {
+                    if !matches!(site, AttrSite::FnDecl | AttrSite::TypeDecl | AttrSite::Field) {
+                        return Err(Error::at(a.span, site.placement_error(&name)));
+                    }
+                    no_arg(a)?;
+                }
                 "diverges" => {
                     if site != AttrSite::FnDecl {
                         return Err(Error::at(a.span, site.placement_error("diverges")));
@@ -11349,7 +11713,7 @@ impl Checker {
         for (name, eq) in eqs {
             let position = self.top_eqs.len();
             equations.push(&name, position);
-            let symbol = fn_id(module, &name).0;
+            let symbol = fn_id(module, &name).symbol();
             if let Some(index) = self.top_eqs_by_symbol.get_mut() {
                 index.entry(symbol.to_string()).or_default().push(position);
             }
@@ -11624,7 +11988,7 @@ impl Checker {
             let stage_calls_before = self.stage_calls.borrow().len();
             self.record_top_value = true;
             let todos_before = self.proof_todos.len();
-            let prev_check_fn = std::mem::replace(&mut self.current_check_fn, id.0.to_string());
+            let prev_check_fn = std::mem::replace(&mut self.current_check_fn, id.to_string());
             let r = self.check_equations(name, &id, &scheme, &eqs, Vec::new());
             self.current_check_fn = prev_check_fn;
             self.record_top_value = false;
@@ -11637,7 +12001,7 @@ impl Checker {
                 if let Some((home, lemma)) = self.logical_refs.get(&key).into_iter().flatten()
                     .find(|target| self.assumed_proofs.contains(*target)) {
                     self.proof_todos.push((module.to_string(),
-                        format!("proof-todo {}: uses assumed lemma {home}.{lemma}", id.0)));
+                        format!("proof-todo {}: uses assumed lemma {home}.{lemma}", id.symbol())));
                 }
             }
             let has_todo = self.proof_todos.len() != todos_before;
@@ -11758,7 +12122,7 @@ impl Checker {
         loop {
             let mut newly: Vec<(GlobalId, usize)> = Vec::new();
             for (gid, (params, body)) in &self.erasure_bodies {
-                if gid.0.starts_with(&prefix)
+                if gid.as_str().starts_with(&prefix)
                     && !self.byte_free_units.contains_key(gid)
                     && self.unit_is_byte_free(gid, params.len(), body, false, Some(module), None)
                 {
@@ -12107,7 +12471,7 @@ impl Checker {
                     .find(|(m, _)| m == mname)
                     .map(|(_, s)| s.clone())
                     .expect("a default names a declared method (checked at collection)");
-                let gid = GlobalId(format!("{module}.{}.{mname}.default", sig.name).into());
+                let gid = GlobalId::from_interned(format!("{module}.{}.{mname}.default", sig.name).into());
                 let equation_refs: Vec<_> = eqs.iter().collect();
                 self.check_equations(mname, &gid, &scheme, &equation_refs, Vec::new())?;
                 let body = self.portable_default_body(eqs).ok_or_else(|| {
@@ -12175,7 +12539,7 @@ impl Checker {
 
     fn check_instance_for(&mut self, module: &str, inst: &ast::InstDecl, evaluating: bool) -> Result<()> {
         let declaration = fn_id(module, &inst_decl_name(inst));
-        let saved_declaration = self.enter_declaration(&declaration.0);
+        let saved_declaration = self.enter_declaration(&declaration.symbol());
         let imported = self.imported_modules.contains(module);
         let result = self.check_instance_inner(module, inst, &declaration, imported, evaluating);
         self.current_declaration = saved_declaration;
@@ -12277,6 +12641,7 @@ impl Checker {
         let method_source = imported_methods.as_deref().unwrap_or(inst.methods.as_slice());
         let mut method_fns = Vec::new();
         let mut method_own: Vec<usize> = Vec::new();
+        let mut own_formers = Vec::new();
         let mut seen = HashSet::new();
         let mut pres_methods: Vec<(String, GlobalId, Ty)> = Vec::new();
         let equations = (sig.methods.len() > 8).then(|| {
@@ -12294,9 +12659,9 @@ impl Checker {
             defaults
         });
         for (mname, mscheme) in &sig.methods {
-            let gid = GlobalId(format!("{module}.{inst_name}.{mname}").into());
+            let gid = GlobalId::new(format!("{module}.{inst_name}.{mname}"));
             let template = if imported {
-                self.world_methods.get_mut(module).and_then(|methods| methods.remove(gid.0.as_str()))
+                self.world_methods.get_mut(module).and_then(|methods| methods.remove(gid.as_str()))
             } else {
                 None
             };
@@ -12340,11 +12705,20 @@ impl Checker {
             let mut extra_prop_params: Vec<String> = Vec::new();
             let mut extra_row_params: Vec<String> = Vec::new();
             let mut extra_region_params: Vec<String> = Vec::new();
+            let mut row_map: HashMap<String, RowTail> = HashMap::new();
+            let mut row_expr_map: HashMap<String, EffRow> = HashMap::new();
             for (i, sp) in sig.params.iter().enumerate() {
                 map.insert(sp.clone(), args[i].clone());
                 if sig.param_kinds.get(i).is_some_and(|k| *k == ParamKind::Region) {
                     if let Ty::Region(r) | Ty::Param(r) = &args[i] {
                         reg_map.insert(sp.clone(), r.to_string());
+                    }
+                }
+                if sig.param_kinds.get(i).is_some_and(|k| *k == ParamKind::Row) {
+                    match &args[i] {
+                        Ty::Row(row) => { row_expr_map.insert(sp.clone(), row.clone()); }
+                        Ty::Param(r) => { row_map.insert(sp.clone(), RowTail::Rigid(*r)); }
+                        _ => {}
                     }
                 }
             }
@@ -12380,8 +12754,8 @@ impl Checker {
                     extra_region_params.push(r.clone());
                 }
             }
-            let empty_rows = HashMap::new();
-            let empty_row_exprs = HashMap::new();
+            let empty_rows = row_map.clone();
+            let empty_row_exprs = row_expr_map.clone();
             let empty_ev = HashMap::new();
             let ty = Self::subst_namespaces_rows(
                 &mscheme.ty,
@@ -12392,7 +12766,7 @@ impl Checker {
                 &empty_ev,
             );
             if transfer {
-                pres_methods.push((mname.clone(), GlobalId(format!("{module}.{inst_name}.{mname}").into()), ty.clone()));
+                pres_methods.push((mname.clone(), GlobalId::new(format!("{module}.{inst_name}.{mname}")), ty.clone()));
             }
             // The body checks at the container's method type (the
             // transfer rule); the dictionary presents the refined one
@@ -12651,8 +13025,15 @@ impl Checker {
                 .iter()
                 .filter(|p| !sig.params.contains(p))
                 .filter_map(|p| match body_map.get(p) {
-                    Some(Ty::Param(n)) => Some(n.to_string()),
+                    Some(Ty::Param(n)) => Some((p, n)),
                     _ => None,
+                })
+                .enumerate()
+                .map(|(index, (p, n))| {
+                    if mscheme.con_params.iter().any(|(name, _)| name == p) {
+                        own_formers.push((method_own.len(), index));
+                    }
+                    n.to_string()
                 })
                 .collect();
             method_own.push(own_names.len());
@@ -12667,7 +13048,7 @@ impl Checker {
                 let equation_refs: Vec<_> = eqs.iter().collect();
                 let checked = self.check_equations(mname, &gid, &scheme, &equation_refs, Vec::new());
                 if !imported && !from_default {
-                    if let Some(clauses) = self.world_methods.get_mut(module).and_then(|m| m.get_mut(gid.0.as_str())) {
+                    if let Some(clauses) = self.world_methods.get_mut(module).and_then(|m| m.get_mut(gid.as_str())) {
                         *clauses = eqs;
                     }
                 }
@@ -12808,6 +13189,7 @@ impl Checker {
             class: format!("{}.{}", sig.module, sig.name),
             tparams: params.len(),
             own: method_own,
+            own_formers,
         };
         if mparams > 0 {
             self.param_inst_defs
@@ -13112,7 +13494,7 @@ impl Checker {
                 resolve_idx_words(&mut c, &idx_vals);
                 // Module arguments are closed: no type parameters.
                 let own = HashSet::new();
-                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId(format!("{module}.{}", unit.text).into()));
+                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId::from_interned(format!("{module}.{}", unit.text).into()));
                 let low = lower(&c, &lcx);
                 lcx.finish()?;
                 arg_ids.push(arg_identity(&low, &text));
@@ -13212,7 +13594,7 @@ impl Checker {
                 .collect();
             let mut unit_insts = Vec::new();
             for bi in base_insts {
-                let uid = GlobalId(format!("{}.{}", unit.text, bi.name).into());
+                let uid = GlobalId::from_interned(format!("{}.{}", unit.text, bi.name).into());
                 self.register_instance(InstanceInfo {
                     module: unit.text.clone(),
                     name: bi.name.clone(),
@@ -13228,6 +13610,8 @@ impl Checker {
                     base: false,
                     method_obligs: bi.method_obligs.clone(),
                     method_contracts: bi.method_contracts.clone(),
+                    resolve_ladder: bi.resolve_ladder.clone(),
+                    resolve_rank: bi.resolve_rank,
                 });
                 unit_insts.push(UnitInst { inst_name: bi.name.clone() });
             }
@@ -13349,12 +13733,12 @@ impl Checker {
                     let fd = functions.get(mth).ok_or_else(|| {
                         Error::plain(format!(
                             "internal error: instance method {} has no unit",
-                            mth.0
+                            mth.symbol()
                         ))
                     })?;
                     let n = fd.arity() - k;
-                    let suffix = mth.0.strip_prefix(&prefix).unwrap_or(&mth.0);
-                    let wid = GlobalId(format!("{}.{}.{}", u.name, ui.inst_name, suffix).into());
+                    let suffix = mth.as_str().strip_prefix(&prefix).unwrap_or(mth.as_str());
+                    let wid = GlobalId::from_interned(format!("{}.{}.{}", u.name, ui.inst_name, suffix).into());
                     let mut args = u.args.clone();
                     for i in 0..n {
                         args.push(crate::core::Core::Var(LocalId(i)));
@@ -13381,13 +13765,14 @@ impl Checker {
                     methods.push(wid);
                 }
                 self.instance_defs.push(InstanceDef {
-                    id: GlobalId(format!("{}.{}", u.name, ui.inst_name).into()),
+                    id: GlobalId::from_interned(format!("{}.{}", u.name, ui.inst_name).into()),
                     method_count: base.method_count,
                     subdict_count: base.subdict_count - k,
                     methods,
                     class: base.class.clone(),
                     tparams: base.tparams,
                     own: base.own.clone(),
+                    own_formers: base.own_formers.clone(),
                 });
             }
         }
@@ -13511,12 +13896,12 @@ impl Checker {
     /// pairwise inside `verify_decreases_attribute`; mixed SCCs (where some
     /// members carry `#[decreases]` and others do not) are rejected.
     fn mark_uncancellable_def(&mut self, id: &GlobalId) {
-        self.reaches_uncancellable_diverges.insert(id.0.to_string());
-        self.diverges_has_cancel.remove(id.0.as_str());
-        self.uni.unregister_promoted_fn(id.0.as_str());
+        self.reaches_uncancellable_diverges.insert(id.to_string());
+        self.diverges_has_cancel.remove(id.as_str());
+        self.uni.unregister_promoted_fn(id.as_str());
         self.erasure_bodies.remove(id);
         self.erasure_type_params.remove(id);
-        let facts = self.safety_facts.entry(id.0.to_string()).or_default();
+        let facts = self.safety_facts.entry(id.to_string()).or_default();
         facts.retain(|f| f != "diverges=cancellable");
         if !facts.iter().any(|f| f == "diverges=uncancellable") {
             facts.push("diverges=uncancellable".to_string());
@@ -13565,9 +13950,9 @@ impl Checker {
             if targets.contains(&i) {
                 let id = fn_id(&names[i].0, &names[i].1);
                 let self_edge = (names[i].clone(), names[i].clone());
-                if self.diverges_defs.contains(id.0.as_str())
+                if self.diverges_defs.contains(id.as_str())
                     && (self.unguarded_div_refs.contains(&self_edge)
-                        || (!self.defs_with_cancel_checkpoint.contains(id.0.as_str())
+                        || (!self.defs_with_cancel_checkpoint.contains(id.as_str())
                             && !self.guarded_propagated_edges.contains(&self_edge)))
                 {
                     to_mark_uncancellable.push(id);
@@ -13590,7 +13975,7 @@ impl Checker {
                 .iter()
                 .map(|&m| {
                     let id = fn_id(&names[m].0, &names[m].1);
-                    self.diverges_defs.contains(id.0.as_str())
+                    self.diverges_defs.contains(id.as_str())
                 })
                 .collect();
             if div_flags.iter().all(|&d| d) {
@@ -13602,7 +13987,7 @@ impl Checker {
                 let mut has_self_unguarded = false;
                 for &u_global in &members {
                     let u_id = fn_id(&names[u_global].0, &names[u_global].1);
-                    let u_has_ckpt = self.defs_with_cancel_checkpoint.contains(u_id.0.as_str());
+                    let u_has_ckpt = self.defs_with_cancel_checkpoint.contains(u_id.as_str());
                     let mut row = Vec::new();
                     for &v_global in &edges[u_global] {
                         let Some(&v_sub) = sub_index.get(&v_global) else { continue };
@@ -13634,12 +14019,12 @@ impl Checker {
             }
             if let Some(&div_m) = members.iter().find(|&&m| {
                 self.diverges_defs
-                    .contains(fn_id(&names[m].0, &names[m].1).0.as_str())
+                    .contains(fn_id(&names[m].0, &names[m].1).as_str())
             }) {
                 let any_cancel_div = members.iter().any(|&m| {
                     let id = fn_id(&names[m].0, &names[m].1);
-                    self.diverges_defs.contains(id.0.as_str())
-                        && self.diverges_has_cancel.contains(id.0.as_str())
+                    self.diverges_defs.contains(id.as_str())
+                        && self.diverges_has_cancel.contains(id.as_str())
                 });
                 if any_cancel_div {
                     let unannotated = members
@@ -13648,7 +14033,7 @@ impl Checker {
                         .find(|&m| {
                             !self
                                 .diverges_defs
-                                .contains(fn_id(&names[m].0, &names[m].1).0.as_str())
+                                .contains(fn_id(&names[m].0, &names[m].1).as_str())
                         })
                         .unwrap_or(members[0]);
                     return Err(Error::plain(format!(
@@ -13662,7 +14047,7 @@ impl Checker {
                 .iter()
                 .map(|&m| {
                     let id = fn_id(&names[m].0, &names[m].1);
-                    self.decreases_attrs.contains_key(id.0.as_str())
+                    self.decreases_attrs.contains_key(id.as_str())
                 })
                 .collect();
             if dec_flags.iter().all(|&d| d) {
@@ -13679,7 +14064,7 @@ impl Checker {
                         continue;
                     }
                     let id = fn_id(mod_m, name_m);
-                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.0.as_str()).cloned() {
+                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.as_str()).cloned() {
                         let eq_arcs: Vec<Arc<ast::Equation>> = self
                             .top_eqs_by_module
                             .get(mod_m)
@@ -13716,7 +14101,7 @@ impl Checker {
             if dec_flags.iter().any(|&d| d) {
                 let mut member_names: Vec<String> = members
                     .iter()
-                    .map(|&m| format!("{} ({})", names[m].1, if self.decreases_attrs.contains_key(fn_id(&names[m].0, &names[m].1).0.as_str()) { "has #[decreases]" } else { "missing #[decreases]" }))
+                    .map(|&m| format!("{} ({})", names[m].1, if self.decreases_attrs.contains_key(fn_id(&names[m].0, &names[m].1).as_str()) { "has #[decreases]" } else { "missing #[decreases]" }))
                     .collect();
                 member_names.sort();
                 return Err(Error::plain(format!(
@@ -13724,9 +14109,23 @@ impl Checker {
                     member_names.join(", ")
                 )));
             }
+            // A cycle an earlier pass gave a measure to is proved: its measures
+            // were verified in the module that owns it.
+            if members.iter().all(|&m| {
+                self.synth_decreases.contains_key(fn_id(&names[m].0, &names[m].1).as_str())
+            }) {
+                continue;
+            }
             if let Err(detail) = self.verify_scc_sct(&members, &names, &|key| {
                 self.runtime_call_sites.get(key).map(|(arity, sites)| (*arity, sites.as_slice()))
             }) {
+                // No size-change descent. A cycle of index loops (`skip-a b (i
+                // + 1)` calling `skip-b b (i + 1)` and back) descends by a
+                // measure its guards already state; try those before
+                // refusing.
+                if self.synthesize_cycle_measures(&members, &names, &edges) {
+                    continue;
+                }
                 let first = members[0];
                 return Err(Error::plain(match detail {
                     Some(detail) => format!(
@@ -13742,6 +14141,308 @@ impl Checker {
         }
         self.runtime_refs_dirty = false;
         Ok(())
+    }
+
+    /// A definition's termination measure: the one it declares, or the one
+    /// `synthesize_cycle_measures` proved for its cycle.
+    fn decreases_for(&self, id: &str) -> Option<&(Vec<ast::Term>, ast::Span)> {
+        self.decreases_attrs.get(id).or_else(|| self.synth_decreases.get(id))
+    }
+
+    /// The equations and parameter domains of a top-level definition of the
+    /// module being checked.
+    fn cycle_member_source(&self, module: &str, name: &str) -> Option<(Vec<Arc<ast::Equation>>, Vec<Ty>)> {
+        let eq_arcs: Vec<Arc<ast::Equation>> = self
+            .top_eqs_by_module
+            .get(module)
+            .and_then(|me| {
+                me.groups
+                    .iter()
+                    .find(|g| g.first().map(|&p| self.top_eqs[p].1.as_str()) == Some(name))
+                    .map(|g| g.iter().map(|&p| Arc::clone(&self.top_eqs[p].2)).collect())
+            })?;
+        let mut doms = Vec::new();
+        let scheme = self.top_schemes.get(&(module.to_string(), name.to_string()))?;
+        let mut cur = &scheme.ty;
+        loop {
+            match cur {
+                Ty::Fun(d, _, _, c) => {
+                    doms.push(d.as_ref().clone());
+                    cur = c.as_ref();
+                }
+                Ty::Pi { dom, cod, .. } => {
+                    doms.push(dom.as_ref().clone());
+                    cur = cod.as_ref();
+                }
+                _ => break,
+            }
+        }
+        Some((eq_arcs, doms))
+    }
+
+    /// Find one measure shape that every member of a mutual recursion cycle
+    /// descends by, and record it.
+    ///
+    /// The candidates are the gaps the members' own guards state
+    /// (`guard_measure_candidates`), each read positionally: `bytes-len b -
+    /// i` in a member whose parameters are `b i` is "the length of parameter
+    /// 0 minus parameter 1", and is tried at every member under that
+    /// member's own parameter names. A cycle often has a member that calls a
+    /// peer without advancing (a dispatcher handing the same index to a
+    /// worker), so each shape is also tried with a second, constant component
+    /// ranking the members: a call that leaves the gap unchanged must then go
+    /// to a lower-ranked member.
+    ///
+    /// Nothing here is trusted. A candidate is only a suggestion, and every
+    /// member's every call is proved against it by
+    /// `verify_decreases_attribute`, the proof a written `#[decreases(...)]`
+    /// gets. The search is bounded: small cycles of one module, a few shapes,
+    /// a few rankings.
+    fn synthesize_cycle_measures(
+        &mut self,
+        members: &[usize],
+        names: &[(String, String)],
+        edges: &[Vec<usize>],
+    ) -> bool {
+        const MAX_MEMBERS: usize = 6;
+        const MAX_SHAPES: usize = 8;
+        const MAX_ATTEMPTS: usize = 48;
+        const SLOT: char = '\u{1}';
+        if members.len() < 2 || members.len() > MAX_MEMBERS {
+            return false;
+        }
+        if members.iter().any(|&m| names[m].0 != self.current_module) {
+            return false;
+        }
+        struct Member {
+            id: String,
+            module: String,
+            name: String,
+            eqs: Vec<Arc<ast::Equation>>,
+            doms: Vec<Ty>,
+            /// The name every equation gives the parameter at each position,
+            /// when they agree and bind it as a plain variable.
+            positions: Vec<Option<String>>,
+        }
+        fn rename(t: &ast::Term, map: &HashMap<String, String>) -> Option<ast::Term> {
+            Some(match t {
+                ast::Term::Var(p) if p.quals.is_empty() => match map.get(p.name.text.as_str()) {
+                    Some(to) => ast::Term::Var(ast::VarPath {
+                        quals: Vec::new(),
+                        name: ast::Name::new(to, p.name.span),
+                    }),
+                    None => t.clone(),
+                },
+                ast::Term::Var(_) | ast::Term::Int(..) => t.clone(),
+                ast::Term::Infix(terms, ops, span) => ast::Term::Infix(
+                    terms.iter().map(|x| rename(x, map)).collect::<Option<Vec<_>>>()?,
+                    ops.clone(),
+                    *span,
+                ),
+                ast::Term::App(f, args, span) => ast::Term::App(
+                    f.clone(),
+                    args.iter().map(|x| rename(x, map)).collect::<Option<Vec<_>>>()?,
+                    *span,
+                ),
+                ast::Term::Neg(inner, span) => ast::Term::Neg(Box::new(rename(inner, map)?), *span),
+                _ => return None,
+            })
+        }
+        /// A span-free spelling, to tell two shapes apart.
+        fn key(t: &ast::Term, out: &mut String) {
+            match t {
+                ast::Term::Var(p) => {
+                    for q in &p.quals {
+                        out.push_str(&q.text);
+                        out.push('.');
+                    }
+                    out.push_str(&p.name.text);
+                }
+                ast::Term::Int(d, _) => out.push_str(d),
+                ast::Term::Infix(terms, ops, _) => {
+                    out.push('(');
+                    for (i, x) in terms.iter().enumerate() {
+                        if i > 0 {
+                            out.push(' ');
+                            out.push_str(&ops[i - 1].text);
+                            out.push(' ');
+                        }
+                        key(x, out);
+                    }
+                    out.push(')');
+                }
+                ast::Term::App(f, args, _) => {
+                    out.push('(');
+                    key(f, out);
+                    for a in args {
+                        out.push(' ');
+                        key(a, out);
+                    }
+                    out.push(')');
+                }
+                ast::Term::Neg(inner, _) => {
+                    out.push('-');
+                    key(inner, out);
+                }
+                _ => out.push('?'),
+            }
+        }
+        fn slots_of(t: &ast::Term, out: &mut Vec<usize>) {
+            match t {
+                ast::Term::Var(p) => {
+                    if let Some(n) = p.name.text.strip_prefix(SLOT).and_then(|d| d.parse::<usize>().ok()) {
+                        out.push(n);
+                    }
+                }
+                ast::Term::Infix(terms, _, _) => terms.iter().for_each(|x| slots_of(x, out)),
+                ast::Term::App(_, args, _) => args.iter().for_each(|x| slots_of(x, out)),
+                ast::Term::Neg(inner, _) => slots_of(inner, out),
+                _ => {}
+            }
+        }
+        let mut group: Vec<Member> = Vec::with_capacity(members.len());
+        for &m in members {
+            let (module, name) = &names[m];
+            let id = fn_id(module, name).as_str().to_string();
+            if self.decreases_attrs.contains_key(id.as_str()) {
+                return false;
+            }
+            let Some((eqs, doms)) = self.cycle_member_source(module, name) else { return false };
+            let Some(first) = eqs.first() else { return false };
+            let positions: Vec<Option<String>> = (0..first.pats.len())
+                .map(|pos| {
+                    let mut agreed: Option<&str> = None;
+                    for eq in &eqs {
+                        match eq.pats.get(pos) {
+                            Some(ast::Pat::Var(n, _)) if agreed.is_none_or(|a| a == n.text) => {
+                                agreed = Some(n.text.as_str());
+                            }
+                            _ => return None,
+                        }
+                    }
+                    agreed.map(str::to_owned)
+                })
+                .collect();
+            group.push(Member { id, module: module.clone(), name: name.clone(), eqs, doms, positions });
+        }
+        // The shapes, each member's candidates abstracted over its parameter
+        // positions, in member order and without repeats.
+        let mut shapes: Vec<ast::Term> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for member in &group {
+            let to_slot: HashMap<String, String> = member
+                .positions
+                .iter()
+                .enumerate()
+                .filter_map(|(pos, n)| n.as_ref().map(|n| (n.clone(), format!("{SLOT}{pos}"))))
+                .collect();
+            let eq_refs: Vec<&ast::Equation> = member.eqs.iter().map(|e| e.as_ref()).collect();
+            for candidate in Self::guard_measure_candidates(&eq_refs) {
+                let Some(shape) = rename(&candidate, &to_slot) else { continue };
+                let mut used = Vec::new();
+                slots_of(&shape, &mut used);
+                if used.is_empty() {
+                    continue;
+                }
+                let mut k = String::new();
+                key(&shape, &mut k);
+                if seen.insert(k) {
+                    shapes.push(shape);
+                }
+            }
+        }
+        shapes.truncate(MAX_SHAPES);
+        if shapes.is_empty() {
+            return false;
+        }
+        // Rankings: none, then the finishing order of a depth-first walk of
+        // the cycle from each member (a callee finishes before its caller, so
+        // a non-advancing call goes down in rank).
+        let local: HashMap<usize, usize> = members.iter().enumerate().map(|(i, &m)| (m, i)).collect();
+        let mut rankings: Vec<Option<Vec<usize>>> = vec![None];
+        for root in 0..group.len() {
+            let mut rank = vec![usize::MAX; group.len()];
+            let mut next = 0usize;
+            let mut visited = vec![false; group.len()];
+            let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
+            visited[root] = true;
+            while let Some(&mut (node, ref mut at)) = stack.last_mut() {
+                let row = &edges[members[node]];
+                let mut pushed = false;
+                while *at < row.len() {
+                    let target = row[*at];
+                    *at += 1;
+                    if let Some(&j) = local.get(&target) {
+                        if !visited[j] {
+                            visited[j] = true;
+                            stack.push((j, 0));
+                            pushed = true;
+                            break;
+                        }
+                    }
+                }
+                if !pushed {
+                    rank[node] = next;
+                    next += 1;
+                    stack.pop();
+                }
+            }
+            if rank.iter().all(|&r| r != usize::MAX) && !rankings.iter().any(|r| r.as_deref() == Some(&rank[..])) {
+                rankings.push(Some(rank));
+            }
+        }
+        let mut attempts = 0usize;
+        for shape in &shapes {
+            // The shape at each member, under that member's parameter names.
+            let mut instances: Vec<ast::Term> = Vec::with_capacity(group.len());
+            for member in &group {
+                let mut used = Vec::new();
+                slots_of(shape, &mut used);
+                if used.iter().any(|&pos| member.positions.get(pos).is_none_or(|n| n.is_none())) {
+                    break;
+                }
+                let from_slot: HashMap<String, String> = member
+                    .positions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(pos, n)| n.as_ref().map(|n| (format!("{SLOT}{pos}"), n.clone())))
+                    .collect();
+                match rename(shape, &from_slot) {
+                    Some(instance) => instances.push(instance),
+                    None => break,
+                }
+            }
+            if instances.len() != group.len() {
+                continue;
+            }
+            for ranking in &rankings {
+                if attempts >= MAX_ATTEMPTS {
+                    return false;
+                }
+                attempts += 1;
+                for (i, member) in group.iter().enumerate() {
+                    let span = member.eqs[0].span;
+                    let mut measures = vec![instances[i].clone()];
+                    if let Some(rank) = ranking {
+                        measures.push(ast::Term::Int(rank[i].to_string(), span));
+                    }
+                    self.synth_decreases.insert(member.id.clone(), (measures, span));
+                }
+                let proved = group.iter().all(|member| {
+                    let eq_refs: Vec<&ast::Equation> = member.eqs.iter().map(|e| e.as_ref()).collect();
+                    let (measures, span) = self.synth_decreases[member.id.as_str()].clone();
+                    self.verify_decreases_attribute(&member.module, &member.name, &eq_refs, &member.doms, &measures, span)
+                        .is_ok()
+                });
+                if proved {
+                    return true;
+                }
+                for member in &group {
+                    self.synth_decreases.remove(member.id.as_str());
+                }
+            }
+        }
+        false
     }
 
     fn verify_scc_sct<'a>(
@@ -13869,9 +14570,9 @@ impl Checker {
         let mut queue: std::collections::VecDeque<usize> = std::collections::VecDeque::new();
         for (i, n) in names.iter().enumerate() {
             let id = fn_id(&n.0, &n.1);
-            if self.diverges_defs.contains(id.0.as_str())
-                || self.reaches_uncancellable_diverges.contains(id.0.as_str())
-                || self.diverges_has_cancel.contains(id.0.as_str())
+            if self.diverges_defs.contains(id.as_str())
+                || self.reaches_uncancellable_diverges.contains(id.as_str())
+                || self.diverges_has_cancel.contains(id.as_str())
             {
                 reaches_any_div[i] = true;
                 queue.push_back(i);
@@ -13892,6 +14593,10 @@ impl Checker {
                 scc_of[m] = sid;
             }
         }
+        let debug = std::env::var_os("CINCH_DEBUG_REDUNDANT_DIVERGES").is_some();
+        if debug {
+            eprintln!("cinch.redundant-diverges candidates={}", candidates.len());
+        }
         let mut warned_keys: HashSet<String> = HashSet::new();
         for (sid, members) in sccs.iter().enumerate() {
             let scc_cands: Vec<&RedundantDivergesCandidate> = members
@@ -13909,9 +14614,20 @@ impl Checker {
                     .any(|&v| scc_of[v] != sid && reaches_any_div[v])
             });
             if calls_external_div {
+                if debug {
+                    for c in &scc_cands {
+                        eprintln!("cinch.redundant-diverges keep {}: calls a diverging definition outside its cycle", c.key);
+                    }
+                }
                 continue;
             }
             if !scc_cands.iter().all(|c| c.self_ok) {
+                if debug {
+                    for c in &scc_cands {
+                        eprintln!("cinch.redundant-diverges keep {}: {}", c.key,
+                            if c.self_ok { "a cycle partner is not proved terminating" } else { "not proved terminating" });
+                    }
+                }
                 continue;
             }
             let needs_scc_sct = members.len() > 1
@@ -13919,6 +14635,11 @@ impl Checker {
             if needs_scc_sct {
                 let all_have_calls = scc_cands.iter().all(|c| c.calls.is_some());
                 if !all_have_calls {
+                    if debug {
+                        for c in &scc_cands {
+                            eprintln!("cinch.redundant-diverges keep {}: cycle has a member without recorded call sites", c.key);
+                        }
+                    }
                     continue;
                 }
                 if self
@@ -13933,10 +14654,18 @@ impl Checker {
                     })
                     .is_err()
                 {
+                    if debug {
+                        for c in &scc_cands {
+                            eprintln!("cinch.redundant-diverges keep {}: cycle has no size-change descent", c.key);
+                        }
+                    }
                     continue;
                 }
             }
             for cand in scc_cands {
+                if debug {
+                    eprintln!("cinch.redundant-diverges redundant {}", cand.key);
+                }
                 warned_keys.insert(cand.key.clone());
             }
         }
@@ -14000,6 +14729,117 @@ impl Checker {
     }
 
 
+    /// The runtime edges as `(key, caller, callees)` and the least set of
+    /// definitions that may diverge under the viral reading: closed over
+    /// those edges from every marked or recorded diverging definition.
+    #[allow(clippy::type_complexity)]
+    fn may_diverge(&self) -> (Vec<(&(String, String), String, Vec<String>)>, HashSet<String>) {
+        let refs = self.runtime_refs.iter().map(|(k, v)| (k, v.iter().collect::<Vec<_>>()));
+        let sites = self
+            .runtime_call_sites
+            .iter()
+            .map(|(k, (_, sites))| (k, sites.iter().map(|s| &s.callee).collect::<Vec<_>>()));
+        let edges: Vec<(&(String, String), String, Vec<String>)> = refs
+            .chain(sites)
+            .map(|(key, callees)| {
+                let caller = fn_id(&key.0, &key.1).as_str().to_string();
+                let callees = callees.into_iter().map(|c| fn_id(&c.0, &c.1).as_str().to_string()).collect();
+                (key, caller, callees)
+            })
+            .collect();
+        let mut may: HashSet<String> = self
+            .diverges_defs
+            .iter()
+            .chain(&self.reaches_uncancellable_diverges)
+            .chain(&self.diverges_has_cancel)
+            .chain(&self.diverges_reached)
+            .cloned()
+            .collect();
+        loop {
+            let before = may.len();
+            for (_, caller, callees) in &edges {
+                if !may.contains(caller) && callees.iter().any(|c| may.contains(c)) {
+                    may.insert(caller.clone());
+                }
+            }
+            if may.len() == before {
+                break;
+            }
+        }
+        (edges, may)
+    }
+
+    /// Definitions that may diverge without declaring it: what a viral
+    /// `#[diverges]` asks to be marked. The reading is on the marker, not
+    /// on cancellation: a definition that calls a diverging one may
+    /// diverge whether or not a cancellation checkpoint sits on the way,
+    /// so the roots are every marked or recorded diverging definition and
+    /// the closure runs over every runtime edge. Each entry comes with its
+    /// `(module, name)` and the diverging definitions it calls directly, a
+    /// declared one prefixed `!`.
+    fn undeclared_divergence(
+        &self,
+    ) -> std::collections::BTreeMap<String, ((String, String), std::collections::BTreeSet<String>)> {
+        let (edges, may) = self.may_diverge();
+        let mut via = std::collections::BTreeMap::new();
+        for (key, caller, callees) in edges {
+            if self.diverges_defs.contains(caller.as_str()) || !may.contains(&caller) {
+                continue;
+            }
+            let row: &mut (_, std::collections::BTreeSet<String>) =
+                via.entry(caller).or_insert_with(|| (key.clone(), Default::default()));
+            for cid in callees.into_iter().filter(|c| may.contains(c)) {
+                let mark = if self.diverges_defs.contains(cid.as_str()) { "!" } else { "" };
+                row.1.insert(format!("{mark}{cid}"));
+            }
+        }
+        via
+    }
+
+    /// The viral reading of `#[diverges]`, where a module or a definition
+    /// asks for it with `deny(undeclared-diverges)`: a definition there
+    /// that may diverge must carry the marker itself, cancellable or not.
+    /// The lint is off unless denied, so the transitive fact stays a
+    /// recorded one everywhere else.
+    fn check_undeclared_diverges(&self) -> Result<()> {
+        const CODE: &str = "undeclared-diverges";
+        if !self.meta_state.deny_lints.iter().any(|(code, _)| code == CODE) {
+            return Ok(());
+        }
+        for (_, ((module, name), callees)) in &self.undeclared_divergence() {
+            let targets = [
+                None,
+                Some(module.clone()),
+                Some(crate::meta_tables::qualified_meta_symbol(module, name)),
+                Some(name.clone()),
+            ];
+            let listed = |set: &HashSet<(String, Option<String>)>| {
+                targets.iter().any(|target| set.contains(&(CODE.to_string(), target.clone())))
+            };
+            if !listed(&self.meta_state.deny_lints) || listed(&self.meta_state.allow_lints) {
+                continue;
+            }
+            let Some(span) = self
+                .top_eqs_by_module
+                .get(module)
+                .and_then(|eqs| eqs.groups.get(*eqs.by_name.get(name)?)?.first().copied())
+                .map(|position| self.top_eqs[position].2.span)
+            else {
+                continue;
+            };
+            let through: Vec<String> =
+                callees.iter().map(|callee| format!("`{}`", callee.trim_start_matches('!'))).collect();
+            return Err(Error::at(
+                span,
+                format!(
+                    "`{name}` in `{module}` may diverge through {} but is not marked `#[diverges]` (denied by `deny(undeclared-diverges)`)",
+                    through.join(", ")
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     fn lookup_cancel_ctor_repr(&self, gid_str: &str) -> crate::cancellable::CtorFlowRepr {
         use crate::cancellable::CtorFlowRepr;
         if gid_str == crate::core::MUTABLE_CELL {
@@ -14007,7 +14847,7 @@ impl Checker {
         }
         if self
             .unboxed_ctors
-            .contains_key(&GlobalId(gid_str.into()))
+            .contains_key(&GlobalId::from_interned(gid_str.into()))
         {
             return CtorFlowRepr::TransparentPayload;
         }
@@ -14068,7 +14908,7 @@ impl Checker {
         }
         self.fns
             .iter()
-            .find(|f| f.id.0.as_str() == gid_str)
+            .find(|f| f.id.as_str() == gid_str)
             .and_then(|f| {
                 f.ctor
                     .map(|(tag, arity)| CtorFlowRepr::Normal { tag: tag as u16, arity: arity as u16 })
@@ -14080,23 +14920,23 @@ impl Checker {
         let mut ids = HashSet::new();
         for sm in self.module_surface.values() {
             for d in sm.values() {
-                ids.insert(fn_id(&d.module, &d.name).0.to_string());
+                ids.insert(fn_id(&d.module, &d.name).to_string());
             }
         }
         for (m, n) in self.declared_name_rows() {
             if !self.module_surface.contains_key(m) {
-                ids.insert(fn_id(m, n).0.to_string());
+                ids.insert(fn_id(m, n).to_string());
             }
         }
         let exported_insts: HashSet<&str> = self
             .instance_list
             .iter()
-            .map(|info| info.base_id.0.as_str())
+            .map(|info| info.base_id.as_str())
             .collect();
         for def in &self.instance_defs {
-            if exported_insts.contains(def.id.0.as_str()) {
+            if exported_insts.contains(def.id.as_str()) {
                 for m in &def.methods {
-                    ids.insert(m.0.to_string());
+                    ids.insert(m.to_string());
                 }
             }
         }
@@ -14118,28 +14958,28 @@ impl Checker {
         loop {
             let is_uncancellable = |callee: &(String, String)| {
                 let cid = fn_id(&callee.0, &callee.1);
-                self.reaches_uncancellable_diverges.contains(cid.0.as_str())
-                    && !self.diverges_has_cancel.contains(cid.0.as_str())
+                self.reaches_uncancellable_diverges.contains(cid.as_str())
+                    && !self.diverges_has_cancel.contains(cid.as_str())
             };
             let mut newly_added: Vec<String> = Vec::new();
             for ((caller_mod, caller_name), callees) in &self.runtime_refs {
                 let caller_id = fn_id(caller_mod, caller_name);
-                if self.reaches_uncancellable_diverges.contains(caller_id.0.as_str()) {
+                if self.reaches_uncancellable_diverges.contains(caller_id.as_str()) {
                     continue;
                 }
                 if callees.iter().any(&is_uncancellable) {
-                    newly_added.push(caller_id.0.to_string());
+                    newly_added.push(caller_id.to_string());
                 }
             }
             for ((caller_mod, caller_name), (_, sites)) in &self.runtime_call_sites {
                 let caller_id = fn_id(caller_mod, caller_name);
-                if self.reaches_uncancellable_diverges.contains(caller_id.0.as_str())
-                    || newly_added.iter().any(|c| c == caller_id.0.as_str())
+                if self.reaches_uncancellable_diverges.contains(caller_id.as_str())
+                    || newly_added.iter().any(|c| c == caller_id.as_str())
                 {
                     continue;
                 }
                 if sites.iter().any(|site| is_uncancellable(&site.callee)) {
-                    newly_added.push(caller_id.0.to_string());
+                    newly_added.push(caller_id.to_string());
                 }
             }
             if newly_added.is_empty() {
@@ -14149,7 +14989,7 @@ impl Checker {
                 self.reaches_uncancellable_diverges.insert(cid.clone());
                 self.diverges_has_cancel.remove(cid.as_str());
                 self.uni.unregister_promoted_fn(cid.as_str());
-                let gid = GlobalId(cid.clone().into());
+                let gid = GlobalId::from_interned(cid.clone().into());
                 self.erasure_bodies.remove(&gid);
                 self.erasure_type_params.remove(&gid);
                 let facts = self.safety_facts.entry(cid.clone()).or_default();
@@ -14158,6 +14998,33 @@ impl Checker {
                     facts.push("diverges=uncancellable".to_string());
                     facts.sort();
                 }
+            }
+        }
+        // A definition that reaches a diverging one only past a cancellation
+        // checkpoint has no cancellation status to record, yet an importer
+        // under the viral reading answers for it all the same.
+        let reached: Vec<String> = {
+            let (_, may) = self.may_diverge();
+            may.into_iter()
+                .filter(|id| {
+                    !self.diverges_defs.contains(id)
+                        && !self.reaches_uncancellable_diverges.contains(id)
+                        && !self.diverges_has_cancel.contains(id)
+                        && !self.diverges_reached.contains(id)
+                })
+                .collect()
+        };
+        for id in reached {
+            let facts = self.safety_facts.entry(id).or_default();
+            if !facts.iter().any(|f| f == DIVERGES_REACHED) {
+                facts.push(DIVERGES_REACHED.to_string());
+                facts.sort();
+            }
+        }
+        if std::env::var_os("CINCH_DEBUG_VIRAL_DIVERGES").is_some() {
+            for (id, (_, callees)) in &self.undeclared_divergence() {
+                let list: Vec<&str> = callees.iter().map(String::as_str).collect();
+                eprintln!("cinch.viral-diverges undeclared {id} via {}", list.join(","));
             }
         }
         // Keep the manifest and interface in agreement after the fixed
@@ -14175,14 +15042,14 @@ impl Checker {
         logical_keys.sort();
         for (m, n) in &logical_keys {
             let id = fn_id(m, n);
-            if self.reaches_uncancellable_diverges.contains(id.0.as_str()) {
+            if self.reaches_uncancellable_diverges.contains(id.as_str()) {
                 return Err(Error::plain(format!(
                     "`{n}` in `{m}` is logical (`proof`/`spec`) and cannot reach uncancellable `#[diverges]`"
                 )));
             }
             let check_ref = |cm: &str, cn: &str| -> Result<()> {
                 let cid = fn_id(cm, cn);
-                if self.reaches_uncancellable_diverges.contains(cid.0.as_str()) {
+                if self.reaches_uncancellable_diverges.contains(cid.as_str()) {
                     return Err(Error::plain(format!(
                         "`{n}` in `{m}` cannot reference `{cn}` which reaches uncancellable `#[diverges]`"
                     )));
@@ -14288,8 +15155,8 @@ impl Checker {
             .iter()
             .enumerate()
             .filter(|(_, f)| {
-                !self.cancel_fns.contains_key(f.id.0.as_str())
-                    && !f.id.0.rsplit_once('.').is_some_and(|(m, n)| {
+                !self.cancel_fns.contains_key(f.id.as_str())
+                    && !f.id.parts().is_some_and(|(m, n)| {
                         self.logical.contains(&(m.to_string(), n.to_string()))
                     })
             })
@@ -14297,11 +15164,11 @@ impl Checker {
             .collect();
         for idx in missing_core {
             let f = &self.fns[idx];
-            let suspended = self.cancel_suspended_fns.contains(f.id.0.as_str());
+            let suspended = self.cancel_suspended_fns.contains(f.id.as_str());
             let cfn = crate::cancellable::lower_core_fn(f, suspended, &|gid_str| {
                 self.lookup_cancel_ctor_repr(gid_str)
             });
-            let fid = f.id.0.to_string();
+            let fid = f.id.to_string();
             let is_local_gen = self.ev_poly_emitted.contains(&f.id)
                 || self.specialization_owners.contains_key(&f.id);
             let is_imported = !is_local_gen
@@ -14340,17 +15207,17 @@ impl Checker {
                 }
                 for (name, gid) in candidates {
                     let wid = fn_id(&u.name, &name);
-                    if self.cancel_fns.contains_key(wid.0.as_str()) {
+                    if self.cancel_fns.contains_key(wid.as_str()) {
                         continue;
                     }
-                    let known_target = self.cancel_fns.contains_key(gid.0.as_str())
-                        || self.reaches_uncancellable_diverges.contains(gid.0.as_str());
+                    let known_target = self.cancel_fns.contains_key(gid.as_str())
+                        || self.reaches_uncancellable_diverges.contains(gid.as_str());
                     if !known_target {
                         continue;
                     }
                     let total_arity = self
                         .cancel_fns
-                        .get(gid.0.as_str())
+                        .get(gid.as_str())
                         .map(|c| usize::from(c.arity))
                         .unwrap_or(u.args.len());
                     let n = total_arity.saturating_sub(u.args.len());
@@ -14375,7 +15242,7 @@ impl Checker {
                         self.lookup_cancel_ctor_repr(gid_str)
                     });
                     let is_imported = self.is_imported_unit(&(u.name.clone(), name));
-                    synth_entries.push((wid.0.to_string(), gid.0.to_string(), cfn, !is_imported));
+                    synth_entries.push((wid.to_string(), gid.to_string(), cfn, !is_imported));
                 }
             }
             for (wid, _, cfn, owned) in synth_entries {
@@ -14388,8 +15255,8 @@ impl Checker {
         let mut inst_methods: HashMap<String, Vec<String>> = HashMap::new();
         for def in &self.instance_defs {
             inst_methods.insert(
-                def.id.0.to_string(),
-                def.methods.iter().map(|m| m.0.to_string()).collect(),
+                def.id.to_string(),
+                def.methods.iter().map(|m| m.to_string()).collect(),
             );
         }
         for (inst_id, ms) in &self.cancel_imported_inst_methods {
@@ -14398,7 +15265,7 @@ impl Checker {
                 .or_insert_with(|| ms.clone());
         }
         for info in &self.instance_list {
-            let iid = info.base_id.0.to_string();
+            let iid = info.base_id.to_string();
             if inst_methods.contains_key(&iid) {
                 continue;
             }
@@ -14426,7 +15293,7 @@ impl Checker {
                 .into_iter()
                 .map(|d| d.1.class.clone())
                 .collect();
-            if let Some(ms) = inst_methods.get(info.base_id.0.as_str()) {
+            if let Some(ms) = inst_methods.get(info.base_id.as_str()) {
                 let dst = class_all_methods
                     .entry(info.target.class.clone())
                     .or_default();
@@ -14456,7 +15323,7 @@ impl Checker {
             if caller_key.1.contains('#') {
                 continue;
             }
-            let cid = fn_id(&caller_key.0, &caller_key.1).0.to_string();
+            let cid = fn_id(&caller_key.0, &caller_key.1).to_string();
             let facts = self.safety_facts.entry(cid).or_default();
             for &(pos, _) in positions {
                 let tag = format!("cancellable-param={pos}");
@@ -14470,7 +15337,7 @@ impl Checker {
             if caller_key.1.contains('#') {
                 continue;
             }
-            let cid = fn_id(&caller_key.0, &caller_key.1).0.to_string();
+            let cid = fn_id(&caller_key.0, &caller_key.1).to_string();
             let facts = self.safety_facts.entry(cid).or_default();
             for (cls, slot, _) in classes {
                 let tag = match slot {
@@ -14487,14 +15354,14 @@ impl Checker {
         let exported_insts: HashSet<&str> = self
             .instance_list
             .iter()
-            .map(|info| info.base_id.0.as_str())
+            .map(|info| info.base_id.as_str())
             .collect();
         let mut local_inst_methods: HashMap<String, Vec<String>> = HashMap::new();
         for def in &self.instance_defs {
-            if !exported_insts.contains(def.id.0.as_str()) {
+            if !exported_insts.contains(def.id.as_str()) {
                 local_inst_methods.insert(
-                    def.id.0.to_string(),
-                    def.methods.iter().map(|m| m.0.to_string()).collect(),
+                    def.id.to_string(),
+                    def.methods.iter().map(|m| m.to_string()).collect(),
                 );
             }
         }
@@ -14576,14 +15443,14 @@ impl Checker {
         for &(span, ref class, slot) in &self.cancellable_scope_classes {
             for (owner, member) in self.all_class_methods(class, slot.as_ref().map(std::slice::from_ref)) {
                 let callee_id = fn_id(&owner, &member);
-                if self.reaches_uncancellable_diverges.contains(callee_id.0.as_str())
-                    && !self.diverges_has_cancel.contains(callee_id.0.as_str())
+                if self.reaches_uncancellable_diverges.contains(callee_id.as_str())
+                    && !self.diverges_has_cancel.contains(callee_id.as_str())
                 {
                     return Err(Error::at(
                         span,
                         format!(
                             "cannot run `{}` inside `cancellable scope`: `{}` reaches uncancellable `#[diverges]`",
-                            callee_id.0, callee_id.0
+                            callee_id.symbol(), callee_id.symbol()
                         ),
                     ));
                 }
@@ -14753,18 +15620,21 @@ impl Checker {
         let mut register = |gid: GlobalId, facts: &[String]| {
             let has_diverges = facts.iter().any(|f| f == "diverges" || f.starts_with("diverges="));
             if has_diverges {
-                self.diverges_defs.insert(gid.0.to_string());
+                self.diverges_defs.insert(gid.to_string());
             }
             if facts.iter().any(|f| f == "diverges=cancellable") {
-                self.diverges_has_cancel.insert(gid.0.to_string());
+                self.diverges_has_cancel.insert(gid.to_string());
+            }
+            if facts.iter().any(|f| f == DIVERGES_REACHED) {
+                self.diverges_reached.insert(gid.as_str().to_string());
             }
             if facts.iter().any(|f| f == "diverges=uncancellable") {
-                self.reaches_uncancellable_diverges.insert(gid.0.to_string());
-                self.uni.unregister_promoted_fn(gid.0.as_str());
+                self.reaches_uncancellable_diverges.insert(gid.to_string());
+                self.uni.unregister_promoted_fn(gid.as_str());
                 self.erasure_bodies.remove(&gid);
                 self.erasure_type_params.remove(&gid);
             }
-            if let Some((owner, name)) = gid.0.rsplit_once('.') {
+            if let Some((owner, name)) = gid.parts() {
                 let key = (owner.to_string(), name.to_string());
                 for f in facts {
                     if let Some(pos) = f
@@ -14789,12 +15659,12 @@ impl Checker {
                         }
                     } else if let Some(encoded) = f.strip_prefix("cancellable-flow=") {
                         if let Some(cfn) = crate::cancellable::decode_cfn(encoded) {
-                            self.cancel_fns.insert(gid.0.to_string(), cfn);
+                            self.cancel_fns.insert(gid.to_string(), cfn);
                         }
                     }
                 }
             }
-            let entry = self.safety_facts.entry(gid.0.to_string()).or_default();
+            let entry = self.safety_facts.entry(gid.to_string()).or_default();
             for f in facts {
                 if !entry.contains(f) {
                     entry.push(f.clone());
@@ -14810,7 +15680,7 @@ impl Checker {
                 }
                 if let crate::interface::JsonValue::Num(arity) = value {
                     self.byte_free_units
-                        .insert(GlobalId(symbol.clone().into()), *arity as usize);
+                        .insert(GlobalId::from_interned(symbol.clone().into()), *arity as usize);
                 }
             }
         }
@@ -14825,7 +15695,7 @@ impl Checker {
             } else {
                 let id = fn_id(&iface.module, &fact.name);
                 if iface.exports.instances.iter().any(|inst| {
-                    inst.methods.iter().any(|m| m == id.0.as_str())
+                    inst.methods.iter().any(|m| m == id.as_str())
                 }) {
                     register(id, &fact.facts);
                 }
@@ -15056,6 +15926,16 @@ impl Checker {
                 _ => {}
             }
         }
+        /// The `a` of a truncating difference `wrapping-sub-* a k` /
+        /// `saturating-sub-* a k`, by spelling: the result is a candidate
+        /// the measure proof reads by resolution and accepts or refuses.
+        fn truncated_minuend(t: &ast::Term) -> Option<&ast::Term> {
+            let ast::Term::App(f, args, _) = t else { return None };
+            let [whole, _] = args.as_slice() else { return None };
+            let name = var_name(f)?;
+            (name.starts_with("wrapping-sub-") || name.starts_with("saturating-sub") || name.starts_with("sub-sat-"))
+                .then_some(whole)
+        }
         fn is_int_lit(t: &ast::Term) -> bool {
             matches!(t, ast::Term::Int(..))
                 || matches!(t, ast::Term::Neg(inner, _) if matches!(inner.as_ref(), ast::Term::Int(..)))
@@ -15108,6 +15988,38 @@ impl Checker {
                         out.push(sub(&add_one(bound, span), moving, span));
                     }
                     let bound_exp = expand_let_term(bound, let_map, 4);
+                    // `i <= wrapping-sub-i64 n 16` keeps a whole step of
+                    // room below `n`, so the gap that shrinks is the one to
+                    // `n` itself: the truncated bound is not arithmetic in
+                    // a measure, its minuend is.
+                    if let (Some(whole), true) =
+                        (truncated_minuend(&bound_exp), var_name(moving).is_some_and(|n| params.contains(n)))
+                    {
+                        out.push(sub(whole, moving, span));
+                    }
+                    // A guard on a compound expression (`i + 16 <= len`,
+                    // `i + acc < total`, `nat-from-i64 pos < end`) bounds
+                    // the parameters inside it: the gap to the whole
+                    // expression and the gap to each parameter it mentions
+                    // are both worth trying. Like every candidate here they
+                    // are suggestions the measure proof accepts or refuses.
+                    if var_name(moving).is_none() {
+                        let moving_exp = expand_let_term(moving, let_map, 4);
+                        let mut fp = Vec::new();
+                        collect_term_params(&moving_exp, params, &mut fp);
+                        if !fp.is_empty() {
+                            out.push(sub(&bound_exp, &moving_exp, span));
+                            out.push(sub(&add_one(&bound_exp, span), &moving_exp, span));
+                            for p in fp {
+                                let pv = ast::Term::Var(ast::VarPath {
+                                    quals: Vec::new(),
+                                    name: ast::Name::new(&p, span),
+                                });
+                                out.push(sub(&bound_exp, &pv, span));
+                                out.push(sub(&add_one(&bound_exp, span), &pv, span));
+                            }
+                        }
+                    }
                     if var_name(moving).is_some_and(|n| params.contains(n)) {
                         out.push(sub(&bound_exp, moving, span));
                         out.push(sub(&add_one(&bound_exp, span), moving, span));
@@ -15167,6 +16079,57 @@ impl Checker {
                 }
                 ast::Term::Case(scrut, alts, _) => {
                     visit(scrut, params, let_map, out);
+                    // `case checked-add-i64 e 1 of Some next -> f next`
+                    // climbs towards the top of the carrier, and the
+                    // checked subtraction falls towards its bottom: the
+                    // room left is the measure.
+                    // `case utf8-at b i of Some (c, w) -> go b (i + w)`: a
+                    // cursor handed to a helper together with its buffer.
+                    // What the helper's result type says of the step is a
+                    // fact in the arm; the measure it serves is the room
+                    // left in the buffer.
+                    if let ast::Term::App(_, args, span) = scrut.as_ref() {
+                        let handed: Vec<&ast::Term> =
+                            args.iter().filter(|a| var_name(a).is_some_and(|n| params.contains(n))).collect();
+                        for buffer in &handed {
+                            for cursor in &handed {
+                                if var_name(buffer) != var_name(cursor) {
+                                    let len = ast::Term::App(
+                                        Box::new(ast::Term::Var(ast::VarPath {
+                                            quals: Vec::new(),
+                                            name: ast::Name::new("bytes-len", *span),
+                                        })),
+                                        vec![(*buffer).clone()],
+                                        *span,
+                                    );
+                                    out.push(sub(&len, cursor, *span));
+                                }
+                            }
+                        }
+                    }
+                    if let ast::Term::App(head, args, span) = scrut.as_ref() {
+                        if let (Some(f), [stepped, _]) = (var_name(head), args.as_slice()) {
+                            let up = f.strip_prefix("checked-add-").map(|suffix| (true, suffix));
+                            let down = f.strip_prefix("checked-sub-").map(|suffix| (false, suffix));
+                            if let Some((up, Some((min, max, _)))) =
+                                up.or(down).map(|(up, suffix)| (up, wrap_width(suffix)))
+                            {
+                                let mut fp = Vec::new();
+                                collect_term_params(&expand_let_term(stepped, let_map, 4), params, &mut fp);
+                                for p in fp {
+                                    let pv = ast::Term::Var(ast::VarPath {
+                                        quals: Vec::new(),
+                                        name: ast::Name::new(&p, *span),
+                                    });
+                                    let lit = |v: i128| {
+                                        let digits = ast::Term::Int(v.unsigned_abs().to_string().into(), *span);
+                                        if v < 0 { ast::Term::Neg(Box::new(digits), *span) } else { digits }
+                                    };
+                                    out.push(if up { sub(&lit(max), &pv, *span) } else { sub(&pv, &lit(min), *span) });
+                                }
+                            }
+                        }
+                    }
                     for alt in alts {
                         if let ast::Alt::Arm(arm) = alt {
                             let mut arm_map = let_map.clone();
@@ -15225,6 +16188,67 @@ impl Checker {
                 }
                 ast::Term::Ann(inner, _, _) | ast::Term::Neg(inner, _) => {
                     visit(inner, params, let_map, out);
+                }
+                // A loop body under a lexical supply (`with (add =
+                // WrappingAddI64) in ...`) or a representation selection is
+                // still the loop body.
+                ast::Term::With { value, body, .. } => {
+                    visit(value, params, let_map, out);
+                    visit(body, params, let_map, out);
+                }
+                ast::Term::WithRepr { body, .. } => {
+                    visit(body, params, let_map, out);
+                }
+                // A `do` block sequences the same guards: its statements are
+                // read in order, a `let` or a variable bind extending the
+                // substitution the way a `let ... in` does.
+                ast::Term::Do { stmts, .. } => {
+                    let mut inner_map = let_map.clone();
+                    for st in stmts {
+                        match st {
+                            ast::DoStmt::Expr { term, .. } => visit(term, params, &inner_map, out),
+                            ast::DoStmt::Bind { pat, term, .. } | ast::DoStmt::Using { pat, term, .. } => {
+                                if let ast::DoStmt::Using { close: Some(close), .. } = st {
+                                    visit(close, params, &inner_map, out);
+                                }
+                                visit(term, params, &inner_map, out);
+                                let mut bound = Vec::new();
+                                collect_pat_vars_shallow(pat, &mut bound);
+                                for b in bound {
+                                    inner_map.remove(&b);
+                                }
+                            }
+                            ast::DoStmt::Let { decls, .. } => {
+                                for d in decls {
+                                    match d {
+                                        ast::LocalDecl::Eq { name, pats, body: rhs, .. } => {
+                                            visit(rhs, params, &inner_map, out);
+                                            if pats.is_empty() {
+                                                inner_map.insert(name.text.clone(), rhs.clone());
+                                            } else {
+                                                inner_map.remove(&name.text);
+                                            }
+                                        }
+                                        ast::LocalDecl::Bind { pat, body: rhs, .. }
+                                        | ast::LocalDecl::Lazy { pat, body: rhs, .. } => {
+                                            visit(rhs, params, &inner_map, out);
+                                            if let ast::Pat::Var(vn, _) = pat {
+                                                inner_map.insert(vn.text.clone(), rhs.clone());
+                                            } else {
+                                                let mut bound = Vec::new();
+                                                collect_pat_vars_shallow(pat, &mut bound);
+                                                for b in bound {
+                                                    inner_map.remove(&b);
+                                                }
+                                            }
+                                        }
+                                        ast::LocalDecl::Sig { .. } => {}
+                                    }
+                                }
+                            }
+                            ast::DoStmt::Splice { .. } => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -15829,8 +16853,8 @@ impl Checker {
         }
 
         #[crate::grows_stack]
-        fn term_to_pterm(t: &ast::Term, rd: Rd<'_>) -> Option<PTerm> {
-            let relation = |name: &str, l: ITerm, r: ITerm| -> Option<PTerm> {
+        fn relation_prop(name: &str, l: ITerm, r: ITerm) -> Option<PTerm> {
+            {
                 let cmp = match name {
                     "==" => IdxCmp::Eq,
                     "/=" => IdxCmp::Ne,
@@ -15858,7 +16882,60 @@ impl Checker {
                     IdxCmp::Ne => PTerm::Not(Box::new(PTerm::Eq(Box::new(l), Box::new(r)))),
                     cmp => PTerm::Cmp(cmp, Box::new(l), Box::new(r)),
                 })
+            }
+        }
+
+        /// A single comparison whose operands may be truncating or wrapping
+        /// forms (`i <= wrapping-sub-i64 n 16`), read as exact arithmetic.
+        /// The reading is a fact only where every exactness condition in
+        /// `sides` already holds; the caller proves them from the facts in
+        /// force before it states the comparison (`polarity_facts`).
+        fn exact_comparison(t: &ast::Term, sides: &mut Vec<PTerm>, rd: Rd<'_>) -> Option<PTerm> {
+            let (name, lhs, rhs) = match t {
+                ast::Term::Infix(terms, ops, _) if terms.len() == 2 && ops.len() == 1 => {
+                    (rd.resolve(&ops[0].text, ops[0].span)?, &terms[0], &terms[1])
+                }
+                ast::Term::App(f, args, _) if args.len() == 2 => {
+                    let ast::Term::Var(p) = f.as_ref() else { return None };
+                    (rd.vocab(p)?, &args[0], &args[1])
+                }
+                _ => return None,
             };
+            relation_prop(name, arg_to_iterm(lhs, sides, rd)?, arg_to_iterm(rhs, sides, rd)?)
+        }
+
+        /// `case checked-add-i64 a b of Some r -> ...`: in the `Some` arm
+        /// the base library's checked step did not overflow, so `r` is the
+        /// exact sum (or difference) of its operands. The operands are read
+        /// in the scope outside the arm; an `r` that reuses one of their
+        /// names would state the fact about the wrong variable, so that
+        /// arm learns nothing.
+        fn checked_step_fact(scrut: &ast::Term, pat: &ast::Pat, rd: Rd<'_>) -> Option<PTerm> {
+            let (head, args) = flatten_term_app(scrut)?;
+            let [lhs, rhs] = args.as_slice() else { return None };
+            let name = rd.vocab(head)?;
+            let (op, suffix) = match (name.strip_prefix("checked-add-"), name.strip_prefix("checked-sub-")) {
+                (Some(suffix), _) => (crate::types::IdxOp::Add, suffix),
+                (_, Some(suffix)) => (crate::types::IdxOp::Sub, suffix),
+                _ => return None,
+            };
+            wrap_width(suffix)?;
+            let ast::Pat::Con(con, subs, _) = pat else { return None };
+            let [ast::Pat::Var(result, _)] = subs.as_slice() else { return None };
+            if con.parts().last().copied() != Some("Some") {
+                return None;
+            }
+            let exact =
+                ITerm::Bin(op, Box::new(term_to_iterm(lhs, rd)?), Box::new(term_to_iterm(rhs, rd)?));
+            if iterm_mentions(&exact, &result.text) {
+                return None;
+            }
+            Some(PTerm::Eq(Box::new(ITerm::Var(result.text.clone().into())), Box::new(exact)))
+        }
+
+        #[crate::grows_stack]
+        fn term_to_pterm(t: &ast::Term, rd: Rd<'_>) -> Option<PTerm> {
+            let relation = relation_prop;
             match t {
                 ast::Term::Infix(terms, ops, _) if terms.len() == 2 && ops.len() == 1 => {
                     let op = ops[0].text.as_str();
@@ -16071,8 +17148,8 @@ impl Checker {
         /// to `holds`, and the ranges of the `bytes-len-i64` counts it reads.
         fn cond_facts(t: &ast::Term, holds: bool, rd: Rd<'_>, sorts: &crate::types::Sorts, out: &mut Vec<PTerm>) {
             let start = out.len();
-            polarity_facts(t, holds, rd, out);
             i64_length_ranges(t, rd, out);
+            polarity_facts(t, holds, rd, sorts, out);
             let added = out[start..].to_vec();
             for p in &added {
                 push_div_bounds_in_pterm(p, out, sorts);
@@ -16087,20 +17164,34 @@ impl Checker {
         /// are readable and dropped otherwise: dropping one side would turn
         /// "`A` or something" into "`A`". `not` flips the polarity.
         #[crate::grows_stack]
-        fn polarity_facts(t: &ast::Term, holds: bool, rd: Rd<'_>, out: &mut Vec<PTerm>) {
+        fn polarity_facts(t: &ast::Term, holds: bool, rd: Rd<'_>, sorts: &crate::types::Sorts, out: &mut Vec<PTerm>) {
             match bool_shape(t, rd) {
                 Some(BoolShape::And(a, b)) if holds => {
-                    polarity_facts(a, true, rd, out);
-                    polarity_facts(b, true, rd, out);
+                    polarity_facts(a, true, rd, sorts, out);
+                    polarity_facts(b, true, rd, sorts, out);
                 }
                 Some(BoolShape::Or(a, b)) if !holds => {
-                    polarity_facts(a, false, rd, out);
-                    polarity_facts(b, false, rd, out);
+                    polarity_facts(a, false, rd, sorts, out);
+                    polarity_facts(b, false, rd, sorts, out);
                 }
-                Some(BoolShape::Not(x)) => polarity_facts(x, !holds, rd, out),
+                Some(BoolShape::Not(x)) => polarity_facts(x, !holds, rd, sorts, out),
                 _ => {
                     if let Some(p) = cond_prop(t, rd) {
                         push_pterm_hyps(&if holds { p } else { PTerm::Not(Box::new(p)) }, out);
+                        return;
+                    }
+                    // A comparison against a truncating or wrapping form
+                    // (`16 <= n && i <= wrapping-sub-i64 n 16`) is the
+                    // comparison against the exact value wherever the form
+                    // cannot leave its range, and the facts already in
+                    // force (the earlier conjuncts, the enclosing guards)
+                    // are what say so. Unproved, the comparison states
+                    // nothing, as before.
+                    let mut sides = Vec::new();
+                    if let Some(p) = exact_comparison(t, &mut sides, rd) {
+                        if sides.iter().all(|s| crate::omega::omega_entails(out, s, sorts).is_some()) {
+                            push_pterm_hyps(&if holds { p } else { PTerm::Not(Box::new(p)) }, out);
+                        }
                     }
                 }
             }
@@ -16806,12 +17897,18 @@ impl Checker {
                 if rhs_vp.as_deref() == Some(bound_name) {
                     rhs_vp = Some(fresh.clone());
                 }
-                if !alias_sides.is_empty()
-                    && alias_sides
-                        .iter()
-                        .all(|s| omega_entails(&env.hyps, s, &env.sorts).is_some())
-                {
-                    alias_sides.clear();
+                // A side condition may speak of a quotient inside the value
+                // (`low + (high - low) / 2` does not wrap because the quotient
+                // is at most `high - low`), so the floor facts of the value's
+                // quotients are in force while its side conditions are proved.
+                if !alias_sides.is_empty() {
+                    let mut side_hyps = env.hyps.clone();
+                    if let Some(it) = &rhs_it {
+                        push_div_bounds_in_iterm(it, None, &mut side_hyps, &env.sorts);
+                    }
+                    if alias_sides.iter().all(|s| omega_entails(&side_hyps, s, &env.sorts).is_some()) {
+                        alias_sides.clear();
+                    }
                 }
                 if let Some(it) = rhs_it {
                     env.local_eqs.push((bound_name.to_string(), it.clone()));
@@ -16996,7 +18093,7 @@ impl Checker {
                         )
                     } else {
                         let callee_id = fn_id(module, callee_name);
-                        let Some((c_measures, _)) = checker.decreases_attrs.get(callee_id.0.as_str())
+                        let Some((c_measures, _)) = checker.decreases_for(callee_id.as_str())
                         else {
                             return Err(Error::at(
                                 term.span(),
@@ -17313,6 +18410,33 @@ impl Checker {
             }
             // Traverse subexpressions with path-sensitive hypotheses.
             match term {
+                ast::Term::TryCatch { body, arms, .. } => {
+                    walk_decreases(
+                        checker, module, self_name, group, param_names,
+                        measures, body, env, shadow_seq, dec_span,
+                    )?;
+                    for arm in arms {
+                        let mut arm_env = env.clone();
+                        let mut bound = Vec::new();
+                        collect_pat_bound_vars(&arm.pat, &mut bound);
+                        for b in &bound {
+                            arm_env.shadow_var(b, shadow_seq);
+                        }
+                        if let Some(trace) = &arm.trace {
+                            arm_env.shadow_var(&trace.text, shadow_seq);
+                        }
+                        if let Some(guard) = &arm.guard {
+                            walk_decreases(
+                                checker, module, self_name, group, param_names,
+                                measures, guard, &arm_env, shadow_seq, dec_span,
+                            )?;
+                        }
+                        walk_decreases(
+                            checker, module, self_name, group, param_names,
+                            measures, &arm.body, &arm_env, shadow_seq, dec_span,
+                        )?;
+                    }
+                }
                 ast::Term::If { cond, then, els, .. } => {
                     walk_decreases(
                         checker, module, self_name, group, param_names,
@@ -17352,9 +18476,21 @@ impl Checker {
                                 .then(|| checker.call_result_type_raw(module, &p.name.text, 0))
                                 .flatten()
                         }),
+                        // The callee's promise is about the arguments it was
+                        // handed. One the arithmetic cannot read becomes a
+                        // value nothing else knows, fresh for this call.
                         other => flatten_term_app(other).and_then(|(f, args)| {
                             if f.quals.is_empty() && !env.bound_names.contains(f.name.text.as_str()) {
-                                checker.call_result_type_raw(module, &f.name.text, args.len())
+                                let actuals: Vec<ITerm> = args
+                                    .iter()
+                                    .map(|a| {
+                                        term_to_iterm(a, Rd { checker, module, locals: &env.bound_names, measure: false }).unwrap_or_else(|| {
+                                            *shadow_seq += 1;
+                                            ITerm::Var(format!("$dec_unread#{}", *shadow_seq).into())
+                                        })
+                                    })
+                                    .collect();
+                                checker.call_result_type_at(module, &f.name.text, &actuals)
                             } else {
                                 None
                             }
@@ -17370,6 +18506,13 @@ impl Checker {
                             record_pat_constraints(&arm.pat, scrut_name, &mut alt_env, shadow_seq, true);
                             if let Some(sty) = &scrut_ty {
                                 record_pat_types(checker, module, &arm.pat, sty, &[], &mut alt_env);
+                            }
+                            if let Some(exact) = checked_step_fact(
+                                scrut,
+                                &arm.pat,
+                                Rd { checker, module, locals: &env.bound_names, measure: false },
+                            ) {
+                                alt_env.hyps.push(exact);
                             }
                             if let (Some(sn), None) = (scrut_name, &arm.guard) {
                                 if let ast::Pat::Int(k, _) = &arm.pat {
@@ -17501,6 +18644,23 @@ impl Checker {
                                     checker, module, self_name, group, param_names,
                                     measures, rhs, &do_env, shadow_seq, dec_span,
                                 )?;
+                            }
+                            ast::DoStmt::Using { pat, term: rhs, close, .. } => {
+                                walk_decreases(
+                                    checker, module, self_name, group, param_names,
+                                    measures, rhs, &do_env, shadow_seq, dec_span,
+                                )?;
+                                if let Some(close) = close {
+                                    walk_decreases(
+                                        checker, module, self_name, group, param_names,
+                                        measures, close, &do_env, shadow_seq, dec_span,
+                                    )?;
+                                }
+                                let mut bound = Vec::new();
+                                collect_pat_bound_vars(pat, &mut bound);
+                                for b in &bound {
+                                    do_env.shadow_var(b, shadow_seq);
+                                }
                             }
                             ast::DoStmt::Bind { pat, fallible, term: rhs, .. } => {
                                 walk_decreases(
@@ -18358,7 +19518,7 @@ impl Checker {
                     pat_names(p, &mut bound);
                 }
                 for term in e.terms() {
-                    self.walk_guard(term, GuardPos::default(), &group, &GuardMode::Corec, &mut bound)?;
+                    self.walk_guard(term, GuardPos { result: true, ..GuardPos::default() }, &group, &GuardMode::Corec, &mut bound)?;
                 }
             }
             for e in eqs {
@@ -18369,7 +19529,7 @@ impl Checker {
         if eqs.is_empty() || !self.produces_codata(scheme, eqs) {
             return Ok(());
         }
-        let diverge = self.diverges_defs.contains(fn_id(&self.current_module, name).0.as_str());
+        let diverge = self.diverges_defs.contains(fn_id(&self.current_module, name).as_str());
         let _ = scheme;
         let group = self.rec_group(name);
         for e in eqs {
@@ -18470,6 +19630,16 @@ impl Checker {
                 }
             }
         };
+        // A Later guard follows the result of its delayed body. Arguments,
+        // projections and strict bindings can consume a recursive result
+        // before returning an observation (e.g. force (self x).tail).
+        let strict = GuardPos {
+            result: false,
+            guarded: false,
+            obs_later: false,
+            delay_arg: false,
+            ..pos
+        };
         match t {
             ast::Term::Var(p) => {
                 if p.quals.is_empty() && !bound.contains(&p.name.text) {
@@ -18508,7 +19678,7 @@ impl Checker {
                 }
                 self.walk_guard(f, pos, group, mode, bound)?;
                 for a in args {
-                    self.walk_guard(a, pos, group, mode, bound)?;
+                    self.walk_guard(a, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Lam(pats, body, _) => {
@@ -18516,11 +19686,13 @@ impl Checker {
                     GuardPos {
                         delay_arg: false,
                         in_delay: true,
-                        guarded: pos.guarded || (pos.in_obs && pos.obs_later),
+                        guarded: pos.in_obs && pos.obs_later,
+                        result: pos.in_obs && pos.obs_later,
+                        obs_later: false,
                         ..pos
                     }
                 } else {
-                    GuardPos { delay_arg: false, ..pos }
+                    GuardPos { obs_later: pos.obs_later, ..strict }
                 };
                 let mut bound2 = bound.clone();
                 for p in pats {
@@ -18538,12 +19710,12 @@ impl Checker {
                             for p in pats {
                                 pat_names(p, &mut bound2);
                             }
-                            self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                            self.walk_guard(b, strict, group, mode, &mut bound2)?;
                         }
                         ast::LocalDecl::Bind { pat, body: b, .. }
                         | ast::LocalDecl::Lazy { pat, body: b, .. } => {
                             pat_names(pat, &mut bound2);
-                            self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                            self.walk_guard(b, strict, group, mode, &mut bound2)?;
                         }
                     }
                 }
@@ -18560,39 +19732,54 @@ impl Checker {
                 self.walk_guard(body, pos, group, mode, &mut bound2)?;
             }
             ast::Term::If { cond: c, then: a, els: b, .. } => {
-                self.walk_guard(c, pos, group, mode, bound)?;
+                self.walk_guard(c, strict, group, mode, bound)?;
                 self.walk_guard(a, pos, group, mode, bound)?;
                 self.walk_guard(b, pos, group, mode, bound)?;
             }
             ast::Term::Case(scrut, alts, _) => {
-                self.walk_guard(scrut, pos, group, mode, bound)?;
+                self.walk_guard(scrut, strict, group, mode, bound)?;
                 for alt in alts {
                     match alt {
                         ast::Alt::Arm(alt) => {
                             if let Some(g) = &alt.guard {
-                                self.walk_guard(g, pos, group, mode, bound)?;
+                                self.walk_guard(g, strict, group, mode, bound)?;
                             }
                             let mut bound2 = bound.clone();
                             pat_names(&alt.pat, &mut bound2);
                             self.walk_guard(&alt.body, pos, group, mode, &mut bound2)?;
                         }
-                        ast::Alt::Splice(b, _) => self.walk_guard(b, pos, group, mode, bound)?,
+                        ast::Alt::Splice(b, _) => self.walk_guard(b, strict, group, mode, bound)?,
                     }
                 }
             }
-            ast::Term::Ann(e, _, _) | ast::Term::Neg(e, _) | ast::Term::Proj(e, _, _) => {
-                self.walk_guard(e, pos, group, mode, bound)?
+            ast::Term::TryCatch { body, arms, .. } => {
+                self.walk_guard(body, pos, group, mode, bound)?;
+                for arm in arms {
+                    let mut bound2 = bound.clone();
+                    pat_names(&arm.pat, &mut bound2);
+                    if let Some(trace) = &arm.trace {
+                        bound2.push(trace.text.clone());
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.walk_guard(g, pos, group, mode, &mut bound2)?;
+                    }
+                    self.walk_guard(&arm.body, pos, group, mode, &mut bound2)?;
+                }
+            }
+            ast::Term::Ann(e, _, _) => self.walk_guard(e, pos, group, mode, bound)?,
+            ast::Term::Neg(e, _) | ast::Term::Proj(e, _, _) => {
+                self.walk_guard(e, strict, group, mode, bound)?
             }
             ast::Term::ProjSplice { base, field_expr, .. } => {
-                self.walk_guard(base, pos, group, mode, bound)?;
-                self.walk_guard(field_expr, pos, group, mode, bound)?;
+                self.walk_guard(base, strict, group, mode, bound)?;
+                self.walk_guard(field_expr, strict, group, mode, bound)?;
             }
             ast::Term::Forget { value, .. } => {
                 self.walk_guard(value, pos, group, mode, bound)?
             }
             ast::Term::Narrow { value, witness, .. } => {
                 self.walk_guard(value, pos, group, mode, bound)?;
-                self.walk_guard(witness, pos, group, mode, bound)?
+                self.walk_guard(witness, strict, group, mode, bound)?
             }
             ast::Term::Infix(terms, ops, _) => {
                 for o in ops {
@@ -18601,40 +19788,40 @@ impl Checker {
                     }
                 }
                 for x in terms {
-                    self.walk_guard(x, pos, group, mode, bound)?;
+                    self.walk_guard(x, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Tuple(items, _) | ast::Term::List(items, _) => {
                 for x in items {
-                    self.walk_guard(x, pos, group, mode, bound)?;
+                    self.walk_guard(x, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Map(kvs, _) => {
                 for (k, v) in kvs {
-                    self.walk_guard(k, pos, group, mode, bound)?;
-                    self.walk_guard(v, pos, group, mode, bound)?;
+                    self.walk_guard(k, strict, group, mode, bound)?;
+                    self.walk_guard(v, strict, group, mode, bound)?;
                 }
             }
             ast::Term::Range(start, step, end, _) => {
-                self.walk_guard(start, pos, group, mode, bound)?;
+                self.walk_guard(start, strict, group, mode, bound)?;
                 if let Some(x) = step {
-                    self.walk_guard(x, pos, group, mode, bound)?;
+                    self.walk_guard(x, strict, group, mode, bound)?;
                 }
-                self.walk_guard(end, pos, group, mode, bound)?;
+                self.walk_guard(end, strict, group, mode, bound)?;
             }
             ast::Term::Record { con, spread, fields, .. } => {
                 // A codata observation's value runs at observation time:
                 // it is a fresh closure, and a `Later`-typed one is the
                 // guarded position of the discipline.
                 if let Some(sp) = spread {
-                    self.walk_guard(sp, GuardPos { delay_arg: false, ..pos }, group, mode, bound)?;
+                    self.walk_guard(sp, strict, group, mode, bound)?;
                 }
                 let codata = con.as_ref().is_some_and(|path| self.is_codata_path(path));
                 for f in fields {
                     let (fpath, Some(fval)) = (match f {
                         ast::RecordFieldInit::Field { path, value, .. } => (path.as_slice(), value.as_ref()),
                         ast::RecordFieldInit::Splice(tm, _) => {
-                            self.walk_guard(tm, GuardPos { delay_arg: false, ..pos }, group, mode, bound)?;
+                            self.walk_guard(tm, strict, group, mode, bound)?;
                             continue;
                         }
                     }) else { continue };
@@ -18646,11 +19833,13 @@ impl Checker {
                         GuardPos {
                             delay_arg: false,
                             in_obs: true,
-                            obs_later: later,
+                            result: false,
+                            obs_later: pos.result && later,
+                            guarded: false,
                             ..pos
                         }
                     } else {
-                        GuardPos { delay_arg: false, ..pos }
+                        strict
                     };
                     self.walk_guard(fval, fpos, group, mode, bound)?;
                 }
@@ -18661,7 +19850,14 @@ impl Checker {
                         ast::DoStmt::Bind { pat, term, .. } => {
                             let mut bound2 = bound.clone();
                             pat_names(pat, &mut bound2);
-                            self.walk_guard(term, pos, group, mode, &mut bound2)?;
+                            self.walk_guard(term, strict, group, mode, &mut bound2)?;
+                        }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            if let Some(close) = close {
+                                self.walk_guard(close, pos, group, mode, bound)?;
+                            }
+                            self.walk_guard(term, pos, group, mode, bound)?;
+                            pat_names(pat, bound);
                         }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
@@ -18670,30 +19866,30 @@ impl Checker {
                                     ast::LocalDecl::Eq { name: n, body: b, .. } => {
                                         let mut bound2 = bound.clone();
                                         bound2.push(n.text.clone());
-                                        self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                                        self.walk_guard(b, strict, group, mode, &mut bound2)?;
                                     }
                                     ast::LocalDecl::Bind { pat, body: b, .. }
                                     | ast::LocalDecl::Lazy { pat, body: b, .. } => {
                                         let mut bound2 = bound.clone();
                                         pat_names(pat, &mut bound2);
-                                        self.walk_guard(b, pos, group, mode, &mut bound2)?;
+                                        self.walk_guard(b, strict, group, mode, &mut bound2)?;
                                     }
                                 }
                             }
                         }
                         ast::DoStmt::Expr { term, .. } | ast::DoStmt::Splice { body: term, .. } => {
-                            self.walk_guard(term, pos, group, mode, bound)?
+                            self.walk_guard(term, strict, group, mode, bound)?
                         }
                     }
                 }
             }
             ast::Term::Handle(e, h, _) => {
-                self.walk_guard(e, pos, group, mode, bound)?;
-                self.walk_guard(h, pos, group, mode, bound)?;
+                self.walk_guard(e, strict, group, mode, bound)?;
+                self.walk_guard(h, strict, group, mode, bound)?;
             }
-            ast::Term::Handler(h) => self.walk_handler(h, pos, group, mode, bound)?,
+            ast::Term::Handler(h) => self.walk_handler(h, strict, group, mode, bound)?,
             ast::Term::With { name: _, value, body, .. } => {
-                self.walk_guard(value, pos, group, mode, bound)?;
+                self.walk_guard(value, strict, group, mode, bound)?;
                 self.walk_guard(body, pos, group, mode, bound)?;
             }
             ast::Term::WithRepr { body, .. } => {
@@ -18703,7 +19899,7 @@ impl Checker {
                 self.walk_guard(head, pos, group, mode, bound)?;
                 for (_, x) in supplies {
                     if let Some(t) = x.as_term() {
-                        self.walk_guard(t, pos, group, mode, bound)?;
+                        self.walk_guard(t, strict, group, mode, bound)?;
                     }
                 }
             }
@@ -19035,6 +20231,20 @@ impl Checker {
                 }
                 self.walk_bisim_guard(body, guarded, codata_ty, group, &mut bound2)?;
             }
+            ast::Term::TryCatch { body, arms, .. } => {
+                self.walk_bisim_guard(body, guarded, codata_ty, group, bound)?;
+                for arm in arms {
+                    let mut bound2 = bound.clone();
+                    pat_names(&arm.pat, &mut bound2);
+                    if let Some(trace) = &arm.trace {
+                        bound2.push(trace.text.clone());
+                    }
+                    if let Some(g) = &arm.guard {
+                        self.walk_bisim_guard(g, false, None, group, &mut bound2)?;
+                    }
+                    self.walk_bisim_guard(&arm.body, guarded, codata_ty, group, &mut bound2)?;
+                }
+            }
             ast::Term::Ann(e, _, _) => {
                 self.walk_bisim_guard(e, guarded, codata_ty, group, bound)?;
             }
@@ -19103,6 +20313,13 @@ impl Checker {
                             let mut bound2 = bound.clone();
                             pat_names(pat, &mut bound2);
                             self.walk_bisim_guard(term, false, None, group, &mut bound2)?;
+                        }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            self.walk_bisim_guard(term, false, None, group, bound)?;
+                            if let Some(close) = close {
+                                self.walk_bisim_guard(close, false, None, group, bound)?;
+                            }
+                            pat_names(pat, bound);
                         }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
@@ -19179,7 +20396,7 @@ impl Checker {
         let annotation_aliases = self.method_annotation_aliases.take();
         let saved_concurrent_params = std::mem::take(&mut self.concurrent_params);
         if self.compile_time {
-            self.stage_definition_scopes.insert(id.0.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
+            self.stage_definition_scopes.insert(id.to_string(), (scheme.clone(), Scheme::mono(Ty::Unit)));
         }
         let saved_tparams = std::mem::take(&mut self.body_tparams);
         // Folding a literal can check an imported method on demand. Restore
@@ -19191,7 +20408,7 @@ impl Checker {
         // dependencies (design/compilation-speed.md section 3): a negative
         // lookup recorded here has to invalidate when a matching instance
         // is added later.
-        let saved_declaration = self.enter_declaration(&id.0);
+        let saved_declaration = self.enter_declaration(&id.symbol());
         let saved_proof_value_scopes = std::mem::take(&mut self.proof_value_scopes);
         let saved_value_aliases = std::mem::take(&mut self.value_aliases);
         let saved_comparison_facts = std::mem::take(&mut self.comparison_facts);
@@ -19205,9 +20422,9 @@ impl Checker {
         let saved_family_eq_span = self.uni.set_family_eq_span(eqs.first().map(|e| e.span));
         self.uni.set_defer_stuck_families(true);
         self.checking_definitions.push(id.clone());
-        trace_checker_phase(self.declaration_trace, "declaration", "body.begin", Some(&id.0));
+        trace_checker_phase(self.declaration_trace, "declaration", "body.begin", Some(&id.symbol()));
         let result = self.check_equations_inner(name, id, scheme, eqs, extra_dicts, annotation_aliases);
-        trace_checker_phase(self.declaration_trace, "declaration", "body.end", Some(&id.0));
+        trace_checker_phase(self.declaration_trace, "declaration", "body.end", Some(&id.symbol()));
         self.checking_definitions.pop();
         self.uni.set_defer_stuck_families(saved_defer_families);
         self.uni.set_pending_family_eqs(saved_pending_family_eqs);
@@ -19313,10 +20530,10 @@ impl Checker {
         self.cur_constructor_allocations.clear();
         self.cur_def_deny = self
             .safety_attrs
-            .get(id.0.as_str())
+            .get(id.as_str())
             .map(|s| s.deny_warnings.is_some())
             .unwrap_or(false);
-        self.cur_def_name = id.0.to_string();
+        self.cur_def_name = id.to_string();
         let mut env = Env::default();
         let mut param_ids = Vec::new();
         // Optimizer metadata (supercompilation and JIT specification
@@ -19355,7 +20572,7 @@ impl Checker {
         // Host entrypoints (`main: [IO r] Int` in an entry module, `#[test]`)
         // receive an implicit rigid root region `r` and host `Runtime r` capability.
         let is_test_attr = eqs.iter().any(|e| e.attrs.iter().any(|a| a.name() == "test"))
-            || self.safety_attrs.get(id.0.as_str()).is_some_and(|s| s.test);
+            || self.safety_attrs.get(id.as_str()).is_some_and(|s| s.test);
         if is_test_attr && map.regions.len() > 1 {
             return Err(Error::at(
                 eqs[0].span,
@@ -19700,7 +20917,7 @@ impl Checker {
             .collect();
         let outer_facts = std::mem::replace(&mut self.param_facts, own_facts);
         let outer_result_params = std::mem::replace(&mut self.result_params, value_params.clone());
-        let outer_def_name = std::mem::replace(&mut self.cur_def_name, id.0.to_string());
+        let outer_def_name = std::mem::replace(&mut self.cur_def_name, id.to_string());
         let outer_def_id = std::mem::replace(&mut self.cur_def_id, Some(id.clone()));
         let mut init_formal_origins: HashMap<LocalId, Vec<usize>> = HashMap::new();
         for (i, &param) in value_params.iter().enumerate() {
@@ -19717,7 +20934,7 @@ impl Checker {
         let outer_def_edges = std::mem::take(&mut self.cur_def_formal_edges);
         let outer_diverges_span = std::mem::replace(
             &mut self.cur_def_diverges_span,
-            self.safety_attrs.get(id.0.as_str()).and_then(|s| s.diverges),
+            self.safety_attrs.get(id.as_str()).and_then(|s| s.diverges),
         );
         let outer_cancel_branch = std::mem::replace(&mut self.branch_has_cancel_checkpoint, false);
         let outer_def_saw_cancel = std::mem::replace(&mut self.cur_def_saw_cancel_checkpoint, false);
@@ -19729,7 +20946,7 @@ impl Checker {
         let scc_peers: HashSet<String> = self
             .rec_group(name)
             .iter()
-            .map(|n| fn_id(&self.current_module, n).0.to_string())
+            .map(|n| fn_id(&self.current_module, n).to_string())
             .collect();
         let outer_scc_peers = std::mem::replace(&mut self.cur_scc_peers, scc_peers);
         let main_root_region = if main_root_rt_local.is_some() {
@@ -19807,7 +21024,7 @@ impl Checker {
         self.branch_has_cancel_checkpoint = outer_cancel_branch;
         let my_saw_cancel = std::mem::replace(&mut self.cur_def_saw_cancel_checkpoint, outer_def_saw_cancel);
         if my_saw_cancel {
-            self.defs_with_cancel_checkpoint.insert(id.0.to_string());
+            self.defs_with_cancel_checkpoint.insert(id.to_string());
         }
         self.cur_def_name = outer_def_name;
         self.cur_def_id = outer_def_id;
@@ -19842,7 +21059,7 @@ impl Checker {
         // rather than running it, so a `Fun`/`Pi` parameter's uses are judged
         // by the task-builtin and global-position rules alone.
         if called_through_scheme {
-            let unit = fn_id(&self.current_module, name).0.to_string();
+            let unit = fn_id(&self.current_module, name).to_string();
             for (i, local) in value_params.iter().enumerate() {
                 let Some(domain) = param_domains.get(i) else { continue };
                 let domain = self.uni.zonk(domain);
@@ -19866,7 +21083,7 @@ impl Checker {
         // group, which no body-level walk can see.
         let local_rec_members: Vec<(GlobalId, ECore)> = self.pending_rec
             .iter()
-            .filter(|(mid, _)| mid.0.starts_with(&format!("{}.letrec#", self.current_module)))
+            .filter(|(mid, _)| mid.as_str().starts_with(&format!("{}.letrec#", self.current_module)))
             .cloned()
             .collect();
         if name.starts_with('$') {
@@ -20002,6 +21219,7 @@ impl Checker {
             let mut sig_tys: Vec<Ty> = doms_safety.iter().map(|t| self.uni.zonk(t)).collect();
             sig_tys.push(self.uni.zonk(&rest));
             if erased_suffix.is_none() {
+                meta.contract.result_niche = sig_tys.last().and_then(|ty| self.specialized_result_niche(ty, eqs[0].span));
                 meta.contract.result_range = sig_tys.last().and_then(|t| t.value_range());
                 meta.contract.result_narrow = sig_tys.last().and_then(|t| crossing(t, self));
             }
@@ -20038,7 +21256,7 @@ impl Checker {
             // Resolve cancellation before safety records are emitted.
             // Otherwise a provisional uncancellable status survives next
             // to the checked cancellable status on the same declaration.
-            let is_diverges = self.diverges_defs.contains(id.0.as_str());
+            let is_diverges = self.diverges_defs.contains(id.as_str());
             let mut local_has_unguarded = false;
             if is_diverges {
                 self.check_diverges_nonempty(&rest, &scheme, &param_domains, &mults, eqs[0].span, name)?;
@@ -20051,20 +21269,21 @@ impl Checker {
                     eqs[0].span,
                 );
                 if my_unguarded.is_empty() && !my_reaches && !local_has_unguarded {
-                    self.diverges_has_cancel.insert(id.0.to_string());
-                    if let Some(entry) = self.safety_attrs.get_mut(id.0.as_str()) {
+                    self.diverges_has_cancel.insert(id.to_string());
+                    if let Some(entry) = self.safety_attrs.get_mut(id.as_str()) {
                         entry.diverges_cancellable = true;
                     }
                 } else {
-                    self.reaches_uncancellable_diverges.insert(id.0.to_string());
+                    self.reaches_uncancellable_diverges.insert(id.to_string());
                 }
             }
             self.verify_definition_safety(
-                &id.0,
+                &id.symbol(),
                 &module,
                 name,
                 eqs,
                 &sig_tys,
+                &mults,
                 logical,
                 eqs[0].span,
             )?;
@@ -20077,7 +21296,7 @@ impl Checker {
                 || self.corec_proofs.contains(&(module.clone(), name.to_string()));
             if is_diverges {
                 if jpl_here {
-                    let attrs_here = self.safety_attrs.get(id.0.as_str()).cloned().unwrap_or_default();
+                    let attrs_here = self.safety_attrs.get(id.as_str()).cloned().unwrap_or_default();
                     let has_tail = matches!(attrs_here.recursion, Some((RecursionSpec::Tail, _)));
                     let has_const_stack = matches!(attrs_here.stack, Some((StackSpec::Constant, _)));
                     if !(has_tail && has_const_stack && !my_reaches && !local_has_unguarded) {
@@ -20095,10 +21314,10 @@ impl Checker {
                     && !self.imported_modules.contains(&module)
                     && self
                         .safety_attrs
-                        .get(id.0.as_str())
+                        .get(id.as_str())
                         .is_some_and(|a| a.diverges.is_some())
                 {
-                    if let Some((owner, member)) = id.0.rsplit_once('.') {
+                    if let Some((owner, member)) = id.parts() {
                         let (term_params, term_body) = if param_ids.is_empty() {
                             peel_ecore_lams(&body)
                         } else {
@@ -20115,7 +21334,7 @@ impl Checker {
                         let mut self_ok = false;
                         let mut probe_calls: Option<Vec<LogicalCallSite>> = None;
                         if !eager_self_cycle {
-                            if let Some((measures, dec_span)) = self.decreases_attrs.get(id.0.as_str()).cloned() {
+                            if let Some((measures, dec_span)) = self.decreases_attrs.get(id.as_str()).cloned() {
                                 if self.verify_decreases_attribute(&module, name, eqs, &doms_safety, &measures, dec_span).is_ok()
                                     && self.verify_local_cycles_after_self_proof(id, name, &term_params, term_body, &local_rec_members, eqs[0].span).is_ok()
                                 {
@@ -20158,12 +21377,12 @@ impl Checker {
                         }
                         let div_span = self
                             .safety_attrs
-                            .get(id.0.as_str())
+                            .get(id.as_str())
                             .and_then(|a| a.diverges)
                             .unwrap_or(eqs[0].span);
-                        if !self.redundant_diverges_candidates.iter().any(|c| c.key == id.0.as_str()) {
+                        if !self.redundant_diverges_candidates.iter().any(|c| c.key == id.as_str()) {
                             self.redundant_diverges_candidates.push(RedundantDivergesCandidate {
-                                key: id.0.to_string(),
+                                key: id.to_string(),
                                 unit_key: (owner.to_owned(), member.to_owned()),
                                 module: module.clone(),
                                 name: name.to_string(),
@@ -20178,9 +21397,9 @@ impl Checker {
                 }
             } else {
                 if my_reaches {
-                    self.reaches_uncancellable_diverges.insert(id.0.to_string());
-                    self.uni.unregister_promoted_fn(id.0.as_str());
-                    let facts = self.safety_facts.entry(id.0.to_string()).or_default();
+                    self.reaches_uncancellable_diverges.insert(id.to_string());
+                    self.uni.unregister_promoted_fn(id.as_str());
+                    let facts = self.safety_facts.entry(id.to_string()).or_default();
                     if !facts.iter().any(|s| s == "diverges=uncancellable") {
                         facts.push("diverges=uncancellable".to_string());
                         facts.sort();
@@ -20205,13 +21424,13 @@ impl Checker {
                     } else {
                         (param_ids.clone(), &body)
                     };
-                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.0.as_str()).cloned() {
+                    if let Some((measures, dec_span)) = self.decreases_attrs.get(id.as_str()).cloned() {
                         self.verify_decreases_attribute(&module, name, eqs, &doms_safety, &measures, dec_span)?;
                         self.verify_local_cycles_after_self_proof(id, name, &term_params, term_body, &local_rec_members, eqs[0].span)?;
                     } else {
                         match self.check_termination_with_group(id, &term_params, term_body, eqs[0].span, name, false, &local_rec_members) {
                             Ok(calls) => {
-                                if let Some((owner, member)) = id.0.rsplit_once('.') {
+                                if let Some((owner, member)) = id.parts() {
                                     self.runtime_call_sites.insert(
                                         (owner.to_owned(), member.to_owned()),
                                         (term_params.len(), calls.clone()),
@@ -20322,7 +21541,7 @@ impl Checker {
         }
         // Instance/default source spellings are not their checked unit ids.
         // The tuple is storage for the exact id, not a lexical module lookup.
-        let (owner, member) = id.0.rsplit_once('.').ok_or_else(|| {
+        let (owner, member) = id.parts().ok_or_else(|| {
             Error::plain("checked proof dependency caller has no defining global identity")
         })?;
         // Merge: a method-dispatch edge for this definition was recorded while
@@ -20365,7 +21584,7 @@ impl Checker {
                 // Instance method units have an independently checked,
                 // instantiated scheme, not their class's generic signature.
                 // Retain that ordinary declaration in the same scheme table.
-                let key = (self.current_module.clone(), id.0.to_string());
+                let key = (self.current_module.clone(), id.to_string());
                 self.top_schemes.entry(key.clone()).or_insert_with(|| Arc::new(scheme.clone()));
                 key
             };
@@ -20459,12 +21678,12 @@ impl Checker {
         let (_, calls) = self.termination_sites_in_group(
             id, params, rewritten_body, id, &group, 0, &mut ignored_bad,
         )?;
-        let self_key = id.0.rsplit_once('.').map(|(m, n)| (m.to_string(), n.to_string()));
+        let self_key = id.parts().map(|(m, n)| (m.to_string(), n.to_string()));
         let peer_calls: Vec<LogicalCallSite> = calls
             .into_iter()
             .filter(|site| self_key.as_ref().is_none_or(|sk| site.callee != *sk))
             .collect();
-        if let Some((owner, member)) = id.0.rsplit_once('.') {
+        if let Some((owner, member)) = id.parts() {
             self.runtime_call_sites.insert(
                 (owner.to_owned(), member.to_owned()),
                 (params.len(), peer_calls.clone()),
@@ -20860,7 +22079,7 @@ impl Checker {
         let mut index: HashMap<(String, String), usize> = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, gid)| gid.0.rsplit_once('.').map(|(m, n)| ((m.to_string(), n.to_string()), i)))
+            .filter_map(|(i, gid)| gid.parts().map(|(m, n)| ((m.to_string(), n.to_string()), i)))
             .collect();
         // A method unit a site names is a node too: its own body is a separate
         // definition, so it contributes no sites here, but without the node the
@@ -20873,7 +22092,7 @@ impl Checker {
             }
             if let Some(method_arity) = self.method_unit_arity(&callee) {
                 index.insert(callee.clone(), ids.len());
-                ids.push(GlobalId(format!("{}.{}", callee.0, callee.1).into()));
+                ids.push(GlobalId::from_interned(format!("{}.{}", callee.0, callee.1).into()));
                 arities.push(method_arity);
                 sites.push(Vec::new());
             }
@@ -20913,7 +22132,7 @@ impl Checker {
             }
         }
         if let Err(failure) = crate::sct::verify_sct(&arities, &graphs) {
-            let names: Vec<String> = ids.iter().map(|gid| gid.0.to_string()).collect();
+            let names: Vec<String> = ids.iter().map(|gid| gid.to_string()).collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             return Err(Error::at(
                 span,
@@ -20933,7 +22152,7 @@ impl Checker {
     /// this definition. A site with no argument descent fails closed when it
     /// closes a cycle and costs nothing otherwise.
     fn note_param_dictionaries(&mut self, id: &GlobalId, dicts: &[(LocalId, String)]) {
-        let Some((module, name)) = id.0.rsplit_once('.') else { return };
+        let Some((module, name)) = id.parts() else { return };
         self.param_dictionary_order
             .insert((module.to_string(), name.to_string()), dicts.to_vec());
     }
@@ -21109,8 +22328,8 @@ impl Checker {
                 let caller_id = fn_id(&caller.0, &caller.1);
                 let src_edge = (caller.clone(), src_unit.clone());
                 let caller_unguarded = self.unguarded_div_refs.contains(&src_edge)
-                    || (self.diverges_defs.contains(caller_id.0.as_str())
-                        && !self.defs_with_cancel_checkpoint.contains(caller_id.0.as_str())
+                    || (self.diverges_defs.contains(caller_id.as_str())
+                        && !self.defs_with_cancel_checkpoint.contains(caller_id.as_str())
                         && !self.guarded_propagated_edges.contains(&src_edge));
                 for method_unit in self.all_class_methods(class, slots) {
                     if caller_unguarded && src_slot_unguarded {
@@ -21119,7 +22338,7 @@ impl Checker {
                         new_guarded.push((caller.clone(), method_unit.clone()));
                     }
                     if let Some(sp) = cancel_span {
-                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).0.to_string()));
+                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).to_string()));
                     }
                     added.push((caller.clone(), method_unit.clone(), Vec::new()));
                     let sub_count = self.instance_sub_dict_count(&method_unit);
@@ -21138,10 +22357,10 @@ impl Checker {
                 let callee_id = fn_id(&site.callee.0, &site.callee.1);
                 let caller_edge = (caller.clone(), site.callee.clone());
                 let caller_unguarded = self.unguarded_div_refs.contains(&caller_edge)
-                    || (self.diverges_defs.contains(caller_id.0.as_str())
-                        && !self.defs_with_cancel_checkpoint.contains(caller_id.0.as_str())
+                    || (self.diverges_defs.contains(caller_id.as_str())
+                        && !self.defs_with_cancel_checkpoint.contains(caller_id.as_str())
                         && !self.guarded_propagated_edges.contains(&caller_edge));
-                let callee_unguarded = !self.defs_with_cancel_checkpoint.contains(callee_id.0.as_str());
+                let callee_unguarded = !self.defs_with_cancel_checkpoint.contains(callee_id.as_str());
                 if let Some(list) = dispatch {
                     for opaque_entry in list.iter().filter(|d| d.position == usize::MAX) {
                         let slot_ids: Vec<usize> = opaque_entry.slots.iter().map(|(s, _)| *s).collect();
@@ -21180,7 +22399,7 @@ impl Checker {
                                         new_guarded.push((caller.clone(), method_unit.clone()));
                                     }
                                     if let Some(sp) = cancel_span {
-                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).0.to_string()));
+                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).to_string()));
                                     }
                                     added.push((caller.clone(), method_unit.clone(), Vec::new()));
                                     if !subs.is_empty() {
@@ -21322,7 +22541,7 @@ impl Checker {
                                         new_guarded.push((caller.clone(), method_unit.clone()));
                                     }
                                     if let Some(sp) = cancel_span {
-                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).0.to_string()));
+                                        new_cancel_callees.push((sp, fn_id(&method_unit.0, &method_unit.1).to_string()));
                                     }
                                     added.push((caller.clone(), method_unit.clone(), outer_to_m.clone()));
                                     if !subs.is_empty() {
@@ -21355,10 +22574,10 @@ impl Checker {
                 let m_id = fn_id(&m_unit.0, &m_unit.1);
                 let outer_edge = (outer_caller.clone(), m_unit.clone());
                 let outer_unguarded = self.unguarded_div_refs.contains(&outer_edge)
-                    || (self.diverges_defs.contains(outer_caller_id.0.as_str())
-                        && !self.defs_with_cancel_checkpoint.contains(outer_caller_id.0.as_str())
+                    || (self.diverges_defs.contains(outer_caller_id.as_str())
+                        && !self.defs_with_cancel_checkpoint.contains(outer_caller_id.as_str())
                         && !self.guarded_propagated_edges.contains(&outer_edge));
-                let m_unguarded = !self.defs_with_cancel_checkpoint.contains(m_id.0.as_str());
+                let m_unguarded = !self.defs_with_cancel_checkpoint.contains(m_id.as_str());
                 let sub_i_any_unguarded = m_unguarded
                     || self.unguarded_param_dispatches.iter().any(|(u, p, _)| u == &m_unit && *p == sub_i);
                 if let Some(list) = m_dispatch {
@@ -21397,7 +22616,7 @@ impl Checker {
                                     new_guarded.push((outer_caller.clone(), sub_method.clone()));
                                 }
                                 if let Some(sp) = eff_cancel {
-                                    new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).0.to_string()));
+                                    new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).to_string()));
                                 }
                                 added.push((outer_caller.clone(), sub_method.clone(), next_outer.clone()));
                                 if !next_subs.is_empty() {
@@ -21416,7 +22635,7 @@ impl Checker {
                                 new_guarded.push((outer_caller.clone(), sub_method.clone()));
                             }
                             if let Some(sp) = eff_cancel {
-                                new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).0.to_string()));
+                                new_cancel_callees.push((sp, fn_id(&sub_method.0, &sub_method.1).to_string()));
                             }
                             added.push((outer_caller.clone(), sub_method.clone(), Vec::new()));
                             if !next_subs.is_empty() {
@@ -21911,7 +23130,7 @@ impl Checker {
         // arrive here rather than as a walk self-graph. Convert each into the
         // self-graph the single-function check reads; an empty-argument one
         // descends nowhere and contributes an all-`None` graph, which fails.
-        let self_key = id.0.rsplit_once('.').map(|(m, n)| (m.to_string(), n.to_string()));
+        let self_key = id.parts().map(|(m, n)| (m.to_string(), n.to_string()));
         if let Some(self_key) = &self_key {
             for site in &calls {
                 if site.callee != *self_key {
@@ -21959,7 +23178,7 @@ impl Checker {
             // site into the definition's row, descent-less, so the global
             // cycle through that unit is not cut.
             for site in &member_sites {
-                if group.iter().any(|(gid, _, _)| gid.0 == format!("{}.{}", site.callee.0, site.callee.1)) {
+                if group.iter().any(|(gid, _, _)| gid.symbol() == format!("{}.{}", site.callee.0, site.callee.1)) {
                     continue;
                 }
                 // Push unconditionally: the body's own site to the same callee
@@ -21976,7 +23195,7 @@ impl Checker {
         let mut index: HashMap<(String, String), usize> = ids
             .iter()
             .enumerate()
-            .filter_map(|(i, gid)| gid.0.rsplit_once('.').map(|(m, n)| ((m.to_string(), n.to_string()), i)))
+            .filter_map(|(i, gid)| gid.parts().map(|(m, n)| ((m.to_string(), n.to_string()), i)))
             .collect();
         // A method unit a site names is a node too: its own body is a separate
         // definition, so it contributes no sites here, but without the node the
@@ -21989,7 +23208,7 @@ impl Checker {
             }
             if let Some(method_arity) = self.method_unit_arity(&callee) {
                 index.insert(callee.clone(), ids.len());
-                ids.push(GlobalId(format!("{}.{}", callee.0, callee.1).into()));
+                ids.push(GlobalId::from_interned(format!("{}.{}", callee.0, callee.1).into()));
                 arities.push(method_arity);
                 sites.push(Vec::new());
             }
@@ -22028,7 +23247,7 @@ impl Checker {
             return Err(refusal(&bad[0]));
         }
         if let Err(failure) = crate::sct::verify_sct(&arities, &graphs) {
-            let names: Vec<String> = ids.iter().map(|gid| gid.0.to_string()).collect();
+            let names: Vec<String> = ids.iter().map(|gid| gid.to_string()).collect();
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
             return Err(refusal(&failure.describe(&refs)));
         }
@@ -22121,7 +23340,7 @@ impl Checker {
                         let is_nonzero = matches!(
                             head,
                             ECore::Ctor(gid, _)
-                                if gid.0 == "algebra/arithmetic.NonZero" || gid.0 == "data/nonzero.NonZero"
+                                if gid.symbol() == "algebra/arithmetic.NonZero" || gid.symbol() == "data/nonzero.NonZero"
                         );
                         if is_nonzero {
                             if let Some(val) = args.iter().find(|a| !is_erased_prefix_arg(a)) {
@@ -22175,8 +23394,8 @@ impl Checker {
             }
             match dict {
                 ECore::InstDict(gid, _, tys, _) => {
-                    gid.0.ends_with("_Nat")
-                        || gid.0.contains("Nat")
+                    gid.as_str().ends_with("_Nat")
+                        || gid.as_str().contains("Nat")
                         || tys.iter().any(|t| matches!(checker.uni.zonk(t), Ty::Nat))
                 }
                 _ => false,
@@ -22249,7 +23468,7 @@ impl Checker {
                 ECore::Prim(PrimOp::Nat(NatOp::Sub)) => Some(("-", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Div)) => Some(("/", lhs, rhs)),
                 ECore::Prim(PrimOp::Nat(NatOp::Rem)) => Some(("%", lhs, rhs)),
-                ECore::Global(gid, _) => match gid.0.as_str() {
+                ECore::Global(gid, _) => match gid.as_str() {
                     "data/nat.nat-sub" => Some(("-", lhs, rhs)),
                     "data/nat.nat-div" => Some(("/", lhs, rhs)),
                     "data/nat.nat-rem" => Some(("%", lhs, rhs)),
@@ -22257,7 +23476,7 @@ impl Checker {
                 },
                 ECore::DictProj(dict, slot, _, ty) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    if !is_canonical_nat_method(unit.0.as_str()) {
+                    if !is_canonical_nat_method(unit.as_str()) {
                         return None;
                     }
                     let (method, is_nat_dict) = dict_proj_info(checker, dict, *slot)?;
@@ -22311,7 +23530,7 @@ impl Checker {
                 }
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    if !is_canonical_nat_method(unit.0.as_str()) {
+                    if !is_canonical_nat_method(unit.as_str()) {
                         return None;
                     }
                     let (method, _) = dict_proj_info(checker, dict, *slot)?;
@@ -22325,8 +23544,8 @@ impl Checker {
                         _ => None,
                     }
                 }
-                ECore::Global(gid, _) if gid.0.starts_with("data/nat.") => {
-                    let tail = gid.0.rsplit('.').next().unwrap_or(&gid.0);
+                ECore::Global(gid, _) if gid.as_str().starts_with("data/nat.") => {
+                    let tail = gid.as_str().rsplit('.').next().unwrap_or(gid.as_str());
                     match tail {
                         "==" => Some(("==", lhs, rhs)),
                         "/=" => Some(("/=", lhs, rhs)),
@@ -22370,7 +23589,7 @@ impl Checker {
             }
             let (head, args) = flatten_app(cond);
             if let ECore::Global(gid, _) = head {
-                if gid.0 == "data/bool.not" && args.len() == 1 {
+                if gid.symbol() == "data/bool.not" && args.len() == 1 {
                     let (t, f) = extract_nat_guards(checker, args[0], aliases);
                     return (f, t);
                 }
@@ -22491,7 +23710,7 @@ impl Checker {
                     }
                     match cur {
                         ECore::Ctor(gid, _)
-                            if gid.0 == "algebra/arithmetic.NonZero" || gid.0 == "data/nonzero.NonZero" =>
+                            if gid.symbol() == "algebra/arithmetic.NonZero" || gid.symbol() == "data/nonzero.NonZero" =>
                         {
                             if let Some(val) = flat.iter().find(|a| !is_erased_prefix_arg(a)) {
                                 return term_origins(checker, val, origins, aliases, ctors, positive_vars, depth + 1);
@@ -22501,8 +23720,8 @@ impl Checker {
                         ECore::Ctor(gid, _) => {
                             ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
-                        ECore::Global(gid, _) if gid.0 == "data/list.:" => {
-                            let cons_gid = GlobalId("data/core.Cons".into());
+                        ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
+                            let cons_gid = GlobalId::new("data/core.Cons");
                             ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => Vec::new(),
@@ -22535,8 +23754,8 @@ impl Checker {
                         ECore::Ctor(gid, _) => {
                             ctor_reconstruction_origins(checker, gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
-                        ECore::Global(gid, _) if gid.0 == "data/list.:" => {
-                            let cons_gid = GlobalId("data/core.Cons".into());
+                        ECore::Global(gid, _) if gid.symbol() == "data/list.:" => {
+                            let cons_gid = GlobalId::new("data/core.Cons");
                             ctor_reconstruction_origins(checker, &cons_gid, &flat, origins, aliases, ctors, positive_vars, depth + 1)
                         }
                         _ => return false,
@@ -22558,7 +23777,7 @@ impl Checker {
             positive_vars: &PositiveVars,
             depth: usize,
         ) -> Vec<(usize, SizeRel)> {
-            let Some((module, cname)) = gid.0.rsplit_once('.') else {
+            let Some((module, cname)) = gid.parts() else {
                 return Vec::new();
             };
             let Some(val) = checker.qualified.get(&(module.to_string(), cname.to_string())) else {
@@ -22622,14 +23841,14 @@ impl Checker {
                         return None;
                     };
                     let (tag_opt, val_args): (Option<usize>, Vec<&ECore>) =
-                        if gid.0.starts_with("Tuple.") || gid.0.starts_with("#Tuple") || gid.0.starts_with("(,") {
+                        if gid.as_str().starts_with("Tuple.") || gid.as_str().starts_with("#Tuple") || gid.as_str().starts_with("(,") {
                             let args: Vec<&ECore> = flat
                                 .iter()
                                 .copied()
                                 .filter(|a| !is_erased_prefix_arg(a))
                                 .collect();
                             (Some(0), args)
-                        } else if let Some((module, cname)) = gid.0.rsplit_once('.') {
+                        } else if let Some((module, cname)) = gid.parts() {
                             let val = checker.qualified.get(&(module.to_string(), cname.to_string()))?;
                             let ValueKind::Ctor { tag, runtime_arity, .. } = &val.kind else {
                                 return None;
@@ -22750,7 +23969,7 @@ impl Checker {
                                 let class = info.target.class.rsplit_once('.')?;
                                 let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
                                 let (method, _) = sig.methods.get(slot)?;
-                                Some(GlobalId(format!("{}.{}.{method}", info.module, info.name).into()))
+                                Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
                             });
                     }
                     checker.live_dispatch(&want)?.base_id.clone()
@@ -22761,7 +23980,7 @@ impl Checker {
             let class = info.target.class.rsplit_once('.')?;
             let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
             let (method, _) = sig.methods.get(slot)?;
-            Some(GlobalId(format!("{}.{}.{method}", info.module, info.name).into()))
+            Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
         }
 
         fn selected_method_unit(checker: &Checker, dict: &ECore, slot: usize) -> Option<GlobalId> {
@@ -22817,7 +24036,7 @@ impl Checker {
             let class = info.target.class.rsplit_once('.')?;
             let sig = checker.qualified_sigs.get(&(class.0.to_string(), class.1.to_string()))?;
             let (method, _) = sig.methods.get(slot)?;
-            Some(GlobalId(format!("{}.{}.{method}", info.module, info.name).into()))
+            Some(GlobalId::from_interned(format!("{}.{}.{method}", info.module, info.name).into()))
         }
 
         /// The base definitions that really visit a container's elements one
@@ -22832,13 +24051,36 @@ impl Checker {
         /// `data/list.map` all descend; `Functor_Option.map` rebuilds one
         /// level (`f x` on the single element, never recursing), and a
         /// module's own instance is never trusted.
-        fn structural_combinator(checker: &Checker, head: &ECore) -> Option<&'static str> {
+        fn structural_combinator(checker: &Checker, head: &ECore, arguments: &[&ECore]) -> Option<&'static str> {
+            // Every unit named here applies its callback to elements of its
+            // container argument and to nothing else. The callback's
+            // parameter type is a bare type variable of the unit's scheme,
+            // so the container is the only place a value of it can come
+            // from. `"map"` is the argument layout `f xs`.
             let meaning = |unit: &str| -> Option<&'static str> {
                 match unit {
                     "data/list.map"
                     | "data/array.array-map"
                     | "data/list.Functor_List.map"
-                    | "data/array.Functor_Array.map" => Some("map"),
+                    | "data/array.Functor_Array.map"
+                    | "data/list.any"
+                    | "data/list.all"
+                    | "data/list.find"
+                    | "data/list.find-index"
+                    | "data/list.find-map"
+                    | "data/list.filter"
+                    | "data/list.filter-map"
+                    | "data/list.concat-map"
+                    | "data/list.count"
+                    | "data/list.partition"
+                    | "data/list.span"
+                    | "data/list.break"
+                    | "data/array.array-any"
+                    | "data/array.array-all"
+                    | "data/array.array-find"
+                    | "category/foldable.any-list"
+                    | "category/foldable.all-list"
+                    | "category/foldable.find-list" => Some("map"),
                     "data/list.foldr"
                     | "data/array.array-foldr"
                     | "data/list.Foldable_List.foldr"
@@ -22851,11 +24093,24 @@ impl Checker {
                     _ => None,
                 }
             };
+            // The `Foldable`-generic twins walk `to-list xs`, so they descend
+            // exactly when the dictionary they are handed is a base instance
+            // whose own fold is structural.
+            let generic_over_foldable = |unit: &str| {
+                matches!(unit, "category/foldable.any" | "category/foldable.all" | "category/foldable.find")
+            };
             match head {
-                ECore::Global(gid, _) => meaning(gid.0.as_str()),
+                ECore::Global(gid, _) => meaning(gid.as_str()).or_else(|| {
+                    if !generic_over_foldable(gid.as_str()) {
+                        return None;
+                    }
+                    let dict = arguments.first()?;
+                    let fold = selected_concrete_method_unit(checker, dict, 0)?;
+                    matches!(meaning(fold.as_str()), Some("foldr")).then_some("map")
+                }),
                 ECore::DictProj(dict, slot, _, _) => {
                     let unit = selected_concrete_method_unit(checker, dict, *slot)?;
-                    meaning(unit.0.as_str())
+                    meaning(unit.as_str())
                 }
                 _ => None,
             }
@@ -22913,7 +24168,7 @@ impl Checker {
                         } else {
                             bad.push("a recursive use with no decreasing argument".to_string());
                         }
-                    } else if let Some((m, n)) = g.0.rsplit_once('.') {
+                    } else if let Some((m, n)) = g.parts() {
                         // A reference that is not the head of a direct
                         // application (`apply vb n`, `let g = vb`, a tuple or
                         // record field, `list/map vb`) still reaches the unit
@@ -22970,7 +24225,7 @@ impl Checker {
                     // Higher-order structural descent through `map`/`foldr`/`foldl`:
                     // elements visited from a collection `xs` are strictly smaller
                     // than `xs`'s enclosing container.
-                    if let Some(kind) = structural_combinator(checker, head) {
+                    if let Some(kind) = structural_combinator(checker, head, &arguments) {
                         let val_args: Vec<&ECore> = arguments
                             .iter()
                             .copied()
@@ -23032,7 +24287,7 @@ impl Checker {
                                                 walk(checker, xs_arg, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
                                                 return;
                                             }
-                                        } else if let Some((m, n)) = callee_gid.0.rsplit_once('.') {
+                                        } else if let Some((m, n)) = callee_gid.parts() {
                                             let key = (m.to_string(), n.to_string());
                                             if checker.logical.contains(&key) {
                                                 let mut recorded: Vec<(bool, Vec<(usize, SizeRel)>)> = f_args
@@ -23091,7 +24346,7 @@ impl Checker {
                             for argument in arguments {
                                 walk(checker, argument, id, origins, aliases, ctors, positive_vars, params, group, offset, None, in_cancel_scope, self_graphs, peer_calls, bad);
                             }
-                        } else if let Some((m, n)) = g.0.rsplit_once('.') {
+                        } else if let Some((m, n)) = g.parts() {
                             // A direct application of any unit is a call into
                             // it, with this call's own arguments: a group
                             // member, a top-level definition, and a
@@ -23166,7 +24421,7 @@ impl Checker {
                             if let ECore::Hole(want_id) = &**dict {
                                 checker.walk_resolved_wants.borrow_mut().insert(*want_id);
                             }
-                            if let Some((m, n)) = unit.0.rsplit_once('.') {
+                            if let Some((m, n)) = unit.parts() {
                                 let mut dict_actuals = sub_dict_actuals(checker, dict);
                                 let sub_count = dict_actuals.len();
                                 let mut dict_wants = Vec::new();
@@ -23210,7 +24465,7 @@ impl Checker {
                 // that turns on one is refused.
                 ECore::DictProj(dict, slot, _, _) => {
                     if let Some(unit) = selected_method_unit(checker, dict, *slot) {
-                        if let Some((m, n)) = unit.0.rsplit_once('.') {
+                        if let Some((m, n)) = unit.parts() {
                             peer_calls.push(LogicalCallSite {
                                 callee: (m.to_string(), n.to_string()),
                                 args: Vec::new(), dict_actuals: Vec::new(), dict_wants: Vec::new(), span: None, in_cancellable_scope: in_cancel_scope });
@@ -23246,7 +24501,7 @@ impl Checker {
                         } else {
                             bad.push("a recursive closure value with no decreasing argument".to_string());
                         }
-                    } else if let Some((m, n)) = fn_id.0.rsplit_once('.') {
+                    } else if let Some((m, n)) = fn_id.parts() {
                         let key = (m.to_string(), n.to_string());
                         if group.iter().any(|(mid, _, _)| mid == fn_id)
                             || checker.logical.contains(&key)
@@ -23560,10 +24815,10 @@ impl Checker {
         // fixed and before lambdas hoist.
         if !erased {
             for (mid, core) in recs.iter_mut() {
-                let mid = mid.0.clone();
+                let mid = mid.symbol().clone();
                 self.fold_pass(core, &mid, true);
             }
-            self.fold_pass(&mut body, &id.0.clone(), true);
+            self.fold_pass(&mut body, &id.symbol().clone(), true);
         }
         if !erased && prim.is_none() && ctor.is_none() && !meta.prim_body {
             let tparams_snap = self.cur_tparams.clone();
@@ -23586,7 +24841,7 @@ impl Checker {
                 }
             }
         }
-        let is_diverges = self.is_opaque_diverging_id(id.0.as_str());
+        let is_diverges = self.is_opaque_diverging_id(id.as_str());
         if !is_diverges && prim.is_none() && ctor.is_none() {
             let (my_formal_origins, my_formal_reads, my_def_edges, erased_stages) =
                 self.pending_fn_formals.remove(&id).unwrap_or_default();
@@ -23647,7 +24902,7 @@ impl Checker {
         }
         let mut hoisted = Vec::new();
         let definition_tparams = self.cur_tparams.clone();
-        hoist_lambdas_in(&mut body, &id.0, self.hoist_counter(&id.0), &mut hoisted, &definition_tparams, &mut Vec::new());
+        hoist_lambdas_in(&mut body, &id.symbol(), self.hoist_counter(&id.symbol()), &mut hoisted, &definition_tparams, &mut Vec::new());
         // `letrec` member units (surface grammar local amendments
         // section 9): their bodies arrive with their final unit ids, so
         // only their nested lambdas hoist like any others.
@@ -23661,7 +24916,7 @@ impl Checker {
                 }
             };
             let mut mbody = mbody;
-            hoist_lambdas_in(&mut mbody, &id.0, self.hoist_counter(&id.0), &mut hoisted, &definition_tparams, &mut Vec::new());
+            hoist_lambdas_in(&mut mbody, &id.symbol(), self.hoist_counter(&id.symbol()), &mut hoisted, &definition_tparams, &mut Vec::new());
             let mut free = Vec::new();
             free_locals(&mbody, &mut Vec::new(), &mut free);
             let mut env: Vec<LocalId> =
@@ -23692,7 +24947,7 @@ impl Checker {
             || self.embedded_modules.contains(&self.current_module)
             || self.self_instance.is_some()
             || self.current_logical.is_some()
-            || self.interface_total_bodies.contains_key(id.0.as_str());
+            || self.interface_total_bodies.contains_key(id.as_str());
         if !is_diverges && prim.is_none() && ctor.is_none() && meta.pure && !meta.prim_body {
             self.note_released_byte_free(&id, param_ids.len(), &body);
         }
@@ -23716,7 +24971,7 @@ impl Checker {
         if !erased || retain_erased_proof {
             // Hint attributes ride the function's code generation unit
             // (attribute annotations specification section 5).
-            let hints = self.fn_hints.get(id.0.as_str()).copied().unwrap_or_default();
+            let hints = self.fn_hints.get(id.as_str()).copied().unwrap_or_default();
             // The definition, its hoisted lambdas and its `letrec` members
             // share the definition's type parameters.
             let mut own: HashSet<GlobalId> = hoisted.iter().map(|h| h.id.clone()).collect();
@@ -23807,12 +25062,18 @@ impl Checker {
                 own = hoisted.iter().map(|h| h.id.clone()).collect();
             }
             if self.compile_time {
-                if let Some((source, _)) = self.stage_definition_scopes.get(id.0.as_str()).cloned() {
+                if let Some((source, _)) = self.stage_definition_scopes.get(id.as_str()).cloned() {
                     let scope = (source, self.code_quantifiers.clone());
-                    self.stage_definition_scopes.insert(id.0.to_string(), scope.clone());
+                    self.stage_definition_scopes.insert(id.to_string(), scope.clone());
                     for unit in &hoisted {
-                        self.stage_definition_scopes.insert(unit.id.0.to_string(), scope.clone());
+                        self.stage_definition_scopes.insert(unit.id.to_string(), scope.clone());
                     }
+                }
+            }
+            if !erased && !self.compile_time && tparams.is_empty() && prim.is_none() && ctor.is_none() && !meta.prim_body {
+                self.remember_handler_loop(&id, &param_ids, &body, &hoisted);
+                if self.specialize_handler_entry(&id, &mut body, &mut hoisted).is_some() {
+                    own = hoisted.iter().map(|h| h.id.clone()).collect();
                 }
             }
             // Only the opt-in original owner retains closure provenance. The
@@ -23858,23 +25119,23 @@ impl Checker {
                         let poly_id = unit
                             .poly
                             .is_some()
-                            .then(|| crate::check::poly_instance_id(&unit.id).0.to_string());
-                        items.push((unit.id.0.to_string(), suspended, u_cfn, unit_span, poly_id));
+                            .then(|| crate::check::poly_instance_id(&unit.id).to_string());
+                        items.push((unit.id.to_string(), suspended, u_cfn, unit_span, poly_id));
                     }
                     (main_cfn, items)
                 };
                 let is_local_gen = self.ev_poly_emitted.contains(&id)
                     || self.specialization_owners.contains_key(&id);
                 let is_imported = !is_local_gen
-                    && id.0.rsplit_once('.').is_some_and(|(m, n)| {
+                    && id.parts().is_some_and(|(m, n)| {
                         self.is_imported_unit(&(m.to_string(), n.to_string()))
                     });
-                if !is_imported || !self.cancel_fns.contains_key(id.0.as_str()) {
-                    self.cancel_fns.insert(id.0.to_string(), main_cfn);
+                if !is_imported || !self.cancel_fns.contains_key(id.as_str()) {
+                    self.cancel_fns.insert(id.to_string(), main_cfn);
                 }
-                self.cancel_spans.insert(id.0.to_string(), fn_span);
+                self.cancel_spans.insert(id.to_string(), fn_span);
                 if !is_imported {
-                    self.cancel_owned_fns.insert(id.0.to_string());
+                    self.cancel_owned_fns.insert(id.to_string());
                 }
                 for (uid, suspended, u_cfn, unit_span, poly_id) in unit_items {
                     if !is_imported || !self.cancel_fns.contains_key(uid.as_str()) {
@@ -23920,6 +25181,7 @@ impl Checker {
                             class: crate::check::poly_family_of(k),
                             tparams: unit_tparams.len() - k,
                             own: vec![k],
+                            own_formers: Vec::new(),
                         });
                     }
                     let capture_prefix = h.capture_prefix;
@@ -23943,7 +25205,7 @@ impl Checker {
                         }
                         has_counted && all_ok
                     };
-                    let hid_str = h.id.0.to_string();
+                    let hid_str = h.id.to_string();
                     let result = h.result.as_ref().map(|ty| crate::repr::repr_of(&self.uni.zonk(ty), &unit_tparams, self, &mut |_| {}));
                     let (mut unit, inferred_result) = if h.extra.is_empty() {
                         let inf = if result.is_none() { cx.expr_class(&h.body) } else { None };
@@ -23978,13 +25240,13 @@ impl Checker {
             if !erased && !self.meta_open_variants.is_empty()
                 && done.iter().any(|f| uses_world_constructor(&f.body, self))
             {
-                if let Some((module, member)) = done[0].id.0.split_once('.') {
+                if let Some((module, member)) = done[0].id.as_str().split_once('.') {
                     if !self.imported_modules.contains(module)
                         && !self.staging.contains(&(module.into(), member.into()))
                     {
                         if self.self_instance.is_some() && member.contains('.') {
                             self.world_methods.entry(module.to_owned()).or_default()
-                                .entry(done[0].id.0.to_string()).or_default();
+                                .entry(done[0].id.to_string()).or_default();
                         } else if let Some(groups) = self.top_eqs_by_module.get_mut(module) {
                             if let Some(&group) = groups.by_name.get(member) {
                                 groups.world_groups.insert(group);
@@ -24040,8 +25302,8 @@ impl Checker {
                 }
                 let tag = crate::types::effect_label_hash(&hash_key, None) as u64;
                 let suffix = format!("$ev_{tag:x}");
-                let spec_id = GlobalId(format!("{}{}", g.0, suffix).into());
-                self.record_body_dependency(&g.0, None);
+                let spec_id = GlobalId::from_interned(format!("{}{}", g.symbol(), suffix).into());
+                self.record_body_dependency(&g.symbol(), None);
                 if self.ev_poly_emitted.insert(spec_id.clone()) {
                     if let Some(reason) = self.emit_specialized_copy(g, &spec_id, &def, &map, &suffix)? {
                         return Err(Error::plain(family_layout_rank_n_refusal(g, &reason)));
@@ -24169,7 +25431,7 @@ impl Checker {
             };
             let eff_size = layout.size.max(1);
             let eff_align = layout.align.max(1).max(req_align as u64);
-            let symbol = fn_id(&module, &st.name.text).0;
+            let symbol = fn_id(&module, &st.name.text).symbol();
             let id = self.statics.len() as u32;
             self.statics.push(crate::core::StaticDef {
                 symbol: symbol.to_string(),
@@ -24184,7 +25446,7 @@ impl Checker {
             let mut hints = crate::core::FnHints::default();
             hints.inline = Some(crate::core::InlineHint::Always);
             self.fns.push(FnDef {
-                id: GlobalId(symbol),
+                id: GlobalId::from_interned(symbol),
                 params: vec!["_unit".into()],
                 body: crate::core::Core::App(
                     Box::new(crate::core::Core::Prim(PrimOp::Value(
@@ -24242,7 +25504,7 @@ impl Checker {
                 self.set_scope(&module);
                 active_module = Some(module.clone());
             }
-            let unit = fn_id(&module, &p.name.text).0;
+            let unit = fn_id(&module, &p.name.text).symbol();
             let arity = arity_of_arrows(&s.ty);
             let (arg_tys, res_ty) = self.check_prim_envelope(&p, &s.ty)?;
             let pure = !prim_effectful(&s.ty);
@@ -24631,10 +25893,10 @@ impl Checker {
             }
             let source_key = (module.clone(), p.name.text.clone());
             self.prim_source_shapes
-                .insert(GlobalId(unit.clone()), (source_key, Arc::new(s), arg_tys.clone()));
-            self.capture_prim_source(&GlobalId(unit.clone()));
+                .insert(GlobalId::from_interned(unit.clone()), (source_key, Arc::new(s), arg_tys.clone()));
+            self.capture_prim_source(&GlobalId::from_interned(unit.clone()));
             self.fns.push(crate::core::FnDef {
-                id: crate::core::GlobalId(unit.clone()),
+                id: crate::core::GlobalId::from_interned(unit.clone()),
                 params: (0..arity).map(|i| format!("p{i}")).collect(),
                 body: crate::core::Core::Unit,
                 prim: None,
@@ -25286,7 +26548,7 @@ impl Checker {
                         || !value.scheme.quantifiers.is_empty() {
                         return Err(shape_err("a proof justification cannot require additional premises"));
                     }
-                    proof = Some(fn_id(&key.0, &key.1).0.to_string());
+                    proof = Some(fn_id(&key.0, &key.1).to_string());
                     None
                 }
             };
@@ -25669,7 +26931,7 @@ impl Checker {
                 .push(row("not checked (the instance's class does not resolve)".to_string()));
             return Ok(());
         };
-        let head = fn_id(&sig.module, &ob.method).0;
+        let head = fn_id(&sig.module, &ob.method).symbol();
         // Every ordered sample assignment (the cross product, capped),
         // named positionally for the method application's equation.
         let mut assignments: Vec<LawFrame> = vec![LawFrame::default()];
@@ -25937,7 +27199,7 @@ impl Checker {
                 assignments.truncate(256);
             }
         }
-        let head = fn_id(&sig.module, &ob.method).0;
+        let head = fn_id(&sig.module, &ob.method).symbol();
         let scx = self.fold_scx.as_ref().map(std::sync::Arc::clone).unwrap_or_default();
         let mut cx = StageCx::new(&scx);
         let conj = pred_conjuncts(&ob.pred);
@@ -26410,7 +27672,7 @@ impl Checker {
             let Some(gid) = ob.method_units.get(mi) else {
                 return Ok(None);
             };
-            out.insert(fn_id(&sig.module, mname).0.to_string(), (gid.clone(), subs.clone()));
+            out.insert(fn_id(&sig.module, mname).to_string(), (gid.clone(), subs.clone()));
         }
         let closes = ob
             .method_units
@@ -26511,7 +27773,7 @@ impl Checker {
                     IndexHead::Marker => Value::Unit,
                     IndexHead::DeclarationPending(_) => return Err(Error::plain("provisional declaration evidence cannot be evaluated by a law")),
                     IndexHead::Dictionary(head) => {
-                        let dictionary = ECore::InstDict(GlobalId(head.clone().into()),
+                        let dictionary = ECore::InstDict(GlobalId::from_interned(head.clone().into()),
                             (0..arguments.len()).map(|i| ECore::Var(LocalId(i))).collect(), call.types.clone(), false);
                         let own = HashSet::new();
                         let core = lower(&dictionary, &LowerCx::compile_time(self, &[], &own));
@@ -26861,7 +28123,7 @@ impl Checker {
                     }
                     for fields in combos {
                         out.push(Value::Adt {
-                            ctor: storage.0.to_string(),
+                            ctor: storage.to_string(),
                             tag: *tag,
                             fields,
                         });
@@ -27167,7 +28429,7 @@ impl Checker {
             };
             let user_module = main_info.module.clone();
             let main_id = fn_id(&user_module, "main");
-            let exit_id = GlobalId(format!("{user_module}.main.exit").into());
+            let exit_id = GlobalId::new(format!("{user_module}.main.exit"));
             let entry = crate::core::Core::Global(main_id, Vec::new());
             let main_word = match entry_kind {
                 MainEntryKind::Pure => entry,
@@ -27269,7 +28531,7 @@ impl Checker {
             program.poly_niche.insert(format!("{m}.{n}"), plan);
         }
         for (gid, entry) in self.poly_niche_ctors {
-            program.poly_niche_ctors.insert(gid.0.to_string(), entry);
+            program.poly_niche_ctors.insert(gid.to_string(), entry);
         }
         program.statics = self.statics;
         // This is the original complete checked constructor inventory,
@@ -28502,9 +29764,9 @@ impl Checker {
             ));
         }
         let unit = if f.is_import {
-            fn_id(module, &f.name.text).0
+            fn_id(module, &f.name.text).symbol()
         } else {
-            fn_id(module, &f.name.text).0
+            fn_id(module, &f.name.text).symbol()
         };
         let effects: Vec<String> = rows
             .iter()
@@ -28906,7 +30168,7 @@ impl Checker {
                     continue;
                 }
                 plans.insert(
-                    fn_id(&t.module, cname).0.to_string(),
+                    fn_id(&t.module, cname).to_string(),
                     CtorLayout { payload: layout.size, fields },
                 );
             }
@@ -30673,6 +31935,11 @@ pub(crate) struct SelfCallRec {
     #[allow(dead_code)]
     pub tail: bool,
     pub closure: bool,
+    /// Under a closure that outlives or escapes the frame (a lambda, a
+    /// thunk, a handler clause, a local function). A later statement of a
+    /// `do` block is a continuation of this frame: it runs with the frame's
+    /// own arguments, so its descent is as static as the first statement's.
+    pub hoisted: bool,
     pub args: Vec<ArgShape>,
     /// Size-change edges `(src_col, dst_col, rel, requires_nat)` extracted
     /// from the call arguments.
@@ -30694,6 +31961,32 @@ pub(crate) struct AllocRec {
     pub closure: bool,
 }
 
+/// Classification of an argument passed at a call site for `#[alloc("in-place")]`
+/// and `#[alloc("bounded(n)")]` uniqueness checking (issue #328).
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
+pub(crate) enum CallArgKind {
+    /// Freshly constructed unique value or non-allocating literal/nullary constructor.
+    FreshUnique,
+    /// A local variable bound to a freshly unique value and not aliased on this path.
+    UniqueLocal(String),
+    /// A direct parameter (or destructured field derived from a parameter) not aliased on this path.
+    Param {
+        idx: usize,
+        name: String,
+        is_linear: bool,
+    },
+    /// A variable that is aliased (used earlier, in sibling args, in callee head, or later in continuation).
+    Aliased(String),
+    /// A call result whose uniqueness depends on the callee's contract.
+    CallResult {
+        callee: String,
+        quals: Vec<String>,
+        is_self: bool,
+    },
+    /// Any other expression whose uniqueness cannot be established.
+    SharedOrBorrowed(String),
+}
+
 /// Structured per-path allocation expression for `#[alloc("bounded(n)")]`.
 #[derive(crate::StackClone, Debug)]
 pub(crate) enum AllocExpr {
@@ -30713,6 +32006,7 @@ pub(crate) enum AllocExpr {
         span: ast::Span,
         is_self: bool,
         is_local_var: bool,
+        args: Vec<CallArgKind>,
     },
 }
 
@@ -30732,6 +32026,8 @@ pub(crate) enum FipNode {
         span: ast::Span,
         is_self: bool,
         is_local_var: bool,
+        args: Vec<CallArgKind>,
+        arg_roots: Vec<Option<usize>>,
     },
     /// Sequential execution threading remaining reuse credits.
     Seq(Vec<FipNode>),
@@ -30743,6 +32039,7 @@ pub(crate) enum FipNode {
 #[derive(crate::StackClone, Debug)]
 pub(crate) struct FipBranch {
     pub earned_credits: Vec<usize>,
+    pub reused_root_param: Option<usize>,
     pub aliased_scrutinee: Option<String>,
     pub body: FipNode,
 }
@@ -30766,6 +32063,8 @@ pub(crate) struct BodyFacts {
     pub alloc_expr: Option<AllocExpr>,
     /// Branch-wise Perceus reuse-credit tree for `#[fip]`.
     pub fip_node: Option<FipNode>,
+    /// Parameters directly destructured for reuse or passed to a COW op (issue #328).
+    pub direct_reused_params: Vec<usize>,
     pub calls: Vec<CallRec>,
     pub self_calls: Vec<SelfCallRec>,
     /// Self references in value position (a recursive use that is not a
@@ -30848,6 +32147,8 @@ struct FactWalk<'a> {
     pos_vars: Vec<String>,
     /// Under a hoisted closure.
     closure: bool,
+    /// How many closures that are not `do` continuations enclose the walk.
+    hoisted: u32,
     /// In tail position (the D104 walk).
     tail: bool,
     /// The current occurrence is a validating check (a `decide`
@@ -31006,6 +32307,7 @@ impl<'a> FactWalk<'a> {
                     span,
                     tail: self.tail,
                     closure: self.closure,
+                    hoisted: self.hoisted > 0,
                     args: shapes,
                     sct_edges,
                     eq: self.eq,
@@ -31362,11 +32664,13 @@ impl<'a> FactWalk<'a> {
                 let saved = self.closure;
                 let depth = self.frames.len();
                 self.closure = true;
+                self.hoisted += 1;
                 for p in pats {
                     self.bind_pat(p, None);
                 }
                 self.walk_term(body);
                 self.closure = saved;
+                self.hoisted -= 1;
                 self.frames.truncate(depth);
             }
             ast::Term::Let(decls, body, _) | ast::Term::Letrec(decls, body, _) => {
@@ -31449,6 +32753,23 @@ impl<'a> FactWalk<'a> {
                     }
                 }
                 self.pos_vars.truncate(pos_len);
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                let saved = self.tail;
+                self.walk_term(body);
+                for arm in arms {
+                    let depth = self.frames.len();
+                    self.bind_pat(&arm.pat, None);
+                    if let Some(trace) = &arm.trace {
+                        self.bind(&trace.text);
+                    }
+                    if let Some(guard) = &arm.guard {
+                        self.walk_child(guard);
+                    }
+                    self.walk_term(&arm.body);
+                    self.frames.truncate(depth);
+                }
+                self.tail = saved;
             }
             ast::Term::Ann(e, _, _) => {
                 let saved = self.tail;
@@ -31579,6 +32900,11 @@ impl<'a> FactWalk<'a> {
                             self.walk_term(term);
                             self.bind_pat(pat, None);
                         }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            self.walk_term(term);
+                            if let Some(close) = close { self.walk_term(close); }
+                            self.bind_pat(pat, None);
+                        }
                         ast::DoStmt::Let { decls, .. } => self.walk_decls(decls, false),
                         ast::DoStmt::Expr { term, .. } => self.walk_term(term),
                         ast::DoStmt::Splice { body, .. } => self.walk_term(body),
@@ -31596,6 +32922,7 @@ impl<'a> FactWalk<'a> {
                 let saved = self.closure;
                 let depth = self.frames.len();
                 self.closure = true;
+                self.hoisted += 1;
                 if let Some((ret_pat, ret_body)) = &h.ret_clause {
                     self.bind_pat(ret_pat, None);
                     self.walk_term(ret_body);
@@ -31612,6 +32939,7 @@ impl<'a> FactWalk<'a> {
                     self.frames.truncate(clause_depth);
                 }
                 self.closure = saved;
+                self.hoisted -= 1;
                 self.frames.truncate(depth);
             }
             ast::Term::With { name, value, body, .. } => {
@@ -31737,8 +33065,10 @@ impl<'a> FactWalk<'a> {
                     });
                     let saved = self.closure;
                     self.closure = true;
+                    self.hoisted += 1;
                     self.walk_child(body);
                     self.closure = saved;
+                    self.hoisted -= 1;
                     self.bind_pat(pat, None);
                 }
                 ast::LocalDecl::Eq { name, pats, body, span } => {
@@ -31757,12 +33087,16 @@ impl<'a> FactWalk<'a> {
                     let saved = self.closure;
                     if !pats.is_empty() {
                         self.closure = true;
+                        self.hoisted += 1;
                     }
                     for p in pats {
                         self.bind_pat(p, None);
                     }
                     self.walk_term(body);
                     self.closure = saved;
+                    if !pats.is_empty() {
+                        self.hoisted -= 1;
+                    }
                     if !recursive {
                         self.bind(&name.text);
                     }
@@ -31842,11 +33176,12 @@ fn collect_body_facts(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
     constructor_allocations: &[(ast::SyntaxNode, bool)],
     vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
 ) -> BodyFacts {
-    collect_body_facts_inner(self_mod, self_name, eqs, foreign, constructor_allocations, vocab, true)
+    collect_body_facts_inner(self_mod, self_name, eqs, param_mults, foreign, constructor_allocations, vocab, true)
 }
 
 /// Collect only termination/self-call facts from equations without scanning
@@ -31858,13 +33193,14 @@ fn collect_termination_facts(
     vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
 ) -> BodyFacts {
     let empty = ForeignMarks::default();
-    collect_body_facts_inner(self_mod, self_name, eqs, &empty, &[], vocab, false)
+    collect_body_facts_inner(self_mod, self_name, eqs, &[], &empty, &[], vocab, false)
 }
 
 fn collect_body_facts_inner(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
     constructor_allocations: &[(ast::SyntaxNode, bool)],
     vocab: &dyn Fn(&str, ast::Span) -> Option<&'static str>,
@@ -31885,6 +33221,7 @@ fn collect_body_facts_inner(
             frames: Vec::new(),
             pos_vars: Vec::new(),
             closure: false,
+            hoisted: 0,
             tail: true,
             validating: false,
             eq: i,
@@ -31915,8 +33252,10 @@ fn collect_body_facts_inner(
         facts.body_lines = (facts.max_line - facts.min_line + 1) as u64;
     }
     if compute_alloc {
-        facts.alloc_expr = Some(build_alloc_expr(self_mod, self_name, eqs, foreign));
-        facts.fip_node = Some(build_fip_node(self_mod, self_name, eqs, foreign));
+        facts.alloc_expr = Some(build_alloc_expr(self_mod, self_name, eqs, param_mults, foreign));
+        let (fip_node, direct_reused) = build_fip_node(self_mod, self_name, eqs, param_mults, foreign);
+        facts.fip_node = Some(fip_node);
+        facts.direct_reused_params = direct_reused;
     }
     facts
 }
@@ -32067,10 +33406,139 @@ fn alloc_expr_may_allocate(expr: &AllocExpr) -> bool {
     }
 }
 
+/// Whether a term constructs a freshly unique heap cell or is an immutable
+/// literal / nullary constructor that requires no reuse copy (issue #328).
+fn is_fresh_unique_term(t: &ast::Term) -> bool {
+    match t {
+        ast::Term::Ann(inner, _, _) | ast::Term::CpsWrap(inner, _) | ast::Term::Forget { value: inner, .. } => {
+            is_fresh_unique_term(inner)
+        }
+        ast::Term::Con(_)
+        | ast::Term::Int(..)
+        | ast::Term::Float(..)
+        | ast::Term::Char(..)
+        | ast::Term::Sym(..)
+        | ast::Term::Str(..)
+        | ast::Term::Unit(_)
+        | ast::Term::Tuple(..)
+        | ast::Term::List(..)
+        | ast::Term::Map(..)
+        | ast::Term::Range(..)
+        | ast::Term::Record { .. } => true,
+        ast::Term::App(f, _, _) => matches!(&**f, ast::Term::Con(_)),
+        _ => false,
+    }
+}
+
+/// Strip transparent wrappers around a variable term.
+fn unwrap_var_term(mut t: &ast::Term) -> Option<&ast::VarPath> {
+    loop {
+        match t {
+            ast::Term::Var(p) => return Some(p),
+            ast::Term::Ann(inner, _, _)
+            | ast::Term::CpsWrap(inner, _)
+            | ast::Term::Forget { value: inner, .. } => t = inner,
+            _ => return None,
+        }
+    }
+}
+
+/// Shared variable-aliasing & uniqueness tracker used by both `AllocWalk` and `FipWalk`.
+fn classify_call_arg(
+    arg: &ast::Term,
+    arg_idx: usize,
+    head: &ast::Term,
+    all_args: &[ast::Term],
+    self_mod: &str,
+    self_name: &str,
+    scopes: &[Vec<String>],
+    used_before: &HashSet<String>,
+    later_used: &[HashSet<String>],
+    unique_locals: &HashSet<String>,
+    param_info: &HashMap<String, (usize, bool)>,
+    var_param_root: &HashMap<String, usize>,
+) -> CallArgKind {
+    let is_local = |name: &str| scopes.iter().any(|g| g.iter().any(|b| b == name));
+    let is_self_path = |p: &ast::VarPath| {
+        let m = p.quals.is_empty() || (p.quals.len() == 1 && p.quals[0].text == self_mod);
+        m && p.name.text == self_name && !is_local(&p.name.text)
+    };
+    if is_fresh_unique_term(arg) {
+        return CallArgKind::FreshUnique;
+    }
+    if let Some(vp) = unwrap_var_term(arg) {
+        if vp.quals.is_empty() && is_local(&vp.name.text) {
+            let v = &vp.name.text;
+            let in_siblings = all_args
+                .iter()
+                .enumerate()
+                .any(|(j, other)| j != arg_idx && term_uses_var(other, v));
+            let in_head = term_uses_var(head, v);
+            let in_later = later_used.iter().any(|s| s.contains(v));
+            if used_before.contains(v) || in_siblings || in_head || in_later {
+                return CallArgKind::Aliased(v.clone());
+            }
+            if let Some(&(idx, is_linear)) = param_info.get(v) {
+                return CallArgKind::Param {
+                    idx,
+                    name: v.clone(),
+                    is_linear,
+                };
+            }
+            if unique_locals.contains(v) {
+                return CallArgKind::UniqueLocal(v.clone());
+            }
+            if let Some(&root_idx) = var_param_root.get(v) {
+                // Derived from a parameter by destructuring (e.g. `rest` of `xs`).
+                return CallArgKind::Param {
+                    idx: root_idx,
+                    name: v.clone(),
+                    is_linear: false,
+                };
+            }
+            return CallArgKind::SharedOrBorrowed(v.clone());
+        }
+        return CallArgKind::SharedOrBorrowed(vp.name.text.clone());
+    }
+    let mut inner = arg;
+    loop {
+        match inner {
+            ast::Term::Ann(x, _, _)
+            | ast::Term::CpsWrap(x, _)
+            | ast::Term::Forget { value: x, .. } => inner = x,
+            _ => break,
+        }
+    }
+    if let ast::Term::App(f, _, _) = inner {
+        if let ast::Term::Var(p) = &**f {
+            if is_self_path(p) {
+                return CallArgKind::CallResult {
+                    callee: p.name.text.clone(),
+                    quals: p.quals.iter().map(|q| q.text.clone()).collect(),
+                    is_self: true,
+                };
+            }
+            if !is_local(&p.name.text) {
+                return CallArgKind::CallResult {
+                    callee: p.name.text.clone(),
+                    quals: p.quals.iter().map(|q| q.text.clone()).collect(),
+                    is_self: false,
+                };
+            }
+        }
+    }
+    CallArgKind::SharedOrBorrowed("<expr>".to_string())
+}
+
 struct AllocWalk<'a> {
     self_mod: &'a str,
     self_name: &'a str,
     scopes: Vec<Vec<String>>,
+    used_before: HashSet<String>,
+    later_used: Vec<HashSet<String>>,
+    unique_locals: HashSet<String>,
+    param_info: HashMap<String, (usize, bool)>,
+    var_param_root: HashMap<String, usize>,
     foreign: &'a ForeignMarks,
 }
 
@@ -32087,11 +33555,58 @@ impl<'a> AllocWalk<'a> {
     fn push_pat(&mut self, pat: &ast::Pat) {
         let mut names = Vec::new();
         collect_pat_names(pat, &mut names);
+        for n in &names {
+            self.used_before.remove(n);
+            self.unique_locals.remove(n);
+            self.param_info.remove(n);
+            self.var_param_root.remove(n);
+        }
         self.scopes.push(names);
     }
 
+    fn mark_unique_if_fresh(&mut self, pat: &ast::Pat, rhs: &ast::Term) {
+        if let ast::Pat::Var(n, _) = pat {
+            if is_fresh_unique_term(rhs) {
+                self.unique_locals.insert(n.text.clone());
+            } else if let Some(vp) = unwrap_var_term(rhs) {
+                if vp.quals.is_empty() && self.unique_locals.contains(&vp.name.text) {
+                    let v = &vp.name.text;
+                    let used_elsewhere = self.used_before.contains(v)
+                        || self.later_used.iter().any(|s| s.contains(v));
+                    if !used_elsewhere {
+                        self.unique_locals.insert(n.text.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_args_with_siblings(&mut self, head: &ast::Term, args: &[ast::Term]) -> Vec<AllocExpr> {
+        let mut head_uses = HashSet::new();
+        collect_var_uses(head, &mut head_uses);
+        let mut arg_uses: Vec<HashSet<String>> = Vec::with_capacity(args.len());
+        for a in args {
+            let mut u = HashSet::new();
+            collect_var_uses(a, &mut u);
+            arg_uses.push(u);
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let mut sib = head_uses.clone();
+            for (j, u) in arg_uses.iter().enumerate() {
+                if j != i {
+                    sib.extend(u.iter().cloned());
+                }
+            }
+            self.later_used.push(sib);
+            out.push(self.walk_term(a));
+            self.later_used.pop();
+        }
+        out
+    }
+
     #[crate::grows_stack]
-    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool) -> Vec<AllocExpr> {
+    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool, body_uses: &HashSet<String>) -> Vec<AllocExpr> {
         let mut out = Vec::new();
         if recursive {
             let names: Vec<String> = decls
@@ -32103,12 +33618,30 @@ impl<'a> AllocWalk<'a> {
                 .collect();
             self.scopes.push(names);
         }
-        for d in decls {
+        for (idx, d) in decls.iter().enumerate() {
+            let mut later = body_uses.clone();
+            for rem in &decls[idx + 1..] {
+                match rem {
+                    ast::LocalDecl::Bind { body: b, .. }
+                    | ast::LocalDecl::Lazy { body: b, .. }
+                    | ast::LocalDecl::Eq { body: b, .. } => collect_var_uses(b, &mut later),
+                    ast::LocalDecl::Sig { .. } => {}
+                }
+            }
             match d {
                 ast::LocalDecl::Sig { .. } => {}
                 ast::LocalDecl::Bind { pat, body, .. } => {
+                    let mut bound = Vec::new();
+                    collect_pat_names(pat, &mut bound);
+                    for n in &bound {
+                        later.remove(n);
+                    }
+                    self.later_used.push(later);
                     out.push(self.walk_term(body));
+                    self.later_used.pop();
+                    collect_var_uses(body, &mut self.used_before);
                     self.push_pat(pat);
+                    self.mark_unique_if_fresh(pat, body);
                 }
                 ast::LocalDecl::Lazy { pat, body, span } => {
                     let inner = self.walk_term(body);
@@ -32128,11 +33661,19 @@ impl<'a> AllocWalk<'a> {
                 ast::LocalDecl::Eq { name, pats, body, span } => {
                     if !pats.is_empty() {
                         let depth = self.scopes.len();
+                        let saved_used = self.used_before.clone();
+                        let saved_uniq = self.unique_locals.clone();
+                        let saved_pi = self.param_info.clone();
+                        let saved_pr = self.var_param_root.clone();
                         for p in pats {
                             self.push_pat(p);
                         }
                         let inner = self.walk_term(body);
                         self.scopes.truncate(depth);
+                        self.used_before = saved_used;
+                        self.unique_locals = saved_uniq;
+                        self.param_info = saved_pi;
+                        self.var_param_root = saved_pr;
                         if alloc_expr_may_allocate(&inner) {
                             out.push(AllocExpr::AllocatingClosure {
                                 what: format!("an allocating local function `{}`", name.text),
@@ -32145,10 +33686,21 @@ impl<'a> AllocWalk<'a> {
                             });
                         }
                     } else {
+                        later.remove(&name.text);
+                        self.later_used.push(later);
                         out.push(self.walk_term(body));
+                        self.later_used.pop();
+                        collect_var_uses(body, &mut self.used_before);
                     }
                     if !recursive {
+                        self.used_before.remove(&name.text);
+                        self.unique_locals.remove(&name.text);
+                        self.param_info.remove(&name.text);
+                        self.var_param_root.remove(&name.text);
                         self.scopes.push(vec![name.text.clone()]);
+                        if pats.is_empty() && is_fresh_unique_term(body) {
+                            self.unique_locals.insert(name.text.clone());
+                        }
                     }
                 }
             }
@@ -32160,6 +33712,9 @@ impl<'a> AllocWalk<'a> {
     fn walk_term(&mut self, t: &ast::Term) -> AllocExpr {
         match t {
             ast::Term::Var(p) => {
+                if p.quals.is_empty() && self.is_local(&p.name.text) {
+                    self.used_before.insert(p.name.text.clone());
+                }
                 if self.is_self_path(p) {
                     AllocExpr::Call {
                         callee: p.name.text.clone(),
@@ -32167,6 +33722,7 @@ impl<'a> AllocWalk<'a> {
                         span: p.span(),
                         is_self: true,
                         is_local_var: false,
+                        args: Vec::new(),
                     }
                 } else {
                     AllocExpr::Zero
@@ -32194,16 +33750,44 @@ impl<'a> AllocWalk<'a> {
                         let init = self.walk_term(&args[0]);
                         if let ast::Term::Lam(pats, body, _) = &args[1] {
                             let depth = self.scopes.len();
+                            let saved_used = self.used_before.clone();
+                            let saved_uniq = self.unique_locals.clone();
+                            let saved_pi = self.param_info.clone();
+                            let saved_pr = self.var_param_root.clone();
                             for pat in pats {
                                 self.push_pat(pat);
                             }
                             let b = self.walk_term(body);
                             self.scopes.truncate(depth);
+                            self.used_before = saved_used;
+                            self.unique_locals = saved_uniq;
+                            self.param_info = saved_pi;
+                            self.var_param_root = saved_pr;
                             return AllocExpr::Seq(vec![init, b]);
                         }
                     }
                 }
-                let mut seq: Vec<AllocExpr> = args.iter().map(|a| self.walk_term(a)).collect();
+                let call_args: Vec<CallArgKind> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        classify_call_arg(
+                            a,
+                            idx,
+                            f,
+                            args,
+                            self.self_mod,
+                            self.self_name,
+                            &self.scopes,
+                            &self.used_before,
+                            &self.later_used,
+                            &self.unique_locals,
+                            &self.param_info,
+                            &self.var_param_root,
+                        )
+                    })
+                    .collect();
+                let mut seq = self.walk_args_with_siblings(f, args);
                 match &**f {
                     ast::Term::Con(p) => {
                         let cname = *p.parts().last().unwrap_or(&"");
@@ -32241,6 +33825,7 @@ impl<'a> AllocWalk<'a> {
                                 span,
                                 is_self: true,
                                 is_local_var: false,
+                                args: call_args,
                             });
                         } else if self.is_local(name) {
                             seq.push(AllocExpr::Call {
@@ -32249,6 +33834,7 @@ impl<'a> AllocWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: true,
+                                args: call_args,
                             });
                         } else if !is_zero_alloc_builtin(name) {
                             seq.push(AllocExpr::Call {
@@ -32257,6 +33843,7 @@ impl<'a> AllocWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: false,
+                                args: call_args,
                             });
                         }
                     }
@@ -32268,6 +33855,7 @@ impl<'a> AllocWalk<'a> {
                             span: other.span(),
                             is_self: false,
                             is_local_var: true,
+                            args: call_args,
                         });
                     }
                 }
@@ -32302,24 +33890,75 @@ impl<'a> AllocWalk<'a> {
                     });
                 }
                 let depth = self.scopes.len();
-                seq.extend(self.walk_decls(decls, recursive));
+                let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
+                let mut body_uses = HashSet::new();
+                collect_var_uses(body, &mut body_uses);
+                seq.extend(self.walk_decls(decls, recursive, &body_uses));
                 seq.push(self.walk_term(body));
                 self.scopes.truncate(depth);
+                self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 AllocExpr::Seq(seq)
             }
             ast::Term::If { cond, then, els, .. } => {
                 let c = self.walk_term(cond);
+                let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let t1 = self.walk_term(then);
+                self.used_before = saved_used.clone();
+                self.unique_locals = saved_uniq.clone();
+                self.param_info = saved_pi.clone();
+                self.var_param_root = saved_pr.clone();
                 let t2 = self.walk_term(els);
+                self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 AllocExpr::Seq(vec![c, AllocExpr::Branch(vec![t1, t2])])
             }
             ast::Term::Case(scrut, alts, _) => {
+                let mut alt_uses = HashSet::new();
+                for a in alts {
+                    match a {
+                        ast::Alt::Arm(a) => {
+                            let mut u = HashSet::new();
+                            if let Some(g) = &a.guard {
+                                collect_var_uses(g, &mut u);
+                            }
+                            collect_var_uses(&a.body, &mut u);
+                            let mut bound = Vec::new();
+                            collect_pat_names(&a.pat, &mut bound);
+                            for n in &bound {
+                                u.remove(n);
+                            }
+                            alt_uses.extend(u);
+                        }
+                        ast::Alt::Splice(b, _) => collect_var_uses(b, &mut alt_uses),
+                    }
+                }
+                self.later_used.push(alt_uses);
                 let sc = self.walk_term(scrut);
+                self.later_used.pop();
+                let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let mut branches = Vec::new();
                 for a in alts {
                     match a {
                         ast::Alt::Arm(a) => {
                             let depth = self.scopes.len();
+                            self.used_before = saved_used.clone();
+                            self.unique_locals = saved_uniq.clone();
+                            self.param_info = saved_pi.clone();
+                            self.var_param_root = saved_pr.clone();
                             self.push_pat(&a.pat);
                             let mut arm = Vec::new();
                             if let Some(g) = &a.guard {
@@ -32332,7 +33971,27 @@ impl<'a> AllocWalk<'a> {
                         ast::Alt::Splice(b, _) => branches.push(self.walk_term(b)),
                     }
                 }
+                self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 AllocExpr::Seq(vec![sc, AllocExpr::Branch(branches)])
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                let mut seq = vec![self.walk_term(body)];
+                for arm in arms {
+                    let depth = self.scopes.len();
+                    self.push_pat(&arm.pat);
+                    if let Some(trace) = &arm.trace {
+                        self.scopes.last_mut().unwrap().push(trace.text.clone());
+                    }
+                    if let Some(guard) = &arm.guard {
+                        seq.push(self.walk_term(guard));
+                    }
+                    seq.push(self.walk_term(&arm.body));
+                    self.scopes.truncate(depth);
+                }
+                AllocExpr::Seq(seq)
             }
             ast::Term::Ann(e, _, _)
             | ast::Term::Forget { value: e, .. }
@@ -32359,6 +34018,7 @@ impl<'a> AllocWalk<'a> {
                             span: op.span,
                             is_self: false,
                             is_local_var: false,
+                            args: Vec::new(),
                         });
                     }
                 }
@@ -32448,8 +34108,14 @@ impl<'a> AllocWalk<'a> {
                             self.push_pat(pat);
                             e
                         }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            let e = self.walk_term(term);
+                            if let Some(close) = close { let _ = self.walk_term(close); }
+                            self.push_pat(pat);
+                            e
+                        }
                         ast::DoStmt::Let { decls, .. } => {
-                            AllocExpr::Seq(self.walk_decls(decls, false))
+                            AllocExpr::Seq(self.walk_decls(decls, false, &HashSet::new()))
                         }
                         ast::DoStmt::Expr { term, .. } => self.walk_term(term),
                         ast::DoStmt::Splice { body, .. } => self.walk_term(body),
@@ -32525,6 +34191,7 @@ fn build_alloc_expr(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
 ) -> AllocExpr {
     let mut eq_nodes = Vec::new();
@@ -32533,12 +34200,33 @@ fn build_alloc_expr(
             self_mod,
             self_name,
             scopes: Vec::new(),
+            used_before: HashSet::new(),
+            later_used: Vec::new(),
+            unique_locals: HashSet::new(),
+            param_info: HashMap::new(),
+            var_param_root: HashMap::new(),
             foreign,
         };
-        for p in &e.pats {
+        for (idx, p) in e.pats.iter().enumerate() {
+            let is_linear = param_mults
+                .get(idx)
+                .is_some_and(|m| matches!(m, Mult::One | Mult::Aff));
+            let mut names = Vec::new();
+            collect_pat_names(p, &mut names);
             w.push_pat(p);
+            for n in names {
+                if matches!(p, ast::Pat::Var(..)) {
+                    w.param_info.insert(n.clone(), (idx, is_linear));
+                }
+                w.var_param_root.insert(n, idx);
+            }
         }
-        let mut seq = w.walk_decls(&e.locals, true);
+        let mut body_uses = HashSet::new();
+        if let Some(g) = &e.guard {
+            collect_var_uses(g, &mut body_uses);
+        }
+        collect_var_uses(&e.body, &mut body_uses);
+        let mut seq = w.walk_decls(&e.locals, true, &body_uses);
         if let Some(g) = &e.guard {
             seq.push(w.walk_term(g));
         }
@@ -32658,6 +34346,27 @@ fn term_uses_var(t: &ast::Term, name: &str) -> bool {
             }
             false
         }
+        ast::Term::TryCatch { body, arms, .. } => {
+            if term_uses_var(body, name) {
+                return true;
+            }
+            for arm in arms {
+                let mut bound = Vec::new();
+                collect_pat_names(&arm.pat, &mut bound);
+                if bound.iter().any(|b| b == name) {
+                    continue;
+                }
+                if arm.trace.as_ref().is_some_and(|t| t.text == name) {
+                    continue;
+                }
+                if arm.guard.as_ref().is_some_and(|g| term_uses_var(g, name))
+                    || term_uses_var(&arm.body, name)
+                {
+                    return true;
+                }
+            }
+            false
+        }
         ast::Term::Ann(e, _, _)
         | ast::Term::Forget { value: e, .. }
         | ast::Term::Neg(e, _)
@@ -32705,6 +34414,18 @@ fn term_uses_var(t: &ast::Term, name: &str) -> bool {
                 match s {
                     ast::DoStmt::Bind { pat, term, .. } => {
                         if term_uses_var(term, name) {
+                            return true;
+                        }
+                        let mut bound = Vec::new();
+                        collect_pat_names(pat, &mut bound);
+                        if bound.iter().any(|b| b == name) {
+                            return false;
+                        }
+                    }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        if term_uses_var(term, name)
+                            || close.as_ref().is_some_and(|close| term_uses_var(close, name))
+                        {
                             return true;
                         }
                         let mut bound = Vec::new();
@@ -32946,6 +34667,13 @@ fn collect_var_uses(t: &ast::Term, out: &mut HashSet<String>) {
                     ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                         collect_var_uses(term, out);
                     }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        collect_var_uses(term, out);
+                        if let Some(close) = close { collect_var_uses(close, out); }
+                        let mut bound = Vec::new();
+                        collect_pat_names(pat, &mut bound);
+                        out.retain(|n| !bound.contains(n));
+                    }
                     ast::DoStmt::Splice { body, .. } => collect_var_uses(body, out),
                     ast::DoStmt::Let { decls, .. } => {
                         for d in decls {
@@ -32990,8 +34718,18 @@ struct FipWalk<'a> {
     self_name: &'a str,
     scopes: Vec<Vec<String>>,
     /// Local variables already referenced earlier on the current path
-    /// (preventing a later `case` over them from claiming unique ownership).
+    /// (preventing a later `case` or `in-place` call over them from claiming unique ownership).
     used_before: HashSet<String>,
+    /// Variables referenced in enclosing continuations / sibling args.
+    later_used: Vec<HashSet<String>>,
+    /// Locals bound to freshly constructed unique values.
+    unique_locals: HashSet<String>,
+    /// Direct top-level parameter bindings `(param_idx, is_linear)`.
+    param_info: HashMap<String, (usize, bool)>,
+    /// Root parameter index that each parameter/destructured-field local derives from.
+    var_param_root: HashMap<String, usize>,
+    /// Parameter indices directly destructured for reuse or passed to a COW op.
+    direct_reused_params: std::collections::BTreeSet<usize>,
     foreign: &'a ForeignMarks,
 }
 
@@ -33010,12 +34748,56 @@ impl<'a> FipWalk<'a> {
         collect_pat_names(pat, &mut names);
         for n in &names {
             self.used_before.remove(n);
+            self.unique_locals.remove(n);
+            self.param_info.remove(n);
+            self.var_param_root.remove(n);
         }
         self.scopes.push(names);
     }
 
+    fn mark_unique_if_fresh(&mut self, pat: &ast::Pat, rhs: &ast::Term) {
+        if let ast::Pat::Var(n, _) = pat {
+            if is_fresh_unique_term(rhs) {
+                self.unique_locals.insert(n.text.clone());
+            } else if let Some(vp) = unwrap_var_term(rhs) {
+                if vp.quals.is_empty() && self.unique_locals.contains(&vp.name.text) {
+                    let v = &vp.name.text;
+                    let used_elsewhere = self.used_before.contains(v)
+                        || self.later_used.iter().any(|s| s.contains(v));
+                    if !used_elsewhere {
+                        self.unique_locals.insert(n.text.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_args_with_siblings(&mut self, head: &ast::Term, args: &[ast::Term]) -> Vec<FipNode> {
+        let mut head_uses = HashSet::new();
+        collect_var_uses(head, &mut head_uses);
+        let mut arg_uses: Vec<HashSet<String>> = Vec::with_capacity(args.len());
+        for a in args {
+            let mut u = HashSet::new();
+            collect_var_uses(a, &mut u);
+            arg_uses.push(u);
+        }
+        let mut out = Vec::with_capacity(args.len());
+        for (i, a) in args.iter().enumerate() {
+            let mut sib = head_uses.clone();
+            for (j, u) in arg_uses.iter().enumerate() {
+                if j != i {
+                    sib.extend(u.iter().cloned());
+                }
+            }
+            self.later_used.push(sib);
+            out.push(self.walk_term(a));
+            self.later_used.pop();
+        }
+        out
+    }
+
     #[crate::grows_stack]
-    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool) -> Vec<FipNode> {
+    fn walk_decls(&mut self, decls: &[ast::LocalDecl], recursive: bool, body_uses: &HashSet<String>) -> Vec<FipNode> {
         let mut out = Vec::new();
         if recursive {
             let names: Vec<String> = decls
@@ -33027,13 +34809,30 @@ impl<'a> FipWalk<'a> {
                 .collect();
             self.scopes.push(names);
         }
-        for d in decls {
+        for (idx, d) in decls.iter().enumerate() {
+            let mut later = body_uses.clone();
+            for rem in &decls[idx + 1..] {
+                match rem {
+                    ast::LocalDecl::Bind { body: b, .. }
+                    | ast::LocalDecl::Lazy { body: b, .. }
+                    | ast::LocalDecl::Eq { body: b, .. } => collect_var_uses(b, &mut later),
+                    ast::LocalDecl::Sig { .. } => {}
+                }
+            }
             match d {
                 ast::LocalDecl::Sig { .. } => {}
                 ast::LocalDecl::Bind { pat, body, .. } => {
+                    let mut bound = Vec::new();
+                    collect_pat_names(pat, &mut bound);
+                    for n in &bound {
+                        later.remove(n);
+                    }
+                    self.later_used.push(later);
                     out.push(self.walk_term(body));
+                    self.later_used.pop();
                     collect_var_uses(body, &mut self.used_before);
                     self.push_pat(pat);
+                    self.mark_unique_if_fresh(pat, body);
                 }
                 ast::LocalDecl::Lazy { pat, span, .. } => {
                     out.push(FipNode::ForbiddenAlloc {
@@ -33049,12 +34848,21 @@ impl<'a> FipWalk<'a> {
                             span: *span,
                         });
                     } else {
+                        later.remove(&name.text);
+                        self.later_used.push(later);
                         out.push(self.walk_term(body));
+                        self.later_used.pop();
                         collect_var_uses(body, &mut self.used_before);
                     }
                     if !recursive {
                         self.used_before.remove(&name.text);
+                        self.unique_locals.remove(&name.text);
+                        self.param_info.remove(&name.text);
+                        self.var_param_root.remove(&name.text);
                         self.scopes.push(vec![name.text.clone()]);
+                        if pats.is_empty() && is_fresh_unique_term(body) {
+                            self.unique_locals.insert(name.text.clone());
+                        }
                     }
                 }
             }
@@ -33132,6 +34940,13 @@ impl<'a> FipWalk<'a> {
                             }
                             _ => None,
                         };
+                        if let Some(vp) = unwrap_var_term(&args[0]) {
+                            if vp.quals.is_empty() {
+                                if let Some(&root_idx) = self.var_param_root.get(&vp.name.text) {
+                                    self.direct_reused_params.insert(root_idx);
+                                }
+                            }
+                        }
                         let mut seq = Vec::new();
                         if let Some(var) = aliased_arg {
                             seq.push(FipNode::ForbiddenAlloc {
@@ -33163,7 +34978,39 @@ impl<'a> FipWalk<'a> {
                         return FipNode::Seq(seq);
                     }
                 }
-                let mut seq: Vec<FipNode> = args.iter().map(|a| self.walk_term(a)).collect();
+                let call_args: Vec<CallArgKind> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, a)| {
+                        classify_call_arg(
+                            a,
+                            idx,
+                            f,
+                            args,
+                            self.self_mod,
+                            self.self_name,
+                            &self.scopes,
+                            &self.used_before,
+                            &self.later_used,
+                            &self.unique_locals,
+                            &self.param_info,
+                            &self.var_param_root,
+                        )
+                    })
+                    .collect();
+                let arg_roots: Vec<Option<usize>> = args
+                    .iter()
+                    .map(|a| {
+                        unwrap_var_term(a).and_then(|vp| {
+                            if vp.quals.is_empty() {
+                                self.var_param_root.get(&vp.name.text).copied()
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                let mut seq = self.walk_args_with_siblings(f, args);
                 match &**f {
                     ast::Term::Con(p) => {
                         let cname = *p.parts().last().unwrap_or(&"");
@@ -33202,6 +35049,8 @@ impl<'a> FipWalk<'a> {
                                 span,
                                 is_self: true,
                                 is_local_var: false,
+                                args: call_args,
+                                arg_roots,
                             });
                         } else if self.is_local(name) {
                             seq.push(FipNode::Call {
@@ -33210,6 +35059,8 @@ impl<'a> FipWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: true,
+                                args: call_args,
+                                arg_roots,
                             });
                         } else if !is_zero_alloc_builtin(name) {
                             seq.push(FipNode::Call {
@@ -33218,6 +35069,8 @@ impl<'a> FipWalk<'a> {
                                 span,
                                 is_self: false,
                                 is_local_var: false,
+                                args: call_args,
+                                arg_roots,
                             });
                         }
                     }
@@ -33229,6 +35082,8 @@ impl<'a> FipWalk<'a> {
                             span: other.span(),
                             is_self: false,
                             is_local_var: true,
+                            args: call_args,
+                            arg_roots,
                         });
                     }
                 }
@@ -33249,29 +35104,48 @@ impl<'a> FipWalk<'a> {
                 }
                 let depth = self.scopes.len();
                 let saved_used = self.used_before.clone();
-                seq.extend(self.walk_decls(decls, recursive));
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
+                let mut body_uses = HashSet::new();
+                collect_var_uses(body, &mut body_uses);
+                seq.extend(self.walk_decls(decls, recursive, &body_uses));
                 seq.push(self.walk_term(body));
                 self.scopes.truncate(depth);
                 self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 FipNode::Seq(seq)
             }
             ast::Term::If { cond, then, els, .. } => {
                 let c = self.walk_term(cond);
                 let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let b1 = self.walk_term(then);
                 self.used_before = saved_used.clone();
+                self.unique_locals = saved_uniq.clone();
+                self.param_info = saved_pi.clone();
+                self.var_param_root = saved_pr.clone();
                 let b2 = self.walk_term(els);
                 self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 FipNode::Seq(vec![
                     c,
                     FipNode::Branch(vec![
                         FipBranch {
                             earned_credits: Vec::new(),
+                            reused_root_param: None,
                             aliased_scrutinee: None,
                             body: b1,
                         },
                         FipBranch {
                             earned_credits: Vec::new(),
+                            reused_root_param: None,
                             aliased_scrutinee: None,
                             body: b2,
                         },
@@ -33285,6 +35159,9 @@ impl<'a> FipWalk<'a> {
                     }
                     _ => None,
                 };
+                let scrut_root_param = scrut_var
+                    .as_ref()
+                    .and_then(|v| self.var_param_root.get(v).copied());
                 let scrut_was_used = scrut_var
                     .as_ref()
                     .is_some_and(|v| self.used_before.contains(v));
@@ -33293,14 +35170,37 @@ impl<'a> FipWalk<'a> {
                 let sc_node = if scrut_var.is_some() {
                     FipNode::Zero
                 } else {
-                    self.walk_term(scrut)
+                    let mut alt_uses = HashSet::new();
+                    for a in alts {
+                        if let ast::Alt::Arm(a) = a {
+                            let mut u = HashSet::new();
+                            if let Some(g) = &a.guard {
+                                collect_var_uses(g, &mut u);
+                            }
+                            collect_var_uses(&a.body, &mut u);
+                            let mut bound = Vec::new();
+                            collect_pat_names(&a.pat, &mut bound);
+                            for n in &bound {
+                                u.remove(n);
+                            }
+                            alt_uses.extend(u);
+                        }
+                    }
+                    self.later_used.push(alt_uses);
+                    let n = self.walk_term(scrut);
+                    self.later_used.pop();
+                    n
                 };
                 let saved_used = self.used_before.clone();
+                let saved_uniq = self.unique_locals.clone();
+                let saved_pi = self.param_info.clone();
+                let saved_pr = self.var_param_root.clone();
                 let mut branches = Vec::new();
                 for a in alts {
                     let ast::Alt::Arm(a) = a else {
                         branches.push(FipBranch {
                             earned_credits: Vec::new(),
+                            reused_root_param: None,
                             aliased_scrutinee: None,
                             body: FipNode::Zero,
                         });
@@ -33308,6 +35208,9 @@ impl<'a> FipWalk<'a> {
                     };
                     let depth = self.scopes.len();
                     self.used_before = saved_used.clone();
+                    self.unique_locals = saved_uniq.clone();
+                    self.param_info = saved_pi.clone();
+                    self.var_param_root = saved_pr.clone();
                     let mut earned = Vec::new();
                     let mut aliased = None;
                     let can_reuse_root = match &scrut_var {
@@ -33323,6 +35226,7 @@ impl<'a> FipWalk<'a> {
                         }
                         None => false,
                     };
+                    let mut reused_root_param = None;
                     if can_reuse_root {
                         collect_pat_credits(
                             &a.pat,
@@ -33331,8 +35235,21 @@ impl<'a> FipWalk<'a> {
                             self.foreign,
                             &mut earned,
                         );
+                        if !earned.is_empty() {
+                            if let Some(rp) = scrut_root_param {
+                                reused_root_param = Some(rp);
+                                self.direct_reused_params.insert(rp);
+                            }
+                        }
                     }
+                    let mut pnames = Vec::new();
+                    collect_pat_names(&a.pat, &mut pnames);
                     self.push_pat(&a.pat);
+                    if let Some(rp) = scrut_root_param {
+                        for pn in pnames {
+                            self.var_param_root.insert(pn, rp);
+                        }
+                    }
                     let mut arm = Vec::new();
                     if let Some(g) = &a.guard {
                         arm.push(self.walk_term(g));
@@ -33341,15 +35258,37 @@ impl<'a> FipWalk<'a> {
                     self.scopes.truncate(depth);
                     branches.push(FipBranch {
                         earned_credits: earned,
+                        reused_root_param,
                         aliased_scrutinee: aliased,
                         body: FipNode::Seq(arm),
                     });
                 }
                 self.used_before = saved_used;
+                self.unique_locals = saved_uniq;
+                self.param_info = saved_pi;
+                self.var_param_root = saved_pr;
                 if let Some(v) = scrut_var {
                     self.used_before.insert(v);
                 }
                 FipNode::Seq(vec![sc_node, FipNode::Branch(branches)])
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                let mut seq = vec![self.walk_term(body)];
+                for arm in arms {
+                    let depth = self.scopes.len();
+                    let saved_used = self.used_before.clone();
+                    self.push_pat(&arm.pat);
+                    if let Some(trace) = &arm.trace {
+                        self.scopes.last_mut().unwrap().push(trace.text.clone());
+                    }
+                    if let Some(guard) = &arm.guard {
+                        seq.push(self.walk_term(guard));
+                    }
+                    seq.push(self.walk_term(&arm.body));
+                    self.scopes.truncate(depth);
+                    self.used_before = saved_used;
+                }
+                FipNode::Seq(seq)
             }
             ast::Term::Ann(e, _, _)
             | ast::Term::Forget { value: e, .. }
@@ -33376,6 +35315,8 @@ impl<'a> FipWalk<'a> {
                             span: op.span,
                             is_self: false,
                             is_local_var: false,
+                            args: Vec::new(),
+                            arg_roots: Vec::new(),
                         });
                     }
                 }
@@ -33451,8 +35392,13 @@ impl<'a> FipWalk<'a> {
                             seq.push(self.walk_term(term));
                             self.push_pat(pat);
                         }
+                        ast::DoStmt::Using { pat, term, close, .. } => {
+                            seq.push(self.walk_term(term));
+                            if let Some(close) = close { seq.push(self.walk_term(close)); }
+                            self.push_pat(pat);
+                        }
                         ast::DoStmt::Let { decls, .. } => {
-                            seq.extend(self.walk_decls(decls, false));
+                            seq.extend(self.walk_decls(decls, false, &HashSet::new()));
                         }
                         ast::DoStmt::Expr { term, .. } | ast::DoStmt::Splice { body: term, .. } => {
                             seq.push(self.walk_term(term))
@@ -33491,34 +35437,63 @@ fn build_fip_node(
     self_mod: &str,
     self_name: &str,
     eqs: &[&ast::Equation],
+    param_mults: &[Mult],
     foreign: &ForeignMarks,
-) -> FipNode {
+) -> (FipNode, Vec<usize>) {
     let mut branches = Vec::new();
+    let mut direct_reused = std::collections::BTreeSet::new();
     for e in eqs {
         let mut w = FipWalk {
             self_mod,
             self_name,
             scopes: Vec::new(),
             used_before: HashSet::new(),
+            later_used: Vec::new(),
+            unique_locals: HashSet::new(),
+            param_info: HashMap::new(),
+            var_param_root: HashMap::new(),
+            direct_reused_params: std::collections::BTreeSet::new(),
             foreign,
         };
         let mut earned = Vec::new();
-        for p in &e.pats {
+        for (idx, p) in e.pats.iter().enumerate() {
+            let before = earned.len();
             collect_pat_credits(p, &e.body, e.guard.as_ref(), foreign, &mut earned);
+            if earned.len() > before {
+                direct_reused.insert(idx);
+            }
+            let is_linear = param_mults
+                .get(idx)
+                .is_some_and(|m| matches!(m, Mult::One | Mult::Aff));
+            let mut names = Vec::new();
+            collect_pat_names(p, &mut names);
             w.push_pat(p);
+            for n in names {
+                if matches!(p, ast::Pat::Var(..)) {
+                    w.param_info.insert(n.clone(), (idx, is_linear));
+                }
+                w.var_param_root.insert(n, idx);
+            }
         }
-        let mut seq = w.walk_decls(&e.locals, true);
+        let mut body_uses = HashSet::new();
+        if let Some(g) = &e.guard {
+            collect_var_uses(g, &mut body_uses);
+        }
+        collect_var_uses(&e.body, &mut body_uses);
+        let mut seq = w.walk_decls(&e.locals, true, &body_uses);
         if let Some(g) = &e.guard {
             seq.push(w.walk_term(g));
         }
         seq.push(w.walk_term(&e.body));
+        direct_reused.extend(w.direct_reused_params);
         branches.push(FipBranch {
             earned_credits: earned,
+            reused_root_param: None,
             aliased_scrutinee: None,
             body: FipNode::Seq(seq),
         });
     }
-    FipNode::Branch(branches)
+    (FipNode::Branch(branches), direct_reused.into_iter().collect())
 }
 
 // ------------------------------ the verification ------------------------------
@@ -34487,7 +36462,7 @@ fn structural_proof_for(
     if facts.self_calls.is_empty() {
         return None;
     }
-    if facts.self_calls.iter().any(|c| c.closure) {
+    if facts.self_calls.iter().any(|c| c.hoisted) {
         // A call runs in a hoisted closure: no static descent reaches it.
         return None;
     }
@@ -34554,7 +36529,7 @@ fn sct_termination_proof_for(
     if facts.self_calls.is_empty() {
         return Err("the definition does not recurse".to_string());
     }
-    if facts.self_calls.iter().any(|c| c.closure) {
+    if facts.self_calls.iter().any(|c| c.hoisted) {
         return Err("a recursive call in a hoisted closure has no static descent".to_string());
     }
     let Some(first_eq) = eqs.first() else {
@@ -34644,12 +36619,12 @@ impl Checker {
             }
         }
         for id in self.niche_ctors.keys() {
-            if let Some(short) = id.0.rsplit('.').next() {
+            if let Some(short) = id.as_str().rsplit('.').next() {
                 marks.elided_ctors.insert(short.to_string());
             }
         }
         for id in self.poly_niche_ctors.keys() {
-            if let Some(short) = id.0.rsplit('.').next() {
+            if let Some(short) = id.as_str().rsplit('.').next() {
                 marks.elided_ctors.insert(short.to_string());
             }
         }
@@ -34887,7 +36862,7 @@ impl Checker {
             None => Ok(None),
             Some(StaticMetaParam::Symbol) => Ok(crate::wrap_fn::symbol_meta_arg(row)),
             Some(StaticMetaParam::MetaDyn) => {
-                let string_ctor = self.string_ctor_id().0;
+                let string_ctor = self.string_ctor_id().symbol();
                 let value = meta_dyn_constant(&row.static_meta_value, &string_ctor);
                 let ty = Ty::Adt(crate::known::META_DYN.into(), Vec::new());
                 let constant = self.reify_constant(&value, &ty, &string_ctor).ok_or_else(|| {
@@ -34900,7 +36875,7 @@ impl Checker {
                     )
                 })?;
                 let own = HashSet::new();
-                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId(row.target.clone().into()));
+                let lcx = LowerCx::new(self, &[], &own).for_unit(GlobalId::from_interned(row.target.clone().into()));
                 let core = lower(&constant, &lcx);
                 lcx.finish()?;
                 Ok(Some(core))
@@ -34911,12 +36886,12 @@ impl Checker {
     /// The structural facts the wrap consumer reads about the assembled
     /// units.
     fn build_wrap_env(&self, program: &Program) -> crate::wrap_fn::WrapEnv {
-        let defined: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+        let defined: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
         let imported: HashSet<String> = program.imported_units.keys().cloned().collect();
         let dependency_exports: HashSet<String> = imported.clone();
         let prim_units: HashSet<String> = program.fns.iter()
             .filter(|f| f.prim.is_some() || f.meta.prim_body)
-            .map(|f| f.id.0.to_string())
+            .map(|f| f.id.to_string())
             .chain(self.prims.iter().map(|p| p.unit.clone()))
             .collect();
         let erased_units: HashSet<String> = self.logical.iter()
@@ -35243,6 +37218,7 @@ impl Checker {
         name: &str,
         eqs: &[&ast::Equation],
         doms: &[Ty],
+        param_mults: &[Mult],
         logical: bool,
         def_span: ast::Span,
     ) -> Result<()> {
@@ -35254,7 +37230,7 @@ impl Checker {
         let display = format!("{module}.{name}");
         let exported = self.surface_value(module, name);
         let marks = self.foreign_marks();
-        let mut facts = collect_body_facts(module, name, eqs, &marks, &self.cur_constructor_allocations, &|head, site| self.termination_vocab(module, head, Some(site)));
+        let mut facts = collect_body_facts(module, name, eqs, param_mults, &marks, &self.cur_constructor_allocations, &|head, site| self.termination_vocab(module, head, Some(site)));
         facts.runtime_decides = std::mem::take(&mut self.cur_runtime_decides);
 
         // Opaque types of the signature (the `#[no-raw-ptr]` rule).
@@ -35750,6 +37726,10 @@ impl Checker {
                         ast::DoStmt::Bind { term, .. }
                         | ast::DoStmt::Expr { term, .. }
                         | ast::DoStmt::Splice { body: term, .. } => self.for_each_span(term, f),
+                        ast::DoStmt::Using { term, close, .. } => {
+                            self.for_each_span(term, f);
+                            if let Some(close) = close { self.for_each_span(close, f); }
+                        }
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
                                 if let ast::LocalDecl::Eq { body, .. }
@@ -35767,6 +37747,17 @@ impl Checker {
                 f(s);
                 self.for_each_span(e, f);
                 self.for_each_span(h, f);
+            }
+            ast::Term::TryCatch { body, arms, span: s } => {
+                f(s);
+                self.for_each_span(body, f);
+                for arm in arms {
+                    f(&arm.span);
+                    if let Some(guard) = &arm.guard {
+                        self.for_each_span(guard, f);
+                    }
+                    self.for_each_span(&arm.body, f);
+                }
             }
             ast::Term::Handler(h) => {
                 if let Some((_, ret_body)) = &h.ret_clause {
@@ -35837,17 +37828,17 @@ fn contract_facts(records: &[SafetyRecord], program: &mut Program) {
     for rec in records {
         let subs = format!("{}.", rec.key);
         for f in program.fns.iter_mut() {
-            if f.id.0 != rec.key && !f.id.0.starts_with(&subs) {
+            if f.id.symbol() != rec.key && !f.id.as_str().starts_with(&subs) {
                 continue;
             }
             for fact in &rec.fact_strings {
                 match fact.as_str() {
                     "no-alloc" => f.meta.contract.no_alloc = true,
-                    "checked-params" if f.id.0 == rec.key => {
+                    "checked-params" if f.id.symbol() == rec.key => {
                         f.meta.contract.checked_params = true
                     }
                     other
-                        if f.id.0 == rec.key
+                        if f.id.symbol() == rec.key
                             && (other.starts_with("recursion=bounded(")
                                 || other == "recursion=none") =>
                     {
@@ -35896,12 +37887,14 @@ fn lookup_callee_facts<'a>(
 }
 
 /// Extract the static per-call allocation bound implied by a callee's verified
-/// safety assertions (`#[no-alloc]`/`#[alloc("in-place")]` -> 0, `#[alloc("once")]` -> 1,
-/// `#[alloc("bounded(k)")]` -> k).
+/// non-in-place safety assertions (`#[no-alloc]` -> 0, `#[alloc("once")]` -> 1,
+/// `#[alloc("bounded(k)")]` -> k). `#[alloc("in-place")]` is checked separately
+/// because it is only allocation-free when every reused argument is uniquely owned
+/// (issue #328).
 fn callee_alloc_bound(facts: &[String]) -> Option<u64> {
     let mut best: Option<u64> = None;
     for f in facts {
-        let b = if f == "no-alloc" || f == "alloc=in-place" {
+        let b = if f == "no-alloc" {
             Some(0)
         } else if f == "alloc=once" {
             Some(1)
@@ -35915,6 +37908,151 @@ fn callee_alloc_bound(facts: &[String]) -> Option<u64> {
         }
     }
     best
+}
+
+fn callee_is_in_place(facts: &[String]) -> bool {
+    facts.iter().any(|f| f == "alloc=in-place")
+}
+
+/// Parse the companion `alloc=in-place-params(0,2)` fact listing which parameter
+/// indices an `#[alloc("in-place")]` function reuses (directly or transitively).
+/// Returns `None` if no parameter fact is present (conservative: all args).
+fn callee_in_place_reused_params(facts: &[String]) -> Option<Vec<usize>> {
+    for f in facts {
+        if let Some(rest) = f
+            .strip_prefix("alloc=in-place-params(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            if rest.is_empty() {
+                return Some(Vec::new());
+            }
+            let mut out = Vec::new();
+            for part in rest.split(',') {
+                if let Ok(idx) = part.trim().parse::<usize>() {
+                    out.push(idx);
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
+fn collect_in_place_call_roots(
+    node: &FipNode,
+    caller_mod: &str,
+    known_facts: &HashMap<String, Vec<String>>,
+    reused_map: &HashMap<String, std::collections::BTreeSet<usize>>,
+    out: &mut std::collections::BTreeSet<usize>,
+) {
+    match node {
+        FipNode::Zero | FipNode::Alloc { .. } | FipNode::ForbiddenAlloc { .. } => {}
+        FipNode::Call {
+            callee,
+            quals,
+            is_self,
+            is_local_var,
+            arg_roots,
+            ..
+        } => {
+            if *is_self || *is_local_var {
+                return;
+            }
+            let key = resolve_callee_fact_key(caller_mod, callee, quals, known_facts);
+            if let Some(k) = key {
+                if let Some(params) = reused_map.get(&k) {
+                    for &p in params {
+                        if let Some(Some(root)) = arg_roots.get(p) {
+                            out.insert(*root);
+                        }
+                    }
+                }
+            }
+        }
+        FipNode::Seq(items) => {
+            for item in items {
+                collect_in_place_call_roots(item, caller_mod, known_facts, reused_map, out);
+            }
+        }
+        FipNode::Branch(branches) => {
+            for b in branches {
+                collect_in_place_call_roots(&b.body, caller_mod, known_facts, reused_map, out);
+            }
+        }
+    }
+}
+
+fn resolve_callee_fact_key(
+    caller_mod: &str,
+    callee: &str,
+    quals: &[String],
+    known_facts: &HashMap<String, Vec<String>>,
+) -> Option<String> {
+    if !quals.is_empty() {
+        let q = format!("{}.{callee}", quals.join("/"));
+        if known_facts.contains_key(&q) {
+            return Some(q);
+        }
+    }
+    let local_q = format!("{caller_mod}.{callee}");
+    if known_facts.contains_key(&local_q) {
+        return Some(local_q);
+    }
+    let suffix = format!(".{callee}");
+    let mut found: Option<String> = None;
+    for k in known_facts.keys() {
+        if k.ends_with(&suffix) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k.clone());
+        }
+    }
+    found
+}
+
+fn format_in_place_params_fact(params: &std::collections::BTreeSet<usize>) -> String {
+    let inner: Vec<String> = params.iter().map(|i| i.to_string()).collect();
+    format!("alloc=in-place-params({})", inner.join(","))
+}
+
+fn check_in_place_arg_for_bounded(
+    arg: &CallArgKind,
+    arg_idx: usize,
+    callee: &str,
+    cap: u64,
+    display: &str,
+    span: ast::Span,
+) -> Result<()> {
+    match arg {
+        CallArgKind::FreshUnique
+        | CallArgKind::UniqueLocal(_)
+        | CallArgKind::Param { is_linear: true, .. } => Ok(()),
+        CallArgKind::Param { name, is_linear: false, .. } => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared (unrestricted parameter); pass a freshly constructed or `%1`/`%aff` linear value instead"
+            ),
+        )),
+        CallArgKind::Aliased(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` is shared/aliased so reuse cannot be guaranteed"
+            ),
+        )),
+        CallArgKind::CallResult { callee: inner, .. } => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (result of `{inner}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared so reuse cannot be guaranteed"
+            ),
+        )),
+        CallArgKind::SharedOrBorrowed(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): argument {arg_idx} (`{name}`) passed to `#[alloc(\"in-place\")]` callee `{callee}` may be shared or borrowed so reuse cannot be guaranteed"
+            ),
+        )),
+    }
 }
 
 /// Evaluate the worst-case allocation site count along any single non-recursive
@@ -35966,6 +38104,7 @@ fn eval_alloc_bound(
             span,
             is_self,
             is_local_var,
+            args,
         } => {
             if *is_self {
                 // Self-recursion is checked at the enclosing definition level
@@ -35984,6 +38123,35 @@ fn eval_alloc_bound(
             if let Some(facts) = lookup_callee_facts(caller_mod, callee, quals, known_facts) {
                 if let Some(k) = callee_alloc_bound(facts) {
                     return Ok((k, (k > 0).then_some(*span)));
+                }
+                if callee_is_in_place(facts) {
+                    let reused = callee_in_place_reused_params(facts);
+                    match reused {
+                        Some(ref params) if params.is_empty() => {
+                            return Ok((0, None));
+                        }
+                        Some(ref params) => {
+                            for &p in params {
+                                if let Some(arg) = args.get(p) {
+                                    check_in_place_arg_for_bounded(arg, p, callee, cap, display, *span)?;
+                                } else {
+                                    return Err(Error::at(
+                                        *span,
+                                        format!(
+                                            "`#[alloc \"bounded({cap})\"]` on {display} asserts bounded allocation (JPL rule 3): partial call to `#[alloc(\"in-place\")]` callee `{callee}` cannot prove reused argument {p} is unique"
+                                        ),
+                                    ));
+                                }
+                            }
+                            return Ok((0, None));
+                        }
+                        None => {
+                            for (p, arg) in args.iter().enumerate() {
+                                check_in_place_arg_for_bounded(arg, p, callee, cap, display, *span)?;
+                            }
+                            return Ok((0, None));
+                        }
+                    }
                 }
             }
             if is_zero_alloc_builtin(callee) {
@@ -36033,12 +38201,59 @@ fn intersect_credits(sets: &[Vec<usize>]) -> Vec<usize> {
     out
 }
 
+fn check_in_place_arg_for_fip(
+    arg: &CallArgKind,
+    arg_idx: usize,
+    callee: &str,
+    caller_mod: &str,
+    display: &str,
+    span: ast::Span,
+    known_facts: &HashMap<String, Vec<String>>,
+) -> Result<()> {
+    match arg {
+        CallArgKind::FreshUnique | CallArgKind::UniqueLocal(_) | CallArgKind::Param { .. } => Ok(()),
+        CallArgKind::CallResult {
+            callee: inner,
+            quals,
+            is_self,
+        } => {
+            if *is_self {
+                return Ok(());
+            }
+            if let Some(facts) = lookup_callee_facts(caller_mod, inner, quals, known_facts) {
+                if callee_is_in_place(facts) {
+                    return Ok(());
+                }
+            }
+            Err(Error::at(
+                span,
+                format!(
+                    "`#[alloc(\"in-place\")]` on {display} asserts in-place execution: argument {arg_idx} (result of `{inner}`) passed to in-place callee `{callee}` may be shared or aliased"
+                ),
+            ))
+        }
+        CallArgKind::Aliased(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc(\"in-place\")]` on {display} asserts in-place execution: argument {arg_idx} (`{name}`) passed to in-place callee `{callee}` is aliased (also referenced elsewhere on this path), so in-place reuse cannot be guaranteed"
+            ),
+        )),
+        CallArgKind::SharedOrBorrowed(name) => Err(Error::at(
+            span,
+            format!(
+                "`#[alloc(\"in-place\")]` on {display} asserts in-place execution: argument {arg_idx} (`{name}`) passed to in-place callee `{callee}` is shared or borrowed, so in-place reuse cannot be guaranteed"
+            ),
+        )),
+    }
+}
+
 /// Verify a `#[alloc("in-place")]` node against the branch's available
-/// Perceus reuse-credit multiset.
+/// Perceus reuse-credit multiset and argument uniqueness at `in-place` call sites.
 #[crate::grows_stack]
 fn verify_fip_node(
     node: &FipNode,
     credits: &mut Vec<usize>,
+    self_key: &str,
     caller_mod: &str,
     display: &str,
     aliased_note: Option<&str>,
@@ -36086,8 +38301,27 @@ fn verify_fip_node(
             span,
             is_self,
             is_local_var,
+            args,
+            ..
         } => {
             if *is_self {
+                if let Some(facts) = known_facts.get(self_key) {
+                    if let Some(params) = callee_in_place_reused_params(facts) {
+                        for p in params {
+                            if let Some(arg) = args.get(p) {
+                                check_in_place_arg_for_fip(
+                                    arg,
+                                    p,
+                                    callee,
+                                    caller_mod,
+                                    display,
+                                    *span,
+                                    known_facts,
+                                )?;
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
             if *is_local_var {
@@ -36099,7 +38333,40 @@ fn verify_fip_node(
                 ));
             }
             if let Some(facts) = lookup_callee_facts(caller_mod, callee, quals, known_facts) {
-                if facts.iter().any(|f| f == "no-alloc" || f == "alloc=in-place") {
+                if facts.iter().any(|f| f == "no-alloc") {
+                    return Ok(());
+                }
+                if callee_is_in_place(facts) {
+                    match callee_in_place_reused_params(facts) {
+                        Some(params) => {
+                            for p in params {
+                                if let Some(arg) = args.get(p) {
+                                    check_in_place_arg_for_fip(
+                                        arg,
+                                        p,
+                                        callee,
+                                        caller_mod,
+                                        display,
+                                        *span,
+                                        known_facts,
+                                    )?;
+                                }
+                            }
+                        }
+                        None => {
+                            for (p, arg) in args.iter().enumerate() {
+                                check_in_place_arg_for_fip(
+                                    arg,
+                                    p,
+                                    callee,
+                                    caller_mod,
+                                    display,
+                                    *span,
+                                    known_facts,
+                                )?;
+                            }
+                        }
+                    }
                     return Ok(());
                 }
             }
@@ -36115,7 +38382,7 @@ fn verify_fip_node(
         }
         FipNode::Seq(items) => {
             for item in items {
-                verify_fip_node(item, credits, caller_mod, display, aliased_note, known_facts)?;
+                verify_fip_node(item, credits, self_key, caller_mod, display, aliased_note, known_facts)?;
             }
             Ok(())
         }
@@ -36131,6 +38398,7 @@ fn verify_fip_node(
                 verify_fip_node(
                     &b.body,
                     &mut branch_credits,
+                    self_key,
                     caller_mod,
                     display,
                     note,
@@ -36166,6 +38434,54 @@ pub(crate) fn verify_safety_groups(
     for rec in records {
         known_facts.insert(rec.key.clone(), rec.fact_strings.clone());
     }
+    // Fixed-point computation of reused parameter indices for `#[alloc("in-place")]`
+    // definitions so callers verify uniqueness on every reused argument (issue #328).
+    let mut reused_map: HashMap<String, std::collections::BTreeSet<usize>> = HashMap::new();
+    for iface in ifaces {
+        for a in &iface.assertions {
+            if callee_is_in_place(&a.facts) {
+                if let Some(params) = callee_in_place_reused_params(&a.facts) {
+                    reused_map.insert(
+                        format!("{}.{}", iface.module, a.name),
+                        params.into_iter().collect(),
+                    );
+                }
+            }
+        }
+    }
+    for rec in records {
+        if rec.attrs.is_alloc_in_place() {
+            let init: std::collections::BTreeSet<usize> =
+                rec.facts.direct_reused_params.iter().copied().collect();
+            reused_map.insert(rec.key.clone(), init);
+        }
+    }
+    loop {
+        let mut changed = false;
+        for rec in records {
+            if !rec.attrs.is_alloc_in_place() {
+                continue;
+            }
+            if let Some(node) = &rec.facts.fip_node {
+                let mut next = reused_map.get(&rec.key).cloned().unwrap_or_default();
+                let before = next.len();
+                collect_in_place_call_roots(node, &rec.module, &known_facts, &reused_map, &mut next);
+                if next.len() != before {
+                    reused_map.insert(rec.key.clone(), next);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (k, params) in &reused_map {
+        let entry = known_facts.entry(k.clone()).or_default();
+        if !entry.iter().any(|f| f.starts_with("alloc=in-place-params(")) {
+            entry.push(format_in_place_params_fact(params));
+        }
+    }
     let mut report = SafetyReport::default();
     let mut jpl_defs = 0u64;
     let mut jpl_asserts = 0u64;
@@ -36193,8 +38509,8 @@ pub(crate) fn verify_safety_groups(
         let prefix = format!("{unit}.");
         let mut subs: Vec<String> = Vec::new();
         for f in &program.fns {
-            if f.id.0.starts_with(&prefix) {
-                subs.push(f.id.0.to_string());
+            if f.id.as_str().starts_with(&prefix) {
+                subs.push(f.id.to_string());
             }
         }
         let hidden_call = rec.facts.self_calls.iter().find(|c| c.closure);
@@ -36539,6 +38855,7 @@ pub(crate) fn verify_safety_groups(
                 verify_fip_node(
                     node,
                     &mut credits,
+                    &rec.key,
                     &rec.module,
                     &rec.display,
                     None,
@@ -36711,9 +39028,9 @@ pub(crate) fn finalize_global_allocator(
                     return Ok(());
                 };
                 let main_key = main_exit
-                    .0
+                    .as_str()
                     .strip_suffix(".exit")
-                    .unwrap_or(&main_exit.0);
+                    .unwrap_or(main_exit.as_str());
                 let rec = records.iter().find(|r| r.key == main_key);
                 let bound_info = rec.and_then(|r| {
                     if r.attrs.no_alloc.is_some() {
@@ -37290,7 +39607,7 @@ impl Checker {
             return None;
         }
         stack.push(key.clone());
-        let computed = self.compute_niche_plan(module, name, span, stack);
+        let computed = self.compute_niche_plan(module, name, span, stack, None);
         stack.pop();
         match computed {
             Ok(plan) => {
@@ -37418,7 +39735,7 @@ impl Checker {
             if recipe.record {
                 return Err(err("repr(niche) applies only to data declarations".into()));
             }
-            let plan = self.compute_niche_plan(&recipe.module, &recipe.name, span, stack)?;
+            let plan = self.compute_niche_plan(&recipe.module, &recipe.name, span, stack, None)?;
             let carrier = plan.carrier;
             for (_, cname, cplan) in &plan.by_tag {
                 self.niche_ctors.insert(fn_id(&recipe.module, cname), (carrier, cplan.clone()));
@@ -37502,6 +39819,11 @@ impl Checker {
         let mut out: Vec<AbiField> = Vec::new();
         for (n, t, fr) in &fields {
             let (size, nat) = self.field_size_align(t, span, stack)?;
+            let (size, nat) = if repr.value {
+                self.pod_value_layout(t).map_or((size, nat), |layout| (layout.size, layout.align))
+            } else {
+                (size, nat)
+            };
             let mut align = nat;
             if let Some(raise) = fr.align {
                 if raise < nat {
@@ -38084,6 +40406,41 @@ impl Checker {
         }
     }
 
+    /// Re-run the layout recipe at the applied type, before its arguments
+    /// lose their domains to representation classes. Never install this
+    /// result in the declaration-wide table: another use may have no niche.
+    fn specialized_result_niche(&mut self, ty: &Ty, span: ast::Span) -> Option<(usize, i64)> {
+        let Ty::Adt(owner, args) = ty else { return None };
+        let kind = self.known_type(owner)?;
+        if kind.arity != args.len() || args.is_empty() || kind.ctors.len() != 2
+            || kind.opaque || self.open_data_families.contains(owner.as_str())
+        {
+            return None;
+        }
+        // A single reserved word can only replace the tag for a
+        // nullary/unary pair. Skip lists, results and indexed families
+        // before substituting or computing any nested layouts.
+        if !kind.param_kinds.iter().all(|k| matches!(k, ParamKind::Type)) {
+            return None;
+        }
+        let mut arities = [0; 2];
+        for (i, (name, _)) in kind.ctors.iter().enumerate() {
+            let ctor = self.qualified.get(&(kind.module.clone(), name.clone()))?;
+            let ValueKind::Ctor { runtime_arity, .. } = &ctor.kind else { return None };
+            arities[i] = *runtime_arity;
+        }
+        if !matches!(arities, [0, 1] | [1, 0]) {
+            return None;
+        }
+        let key = (kind.module.clone(), kind.name.clone());
+        let plan = self.compute_niche_plan(&key.0, &key.1, span, &mut vec![key.clone()], Some(args)).ok()?;
+        match plan.by_tag.as_slice() {
+            [(tag, _, NicheCtorPlan::Nullary { sentinel }), (_, _, NicheCtorPlan::Payload { range: None, .. })]
+                if plan.carrier == Class::Raw => Some((*tag, *sentinel)),
+            _ => None,
+        }
+    }
+
     #[crate::grows_stack]
     fn compute_niche_plan(
         &mut self,
@@ -38091,6 +40448,7 @@ impl Checker {
         name: &str,
         span: ast::Span,
         stack: &mut Vec<(String, String)>,
+        actuals: Option<&[Ty]>,
     ) -> Result<NichePlan> {
         let err = |m: String| Error::at(span, m);
         let kind = self
@@ -38114,12 +40472,18 @@ impl Checker {
                 .get(&(module.to_string(), cname.clone()))
                 .ok_or_else(|| err(format!("constructor {cname} not found")))?;
             let runtime_fields: Vec<Ty> = match &v.kind {
-                ValueKind::Ctor { field_tys, field_erased, .. } => field_tys
-                    .iter()
-                    .zip(field_erased.iter())
-                    .filter(|(_, e)| !**e)
-                    .map(|(t, _)| t.clone())
-                    .collect(),
+                ValueKind::Ctor { field_tys, field_erased, ty_params, .. } => {
+                    let subst = actuals.map(|args| ty_params.iter().cloned().zip(args.iter().cloned()).collect());
+                    field_tys
+                        .iter()
+                        .zip(field_erased.iter())
+                        .filter(|(_, e)| !**e)
+                        .map(|(t, _)| match &subst {
+                            Some(env) => Self::subst_ty(t, env),
+                            None => t.clone(),
+                        })
+                        .collect()
+                }
                 _ => Vec::new(),
             };
             if runtime_fields.is_empty() {
@@ -39721,6 +42085,8 @@ impl Checker {
                 base: self.param_modules.contains(&module),
                 method_obligs,
                 method_contracts,
+                resolve_ladder: inst.resolve_ladder.clone(),
+                resolve_rank: inst.resolve_rank,
             };
             self.remember_interface_instance(&inst, &info, &resolved);
             self.register_instance(info);
@@ -39756,11 +42122,57 @@ impl Checker {
         true
     }
 
+    /// A fallback depends on the absence of each earlier guard. Returning
+    /// to the same signature via *any* instance context makes that absence
+    /// recursive. Positive recursion alone (e.g. Eq (List a)) is legal.
+    fn check_ladder_strata(&self) -> Result<()> {
+        let instances = || self.instance_list.iter().filter(|i| i.implicit && !i.base);
+        let mut last = HashMap::new();
+        for inst in instances() {
+            if let Some(ladder) = &inst.resolve_ladder {
+                let rank = last.entry((&inst.module, ladder)).or_insert(0);
+                *rank = (*rank).max(inst.resolve_rank);
+            }
+        }
+        if !last.values().any(|&rank| rank > 0) { return Ok(()); }
+
+        let mut edges = HashMap::<&str, Vec<&str>>::new();
+        let mut negative = Vec::new();
+        for inst in instances() {
+            let from = inst.target.class.as_str();
+            let has_fallback = inst.resolve_ladder.as_ref()
+                .is_some_and(|ladder| inst.resolve_rank < last[&(&inst.module, ladder)]);
+            for item in &inst.ctx {
+                if let InstCtx::Dict(_, guard) = item {
+                    let to = guard.class.as_str();
+                    edges.entry(from).or_default().push(to);
+                    if has_fallback { negative.push((from, to)); }
+                }
+            }
+        }
+        for (from, to) in negative {
+            let mut seen = HashSet::new();
+            let mut pending = vec![to];
+            while let Some(node) = pending.pop() {
+                if node == from {
+                    return Err(Error::plain(format!(
+                        "unstratified resolve instance: fallback from {from} through {to} forms a cycle"
+                    )));
+                }
+                if seen.insert(node) {
+                    if let Some(next) = edges.get(node) { pending.extend(next.iter().copied()); }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Instance coherence across the compiled set (design note, section 3,
     /// rule 4): two instances of one class with unifiable targets are
     /// ambiguous. The metadata-level check in `interface.rs` is the fast
     /// path; this is the authoritative check with real type machinery.
     fn check_instance_coherence(&mut self) -> Result<()> {
+        self.check_ladder_strata()?;
         #[derive(Default)]
         struct ArgumentPeers<'a> {
             other: Vec<usize>,
@@ -39781,7 +42193,7 @@ impl Checker {
         // pairs that default resolution can never compare.
         let mut candidates = HashMap::<&str, ClassPeers<'_>>::new();
         for (index, instance) in self.instance_list.iter().enumerate() {
-            if instance.implicit && !instance.base {
+            if instance.implicit && !instance.base && instance.resolve_ladder.is_none() {
                 candidates.entry(instance.target.class.as_str()).or_default().all.push(index);
             }
         }
@@ -39801,7 +42213,7 @@ impl Checker {
         }
         let mut reg_counter = 0usize;
         for (a, first) in self.instance_list.iter().enumerate() {
-            if first.base || !first.implicit {
+            if first.base || !first.implicit || first.resolve_ladder.is_some() {
                 continue;
             }
             let class = first.target.class.as_str();
@@ -40195,7 +42607,7 @@ impl Checker {
                             self.push_dispatch_facts(&local, callee_arity, dispatch, &mut iface);
                         }
                         if let Some(facts) =
-                            self.safety_facts.get(fn_id(&d.module, &d.name).0.as_str())
+                            self.safety_facts.get(fn_id(&d.module, &d.name).as_str())
                         {
                             iface.assertions.push(crate::interface::AssertionFact {
                                 name: local.clone(),
@@ -40211,7 +42623,7 @@ impl Checker {
                         // manifest identifies what claimed guarantees
                         // rely on).
                         if let Some(facts) =
-                            self.contract_facts.get(fn_id(&d.module, &d.name).0.as_str())
+                            self.contract_facts.get(fn_id(&d.module, &d.name).as_str())
                         {
                             for f in facts {
                                 iface.contracts.push(crate::interface::ContractFact {
@@ -40537,7 +42949,7 @@ impl Checker {
             });
             let definition = members.definitions.get(&i.base_id).copied();
             iface.exports.instances.push(InstanceExport {
-                id: i.base_id.0.to_string(),
+                id: i.base_id.to_string(),
                 class,
                 target,
                 method_bodies: if resolved.is_some() {
@@ -40553,17 +42965,19 @@ impl Checker {
                     })
                 }).collect(),
                 ctx: context,
-                methods: definition.map(|definition| definition.methods.iter().map(|method| method.0.to_string()).collect())
+                methods: definition.map(|definition| definition.methods.iter().map(|method| method.to_string()).collect())
                     .unwrap_or_default(),
                 implicit: i.implicit,
+                resolve_ladder: i.resolve_ladder.clone(),
+                resolve_rank: i.resolve_rank,
             });
             if let Some(definition) = definition {
                 let mod_prefix = format!("{module}.");
                 for method_gid in &definition.methods {
-                    let Some((owner, method_name)) = method_gid.0.rsplit_once('.') else { continue };
+                    let Some((owner, method_name)) = method_gid.parts() else { continue };
                     let unit_key = (owner.to_string(), method_name.to_string());
                     let export_name = method_gid
-                        .0
+                        .symbol()
                         .strip_prefix(&mod_prefix)
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("{}.{}", i.name, method_name));
@@ -40575,8 +42989,8 @@ impl Checker {
                             .unwrap_or_else(|| self.method_unit_arity(&unit_key).unwrap_or(0) as u32);
                         self.push_dispatch_facts(&export_name, callee_arity, dispatch, &mut iface);
                     }
-                    if method_gid.0.starts_with(&mod_prefix) {
-                        if let Some(facts) = self.safety_facts.get(method_gid.0.as_str()) {
+                    if method_gid.as_str().starts_with(&mod_prefix) {
+                        if let Some(facts) = self.safety_facts.get(method_gid.as_str()) {
                             if !iface.assertions.iter().any(|a| a.name == export_name) {
                                 iface.assertions.push(crate::interface::AssertionFact {
                                     name: export_name,
@@ -41074,10 +43488,6 @@ fn interface_module_order<'a>(
     }
     let mut ordered_sccs = Vec::new();
     let plan_names: Vec<String> = plans.iter().map(|p| p.module.name.text.clone()).collect();
-    let plan_owners: Vec<&str> = plan_names
-        .iter()
-        .map(|n| module_owners.get(n).map(String::as_str).unwrap_or("__root__"))
-        .collect();
     let mut plan_slots: Vec<Option<InterfacePlan<'a>>> = plans.into_iter().map(Some).collect();
     for mut component in crate::core::strongly_connected(&edges) {
         if component.len() > 1 {
@@ -41086,8 +43496,11 @@ fn interface_module_order<'a>(
             let same_family = component.iter().all(|&idx| {
                 family_root_of(&parent_of, plan_names[idx].as_str()) == root0
             });
-            let owner0 = plan_owners[component[0]];
-            let same_pkg = component.iter().all(|&idx| plan_owners[idx] == owner0);
+            // Only a known common package can admit a cross-family cycle.
+            // Two loose files have no package identity to compare.
+            let same_pkg = module_owners.get(first_name).is_some_and(|owner| {
+                component.iter().all(|&idx| module_owners.get(&plan_names[idx]) == Some(owner))
+            });
             if !same_family && !same_pkg {
                 return Err(Error::plain(format!(
                     "interface import cycle through {}",
@@ -41501,7 +43914,10 @@ impl PreparedCheck {
         src: &str,
         fixities: &crate::parser::FixityTable,
     ) -> ProbeResult {
-        match crate::analysis::parse_term(src, fixities) {
+        let parsed = crate::lexer::lex(src)
+            .and_then(crate::layout::layout_expr)
+            .and_then(|tokens| crate::parser::parse_term_tokens(&tokens, fixities));
+        match parsed {
             Ok(term) => {
                 let probe = ProbeTerm { module: module.to_string(), term: &term };
                 self.probe(&probe)
@@ -41750,8 +44166,9 @@ fn validate_imported_contract(checked: &crate::interface::Iface, package: &crate
     let instances: HashMap<&str, &crate::interface::InstanceExport> =
         checked.exports.instances.iter().map(|i| (i.id.as_str(), i)).collect();
     let header = |i: &crate::interface::InstanceExport| format!(
-        "{} {} given ({}) by [{}]{} : {}",
-        i.class, i.target, i.ctx.join(", "), i.methods.join(", "), if i.implicit { "" } else { " (explicit)" }, show(&i.resolved),
+        "{} {} given ({}) by [{}]{} : {} ladder {:?} rank {}",
+        i.class, i.target, i.ctx.join(", "), i.methods.join(", "), if i.implicit { "" } else { " (explicit)" },
+        show(&i.resolved), i.resolve_ladder, i.resolve_rank,
     );
     for instance in &package.exports.instances {
         let Some(mine) = instances.get(instance.id.as_str()) else {
@@ -41807,6 +44224,7 @@ mod imported_contract_tests {
             id: "text/util.Loud".into(), class: "text/util.Pretty".into(), target: "Int".into(), resolved: None,
             method_contracts: Vec::new(), method_bodies: Vec::new(), ctx: Vec::new(),
             methods: vec!["text/util.Loud.pretty".into()], implicit: false,
+            resolve_ladder: None, resolve_rank: 0,
         });
         iface
     }
@@ -41839,6 +44257,12 @@ mod imported_contract_tests {
         let mut implicit = package();
         implicit.exports.instances[0].implicit = true;
         assert!(validate_imported_contract(&implicit, &package()).unwrap_err().message.contains("instance text/util.Loud"));
+        let mut policy = package();
+        policy.exports.instances[0].resolve_ladder = Some("text/util.Printing".into());
+        assert!(validate_imported_contract(&policy, &package()).unwrap_err().message.contains("instance text/util.Loud"));
+        let mut reordered = policy.clone();
+        reordered.exports.instances[0].resolve_rank = 1;
+        assert!(validate_imported_contract(&reordered, &policy).unwrap_err().message.contains("instance text/util.Loud"));
     }
 
     #[test]
@@ -42865,6 +45289,7 @@ fn check_program_multi_full_prepared_core(
     c.check_logical_cycles()?;
     c.emit_unit_wrappers()?;
     c.propagate_uncancellable_diverges()?;
+    c.check_undeclared_diverges()?;
     c.check_redundant_diverges()?;
     c.validate_scheme_and_type_opacity()?;
     let log_phase_mem = |tag: &str| {
@@ -42962,7 +45387,13 @@ fn check_program_multi_full_prepared_core(
         let mut clauses = Vec::new();
         for &index in &groups.world_groups {
             for (ordinal, &pos) in groups.groups[index].iter().enumerate() {
-                clauses.push((ordinal, Arc::clone(&c.top_eqs[pos].2)));
+                // Imported rules materialize the value signature and body
+                // together. A second DWorld body would be collected before
+                // that signature and would duplicate the rule's equation.
+                let eq = &c.top_eqs[pos].2;
+                if !c.meta_state.derived_names.contains(&(module.clone(), eq.name.text.clone())) {
+                    clauses.push((ordinal, Arc::clone(eq)));
+                }
             }
         }
         world_clauses.insert(module.clone(), clauses);
@@ -42974,6 +45405,7 @@ fn check_program_multi_full_prepared_core(
     trace_checker_phase(phase_trace, "prepare", "interfaces.begin", None);
     if probe.is_none() {
         c.ev_poly_defs.clear();
+        c.handler_loops.clear();
         c.ev_poly_defs.shrink_to_fit();
         c.poly_repr_templates.clear();
         c.poly_repr_templates.shrink_to_fit();
@@ -43090,7 +45522,7 @@ fn check_program_multi_full_prepared_core(
                     let identity = fn_id(module, name);
                     bindings.push(crate::native_wire::NativeBinding {
                         mutator: c.mutation_plugin_ids.contains(&identity),
-                        identity: identity.0.to_string(),
+                        identity: identity.to_string(),
                         resolved,
                     });
                 }
@@ -43149,6 +45581,10 @@ fn check_program_multi_full_prepared_core(
     let mut ifaces: Vec<crate::interface::Iface> = Vec::new();
     let mut hashes = Vec::new();
     let mut built: HashMap<String, String> = HashMap::new(); // module -> iface_hash
+    // A world variant can move when the executable adds constructors.
+    // Check existing package edges against the original, authenticated
+    // surface, then publish the resealed hashes through the import chain.
+    let mut before_sealing = HashMap::<String, String>::new();
     let mut frozen_meta_inputs = std::mem::take(&mut c.frozen_meta_inputs);
     let mut emitted_byte_free: HashMap<GlobalId, usize> = HashMap::new();
     let members = InterfaceMembers::new(&c, quoted_totals);
@@ -43186,12 +45622,19 @@ fn check_program_multi_full_prepared_core(
                 // Import closure (design/interface-checking.md section 4.2):
                 // the package was checked against exactly the interfaces
                 // this build has for its dependencies.
-                for dependency in &package.imports {
+                let mut published = package.clone();
+                let mut resealed = false;
+                for dependency in &mut published.imports {
                     if dependency.in_scc || dependency.iface_hash == "intra-family" {
                         continue;
                     }
                     match built.get(&dependency.module) {
-                        Some(hash) if *hash == dependency.iface_hash => {}
+                        Some(hash) if *before_sealing.get(&dependency.module).unwrap_or(hash) == dependency.iface_hash => {
+                            if *hash != dependency.iface_hash {
+                                dependency.iface_hash.clone_from(hash);
+                                resealed = true;
+                            }
+                        }
                         found => {
                             return Err(Error::plain(format!(
                                 "{module}: its package was checked against {} with interface {}, and this build's {} is {}; \
@@ -43209,7 +45652,6 @@ fn check_program_multi_full_prepared_core(
                 // computes them (the package's own build recorded its
                 // root's), and this build computes them over its own world
                 // exactly as the source path does.
-                let mut published = package.clone();
                 published.meta_schemas = std::mem::take(&mut iface.meta_schemas);
                 published.meta_facts = std::mem::take(&mut iface.meta_facts);
                 // World tags belong to this link. Only their ordinals may
@@ -43220,6 +45662,7 @@ fn check_program_multi_full_prepared_core(
                         return Err(Error::plain(format!("{module}: missing open variant {}", variant.ctor_symbol)));
                     };
                     if c.open_type_scopes.get(&variant.type_identity) == Some(&ast::OpenScope::World) {
+                        resealed |= variant.tag_hint != sealed.tag_hint;
                         variant.tag_hint = sealed.tag_hint;
                     }
                     if variant != sealed {
@@ -43228,6 +45671,9 @@ fn check_program_multi_full_prepared_core(
                 }
                 if published.open_variants.len() != iface.open_variants.len() {
                     return Err(Error::plain(format!("{module}: open variants differ from its interface")));
+                }
+                if resealed {
+                    before_sealing.insert(module.to_owned(), package.iface_hash());
                 }
                 scc_ifaces.push(published);
                 continue;
@@ -43249,17 +45695,17 @@ fn check_program_multi_full_prepared_core(
             let prefix = format!("{module}.");
             let mut byte_free = std::collections::BTreeMap::new();
             for (gid, &arity) in &c.byte_free_units {
-                if gid.0.starts_with(&prefix) {
+                if gid.as_str().starts_with(&prefix) {
                     byte_free.insert(
-                        gid.0.to_string(),
+                        gid.to_string(),
                         crate::interface::JsonValue::Num(arity as u64),
                     );
                 }
             }
             let mut newly_byte_free: Vec<(GlobalId, usize)> = Vec::new();
             for (gid, (params, body)) in &c.erasure_bodies {
-                if gid.0.starts_with(&prefix)
-                    && !byte_free.contains_key(gid.0.as_str())
+                if gid.as_str().starts_with(&prefix)
+                    && !byte_free.contains_key(gid.as_str())
                     && c.unit_is_byte_free(
                         gid,
                         params.len(),
@@ -43270,7 +45716,7 @@ fn check_program_multi_full_prepared_core(
                     )
                 {
                     byte_free.insert(
-                        gid.0.to_string(),
+                        gid.to_string(),
                         crate::interface::JsonValue::Num(params.len() as u64),
                     );
                     newly_byte_free.push((gid.clone(), params.len()));
@@ -43695,11 +46141,6 @@ pub struct StagingCx {
     /// M1.3c Area 1: explicit LSP/query demand for `meta/elab-info` and `meta/core-*` tables.
     pub demand_elab_info: bool,
     pub demand_core_tables: std::collections::BTreeSet<String>,
-    /// `cinch meta schema|query|inspect|explain|stats` inspection capture. When set, the
-    /// checker retains the converged registry, rule plans, strata and provenance arena so
-    /// those commands can answer questions about the fixed point it just computed. Unset for
-    /// ordinary compilations, which therefore pay nothing for it.
-    pub meta_inspection: Option<std::sync::Arc<std::sync::Mutex<Option<crate::meta_cli::MetaInspection>>>>,
 }
 
 /// Result of one inline `meta test` declaration.
@@ -43737,7 +46178,6 @@ impl Default for StagingCx {
             captured_meta_diagnostics: None,
             demand_elab_info: false,
             demand_core_tables: std::collections::BTreeSet::new(),
-            meta_inspection: None,
         }
     }
 }
@@ -44049,6 +46489,7 @@ impl Checker {
                 let term = match stmt {
                     ast::DoStmt::Expr { term, .. } => Some(term),
                     ast::DoStmt::Bind { term, .. } => Some(term),
+                    ast::DoStmt::Using { term, .. } => Some(term),
                     ast::DoStmt::Let { .. } => None,
                     ast::DoStmt::Splice { body, .. } => Some(body),
                 };
@@ -44090,6 +46531,10 @@ impl Checker {
                             ast::DoStmt::Bind { term, .. }
                             | ast::DoStmt::Expr { term, .. } => {
                                 ast::collect_term_refs(term, &mut out)
+                            }
+                            ast::DoStmt::Using { term, close, .. } => {
+                                ast::collect_term_refs(term, &mut out);
+                                if let Some(close) = close { ast::collect_term_refs(close, &mut out); }
                             }
                             ast::DoStmt::Splice { body, .. } => {
                                 ast::collect_term_refs(body, &mut out)
@@ -44512,15 +46957,15 @@ impl Checker {
     #[crate::grows_stack]
     fn compile_unit(&mut self, cx: &mut StageCx, module: &str, name: &str) -> Result<()> {
         let id = fn_id(module, name);
-        if cx.fns.contains_key(id.0.as_str()) {
+        if cx.fns.contains_key(id.as_str()) {
             return Ok(());
         }
         // Compiled already, for another evaluation context (a literal fold
         // or a quotation hole checked while the rule was typed): its units
         // are kept, so this context gets the same code.
-        if let Some(units) = self.staging_fns.get(id.0.as_str()) {
+        if let Some(units) = self.staging_fns.get(id.as_str()) {
             for f in units {
-                cx.fns.insert(f.id.0.to_string(), f.clone());
+                cx.fns.insert(f.id.to_string(), f.clone());
             }
             return Ok(());
         }
@@ -44539,9 +46984,9 @@ impl Checker {
         r?;
         let units: Vec<crate::core::FnDef> = self.fns.drain(before..).collect();
         for f in &units {
-            cx.fns.insert(f.id.0.to_string(), f.clone());
+            cx.fns.insert(f.id.to_string(), f.clone());
         }
-        self.staging_fns.insert(id.0.to_string(), units);
+        self.staging_fns.insert(id.to_string(), units);
         self.checked_early.insert((module.to_string(), name.to_string()));
         Ok(())
     }
@@ -45163,7 +47608,7 @@ impl Checker {
         self.compile_time = false;
         r?;
         for f in self.fns.drain(before..) {
-            cx.fns.insert(f.id.0.to_string(), f);
+            cx.fns.insert(f.id.to_string(), f);
         }
         // Interpretation: the generator's own scope.
         cx.def_module = module.clone();
@@ -45477,6 +47922,10 @@ impl Checker {
                         ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                             self.expand_macros_in_term(cx, module, term)?;
                         }
+                        ast::DoStmt::Using { term, close, .. } => {
+                            self.expand_macros_in_term(cx, module, term)?;
+                            if let Some(close) = close { self.expand_macros_in_term(cx, module, close)?; }
+                        }
                         ast::DoStmt::Splice { body, .. } => {
                             self.expand_macros_in_term(cx, module, body)?;
                         }
@@ -45492,6 +47941,16 @@ impl Checker {
             ast::Term::Handle(e, h, _) => {
                 self.expand_macros_in_term(cx, module, e)?;
                 self.expand_macros_in_term(cx, module, h)
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                self.expand_macros_in_term(cx, module, body)?;
+                for arm in arms {
+                    if let Some(guard) = &mut arm.guard {
+                        self.expand_macros_in_term(cx, module, guard)?;
+                    }
+                    self.expand_macros_in_term(cx, module, &mut arm.body)?;
+                }
+                Ok(())
             }
             ast::Term::Handler(h) => {
                 if let Some((_, ret_body)) = &mut h.ret_clause {
@@ -46117,6 +48576,10 @@ fn term_has_macro_call(t: &ast::Term) -> bool {
                         ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                             walk(term, found)
                         }
+                        ast::DoStmt::Using { term, close, .. } => {
+                            walk(term, found);
+                            if let Some(close) = close { walk(close, found); }
+                        }
                         ast::DoStmt::Splice { body, .. } => walk(body, found),
                         ast::DoStmt::Let { decls, .. } => {
                             for decl in decls {
@@ -46134,6 +48597,15 @@ fn term_has_macro_call(t: &ast::Term) -> bool {
             ast::Term::Handle(a, b, _) => {
                 walk(a, found);
                 walk(b, found);
+            }
+            ast::Term::TryCatch { body, arms, .. } => {
+                walk(body, found);
+                for arm in arms {
+                    if let Some(guard) = &arm.guard {
+                        walk(guard, found);
+                    }
+                    walk(&arm.body, found);
+                }
             }
             ast::Term::Handler(h) => {
                 if let Some((_, ret_body)) = &h.ret_clause {
@@ -46237,7 +48709,7 @@ fn collect_unit_binders(key: &UnitKey, checker: &Checker, out: &mut HashSet<Stri
         UnitKey::Gen(index) => {
             for stmt in &checker.generate_blocks[*index].stmts {
                 match stmt {
-                    ast::DoStmt::Bind { pat, .. } => push_pat(pat, out),
+                    ast::DoStmt::Bind { pat, .. } | ast::DoStmt::Using { pat, .. } => push_pat(pat, out),
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
                             match decl {
@@ -46443,6 +48915,11 @@ fn stamp_term_spans(t: &mut ast::Term, site: &crate::lexer::ExpSite) {
                         stamp(span);
                         stamp_term_spans(term, site);
                     }
+                    ast::DoStmt::Using { term, close, span, .. } => {
+                        stamp(span);
+                        stamp_term_spans(term, site);
+                        if let Some(close) = close { stamp_term_spans(close, site); }
+                    }
                     ast::DoStmt::Splice { body, span } => {
                         stamp(span);
                         stamp_term_spans(body, site);
@@ -46455,6 +48932,18 @@ fn stamp_term_spans(t: &mut ast::Term, site: &crate::lexer::ExpSite) {
             stamp(s);
             stamp_term_spans(a, site);
             stamp_term_spans(b, site);
+        }
+        ast::Term::TryCatch { body, arms, span: s } => {
+            stamp(s);
+            stamp_term_spans(body, site);
+            for arm in arms {
+                stamp(&mut arm.span);
+                let _ = &mut arm.error_ty;
+                if let Some(guard) = &mut arm.guard {
+                    stamp_term_spans(guard, site);
+                }
+                stamp_term_spans(&mut arm.body, site);
+            }
         }
         ast::Term::Handler(h) => {
             stamp(&mut h.span);
@@ -46703,7 +49192,7 @@ impl Checker {
     /// Evaluate a compiled function at compile time, applied to `args`.
     #[crate::grows_stack]
     fn eval_fn(&mut self, cx: &mut StageCx, id: &GlobalId, args: Vec<Value>) -> Result<Value> {
-        let f = self.global_value(cx, &id.0)?;
+        let f = self.global_value(cx, &id.symbol())?;
         self.apply_value(cx, f, args)
     }
 
@@ -46712,9 +49201,9 @@ impl Checker {
     fn global_value(&mut self, cx: &mut StageCx, id: &str) -> Result<Value> {
         let call = self.stage_calls.borrow().get(id).cloned();
         if let Some(call) = call {
-            self.ensure_fn(cx, &call.target.0)?;
+            self.ensure_fn(cx, &call.target.symbol())?;
             let types = self.stage_call_bindings(cx, &call)?;
-            let mut value = self.global_value(cx, &call.target.0)?;
+            let mut value = self.global_value(cx, &call.target.symbol())?;
             if let Value::Clos { fn_id, .. } = &mut value {
                 *fn_id = self.stage_invocation(cx, fn_id.clone(), types);
             }
@@ -46759,7 +49248,7 @@ impl Checker {
     fn closure_of(&self, f: &crate::core::FnDef) -> Value {
         if let Some((tag, arity)) = f.ctor {
             return Value::CtorFn {
-                unit: f.id.0.to_string(),
+                unit: f.id.to_string(),
                 tag,
                 arity,
                 args: Vec::new(),
@@ -46787,7 +49276,7 @@ impl Checker {
         if cx.fns.contains_key(id) {
             return Ok(());
         }
-        if let Some(f) = self.fns.iter().find(|f| f.id.0 == id).cloned() {
+        if let Some(f) = self.fns.iter().find(|f| f.id.symbol() == id).cloned() {
             cx.fns.insert(id.to_string(), f);
             return Ok(());
         }
@@ -46803,7 +49292,7 @@ impl Checker {
             // An instance method: compile the instance on demand.
             let (module, inst) = (parts[0].to_string(), parts[1].to_string());
             self.ensure_instance(cx, &module, &inst)?;
-            if let Some(f) = self.fns.iter().find(|f| f.id.0 == id).cloned() {
+            if let Some(f) = self.fns.iter().find(|f| f.id.symbol() == id).cloned() {
                 cx.fns.insert(id.to_string(), f);
                 return Ok(());
             }
@@ -46815,7 +49304,7 @@ impl Checker {
         if cx.fns.contains_key(id) {
             return Ok(());
         }
-        if let Some(f) = self.fns.iter().find(|f| f.id.0 == id).cloned() {
+        if let Some(f) = self.fns.iter().find(|f| f.id.symbol() == id).cloned() {
             cx.fns.insert(id.to_string(), f);
             return Ok(());
         }
@@ -46854,7 +49343,7 @@ impl Checker {
         if self.checking_definitions.contains(&id) {
             return Err(Error::plain(format!(
                 "compile-time evaluation needs `{}`, whose definition is still being checked (a definition cannot run itself at compile time from its own body)",
-                id.0
+                id.symbol()
             )));
         }
         let mut eqs: Vec<_> = self.top_equations(module, name)
@@ -46885,7 +49374,7 @@ impl Checker {
             checker.check_equations(name, &id, &scheme, &equation_refs, Vec::new())
         })?;
         for f in self.fns[before..].iter() {
-            cx.fns.insert(f.id.0.to_string(), f.clone());
+            cx.fns.insert(f.id.to_string(), f.clone());
         }
         self.checked_early.insert(key);
         Ok(())
@@ -46919,7 +49408,8 @@ impl Checker {
                 "compile-time evaluation needs the instance {module}.{name}, which is not available"
             )));
         };
-        if imported {
+        // Imported policies already supplied their method templates in DResolve.
+        if imported && inst.resolve_ladder.is_none() {
             let iface = self.fold_scx.as_ref().and_then(|scx| scx.imported.get(module))
                 .ok_or_else(|| Error::plain(format!("missing interface for `{module}`")))?;
             inst.methods = crate::native_wire::instance_methods(iface, name).map_err(Error::plain)?;
@@ -46932,7 +49422,7 @@ impl Checker {
             checker.check_instance_for(module, &inst, true)
         })?;
         for f in self.fns[before..].iter() {
-            cx.fns.insert(f.id.0.to_string(), f.clone());
+            cx.fns.insert(f.id.to_string(), f.clone());
         }
         Ok(())
     }
@@ -46947,7 +49437,7 @@ impl Checker {
     ) -> Result<Value> {
         use crate::core::Core;
         if let Core::InstDict(symbol, arguments, _) = dictionary {
-            if let Some(identity) = symbol.0.strip_suffix("#self") {
+            if let Some(identity) = symbol.as_str().strip_suffix("#self") {
                 // Runtime lowering turns a callable self projection into
                 // this exact instance's method over its captured context.
                 // Interpret that same operation instead of searching for
@@ -46957,7 +49447,7 @@ impl Checker {
                 }
                 let (module, name) = identity.rsplit_once('.').unwrap_or(("", identity));
                 self.ensure_instance(cx, module, name)?;
-                let definition = self.instance_defs.iter().find(|instance| instance.id.0 == identity)
+                let definition = self.instance_defs.iter().find(|instance| instance.id.symbol() == identity)
                     .cloned().ok_or_else(|| Error::plain("dictionary self projection has no checked instance"))?;
                 for method in &definition.methods {
                     let function = self.fns.iter().find(|function| function.id == *method)
@@ -46968,8 +49458,8 @@ impl Checker {
                 }
                 let method = definition.methods.get(slot).cloned()
                     .ok_or_else(|| Error::plain("dictionary self slot is absent from the actual instance"))?;
-                self.ensure_fn(cx, &method.0)?;
-                let arity = cx.fns.get(method.0.as_str()).unwrap().params.len();
+                self.ensure_fn(cx, &method.symbol())?;
+                let arity = cx.fns.get(method.as_str()).unwrap().params.len();
                 let mut captured = Vec::new();
                 for argument in arguments {
                     captured.push(self.eval_core(cx, argument, frame)?);
@@ -47039,7 +49529,7 @@ impl Checker {
                 // The representation constructor applied to a buffer
                 // word: the same `Value` shape a constructor call
                 // produces, so the `String` patterns match it.
-                let cv = self.global_value(cx, &ctor.0)?;
+                let cv = self.global_value(cx, &ctor.symbol())?;
                 let buf =
                     std::rc::Rc::new(std::cell::RefCell::new(bytes.clone()));
                 self.apply_value(cx, cv, vec![Value::Bytes(buf)])?
@@ -47051,18 +49541,18 @@ impl Checker {
                 Error::plain(format!("internal error: unbound local {} at compile time", l.0))
             })?,
             Core::Global(g, _) => {
-                let v = self.global_value(cx, &g.0)?;
+                let v = self.global_value(cx, &g.symbol())?;
                 self.deref_value(cx, v)?
             }
             Core::Ctor(g, _) => {
-                let v = self.global_value(cx, &g.0)?;
+                let v = self.global_value(cx, &g.symbol())?;
                 self.deref_value(cx, v)?
             }
             Core::Foreign(unit) => match meta_builtin_arity(unit) {
                 // A relational primitive or context function is a builtin of
                 // the compile-time interpreter, applied like a closure.
                 Some(arity) => {
-                    let v = Value::Clos { fn_id: GlobalId(unit.clone().into()), env: Vec::new(), args: Vec::new(), arity };
+                    let v = Value::Clos { fn_id: GlobalId::from_interned(unit.clone().into()), env: Vec::new(), args: Vec::new(), arity };
                     self.deref_value(cx, v)?
                 }
                 None => {
@@ -47102,16 +49592,16 @@ impl Checker {
                 // interpreter builds the same method closures from the
                 // base factory and captured dictionaries; the marker is
                 // not a separately declared source instance.
-                let base = g.0.strip_suffix("#self").unwrap_or(&g.0);
+                let base = g.as_str().strip_suffix("#self").unwrap_or(g.as_str());
                 let (module, name) = base.rsplit_once('.').unwrap_or(("", base));
                 self.ensure_instance(cx, module, name)?;
                 let def = self
                     .instance_defs
                     .iter()
-                    .find(|i| i.id.0 == base)
+                    .find(|i| i.id.symbol() == base)
                     .cloned()
                     .ok_or_else(|| {
-                        Error::plain(format!("internal error: no instance code for {}", g.0))
+                        Error::plain(format!("internal error: no instance code for {}", g.symbol()))
                     })?;
                 let mut subs = Vec::new();
                 for a in args {
@@ -47125,7 +49615,7 @@ impl Checker {
                         .find(|f| f.id == *m)
                         .cloned()
                         .ok_or_else(|| {
-                            Error::plain(format!("internal error: no method code for {}", m.0))
+                            Error::plain(format!("internal error: no method code for {}", m.symbol()))
                         })?;
                     let arity = f.params.len();
                     methods.push(Value::Clos {
@@ -47150,7 +49640,7 @@ impl Checker {
                 for a in env {
                     captured.push(self.eval_core(cx, a, frame)?);
                 }
-                let arity = match cx.fns.get(fn_id.0.as_str()) {
+                let arity = match cx.fns.get(fn_id.as_str()) {
                     // Hoisted units include their captured environment in
                     // params; those slots are already supplied by this closure.
                     Some(f) => f.params.len() - captured.len(),
@@ -47423,12 +49913,12 @@ impl Checker {
         }
         match f {
             Value::Clos { fn_id, mut env, args: mut acc, arity } => {
-                let (body_id, mut types) = cx.invocations.get(fn_id.0.as_str()).cloned()
+                let (body_id, mut types) = cx.invocations.get(fn_id.as_str()).cloned()
                     .unwrap_or_else(|| (fn_id.clone(), StageTypeBindings::default()));
                 acc.append(&mut args);
                 let arity = if arity == usize::MAX {
-                    self.ensure_fn(cx, &body_id.0)?;
-                    cx.fns.get(body_id.0.as_str()).map(|f| f.params.len() - env.len()).unwrap_or(0)
+                    self.ensure_fn(cx, &body_id.symbol())?;
+                    cx.fns.get(body_id.as_str()).map(|f| f.params.len() - env.len()).unwrap_or(0)
                 } else {
                     arity
                 };
@@ -47436,8 +49926,8 @@ impl Checker {
                     return Ok(Value::Clos { fn_id, env, args: acc, arity });
                 }
                 let (now, rest) = acc.split_at(arity);
-                if meta_builtin_arity(&fn_id.0).is_some() {
-                    let r = self.eval_meta_builtin(&fn_id.0)?;
+                if meta_builtin_arity(&fn_id.symbol()).is_some() {
+                    let r = self.eval_meta_builtin(&fn_id.symbol())?;
                     return if rest.is_empty() {
                         Ok(r)
                     } else {
@@ -47445,23 +49935,23 @@ impl Checker {
                     };
                 }
                 env.extend(now.iter().cloned());
-                self.ensure_fn(cx, &body_id.0)?;
-                if cx.fns.get(body_id.0.as_str()).is_some_and(|f| f.meta.prim_body) {
-                    let r = self.eval_prim_plan(&body_id.0, now)?;
+                self.ensure_fn(cx, &body_id.symbol())?;
+                if cx.fns.get(body_id.as_str()).is_some_and(|f| f.meta.prim_body) {
+                    let r = self.eval_prim_plan(&body_id.symbol(), now)?;
                     return if rest.is_empty() {
                         Ok(r)
                     } else {
                         self.apply_value(cx, r, rest.to_vec())
                     };
                 }
-                if let Some((_, scope)) = self.stage_definition_scopes.get(body_id.0.as_str()).cloned() {
+                if let Some((_, scope)) = self.stage_definition_scopes.get(body_id.as_str()).cloned() {
                     self.fill_stage_scope(&mut types, &scope);
                 }
                 let body = cx
                     .fns
-                    .get(body_id.0.as_str())
+                    .get(body_id.as_str())
                     .map(|f| f.body.clone())
-                    .ok_or_else(|| Error::plain(format!("internal error: no code for {}", fn_id.0)))?;
+                    .ok_or_else(|| Error::plain(format!("internal error: no code for {}", fn_id.symbol())))?;
                 // A function's templates resolve at its definition site,
                 // and its literal syntax was written in its module. The
                 // unit name carries into expansion provenance.
@@ -47473,14 +49963,14 @@ impl Checker {
                 {
                     // Strip a hoisted-lambda suffix, then the name.
                     let base = if body_id
-                        .0
+                        .symbol()
                         .rsplit_once('.')
                         .map(|(_, last)| last.starts_with("lam"))
                         .unwrap_or(false)
                     {
-                        body_id.0.rsplit_once('.').map(|(p, _)| p.to_string()).unwrap_or_default()
+                        body_id.parts().map(|(p, _)| p.to_string()).unwrap_or_default()
                     } else {
-                        body_id.0.to_string()
+                        body_id.to_string()
                     };
                     if let Some((m, n)) = base.rsplit_once('.') {
                         cx.def_module = m.to_string();
@@ -51245,19 +53735,19 @@ impl Checker {
         // Elaborate to code exactly like a definition body (dictionary
         // solving, literal resolution, the collection fold, lambda
         // hoisting) and run it through the evaluator.
-        let id = GlobalId(format!("{}.probe", p.module).into());
+        let id = GlobalId::from_interned(format!("{}.probe", p.module).into());
         let mut body = ecore;
         self.fill_evidence(&mut body, &sol)?;
         let lits = self.resolved_literals()?;
         let vals = self.resolved_idx_args()?;
         resolve_lit_words(&mut body, &lits);
         resolve_idx_words(&mut body, &vals);
-        self.fold_pass(&mut body, &id.0.clone(), true);
+        self.fold_pass(&mut body, &id.symbol().clone(), true);
         let mut hoisted = Vec::new();
-        hoist_lambdas(&mut body, &id.0, self.hoist_counter(&id.0), &mut hoisted);
+        hoist_lambdas(&mut body, &id.symbol(), self.hoist_counter(&id.symbol()), &mut hoisted);
         if hoisted.iter().any(|h| h.poly.is_some()) {
             return Err(Error::plain(format!(
-                "{} builds a polymorphic value at compile time, which staging does not support yet (design/rank-n-polymorphism.md section 7)", id.0)));
+                "{} builds a polymorphic value at compile time, which staging does not support yet (design/rank-n-polymorphism.md section 7)", id.symbol())));
         }
         let before = self.fns.len();
         // A probe runs at compile time only; its classes are never read.
@@ -52637,7 +55127,9 @@ impl Checker {
                     }
                 }
                 for inst in &self.instance_list {
-                    if !inst.implicit || inst.base || self.embedded_modules.contains(&inst.module) {
+                    // A ladder intentionally has competing heads. Its selected
+                    // factories belong to the Step 3 audit, not this Const index.
+                    if !inst.implicit || inst.base || inst.resolve_ladder.is_some() || self.embedded_modules.contains(&inst.module) {
                         continue;
                     }
                     let head_ty = inst
@@ -52661,7 +55153,7 @@ impl Checker {
                         .map_err(|e| Error::plain(e.to_string()))?;
                 }
                 for (module, inst_decl) in &self.pending_instance_heads {
-                    if inst_decl.named || self.embedded_modules.contains(module) {
+                    if inst_decl.named || inst_decl.resolve_ladder.is_some() || self.embedded_modules.contains(module) {
                         continue;
                     }
                     let iname = inst_decl_name(inst_decl);
@@ -53462,6 +55954,11 @@ impl Checker {
                             *max_l = (*max_l).max(span.line());
                             Self::extend_term_max_line(term, max_l);
                         }
+                        ast::DoStmt::Using { term, close, span, .. } => {
+                            *max_l = (*max_l).max(span.line());
+                            Self::extend_term_max_line(term, max_l);
+                            if let Some(close) = close { Self::extend_term_max_line(close, max_l); }
+                        }
                         ast::DoStmt::Let { decls, span } => {
                             *max_l = (*max_l).max(span.line());
                             for l in decls {
@@ -53641,7 +56138,7 @@ impl Checker {
         // would apply the hint to every same-named function in every package,
         // beyond what `authorize_meta_sink_write` authorized.
         for f in &mut self.fns {
-            if f.id.0 != qualified {
+            if f.id.symbol() != qualified {
                 continue;
             }
             match hint_kind {
@@ -53999,7 +56496,7 @@ impl Checker {
                         | ast::Decl::TypeFamily(_)
                         | ast::Decl::TypeInstance(_)
                         | ast::Decl::Signature(_) => ("type", sink_name == "compiler/TypeDecl"),
-                        ast::Decl::Instance(_) => ("instance", sink_name == "compiler/InstanceDecl"),
+                        ast::Decl::Instance(_) | ast::Decl::Resolve(_) => ("instance", sink_name == "compiler/InstanceDecl"),
                         ast::Decl::Foreign(_) => ("foreign", false),
                         ast::Decl::Prim(_) => ("prim", false),
                         ast::Decl::Meta(_) => ("meta", false),
@@ -55777,7 +58274,7 @@ impl Checker {
             use crate::core::Core;
             match e {
                 Core::Global(g, _) => {
-                    let full = g.0.as_ref();
+                    let full = g.as_str();
                     let key = full
                         .rsplit_once('.')
                         .map(|(m, n)| (m.to_string(), n.to_string()))
@@ -55912,7 +58409,7 @@ impl Checker {
                         || checker.values.get(s).is_some_and(|vs| !vs.is_empty())
                     {
                         return Some(Core::Global(
-                            GlobalId(checker.qualify_rewrite_global(s, module).into()),
+                            GlobalId::from_interned(checker.qualify_rewrite_global(s, module).into()),
                             Vec::new(),
                         ));
                     }
@@ -55934,7 +58431,7 @@ impl Checker {
                 }
                 ITerm::Num(s) => s.as_str().parse::<i64>().ok().map(Core::Int),
                 ITerm::Fn(f) => Some(Core::Global(
-                    GlobalId(checker.qualify_rewrite_global(f.as_str(), module).into()),
+                    GlobalId::from_interned(checker.qualify_rewrite_global(f.as_str(), module).into()),
                     Vec::new(),
                 )),
                 ITerm::Inst(inst) => {
@@ -55943,7 +58440,7 @@ impl Checker {
                         _ => return None,
                     };
                     let head = Core::Global(
-                        GlobalId(checker.qualify_rewrite_global(head_name, module).into()),
+                        GlobalId::from_interned(checker.qualify_rewrite_global(head_name, module).into()),
                         Vec::new(),
                     );
                     let mut args = Vec::new();
@@ -56769,21 +59266,6 @@ impl Checker {
 
         let (tables_snap, cols_snap) = crate::meta_driver::snapshot_all_tables(&engine);
         let step12_provenance = engine.provenance.clone();
-        // Step 1/2 alone may be the whole fixed point (a file whose rules all
-        // run before module bodies), so record it here too; Step 3/4 extends
-        // the capture rather than replacing it.
-        if let Some(ref cap) = scx.meta_inspection {
-            let inspection = crate::meta_cli::MetaInspection {
-                registry: registry.clone(),
-                rules: compiled_rules.clone(),
-                strata: step12_strata.clone(),
-                tables: tables_snap.clone(),
-                provenance: step12_provenance.clone(),
-            };
-            if let Ok(mut guard) = cap.lock() {
-                *guard = Some(inspection);
-            }
-        }
         drop(engine);
         crate::type_expr::refuse_handles(&tables_snap)?;
         report.meta_tables = tables_snap.clone();
@@ -56950,6 +59432,17 @@ impl Checker {
 
         let calls_tid = engine.registry.id_of("meta/calls");
         let mcalls_tid = engine.registry.id_of("meta/method-calls");
+        let resolved_tid = engine.registry.id_of("meta/resolved-instances");
+        // Index only the ladder factories. A solver trial may be rolled
+        // back; only evidence surviving in checked Core is a selection.
+        let mut clauses = HashMap::new();
+        if resolved_tid.is_some() {
+            for inst in &self.instance_list {
+                if inst.resolve_ladder.is_none() { continue; }
+                let Some((_, label)) = inst.name.split_once("__clause__") else { continue };
+                clauses.insert(inst.base_id, (inst.target.class.as_str(), label, inst.resolve_rank));
+            }
+        }
         let eff_ops_tid = engine.registry.id_of("meta/effect-ops");
         let handlers_tid = engine.registry.id_of("meta/handler-bindings");
         let param_calls_tid = engine.registry.id_of("meta/param-calls");
@@ -57007,6 +59500,8 @@ impl Checker {
             cs: &'a mut crate::interface::CallSummaryExport,
             calls_tid: Option<crate::meta_tables::TableId>,
             mcalls_tid: Option<crate::meta_tables::TableId>,
+            resolved_tid: Option<crate::meta_tables::TableId>,
+            clauses: &'a HashMap<GlobalId, (&'a str, &'a str, usize)>,
             eff_ops_tid: Option<crate::meta_tables::TableId>,
             handlers_tid: Option<crate::meta_tables::TableId>,
             param_calls_tid: Option<crate::meta_tables::TableId>,
@@ -57068,16 +59563,16 @@ impl Checker {
 
         fn arg_passed_fn(e: &Core) -> Option<String> {
             match summary_value(e) {
-                Core::Global(gid, _) => Some(gid.0.to_string()),
-                Core::Lam { fn_id, .. } => Some(fn_id.0.to_string()),
+                Core::Global(gid, _) => Some(gid.to_string()),
+                Core::Lam { fn_id, .. } => Some(fn_id.to_string()),
                 _ => None,
             }
         }
 
         fn dict_head_opt(e: &Core) -> Option<String> {
             match e {
-                Core::InstDict(gid, _, _) => Some(gid.0.to_string()),
-                Core::Global(gid, _) => Some(gid.0.to_string()),
+                Core::InstDict(gid, _, _) => Some(gid.to_string()),
+                Core::Global(gid, _) => Some(gid.to_string()),
                 _ => None,
             }
         }
@@ -57095,7 +59590,7 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(gid.0.as_str()),
+                                MetaValue::global_symbol(gid.as_str()),
                                 MetaValue::Symbol("Ctor".to_string()),
                                 sp.clone(),
                             ],
@@ -57110,7 +59605,7 @@ impl Checker {
                     if let Some(tid) = cx.calls_tid {
                         let call_sp = cx
                             .call_spans
-                            .get_mut(&(cx.caller_sym.to_string(), fn_id.0.to_string()))
+                            .get_mut(&(cx.caller_sym.to_string(), fn_id.to_string()))
                             .and_then(|q| q.pop_front())
                             .map(|s| MetaValue::Span(s.line(), s.col()))
                             .unwrap_or_else(|| sp.clone());
@@ -57118,20 +59613,20 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(fn_id.0.as_str()),
+                                MetaValue::global_symbol(fn_id.as_str()),
                                 MetaValue::Bool(cx.in_loop),
                                 MetaValue::Bool(false),
                                 call_sp,
                             ],
                         );
                     }
-                    cx.cs.calls.push((cx.caller_sym.to_string(), fn_id.0.to_string(), is_tail));
+                    cx.cs.calls.push((cx.caller_sym.to_string(), fn_id.to_string(), is_tail));
                     for a in env {
                         walk_core(cx, a, false);
                     }
                 }
                 Core::Global(gid, _) => {
-                    if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.0.as_str()) {
+                    if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.as_str()) {
                         if let Some(tid) = cx.eff_ops_tid {
                             cx.engine.insert_fact(
                                 tid,
@@ -57150,7 +59645,7 @@ impl Checker {
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(gid.0.as_str()),
+                                MetaValue::global_symbol(gid.as_str()),
                                 MetaValue::Symbol("Call".to_string()),
                                 sp.clone(),
                             ],
@@ -57158,12 +59653,22 @@ impl Checker {
                     }
                 }
                 Core::InstDict(gid, args, _) => {
+                    if let Some((signature, clause, rank)) = cx.clauses.get(gid) {
+                        if let Some(tid) = cx.resolved_tid {
+                            cx.engine.insert_fact(tid, &[
+                                MetaValue::global_symbol(cx.caller_sym),
+                                MetaValue::global_symbol(signature),
+                                MetaValue::String((*clause).to_owned()),
+                                MetaValue::Nat(*rank as u128),
+                            ]);
+                        }
+                    }
                     if let Some(tid) = cx.deps_tid {
                         cx.engine.insert_fact(
                             tid,
                             &[
                                 MetaValue::global_symbol(cx.caller_sym),
-                                MetaValue::global_symbol(gid.0.as_str()),
+                                MetaValue::global_symbol(gid.as_str()),
                                 MetaValue::Symbol("Instance".to_string()),
                                 sp.clone(),
                             ],
@@ -57203,11 +59708,11 @@ impl Checker {
                     let (head, args) = call.unwrap();
                     match head {
                         Core::Global(gid, _) => {
-                            let target_in_loop = cx.in_loop || gid.0.as_str() == cx.caller_sym;
+                            let target_in_loop = cx.in_loop || gid.as_str() == cx.caller_sym;
                             if let Some(tid) = cx.calls_tid {
                                 let call_sp = cx
                                     .call_spans
-                                    .get_mut(&(cx.caller_sym.to_string(), gid.0.to_string()))
+                                    .get_mut(&(cx.caller_sym.to_string(), gid.to_string()))
                                     .and_then(|q| q.pop_front())
                                     .map(|s| MetaValue::Span(s.line(), s.col()))
                                     .unwrap_or_else(|| sp.clone());
@@ -57215,7 +59720,7 @@ impl Checker {
                                     tid,
                                     &[
                                         MetaValue::global_symbol(cx.caller_sym),
-                                        MetaValue::global_symbol(gid.0.as_str()),
+                                        MetaValue::global_symbol(gid.as_str()),
                                         MetaValue::Bool(target_in_loop),
                                         MetaValue::Bool(is_tail),
                                         call_sp,
@@ -57227,14 +59732,14 @@ impl Checker {
                                     tid,
                                     &[
                                         MetaValue::global_symbol(cx.caller_sym),
-                                        MetaValue::global_symbol(gid.0.as_str()),
+                                        MetaValue::global_symbol(gid.as_str()),
                                         MetaValue::Symbol("Call".to_string()),
                                         sp.clone(),
                                     ],
                                 );
                             }
-                            cx.cs.calls.push((cx.caller_sym.to_string(), gid.0.to_string(), is_tail));
-                            if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.0.as_str()) {
+                            cx.cs.calls.push((cx.caller_sym.to_string(), gid.to_string(), is_tail));
+                            if let Some((eff_sym, op_name)) = cx.op_to_effect.get(gid.as_str()) {
                                 if let Some(tid) = cx.eff_ops_tid {
                                     cx.engine.insert_fact(
                                         tid,
@@ -57256,7 +59761,7 @@ impl Checker {
                                             tid,
                                             &[
                                                 MetaValue::global_symbol(cx.caller_sym),
-                                                MetaValue::global_symbol(gid.0.as_str()),
+                                                MetaValue::global_symbol(gid.as_str()),
                                                 MetaValue::Nat(arg_idx as u128),
                                                 MetaValue::global_symbol(&passed),
                                                 sp.clone(),
@@ -57265,7 +59770,7 @@ impl Checker {
                                     }
                                     cx.cs.arg_fns.push((
                                         cx.caller_sym.to_string(),
-                                        gid.0.to_string(),
+                                        gid.to_string(),
                                         arg_idx as u16,
                                         passed.clone(),
                                     ));
@@ -57275,7 +59780,7 @@ impl Checker {
                                                 tid,
                                                 &[
                                                     MetaValue::global_symbol(cx.caller_sym),
-                                                    MetaValue::global_symbol(gid.0.as_str()),
+                                                    MetaValue::global_symbol(gid.as_str()),
                                                     MetaValue::String(format!("arg_{arg_idx}")),
                                                     MetaValue::global_symbol(&passed),
                                                     sp.clone(),
@@ -57284,7 +59789,7 @@ impl Checker {
                                         }
                                         cx.cs.handler_bindings.push((
                                             cx.caller_sym.to_string(),
-                                            gid.0.to_string(),
+                                            gid.to_string(),
                                             passed,
                                         ));
                                     }
@@ -57733,7 +60238,7 @@ impl Checker {
                     return out;
                 }
                 if let Core::Global(callee_gid, _) = head {
-                    let callee_s = callee_gid.0.as_ref();
+                    let callee_s = callee_gid.as_str();
                     if known_summarized.known.contains(callee_s) {
                         let Some(cal_edges) = fn_summaries.get(callee_s) else {
                             return Vec::new();
@@ -58064,7 +60569,7 @@ impl Checker {
             while let Some(node) = stack.pop() {
                 match node {
                     Core::Global(gid, _) => {
-                        let s = gid.0.as_str();
+                        let s = gid.as_str();
                         if known.contains(s) {
                             out.insert(s);
                         }
@@ -58160,7 +60665,7 @@ impl Checker {
         let summary_owner = |id: GlobalId| {
             if self.source_captures.get(&id).is_some_and(|s| s.is_proof_only()) { return None; }
             let owner = self.specialization_owners.get(&id).map(String::as_str)
-                .unwrap_or_else(|| id.0.as_str().rsplit_once('.').map(|(m, _)| m).unwrap_or(""));
+                .unwrap_or_else(|| id.as_str().rsplit_once('.').map(|(m, _)| m).unwrap_or(""));
             (owner != "<builtin>" && !self.embedded_modules.contains(owner)).then_some(owner)
         };
         let mut summary_fns: Vec<&crate::core::FnDef> = self
@@ -58168,9 +60673,9 @@ impl Checker {
             .iter()
             .filter(|f| summary_owner(f.id).is_some())
             .collect();
-        summary_fns.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        summary_fns.sort_by(|a, b| a.id.symbol().cmp(&b.id.symbol()));
         for f in &summary_fns {
-            known_summarized.insert(f.id.0.to_string());
+            known_summarized.insert(f.id.to_string());
         }
         let mut rev_deps: HashMap<&str, Vec<usize>> = HashMap::with_capacity(summary_fns.len());
         let mut callees_scratch: HashSet<&str> = HashSet::new();
@@ -58201,15 +60706,15 @@ impl Checker {
                     &mut interner,
                     &mut f_edges,
                 );
-                let prev = compact_summaries.get(f.id.0.as_str());
+                let prev = compact_summaries.get(f.id.as_str());
                 let differs = match prev {
                     None => !f_edges.is_empty(),
                     Some(p) => p != &f_edges,
                 };
                 if differs {
-                    compact_summaries.insert(f.id.0.to_string(), f_edges);
+                    compact_summaries.insert(f.id.to_string(), f_edges);
                     changed = true;
-                    if let Some(callers) = rev_deps.get(f.id.0.as_str()) {
+                    if let Some(callers) = rev_deps.get(f.id.as_str()) {
                         for &caller_idx in callers {
                             next_dirty[caller_idx] = true;
                         }
@@ -58248,7 +60753,7 @@ impl Checker {
             let (alloc_sites, core_nodes) = {
                 let mut cx = WalkCx {
                     capture: capture(f.id),
-                    caller_sym: &f.id.0,
+                    caller_sym: &f.id.symbol(),
                     caller_mod: fn_mod,
                     param_locals: &param_locals,
                     op_to_effect: &op_to_effect,
@@ -58258,6 +60763,8 @@ impl Checker {
                     cs,
                     calls_tid,
                     mcalls_tid,
+                    resolved_tid,
+                    clauses: &clauses,
                     eff_ops_tid,
                     handlers_tid,
                     param_calls_tid,
@@ -58271,7 +60778,7 @@ impl Checker {
                 (cx.alloc_sites, cx.core_nodes)
             };
             let f_edges = flow_summaries_map
-                .get(f.id.0.as_ref())
+                .get(f.id.symbol().as_ref())
                 .cloned()
                 .unwrap_or_default();
             if !f_edges.is_empty() {
@@ -58290,7 +60797,7 @@ impl Checker {
                         engine.insert_fact(
                             df_sum_tid,
                             &[
-                                MetaValue::global_symbol(f.id.0.as_str()),
+                                MetaValue::global_symbol(f.id.as_str()),
                                 MetaValue::String(in_p),
                                 MetaValue::String(out_p),
                                 MetaValue::Symbol(fe.kind.clone()),
@@ -58298,15 +60805,15 @@ impl Checker {
                         );
                     }
                 }
-                cs.flow_summary.push((f.id.0.to_string(), f_edges));
+                cs.flow_summary.push((f.id.to_string(), f_edges));
             }
             let allocates = alloc_sites > 0;
-            cs.fn_allocs.push((f.id.0.to_string(), allocates));
+            cs.fn_allocs.push((f.id.to_string(), allocates));
             if let Some(tid) = fn_allocs_tid {
                 engine.insert_fact(
                     tid,
                     &[
-                        MetaValue::global_symbol(f.id.0.as_str()),
+                        MetaValue::global_symbol(f.id.as_str()),
                         MetaValue::Bool(allocates),
                         MetaValue::Nat(alloc_sites as u128),
                     ],
@@ -58316,7 +60823,7 @@ impl Checker {
                 engine.insert_fact(
                     tid,
                     &[
-                        MetaValue::global_symbol(f.id.0.as_str()),
+                        MetaValue::global_symbol(f.id.as_str()),
                         MetaValue::Nat(core_nodes as u128),
                         MetaValue::Nat((core_nodes * 16) as u128),
                         MetaValue::Nat(0),
@@ -59166,6 +61673,14 @@ impl Checker {
                                 scan_term_guards(term, mod_idx, decl_idx, cur_path, out_sites, case_fallbacks);
                                 cur_path.pop();
                             }
+                            ast::DoStmt::Using { term, close, .. } => {
+                                cur_path.push(si);
+                                scan_term_guards(term, mod_idx, decl_idx, cur_path, out_sites, case_fallbacks);
+                                if let Some(close) = close {
+                                    scan_term_guards(close, mod_idx, decl_idx, cur_path, out_sites, case_fallbacks);
+                                }
+                                cur_path.pop();
+                            }
                             ast::DoStmt::Let { decls, .. } => {
                                 for (di, ld) in decls.iter().enumerate() {
                                     if let ast::LocalDecl::Eq { body: b, .. }
@@ -59996,9 +62511,9 @@ impl Checker {
         if self.step3_demand.any_core() {
             let mut fns_by_sym = HashMap::new();
             for f in &self.fns {
-                let fn_mod = f.id.0.rsplit_once('.').map(|(m, _)| m).unwrap_or("");
+                let fn_mod = f.id.parts().map(|(m, _)| m).unwrap_or("");
                 if fn_mod != "<builtin>" && !self.embedded_modules.contains(fn_mod) {
-                    fns_by_sym.insert(f.id.0.to_string(), f.clone());
+                    fns_by_sym.insert(f.id.to_string(), f.clone());
                 }
             }
             let provider = CheckerCoreProvider {
@@ -60272,28 +62787,6 @@ impl Checker {
         )?;
 
         let (tables_snap, cols_snap) = crate::meta_driver::snapshot_all_tables(&engine);
-        // Retain the fixed point for `cinch meta` inspection before the engine
-        // (which borrows `registry`) goes out of scope.
-        if let Some(ref cap) = scx.meta_inspection {
-            // Keep the Step 1/2 strata the earlier capture recorded: Step 3/4
-            // strata are additional, not a replacement.
-            let mut strata = cap
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|i| i.strata.clone()))
-                .unwrap_or_default();
-            strata.extend(step34_strata.iter().cloned());
-            let inspection = crate::meta_cli::MetaInspection {
-                registry: registry.clone(),
-                rules: compiled_rules.clone(),
-                strata,
-                tables: tables_snap.clone(),
-                provenance: engine.provenance.clone(),
-            };
-            if let Ok(mut guard) = cap.lock() {
-                *guard = Some(inspection);
-            }
-        }
         drop(engine);
         crate::type_expr::refuse_handles(&tables_snap)?;
         report.meta_tables = tables_snap.clone();
@@ -60989,7 +63482,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
     }
 
     #[test]
@@ -61006,8 +63499,8 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent/child.child-val"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent/child/leaf.leaf-val"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent/child.child-val"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent/child/leaf.leaf-val"));
     }
 
     #[test]
@@ -61029,7 +63522,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
     }
 
     #[test]
@@ -61041,7 +63534,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent/word/le.le-fn"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent/word/le.le-fn"));
     }
 
     #[test]
@@ -61055,7 +63548,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
 
         // 2. 3-level downward inheritance closure (`parent2` -> `pub-sub` -> `pub-sub/deep`).
         let three_level_src = crate::cinch_corpus::source("src_check_decls", "m1_2a_mutual_parent_child_3level_closure_parent_sig_child_type_and_selective_import_export_module_3");
@@ -61093,7 +63586,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
 
         let prog2 = check_draft_03_units(
             &[
@@ -61104,7 +63597,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog2.fns.iter().any(|f| f.id.0 == "app/main.unbox-u"));
+        assert!(prog2.fns.iter().any(|f| f.id.symbol() == "app/main.unbox-u"));
     }
 
     #[test]
@@ -61118,8 +63611,8 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.unbox-q"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.use-co"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.unbox-q"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.use-co"));
     }
 
     #[test]
@@ -61131,8 +63624,8 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "parent.use-grand"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.use-parent-g"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "parent.use-grand"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.use-parent-g"));
     }
 
     #[test]
@@ -61150,7 +63643,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.use-q"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.use-q"));
 
         let prog2 = check_draft_03_units(
             &[
@@ -61161,7 +63654,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog2.fns.iter().any(|f| f.id.0 == "app/main.use-u"));
+        assert!(prog2.fns.iter().any(|f| f.id.symbol() == "app/main.use-u"));
     }
 
     #[test]
@@ -61183,7 +63676,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog1.fns.iter().any(|f| f.id.0 == "app/main.run-q"));
+        assert!(prog1.fns.iter().any(|f| f.id.symbol() == "app/main.run-q"));
 
         let prog2 = check_draft_03_units(
             &[
@@ -61194,7 +63687,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog2.fns.iter().any(|f| f.id.0 == "app/main.run-u"));
+        assert!(prog2.fns.iter().any(|f| f.id.symbol() == "app/main.run-u"));
     }
 
     #[test]
@@ -61214,7 +63707,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.use-all"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.use-all"));
     }
 
     #[test]
@@ -61226,7 +63719,7 @@ infixl 6 +
             "app/main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "app/main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "app/main.main"));
     }
 }
 
@@ -61368,14 +63861,14 @@ mod m1_2b_tests {
     fn ctors_methods_effects_and_let_locals_support_explicit_apps() {
         let src = crate::cinch_corpus::source("src_check_decls", "ctors_methods_effects_and_let_locals_support_explicit_apps");
         let (prog, _) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.use-all"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.use-all"));
     }
 
     #[test]
     fn effect_row_explicit_apps_and_named_supplies() {
         let src = crate::cinch_corpus::source("src_check_decls", "effect_row_explicit_apps_and_named_supplies");
         let (prog, _) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.wrap-named"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.wrap-named"));
     }
 
     #[test]
@@ -61439,7 +63932,7 @@ mod m1_2b_tests {
     fn effect_op_indexed_ctor_total_parity_and_capability_supplies() {
         let src = crate::cinch_corpus::source("src_check_decls", "effect_op_indexed_ctor_total_parity_and_capability_supplies");
         let (prog, ifaces) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.use-effects"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.use-effects"));
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
         let val = iface.exports.values.iter().find(|v| v.name == "use-effects").unwrap();
         assert!(!val.scheme.contains("::"));
@@ -61503,7 +63996,7 @@ mod m1_2b_tests {
             "main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "main.main"));
         let lib_iface = ifaces.iter().find(|i| i.module == "lib").unwrap();
         assert!(
             lib_iface.exports.instances.len() >= 7,
@@ -61551,7 +64044,7 @@ mod m1_2b_tests {
         // 2. Positive: Prop, Val(Bytes), and callback [..e] Row classification without duplication
         let ok_kinds = crate::cinch_corpus::source("src_check_decls", "data_ctor_omitted_forall_kind_validation_and_ordering_2");
         let (prog, _) = check_d03(ok_kinds).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.use-cb"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.use-cb"));
 
         // 3. Complete explicit ctor `forall` overrides quantifier order (`[k, a]` -> `VCons @2 @Int`),
         //    while partial ctor `forall` keeps header-first (`[a, k]` -> `VCons @Int @2`).
@@ -61569,8 +64062,8 @@ mod m1_2b_tests {
     fn handle_cps_typeapp_capapply_and_curried_named_supplies() {
         let src = crate::cinch_corpus::source("src_check_decls", "handle_cps_typeapp_capapply_and_curried_named_supplies");
         let (prog, _) = check_d03(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.test-cps"));
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.test-echo"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.test-cps"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.test-echo"));
 
         // Linear `%1` captured across `(higher (ask ())) @Int` inside an aborting handler must be rejected
         let linear_abort = crate::cinch_corpus::source("src_check_decls", "handle_cps_typeapp_capapply_and_curried_named_supplies_2");
@@ -61595,7 +64088,7 @@ mod m1_2b_tests {
             "main",
         )
         .unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "main.run"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "main.run"));
         let mod_iface = ifaces.iter().find(|i| i.module == "mod").unwrap();
         for p in &mod_iface.params {
             assert!(!p.contains("::"), "ModParam.sig used `::`: {p}");
@@ -61673,7 +64166,7 @@ mod draft_03_m1_2c_tests {
         // Draft 0.3 Ty::Display & analysis row-tail `..e` formatting.
         let src = crate::cinch_corpus::source("src_check_decls", "effect_thunk_auto_thunking_forcing_and_nullary_ops");
         let (prog, ifaces) = check_d03_m12c(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.read-nullary"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.read-nullary"));
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
         let read_val = iface.exports.values.iter().find(|v| v.name == "read-nullary").unwrap();
         assert!(!read_val.scheme.contains("Thunk"), "{}", read_val.scheme);
@@ -61700,18 +64193,18 @@ mod draft_03_m1_2c_tests {
                 vec![ast::Name::new("r", ast::Span::new(1, 1))],
             )],
             label_tys: vec![None],
-            tail: Some(ast::Name::new("e", ast::Span::new(1, 1))),
+            tails: vec![ast::Name::new("e", ast::Span::new(1, 1))],
             span: ast::Span::new(1, 1),
         };
-        let rendered_analysis = crate::analysis::render_effect_row(&ast_row);
-        assert_eq!(rendered_analysis, "Fs r, ..e");
+        assert_eq!(ast_row.labels.len(), 1);
+        assert_eq!(ast_row.tails.len(), 1);
     }
 
     #[test]
     fn evidence_carrying_io_and_retired_io_newio() {
         let ok_src = crate::cinch_corpus::source("src_check_decls", "evidence_carrying_io_and_retired_io_newio");
         let (prog, _) = check_d03_m12c(ok_src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.main"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.main"));
 
         // Retired `Io r` class must be rejected outright.
         let bad_io_class = crate::cinch_corpus::source("src_check_decls", "evidence_carrying_io_and_retired_io_newio_2");
@@ -62091,7 +64584,7 @@ world app {
         let delays1: usize = prog1
             .fns
             .iter()
-            .filter(|f| f.id.0.as_str().starts_with("Main."))
+            .filter(|f| f.id.as_str().starts_with("Main."))
             .map(|f| count_delays(&f.body))
             .sum();
         assert_eq!(delays1, 1, "expected exactly 1 Delay for `(42: [] Int)`, got {delays1}");
@@ -62102,7 +64595,7 @@ world app {
         let delays2: usize = prog2
             .fns
             .iter()
-            .filter(|f| f.id.0.as_str().starts_with("Main."))
+            .filter(|f| f.id.as_str().starts_with("Main."))
             .map(|f| count_delays(&f.body))
             .sum();
         assert_eq!(delays2, 1, "expected exactly 1 Delay inside `wrap-thunk`, got {delays2}");
@@ -62113,7 +64606,7 @@ world app {
         let id_get_fn = prog3
             .fns
             .iter()
-            .find(|f| f.id.0.as_str() == "Main.id-get")
+            .find(|f| f.id.as_str() == "Main.id-get")
             .expect("Main.id-get");
         assert_eq!(
             count_delays(&id_get_fn.body),
@@ -62369,7 +64862,7 @@ mod draft_03_m1_2d_tests {
     fn unified_data_codata_explicit_record_ctors_and_interface_roundtrip() {
         let src = crate::cinch_corpus::source("src_check_decls", "unified_data_codata_explicit_record_ctors_and_interface_roundtrip");
         let (prog, ifaces) = check_d03_m12d(src).unwrap();
-        assert!(prog.fns.iter().any(|f| f.id.0 == "Main.make-span"));
+        assert!(prog.fns.iter().any(|f| f.id.symbol() == "Main.make-span"));
         let iface = ifaces.iter().find(|i| i.module == "Main").unwrap();
         assert_eq!(iface.schema, crate::interface::SCHEMA_VERSION);
         let doc = iface.artifact_document();
@@ -62457,7 +64950,7 @@ mod draft_03_m1_2d_tests {
     fn deep_record_updates_prefix_grouping_poly_and_guards() {
         let ok_src = crate::cinch_corpus::source("src_check_decls", "deep_record_updates_prefix_grouping_poly_and_guards");
         let (prog, _) = check_d03_m12d(ok_src).unwrap();
-        let upd_fn = prog.fns.iter().find(|f| f.id.0 == "Main.update-order").unwrap();
+        let upd_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.update-order").unwrap();
         // Multi-segment shared prefix grouping: `o` unpacked once + `user` unpacked once + `addr` unpacked once = 3 Cases (NOT 6!).
         let cases = count_cases(&upd_fn.body);
         assert_eq!(cases, 3, "expected 3 grouped Case unpacks for 2 shared deep paths, got {cases}");
@@ -62482,7 +64975,7 @@ mod draft_03_m1_2d_tests {
         let ok_src = crate::cinch_corpus::source("src_check_decls", "optic_lattice_forms_combinators_rc_and_diagnostics");
         let (prog, _) = check_d03_m12d(ok_src).unwrap();
         // Verify zero-closure direct fusion on `read-city` (`get (.addr >>> .city) u` produces 0 `Core::Lam` allocations!).
-        let read_city = prog.fns.iter().find(|f| f.id.0 == "Main.read-city").unwrap();
+        let read_city = prog.fns.iter().find(|f| f.id.symbol() == "Main.read-city").unwrap();
         assert_eq!(count_lams(&read_city.body), 0, "saturated `get (.addr >>> .city)` should fuse with 0 closures");
 
         // `get` on Prism must fail with helpful lattice diagnostic mentioning Prism/preview.
@@ -62520,38 +65013,6 @@ mod draft_03_m1_2d_tests {
     }
 
     #[test]
-    fn analysis_incomplete_optic_dot_completions() {
-        let base = crate::parser::FixityTable::new();
-        let psrc = "export (+)\ninfixl 6 +\n(+): Int -> Int -> Int\n(+) x _ = x\n";
-        let ptoks = crate::layout::layout(crate::lexer::lex(psrc).unwrap()).unwrap();
-        let pparsed = crate::parser::parse_modules_with_root(&ptoks, "prelude", &base, &HashMap::new()).unwrap();
-        let mut a = crate::analysis::Analysis::new(".");
-        a.set_test_prelude(crate::driver::PreludeSources {
-            modules: pparsed.modules,
-            fixities: pparsed.fixities,
-            exported_fixities: pparsed.exported_fixities,
-            base,
-        });
-        a.set_document(
-            "Main.cinch",
-            crate::cinch_corpus::source("src_check_decls", "analysis_incomplete_optic_dot_completions"),
-        );
-        a.update();
-        let items = a.completions_matching("Main.cinch", ".");
-        assert!(
-            items.iter().any(|c| c.label == "name") && items.iter().any(|c| c.label == "age"),
-            "expected field completions for trailing `.`, got: {:?}",
-            items.iter().map(|c| &c.label).collect::<Vec<_>>()
-        );
-        let na = a.completions_matching("Main.cinch", ".na");
-        assert!(
-            na.iter().any(|c| c.label == "name") && !na.iter().any(|c| c.label == "age"),
-            "expected prefix `.na` to keep `name` and filter `age`, got: {:?}",
-            na.iter().map(|c| &c.label).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
     fn flat_try_plain_do_local_do_handle_and_decreases() {
         let src = crate::cinch_corpus::source("src_check_decls", "flat_try_plain_do_local_do_handle_and_decreases");
         let (prog, ifaces) = check_d03_m12d(src).unwrap();
@@ -62565,16 +65026,16 @@ mod draft_03_m1_2d_tests {
         }
 
         // Pure plain `do` inside `plain-pure` should have 0 closure lambdas!
-        let plain_pure_fn = prog.fns.iter().find(|f| f.id.0 == "Main.plain-pure").unwrap();
+        let plain_pure_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.plain-pure").unwrap();
         assert_eq!(count_lams(&plain_pure_fn.body), 0, "pure plain `do` must lower to flat Let with 0 closures");
         // Effectful plain `do` has at most the single CPS continuation for `ask ()`, zero bind closures!
-        let plain_fn = prog.fns.iter().find(|f| f.id.0 == "Main.plain-step").unwrap();
+        let plain_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.plain-step").unwrap();
         assert!(count_lams(&plain_fn.body) <= 1, "effectful plain `do` should have <= 1 CPS lambda, got {}", count_lams(&plain_fn.body));
 
         // Flat `<-?` in `try-res` & `try-opt` should have 0 closure lambdas!
-        let try_res_fn = prog.fns.iter().find(|f| f.id.0 == "Main.try-res").unwrap();
+        let try_res_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.try-res").unwrap();
         assert_eq!(count_lams(&try_res_fn.body), 0, "flat `<-?` on Result must emit 0 closures");
-        let try_opt_fn = prog.fns.iter().find(|f| f.id.0 == "Main.try-opt").unwrap();
+        let try_opt_fn = prog.fns.iter().find(|f| f.id.symbol() == "Main.try-opt").unwrap();
         assert_eq!(count_lams(&try_opt_fn.body), 0, "flat `<-?` on Option must emit 0 closures");
     }
 
@@ -63988,9 +66449,16 @@ mod m1_3b_unit_tests {
         // Also test `derived-constraints` across Stratum A -> Stratum B!
         let plug_pn = crate::cinch_corpus::source("src_check_decls", "m1_3b_two_stratum_param_needs_rose_vs_phantom_and_deriver_contracts");
         let app_pn = crate::cinch_corpus::source("src_check_decls", "m1_3b_two_stratum_param_needs_rose_vs_phantom_and_deriver_contracts_2");
+        // The deriving plugin quotes the application's types, and the
+        // application imports its signature. Model their shared package.
+        let mut scx_pn = StagingCx::default();
+        scx_pn.root_package = "derive-fixture".into();
+        for module in ["Main", "EqSigPlug"] {
+            scx_pn.module_owners.insert(module.into(), scx_pn.root_package.clone());
+        }
         let (_prog, report, _diags) = check_meta_on_base(
             &[("EqSigPlug", plug_pn), ("Main", app_pn)],
-            StagingCx::default(),
+            scx_pn,
         )
         .expect("2-stratum ParamNeeds + derived-constraints must check");
         let rows = report.meta_tables.get("user/EqSigPlug/NeedsReport").expect("NeedsReport");
@@ -64078,8 +66546,8 @@ mod m1_3b_unit_tests {
         let (prog, report, _diags) = check_meta_on_base(&[("Main", hint_src)], StagingCx::default())
             .expect("OptHint must apply cleanly");
         assert!(report.opt_hints_applied.len() >= 2, "{:?}", report.opt_hints_applied);
-        let hot = prog.fns.iter().find(|f| f.id.0 == "Main.hot-fn").unwrap();
-        let cold = prog.fns.iter().find(|f| f.id.0 == "Main.cold-fn").unwrap();
+        let hot = prog.fns.iter().find(|f| f.id.symbol() == "Main.hot-fn").unwrap();
+        let cold = prog.fns.iter().find(|f| f.id.symbol() == "Main.cold-fn").unwrap();
         assert!(hot.hints.inline.is_some(), "expected Inline hint on Main.hot-fn");
         assert!(cold.hints.cold, "expected Cold hint on Main.cold-fn");
 

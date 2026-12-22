@@ -42,7 +42,7 @@ impl ProductionProofAttachment for ActualConsumer {
             view.source_header().original_local_type(view.original_unit(identity).unwrap(), original).unwrap());
         self.result = Some(build_core_physical_assertion_obligation_with_production(
             &view, identity, None, CoreActivationContract::ExplicitNormalSourceCalls));
-        if self.result.as_ref().is_some_and(|result| result.is_ok()) && self.root.0 == "Main.claim" {
+        if self.result.as_ref().is_some_and(|result| result.is_ok()) && self.root.symbol() == "Main.claim" {
             let ambient = build_core_physical_assertion_obligation_with_production(
                 &view, identity, None, CoreActivationContract::AllAmbientStates).unwrap();
             let normal = self.result.as_ref().unwrap().as_ref().unwrap();
@@ -61,8 +61,8 @@ impl ProductionProofAttachment for ActualConsumer {
             assert_ne!(normal.goal_hash, ambient.goal_hash,
                 "even identical returned scalars cannot share a proof across entry domains");
         }
-        if self.root.0 == "Main.claim-record" {
-            let original = GlobalId("Main.ActualPair".into());
+        if self.root.symbol() == "Main.claim-record" {
+            let original = GlobalId::new("Main.ActualPair");
             let constructor = view.origins().entries().iter().find(|origin| origin.original() == &original)
                 .expect("actual collector retains the real value-record constructor");
             let definition = view.definition(constructor.residual()).unwrap();
@@ -109,7 +109,7 @@ fn consume(source: &str, root: &str, attach_runtime: bool,
         ..DriverOptions::default()
     };
     let mut consumer = ActualConsumer {
-        attach_runtime, artifact, root: GlobalId(root.into()), result: None,
+        attach_runtime, artifact, root: GlobalId::from_interned(root.into()), result: None,
         rejected_untyped_workers: 0, checked_record_constructor: false,
     };
     common::drive_native_proof_component(Mode::EmitObject, StageMode::Refresh,

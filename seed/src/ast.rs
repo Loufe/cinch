@@ -340,7 +340,7 @@ pub struct EffectRow {
     pub labels: Vec<(ConPath, Vec<Name>)>,
     /// Optional structured type argument per label (parallel to `labels`, or empty).
     pub label_tys: Vec<Option<Type>>,
-    pub tail: Option<Name>,
+    pub tails: Vec<Name>,
     pub span: Span,
 }
 
@@ -748,6 +748,9 @@ impl Attribute {
 #[derive(crate::StackClone, Debug)]
 pub enum DoStmt {
     Bind { pat: Pat, term: Term, fallible: bool, span: Span },
+    /// `using pat <- term [with close]`: binds a scoped resource whose
+    /// cleanup runs on normal exit and unwinding.
+    Using { pat: Pat, term: Term, close: Option<Term>, span: Span },
     /// `let` with a whole local block.
     Let { decls: Vec<LocalDecl>, span: Span },
     Expr { term: Term, span: Span },
@@ -771,6 +774,19 @@ pub struct OpClause {
     /// The `resume k` binder, when the clause may continue the handled
     /// computation (one-shot).
     pub resume: Option<Name>,
+    pub body: Term,
+    pub span: Span,
+}
+
+/// One `catch` arm of `try ... catch`.
+#[derive(crate::StackClone, Debug)]
+pub struct CatchArm {
+    /// An explicit error-type annotation on a binder arm (`e: FsError -> ...`).
+    pub error_ty: Option<Type>,
+    pub pat: Pat,
+    pub guard: Option<Term>,
+    /// `with tr -> ...` trace binder.
+    pub trace: Option<Name>,
     pub body: Term,
     pub span: Span,
 }
@@ -1008,6 +1024,12 @@ pub enum Term {
     },
     /// `handle e with h` (or inline `handle e with Eff ...`).
     Handle(Box<Term>, Box<Term>, Span),
+    /// `try body catch { arms }`.
+    TryCatch {
+        body: Box<Term>,
+        arms: Vec<CatchArm>,
+        span: Span,
+    },
     /// `handler L { ... }`, a handler value.
     Handler(Box<HandlerExpr>),
     /// `with (x = e) in body`, a lexical capability supply.
@@ -1082,6 +1104,7 @@ impl Term {
             | Term::Record { span: s, .. }
             | Term::Do { span: s, .. }
             | Term::Handle(_, _, s)
+            | Term::TryCatch { span: s, .. }
             | Term::With { span: s, .. }
             | Term::WithRepr { span: s, .. }
             | Term::TypeApp(_, _, s)
@@ -1270,6 +1293,11 @@ impl DoStmt {
                 visit_pat_types_mut(pat, visit);
                 term.visit_types_mut(visit);
             }
+            DoStmt::Using { pat, term, close, .. } => {
+                visit_pat_types_mut(pat, visit);
+                term.visit_types_mut(visit);
+                if let Some(close) = close { close.visit_types_mut(visit); }
+            }
             DoStmt::Expr { term, .. } => term.visit_types_mut(visit),
             DoStmt::Let { decls, .. } => for declaration in decls { declaration.visit_types_mut(visit); },
             DoStmt::Splice { body, .. } => body.visit_types_mut(visit),
@@ -1345,6 +1373,15 @@ impl Term {
             Term::Handle(body, handler, _) | Term::With { value: body, body: handler, .. } => {
                 body.visit_types_mut(visit);
                 handler.visit_types_mut(visit);
+            }
+            Term::TryCatch { body, arms, .. } => {
+                body.visit_types_mut(visit);
+                for arm in arms {
+                    if let Some(ty) = &mut arm.error_ty { ty.visit_mut(visit); }
+                    visit_pat_types_mut(&mut arm.pat, visit);
+                    if let Some(guard) = &mut arm.guard { guard.visit_types_mut(visit); }
+                    arm.body.visit_types_mut(visit);
+                }
             }
             Term::WithRepr { ty, body, .. } => {
                 ty.visit_mut(visit);
@@ -1446,6 +1483,16 @@ impl Decl {
                 for equation in &mut signature.defaults { equation.visit_types_mut(visit); }
             }
             Decl::Instance(instance) => visit_inst_types_mut(instance, visit),
+            Decl::Resolve(resolve) => {
+                visit_binder_types(&mut resolve.forall_binders, visit);
+                resolve.target.visit_mut(visit);
+                if let Some(parent) = &mut resolve.extending { parent.visit_mut(visit); }
+                for clause in &mut resolve.clauses {
+                    clause.guard.visit_mut(visit);
+                    for equation in &mut clause.methods { equation.visit_types_mut(visit); }
+                    for (_, ty) in &mut clause.method_sigs { ty.visit_mut(visit); }
+                }
+            }
             Decl::Data(data) => {
                 visit_binder_types(&mut data.params, visit);
                 if let Some(k) = &mut data.kind { k.visit_mut(visit); }
@@ -1708,7 +1755,57 @@ pub struct InstDecl {
     pub repr_builders: Vec<ReprBuilder>,
     pub repr_justifies: Vec<ReprJustify>,
     pub repr_specializes: Vec<ReprSpecialize>,
+    pub resolve_ladder: Option<String>,
+    pub resolve_rank: usize,
     pub span: Span,
+}
+
+#[derive(crate::StackClone, Debug)]
+pub enum ResolveOrderRel {
+    Before(Name),
+    After(Name),
+}
+
+#[derive(crate::StackClone, Debug)]
+pub struct ResolveClause {
+    pub name: Option<Name>,
+    pub order: Vec<ResolveOrderRel>,
+    /// The guard before `=>`: a constraint set (`C a`, tuple), or an
+    /// equality pattern (`a ~ T`).
+    pub guard: Type,
+    pub methods: Vec<Equation>,
+    pub method_sigs: Vec<(Name, Type)>,
+    pub span: Span,
+}
+
+#[derive(crate::StackClone, Debug)]
+pub struct ResolveDecl {
+    pub named: bool,
+    pub name: Option<Name>,
+    pub params: Vec<Name>,
+    pub forall_binders: Vec<TypeBinder>,
+    /// The class head fixed by the ladder, e.g. `PayloadCodec DefaultPolicy a`.
+    pub target: Type,
+    /// Optional `extending (Class Args)` parent head.
+    pub extending: Option<Type>,
+    pub clauses: Vec<ResolveClause>,
+    pub span: Span,
+}
+
+impl ResolveDecl {
+    /// A named ladder is selected by a lexical dictionary, not by bringing
+    /// its module into scope. The marker has no operations or implicit provider.
+    pub(crate) fn selection(&self) -> Option<Constraint> {
+        if !self.named { return None; }
+        let name = self.name.as_ref()?;
+        let span = name.span;
+        Some(Constraint {
+            name: None,
+            class: ConPath { segments: vec![Name::new(format!("ResolveChoice#{}", name.text), span)] },
+            args: vec![Type::Con(ConPath { segments: vec![Name::new("Unit", span)] }, span)],
+            span,
+        })
+    }
 }
 
 #[derive(crate::StackClone, Debug)]
@@ -2159,6 +2256,7 @@ pub enum Decl {
     Module(Box<Module>),
     Signature(SigDecl),
     Instance(InstDecl),
+    Resolve(ResolveDecl),
     Data(DataDecl),
     Codata(CodataDecl),
     TypeAlias(TypeAliasDecl),
@@ -2413,6 +2511,11 @@ pub fn collect_term_refs(t: &Term, out: &mut Vec<RefSite>) {
                         collect_pat_refs(pat, out);
                         collect_term_refs(term, out);
                     }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        collect_pat_refs(pat, out);
+                        collect_term_refs(term, out);
+                        if let Some(close) = close { collect_term_refs(close, out); }
+                    }
                     DoStmt::Expr { term, .. } => collect_term_refs(term, out),
                     DoStmt::Let { decls, .. } => {
                         for decl in decls {
@@ -2426,6 +2529,15 @@ pub fn collect_term_refs(t: &Term, out: &mut Vec<RefSite>) {
         Term::Handle(e, h, _) => {
             collect_term_refs(e, out);
             collect_term_refs(h, out);
+        }
+        Term::TryCatch { body, arms, .. } => {
+            collect_term_refs(body, out);
+            for arm in arms {
+                if let Some(ty) = &arm.error_ty { collect_type_refs(ty, out); }
+                collect_pat_refs(&arm.pat, out);
+                if let Some(guard) = &arm.guard { collect_term_refs(guard, out); }
+                collect_term_refs(&arm.body, out);
+            }
         }
         Term::Handler(h) => {
             out.push(ref_of_path(RefKind::Effect, &h.effect.segments, h.effect.span()));
@@ -2581,6 +2693,23 @@ fn collect_inst_refs(i: &InstDecl, out: &mut Vec<RefSite>) {
     }
 }
 
+#[crate::grows_stack]
+fn collect_resolve_refs(r: &ResolveDecl, out: &mut Vec<RefSite>) {
+    for b in &r.forall_binders {
+        if let Some(ann) = &b.ann { collect_type_refs(ann, out); }
+    }
+    collect_type_refs(&r.target, out);
+    if let Some(parent) = &r.extending { collect_type_refs(parent, out); }
+    for clause in &r.clauses {
+        collect_type_refs(&clause.guard, out);
+        for (_, t) in &clause.method_sigs { collect_type_refs(t, out); }
+        for m in &clause.methods {
+            for term in m.terms() { collect_term_refs(term, out); }
+            for l in &m.locals { collect_local_refs(l, out); }
+        }
+    }
+}
+
 /// Every top-level name a declaration references.
 #[crate::grows_stack]
 pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
@@ -2682,6 +2811,7 @@ pub fn collect_decl_refs(d: &Decl, out: &mut Vec<RefSite>) {
             }
         }
         Decl::Instance(i) => collect_inst_refs(i, out),
+        Decl::Resolve(r) => collect_resolve_refs(r, out),
         Decl::Data(data) => {
             for b in &data.params {
                 if let Some(default) = b.slot.as_ref().and_then(|s| s.default.as_ref()) {
@@ -3371,7 +3501,7 @@ fn hyg_effect_row(row: &EffectRow, cx: &mut HygCx, sc: &mut HygScope) -> Result<
             Ok((hlabel, hargs))
         })
         .collect::<Result<_>>()?;
-    let tail = row.tail.as_ref().map(|name| {
+    let tails = row.tails.iter().map(|name| {
         if name.local_binding().is_none()
             && name.scoped_reference().is_none()
             && name.resolved_binding().is_none()
@@ -3381,11 +3511,11 @@ fn hyg_effect_row(row: &EffectRow, cx: &mut HygCx, sc: &mut HygScope) -> Result<
             }
         }
         name.clone()
-    });
+    }).collect();
     Ok(EffectRow {
         labels,
         label_tys,
-        tail,
+        tails,
         span: row.span,
     })
 }
@@ -3726,6 +3856,12 @@ fn hyg_do_stmt(s: &DoStmt, cx: &mut HygCx, sc: &mut HygScope) -> Result<DoStmt> 
             let pat = hyg_pat(pat, cx, sc)?;
             DoStmt::Bind { pat, term, fallible: *fallible, span: *span }
         }
+        DoStmt::Using { pat, term, close, span } => DoStmt::Using {
+            pat: hyg_pat(pat, cx, sc)?,
+            term: hyg_term(term, cx, sc)?,
+            close: match close { Some(close) => Some(hyg_term(close, cx, sc)?), None => None },
+            span: *span,
+        },
         DoStmt::Let { decls, span } => DoStmt::Let {
             decls: hyg_locals(decls, false, cx, sc)?,
             span: *span,
@@ -4122,6 +4258,33 @@ fn hyg_term_scoped(t: &Term, cx: &mut HygCx, sc: &mut HygScope) -> Result<Term> 
             Box::new(hyg_term(h, cx, sc)?),
             *s,
         ),
+        Term::TryCatch { body, arms, span } => {
+            let body = hyg_term(body, cx, sc)?;
+            let mut out = Vec::with_capacity(arms.len());
+            for arm in arms {
+                let mut arm_scope = sc.clone();
+                let error_ty = match &arm.error_ty {
+                    Some(ty) => Some(hyg_type(ty, cx, &mut arm_scope)?),
+                    None => None,
+                };
+                let pat = hyg_pat(&arm.pat, cx, &mut arm_scope)?;
+                let guard = match &arm.guard {
+                    Some(g) => Some(hyg_term(g, cx, &mut arm_scope)?),
+                    None => None,
+                };
+                let trace = match &arm.trace {
+                    Some(n) => {
+                        let f = fresh_value_name(cx, &mut arm_scope, n);
+                        arm_scope.bind_value(n, &f);
+                        Some(f)
+                    }
+                    None => None,
+                };
+                let body = hyg_term(&arm.body, cx, &mut arm_scope)?;
+                out.push(CatchArm { error_ty, pat, guard, trace, body, span: arm.span });
+            }
+            Term::TryCatch { body: Box::new(body), arms: out, span: *span }
+        }
         Term::Handler(h) => {
             let mut h = (**h).clone();
             h.effect = hyg_effect_path(&h.effect, cx, sc)?;
@@ -4468,6 +4631,7 @@ fn hyg_decl_scoped(d: &Decl, cx: &mut HygCx, sc: &mut HygScope) -> Result<Decl> 
             Decl::Prim(p)
         }
         Decl::Instance(i) => Decl::Instance(hyg_inst_decl(i, cx, sc)?),
+        Decl::Resolve(r) => Decl::Resolve(r.clone()),
         Decl::Data(data) => {
             let mut data = data.clone();
             let type_start = sc.types.len();
@@ -5351,6 +5515,12 @@ pub fn subst_holes(t: &Term, vals: &[Term]) -> Term {
                         fallible: *fallible,
                         span: *span,
                     }),
+                    DoStmt::Using { pat, term, close, span } => out_stmts.push(DoStmt::Using {
+                        pat: subst_holes_pat(pat, vals),
+                        term: subst_holes(term, vals),
+                        close: close.as_ref().map(|close| subst_holes(close, vals)),
+                        span: *span,
+                    }),
                     DoStmt::Let { decls, span } => out_stmts.push(DoStmt::Let {
                         decls: decls.iter().map(|d| subst_holes_local(d, vals)).collect(),
                         span: *span,
@@ -5388,6 +5558,21 @@ pub fn subst_holes(t: &Term, vals: &[Term]) -> Term {
             Box::new(subst_holes(h, vals)),
             *s,
         ),
+        Term::TryCatch { body, arms, span } => {
+            let body = Box::new(subst_holes(body, vals));
+            let arms = arms
+                .iter()
+                .map(|arm| CatchArm {
+                    error_ty: arm.error_ty.clone(),
+                    pat: subst_holes_pat(&arm.pat, vals),
+                    guard: arm.guard.as_ref().map(|g| subst_holes(g, vals)),
+                    trace: arm.trace.clone(),
+                    body: subst_holes(&arm.body, vals),
+                    span: arm.span,
+                })
+                .collect();
+            Term::TryCatch { body, arms, span: *span }
+        }
         Term::Handler(h) => {
             let mut h = (**h).clone();
             h.ret_clause = h
@@ -5722,6 +5907,7 @@ pub fn subst_holes_decl(d: &Decl, vals: &[Term]) -> Decl {
             Decl::Prim(p)
         }
         Decl::Instance(i) => Decl::Instance(subst_holes_inst(i, vals)),
+        Decl::Resolve(r) => Decl::Resolve(r.clone()),
         Decl::Equation { modifier, eq } => {
             let mut eq = (**eq).clone();
             eq.pats = eq.pats.iter().map(|p| subst_holes_pat(p, vals)).collect();
@@ -6061,6 +6247,11 @@ fn collect_template_holes_with_macros(t: &mut Term, holes: &mut Vec<HoleExpr>, m
                         collect_pat_holes(pat, holes);
                         collect_template_holes_with_macros(term, holes, macros);
                     }
+                    DoStmt::Using { pat, term, close, .. } => {
+                        collect_pat_holes(pat, holes);
+                        collect_template_holes_with_macros(term, holes, macros);
+                        if let Some(close) = close { collect_template_holes_with_macros(close, holes, macros); }
+                    }
                     DoStmt::Expr { term, .. } => {
                         collect_template_holes_with_macros(term, holes, macros)
                     }
@@ -6091,6 +6282,16 @@ fn collect_template_holes_with_macros(t: &mut Term, holes: &mut Vec<HoleExpr>, m
         Term::Handle(e, h, _) => {
             collect_template_holes_with_macros(e, holes, macros);
             collect_template_holes_with_macros(h, holes, macros);
+        }
+        Term::TryCatch { body, arms, .. } => {
+            collect_template_holes_with_macros(body, holes, macros);
+            for arm in arms {
+                collect_pat_holes(&mut arm.pat, holes);
+                if let Some(guard) = &mut arm.guard {
+                    collect_template_holes_with_macros(guard, holes, macros);
+                }
+                collect_template_holes_with_macros(&mut arm.body, holes, macros);
+            }
         }
         Term::Handler(h) => {
             if let Some((ret_pat, ret_body)) = &mut h.ret_clause {
@@ -6270,6 +6471,14 @@ fn collect_decl_holes_inner(d: &mut Decl, holes: &mut Vec<HoleExpr>, name_holes:
                             collect_type_holes(ty, holes);
                         }
                     }
+                }
+            }
+        }
+        Decl::Resolve(r) => {
+            for clause in &mut r.clauses.clone() {
+                for p in &mut clause.methods.iter_mut().flat_map(|e| e.pats.iter_mut()) { collect_pat_holes(p, holes); }
+                for eq in &mut clause.methods {
+                    for term in eq.terms_mut() { collect_template_holes_with_macros(term, holes, false); }
                 }
             }
         }

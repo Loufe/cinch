@@ -42,6 +42,13 @@ fn item_sort_key(field: &str, item: &Json) -> SortKey {
     SortKey::Canonical(canonical)
 }
 
+/// A resumed build must request specializations in the same order as
+/// the pass that discovered them. Use the pin merge order for both.
+pub(crate) fn normalize_module_units(units: &mut Vec<Json>) {
+    units.sort_by_cached_key(|unit| item_sort_key("units", unit));
+    units.dedup();
+}
+
 fn collect_array_set(field: &str, val: Option<&Json>) -> Result<BTreeMap<SortKey, Json>, String> {
     let mut map = BTreeMap::new();
     let Some(val) = val else {

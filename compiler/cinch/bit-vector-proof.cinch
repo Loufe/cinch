@@ -3,12 +3,14 @@
 -- This module cannot manufacture source or ABI authority from a printed name.
 import cinch/document (Json, JStr, JNum, JArr, JArrEnd, canonical-json)
 import data/bool (not)
+import data/bytes (sha256-bytes)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/int (int-div, int-rem)
 import data/list (all, list-length, reverse, zip)
 import data/machine (lt-i64)
 import data/nat (nat-from-int, nat-to-int, saturating-sub)
-import data/string (string-compare, string-concat-all, string-length)
+import data/string (string-compare, string-concat-all, string-length, string-to-bytes)
+import text/json (digest-hex)
 import text/show (nat-to-string)
 import algebra/semigroup
 
@@ -16,11 +18,11 @@ export BvExpr, BvVariable, BvConstant, BvNot, BvBinary, BvShift
 export BvBinaryOp, BvAnd, BvOr, BvXor, BvAdd, BvSub, BvMul
 export BvShiftOp, BvShl, BvLshr, BvAshr, BvRol, BvRor
 export BvAmount, BvLiteral, BvLimited
-export BvCertificate, BvCertificateData, BvVariableBit, BvBit, BvDiagramNode, BvNode
+export BvCertificate, BvCertificateData, BvCertificateSeal, BvVariableBit, BvBit, BvDiagramNode, BvNode
 export prove-equality, check-equality, certificate-to-json, read-certificate, constant-value
 export BvCompare, BvEqual, BvUnsignedLess, BvSignedLess, BvComparison, BvResize, BvSelect, expression-width
-export expression-key, find-falsifying-assignment
-export BvPack, BvPoison
+export expression-key, find-falsifying-assignment, one-bit-widened
+export BvPack, BvPoison, share-expression, prove-goal, check-goal
 
 data BvExpr
   | BvVariable: Nat -> String -> BvExpr
@@ -33,6 +35,10 @@ data BvExpr
   | BvPack: Nat -> Nat -> List BvExpr -> BvExpr
   | BvPoison: Nat -> BvExpr
   | BvSelect: Nat -> BvExpr -> BvExpr -> BvExpr -> BvExpr
+  -- A value used more than once, named by the digest of its own key and
+  -- carrying its variables, so a traversal reads it once instead of once
+  -- per use. Built only by `share-expression`.
+  | BvShared: String -> List (String, Nat) -> Nat -> BvExpr -> BvExpr
 data BvCompare
   | BvEqual: BvCompare
   | BvUnsignedLess: BvCompare
@@ -64,20 +70,33 @@ data BvDiagramNode
   | BvNode: Nat -> Nat -> Nat -> Nat -> BvDiagramNode
 data BvCertificate
   | BvCertificateData: Nat -> List BvVariableBit -> List BvDiagramNode -> List Nat -> List Nat -> BvCertificate
+  -- The stored form: the diagram's node count in place of its nodes. A
+  -- certificate is only ever admitted by deriving the diagram again from
+  -- the goal and comparing, so the nodes themselves prove nothing a count
+  -- does not; writing them out made a proof megabytes of text to parse.
+  | BvCertificateSeal: Nat -> List BvVariableBit -> Nat -> List Nat -> List Nat -> BvCertificate
 
 -- Freshly generated state only; no certificate data is ever installed here.
 data Diagram
-  | DiagramState: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap String Nat -> HashMap String Nat -> HashMap String (List Nat) -> List BvDiagramNode -> Diagram
+  | DiagramState: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap Nat Nat -> HashMap Nat Nat -> HashMap String (List Nat) -> List BvDiagramNode -> Diagram
 diagram-fuel: Diagram -> Nat
 diagram-fuel (DiagramState fuel next count nodes unique memo compiled rows) = fuel
 spend: Diagram -> Option Diagram
 spend (DiagramState fuel next count nodes unique memo compiled rows) =
   if fuel == 0 then None else Some (DiagramState (saturating-sub fuel 1) next count nodes unique memo compiled rows)
-node-key: Nat -> Nat -> Nat -> String
-node-key rank low high = string-concat-all [nat-to-string rank, ":", nat-to-string low, ":", nat-to-string high]
+-- The unique and apply tables are keyed by one number: a tag (a variable
+-- rank or an operation) above two node IDs of `id-limit` each. `make-node`
+-- refuses an ID or a rank that would not fit, so distinct triples never
+-- share a key.
+id-limit: Nat
+id-limit = 2097152
+rank-limit: Nat
+rank-limit = 1048576
+node-key: Nat -> Nat -> Nat -> Nat
+node-key rank low high = (rank * id-limit + low) * id-limit + high
 bit-key: Nat -> String -> Nat -> String
 bit-key width key bit = string-concat-all [nat-to-string (string-length key), ":", key, ":", nat-to-string width, ":", nat-to-string bit]
-memo-key: Nat -> Nat -> Nat -> String
+memo-key: Nat -> Nat -> Nat -> Nat
 memo-key op left right = if left <= right then node-key op left right else node-key op right left
 size: forall a. List a -> Nat
 size values = case values of [] -> 0; first : rest -> 1 + size rest
@@ -93,6 +112,7 @@ expression-width expression = case expression of
   BvSelect width condition yes no -> width
   BvPack width lane values -> width
   BvPoison width -> width
+  BvShared key inner cost value -> expression-width value
 binary-name: BvBinaryOp -> String
 binary-name operation = case operation of BvAnd -> "and"; BvOr -> "or"; BvXor -> "xor"; BvAdd -> "add"; BvSub -> "sub"; BvMul -> "mul"
 shift-name: BvShiftOp -> String
@@ -111,6 +131,7 @@ expression-json expression = case expression of
   BvSelect width condition yes no -> JArr (JStr "select") (JArr (natural-json width) (JArr (expression-json condition) (JArr (expression-json yes) (JArr (expression-json no) JArrEnd))))
   BvPack width lane values -> JArr (JStr "pack") (JArr (natural-json width) (JArr (natural-json lane) (JArr (expressions-json values) JArrEnd)))
   BvPoison width -> JArr (JStr "poison") (JArr (natural-json width) JArrEnd)
+  BvShared key inner cost value -> JArr (JStr "shared") (JArr (JStr key) JArrEnd)
 amount-json: BvAmount -> Json
 amount-json amount = case amount of
   BvLiteral literal -> JArr (JStr "literal") (JArr (natural-json literal) JArrEnd)
@@ -173,6 +194,25 @@ collect fuel variables expression = if fuel == 0 then None else
     BvPack width lane values -> if width == 0 || lane == 0 || width > fuel then None else
       case collect-pack remaining variables lane values of Some (actual, found, more) -> if actual == width then Some (width, found, more) else None; None -> None
     BvPoison width -> None
+    BvShared key inner cost value -> if cost >= fuel then None else case merge-variables inner variables of
+      Some found -> Some (expression-width value, found, saturating-sub fuel cost)
+      None -> None
+merge-variables: List (String, Nat) -> List (String, Nat) -> Option (List (String, Nat))
+merge-variables inner variables = case inner of
+  [] -> Some variables
+  (key, width) : rest -> case insert-variable key width variables of Some found -> merge-variables rest found; None -> None
+-- Name a value by its content. A value that fails validation is left as
+-- it is, so the refusal is the one the proof would have given anyway.
+share-expression: BvExpr -> BvExpr
+share-expression expression = case expression of
+  BvVariable width key -> expression
+  BvConstant width bits -> expression
+  BvPack width lane values -> expression
+  BvPoison width -> expression
+  BvShared key inner cost value -> expression
+  other -> case collect shared-size-budget [] expression of
+    Some (width, variables, remaining) -> BvShared (digest-hex (sha256-bytes (string-to-bytes (expression-key expression)))) variables (least 1099511627776 (saturating-sub shared-size-budget remaining)) expression
+    None -> expression
 collect-pack: Nat -> List (String, Nat) -> Nat -> List BvExpr -> Option (Nat, List (String, Nat), Nat)
 collect-pack fuel variables lane values = case values of
   [] -> Some (0, variables, fuel)
@@ -184,15 +224,93 @@ maximum-width: List (String, Nat) -> Nat
 maximum-width variables = case variables of
   [] -> 0
   (key, width) : rest -> let more = maximum-width rest in if width > more then width else more
-order-round: Nat -> Nat -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
-order-round fuel bit variables reversed = case variables of
+-- Bit alignment. A diagram stays small when the bits an adder combines
+-- sit next to each other in the variable order. A rotation or a shift by
+-- a literal moves them apart, so each variable gets an offset: bit `k` of
+-- a variable placed at `p` is ordered at position `k + p`. Operands of one
+-- operation are aligned innermost first; a later, conflicting use of two
+-- variables already aligned is ignored. The offsets only choose an order:
+-- the proof is the diagram built in that order, replayed the same way.
+data Alignment
+  | AlignmentState: HashMap String (Option (String, Int)) -> List (String, Nat, Int) -> Alignment
+
+place-of: String -> List (String, Nat, Int) -> Option (Nat, Int)
+place-of key places = case places of
+  [] -> None
+  (other, group, offset) : rest -> if key == other then Some (group, offset) else place-of key rest
+regroup: Nat -> Nat -> Int -> List (String, Nat, Int) -> List (String, Nat, Int)
+regroup from to shift places = case places of
+  [] -> []
+  (key, group, offset) : rest -> (if group == from then (key, to, offset + shift) else (key, group, offset)) : regroup from to shift rest
+-- An anchor `(v, d)` says bit `i` of the expression sits at `i + p(v) + d`.
+join-anchors: Option (String, Int) -> Option (String, Int) -> List (String, Nat, Int) -> (Option (String, Int), List (String, Nat, Int))
+join-anchors left right places = case (left, right) of
+  (Some (first, a), Some (second, b)) -> case (place-of first places, place-of second places) of
+    (Some (group, p), Some (other, q)) -> (left, if group == other then places else regroup other group (p + a - q - b) places)
+    unplaced -> (left, places)
+  (None, other) -> (right, places)
+  (other, None) -> (left, places)
+shift-anchor: BvShiftOp -> Int -> Option (String, Int) -> Option (String, Int)
+shift-anchor operation amount anchor = case anchor of
+  None -> None
+  Some (key, offset) -> case operation of
+    BvShl -> Some (key, offset - amount)
+    BvRol -> Some (key, offset - amount)
+    other -> Some (key, offset + amount)
+align: BvExpr -> Alignment -> (Option (String, Int), Alignment)
+align expression state = case expression of
+  BvVariable width key -> case state of
+    AlignmentState memo places -> (Some (key, 0), case place-of key places of
+      Some found -> state
+      None -> AlignmentState memo ((key, size places, 0) : places))
+  BvConstant width bits -> (None, state)
+  BvPoison width -> (None, state)
+  BvNot width value -> align value state
+  BvBinary width operation left right -> align-pair left right state
+  BvShift width operation value amount -> case align value state of
+    (anchor, next) -> case amount of
+      BvLiteral literal -> (shift-anchor operation (nat-to-int literal) anchor, next)
+      BvLimited mask-bits (BvConstant unused bits) -> (if bits >= 0 && bits < nat-to-int width then shift-anchor operation bits anchor else anchor, next)
+      BvLimited mask-bits source -> case align source next of (unused, last) -> (anchor, last)
+  BvComparison operation left right -> align-pair left right state
+  BvResize width signed value -> align value state
+  BvSelect width condition yes no -> case align condition state of (unused, next) -> align-pair yes no next
+  BvPack width lane values -> (None, align-each values state)
+  BvShared key inner cost value -> case state of
+    AlignmentState memo places -> case hash-map-lookup key memo of
+      Some anchor -> (anchor, state)
+      None -> case align value state of
+        (anchor, AlignmentState after found) -> (anchor, AlignmentState (hash-map-insert key anchor after) found)
+align-pair: BvExpr -> BvExpr -> Alignment -> (Option (String, Int), Alignment)
+align-pair left right state = case align left state of
+  (first, next) -> case align right next of
+    (second, AlignmentState memo places) -> case join-anchors first second places of
+      (anchor, joined) -> (anchor, AlignmentState memo joined)
+align-each: List BvExpr -> Alignment -> Alignment
+align-each values state = case values of
+  [] -> state
+  first : rest -> case align first state of (unused, next) -> align-each rest next
+aligned: List (String, Nat, Int) -> Bool
+aligned places = case places of
+  [] -> False
+  (key, group, offset) : rest -> offset /= 0 || aligned rest
+-- The bit of a variable ordered at `position`: `position` itself when the
+-- variable has no offset, so an unaligned goal keeps the plain order.
+aligned-bit: Nat -> Nat -> String -> List (String, Nat, Int) -> Nat
+aligned-bit position width key places = case place-of key places of
+  None -> position
+  Some (group, offset) -> let span = nat-to-int width in
+    if span <= 0 then position else let reduced = int-rem (int-rem (nat-to-int position - offset) span + span) span in
+      if reduced < 0 then position else nat-from-int reduced
+order-round: Nat -> Nat -> List (String, Nat, Int) -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
+order-round fuel bit places variables reversed = case variables of
   [] -> Some (reversed, fuel)
   (key, width) : rest -> if fuel == 0 then None else
-    order-round (saturating-sub fuel 1) bit rest (if bit < width then BvBit width key bit : reversed else reversed)
-order-rounds: Nat -> Nat -> Nat -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
-order-rounds fuel bit limit variables reversed = if bit >= limit then Some (reverse reversed, fuel) else
-  case order-round fuel bit variables reversed of
-    Some (more, remaining) -> order-rounds remaining (bit + 1) limit variables more
+    order-round (saturating-sub fuel 1) bit places rest (if bit < width then BvBit width key (aligned-bit bit width key places) : reversed else reversed)
+order-rounds: Nat -> Nat -> Nat -> List (String, Nat, Int) -> List (String, Nat) -> List BvVariableBit -> Option (List BvVariableBit, Nat)
+order-rounds fuel bit limit places variables reversed = if bit >= limit then Some (reverse reversed, fuel) else
+  case order-round fuel bit places variables reversed of
+    Some (more, remaining) -> order-rounds remaining (bit + 1) limit places variables more
     None -> None
 variable-map: Nat -> List BvVariableBit -> HashMap String Nat -> HashMap String Nat
 variable-map rank variables acc = case variables of
@@ -200,30 +318,36 @@ variable-map rank variables acc = case variables of
   BvBit width key bit : rest -> variable-map (rank + 1) rest (hash-map-insert (bit-key width key bit) rank acc)
 
 top: Nat -> Diagram -> Option Nat
-top id (DiagramState fuel next count nodes unique memo compiled rows) = if id < 2 then Some count else
-  case hash-map-lookup id nodes of Some (BvNode actual rank low high) -> Some rank; None -> None
+top id (DiagramState fuel next count nodes unique memo compiled rows) = rank-in count nodes id
 children: Nat -> Nat -> Diagram -> Option (Nat, Nat)
 children id rank (DiagramState fuel next count nodes unique memo compiled rows) = if id < 2 then Some (id, id) else
   case hash-map-lookup id nodes of
     Some (BvNode actual variable low high) -> if variable == rank then Some (low, high) else if variable > rank then Some (id, id) else None
     None -> None
+-- A node's rank and both children in one read; a terminal is its own
+-- children below every variable.
+cofactors: Nat -> Diagram -> Option (Nat, Nat, Nat)
+cofactors id (DiagramState fuel next count nodes unique memo compiled rows) = if id < 2 then Some (count, id, id) else
+  case hash-map-lookup id nodes of Some (BvNode actual rank low high) -> Some (rank, low, high); None -> None
+rank-in: Nat -> HashMap Nat BvDiagramNode -> Nat -> Option Nat
+rank-in count nodes id = if id < 2 then Some count else
+  case hash-map-lookup id nodes of Some (BvNode actual rank low high) -> Some rank; None -> None
 make-node: Nat -> Nat -> Nat -> Diagram -> Option (Nat, Diagram)
-make-node rank low high state = case spend state of
-  None -> None
-  Some (DiagramState fuel next count nodes unique memo compiled rows) ->
-    if rank >= count then None else
-    case (top low state, top high state) of
-      (Some low-rank, Some high-rank) -> if low-rank <= rank || high-rank <= rank then None else
-        if low == high then Some (low, DiagramState fuel next count nodes unique memo compiled rows) else
-        let key = node-key rank low high in case hash-map-lookup key unique of
-          Some existing -> Some (existing, DiagramState fuel next count nodes unique memo compiled rows)
-          None -> let node = BvNode next rank low high in
-            Some (next, DiagramState fuel (next + 1) count (hash-map-insert next node nodes) (hash-map-insert key next unique) memo compiled (node : rows))
-      other -> None
-remember: String -> Nat -> Diagram -> Diagram
+make-node rank low high (DiagramState fuel next count nodes unique memo compiled rows) =
+  if fuel == 0 || rank >= count || rank >= rank-limit || next >= id-limit then None else
+  let left = saturating-sub fuel 1 in
+  case (rank-in count nodes low, rank-in count nodes high) of
+    (Some low-rank, Some high-rank) -> if low-rank <= rank || high-rank <= rank then None else
+      if low == high then Some (low, DiagramState left next count nodes unique memo compiled rows) else
+      let key = node-key rank low high in case hash-map-lookup key unique of
+        Some existing -> Some (existing, DiagramState left next count nodes unique memo compiled rows)
+        None -> let node = BvNode next rank low high in
+          Some (next, DiagramState left (next + 1) count (hash-map-insert next node nodes) (hash-map-insert key next unique) memo compiled (node : rows))
+    other -> None
+remember: Nat -> Nat -> Diagram -> Diagram
 remember key result (DiagramState fuel next count nodes unique memo compiled rows) =
   DiagramState fuel next count nodes unique (hash-map-insert key result memo) compiled rows
-memo-result: String -> Diagram -> Option Nat
+memo-result: Nat -> Diagram -> Option Nat
 memo-result key (DiagramState fuel next count nodes unique memo compiled rows) = hash-map-lookup key memo
 -- Each entry is produced in this fresh derivation with its one variable
 -- map and monotonically growing node table, never loaded from a certificate.
@@ -259,18 +383,20 @@ boolean-f fuel operation left right state =
       let key = memo-key operation left right in
       case memo-result key next of
         Some result -> Some (result, next)
-        None -> case (top left next, top right next) of
-          (Some first, Some second) ->
-            let rank = if first < second then first else second in
-            case (children left rank next, children right rank next) of
-              (Some (ll, lh), Some (rl, rh)) -> case boolean-f (fuel - 1) operation ll rl next of
-                Some (low, after-low) -> case boolean-f (fuel - 1) operation lh rh after-low of
-                  Some (high, after-high) -> case make-node rank low high after-high of
-                    Some (result, done) -> Some (result, remember key result done)
-                    None -> None
+        None -> case (cofactors left next, cofactors right next) of
+          (Some (first, ll, lh), Some (second, rl, rh)) ->
+            let rank = if first < second then first else second
+                low-left = if first == rank then ll else left
+                high-left = if first == rank then lh else left
+                low-right = if second == rank then rl else right
+                high-right = if second == rank then rh else right
+            in case boolean-f (fuel - 1) operation low-left low-right next of
+              Some (low, after-low) -> case boolean-f (fuel - 1) operation high-left high-right after-low of
+                Some (high, after-high) -> case make-node rank low high after-high of
+                  Some (result, done) -> Some (result, remember key result done)
                   None -> None
                 None -> None
-              other -> None
+              None -> None
           other -> None
 complement: List Nat -> Diagram -> Option (List Nat, Diagram)
 complement bits state = case bits of
@@ -478,6 +604,7 @@ compile-fresh variables expression state = case spend state of
       other -> None
     BvPack width lane values -> compile-pack variables values next
     BvPoison width -> None
+    BvShared key inner cost value -> compile variables value next
 compile-pack: HashMap String Nat -> List BvExpr -> Diagram -> Option (List Nat, Diagram)
 compile-pack variables values state = case values of
   [] -> Some ([], state)
@@ -499,26 +626,48 @@ diagram-node-eq pair = case pair of
 same-nodes: List BvDiagramNode -> List BvDiagramNode -> Bool
 same-nodes left right = list-length left == list-length right && all diagram-node-eq (zip left right)
 same-certificate: BvCertificate -> BvCertificate -> Bool
-same-certificate (BvCertificateData width variables nodes left right) (BvCertificateData actual mapping diagram first second) =
-  width == actual && same-variables variables mapping && same-nodes nodes diagram && left == first && right == second
+same-certificate claimed derived = case (claimed, derived) of
+  (BvCertificateData width variables nodes left right, BvCertificateData actual mapping diagram first second) ->
+    width == actual && same-variables variables mapping && same-nodes nodes diagram && left == first && right == second
+  (BvCertificateSeal width variables count left right, BvCertificateData actual mapping diagram first second) ->
+    width == actual && same-variables variables mapping && count == list-length diagram && left == first && right == second
+  other -> False
 
 derive-diagram: Nat -> BvExpr -> BvExpr -> Option BvCertificate
-derive-diagram fuel left right = case collect fuel [] left of
+derive-diagram fuel left right = derive-sized fuel fuel left right
+-- The size a goal may have when its shared values are counted once. A
+-- shared value still charges the size it would have written out in full,
+-- so only a caller that asks for this budget sees past the duplication.
+least: Nat -> Nat -> Nat
+least a b = if a < b then a else b
+shared-size-budget: Nat
+shared-size-budget = 4611686018427387904
+-- `budget` bounds the expressions as written; `fuel` bounds the diagram.
+derive-sized: Nat -> Nat -> BvExpr -> BvExpr -> Option BvCertificate
+derive-sized budget fuel left right = case collect budget [] left of
   None -> None
   Some (width, first, remaining) -> case collect remaining first right of
     None -> None
-    Some (actual, variables, more) -> if actual /= width then None else
-      case order-rounds more 0 (maximum-width variables) variables [] of
+    Some (actual, variables, spare) -> if actual /= width then None else
+      let more = least spare fuel in
+      case align-pair left right (AlignmentState hash-map-empty []) of
+        (unused, AlignmentState memo places) -> case derive-ordered places more width variables left right of
+          Some certificate -> Some certificate
+          None -> if aligned places then derive-ordered [] more width variables left right else None
+-- One attempt in one variable order. The aligned order is tried first and
+-- the plain one after it, the same way in the proof and in its replay.
+derive-ordered: List (String, Nat, Int) -> Nat -> Nat -> List (String, Nat) -> BvExpr -> BvExpr -> Option BvCertificate
+derive-ordered places fuel width variables left right = case order-rounds fuel 0 (maximum-width variables) places variables [] of
+  None -> None
+  Some (mapping, last) ->
+    let ranks = variable-map 0 mapping hash-map-empty
+        initial = DiagramState last 2 (size mapping) hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
+    in case compile ranks left initial of
+      Some (first-roots, a) -> case compile ranks right a of
+        Some (second-roots, DiagramState unused next count nodes unique memo compiled rows) ->
+          Some (BvCertificateData width mapping (reverse rows) first-roots second-roots)
         None -> None
-        Some (mapping, last) ->
-          let ranks = variable-map 0 mapping hash-map-empty
-              initial = DiagramState last 2 (size mapping) hash-map-empty hash-map-empty hash-map-empty hash-map-empty []
-          in case compile ranks left initial of
-            Some (first-roots, a) -> case compile ranks right a of
-              Some (second-roots, DiagramState unused next count nodes unique memo compiled rows) ->
-                Some (BvCertificateData width mapping (reverse rows) first-roots second-roots)
-              None -> None
-            None -> None
+      None -> None
 
 -- Explicit structural validation precedes replay. References point strictly
 -- backwards in construction order and strictly forwards in variable rank,
@@ -527,10 +676,10 @@ child-ordered: Nat -> Nat -> HashMap Nat BvDiagramNode -> Bool
 child-ordered rank child nodes = if child < 2 then True else case hash-map-lookup child nodes of
   Some (BvNode id variable low high) -> variable > rank
   None -> False
-valid-nodes: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap String Nat -> List BvDiagramNode -> Option (Nat, Nat)
+valid-nodes: Nat -> Nat -> Nat -> HashMap Nat BvDiagramNode -> HashMap Nat Nat -> List BvDiagramNode -> Option (Nat, Nat)
 valid-nodes fuel expected count nodes unique rows = case rows of
   [] -> Some (expected, fuel)
-  BvNode id rank low high : rest -> if fuel == 0 || id /= expected || rank >= count || low >= id || high >= id || low == high then None else
+  BvNode id rank low high : rest -> if fuel == 0 || id /= expected || id >= id-limit || rank >= rank-limit || rank >= count || low >= id || high >= id || low == high then None else
     if not (child-ordered rank low nodes && child-ordered rank high nodes) then None else
     let key = node-key rank low high in case hash-map-lookup key unique of
       Some existing -> None
@@ -547,23 +696,42 @@ valid-roots fuel width next roots = case roots of
   [] -> if width == 0 then Some fuel else None
   first : rest -> if fuel == 0 || width == 0 || first >= next then None else valid-roots (saturating-sub fuel 1) (saturating-sub width 1) next rest
 valid-certificate: Nat -> BvCertificate -> Bool
-valid-certificate fuel (BvCertificateData width variables nodes left right) = if width == 0 then False else
-  case valid-mapping fuel 0 hash-map-empty variables of
-    Some (count, remaining) -> case valid-nodes remaining 2 count hash-map-empty hash-map-empty nodes of
-      Some (next, more) -> case valid-roots more width next left of
-        Some last -> case valid-roots last width next right of Some unused -> left == right; None -> False
+valid-certificate fuel certificate = case certificate of
+  BvCertificateData width variables nodes left right -> if width == 0 then False else
+    case valid-mapping fuel 0 hash-map-empty variables of
+      Some (count, remaining) -> case valid-nodes remaining 2 count hash-map-empty hash-map-empty nodes of
+        Some (next, more) -> valid-root-lists more width next left right
         None -> False
       None -> False
-    None -> False
+  BvCertificateSeal width variables nodes left right -> if width == 0 || nodes >= id-limit then False else
+    case valid-mapping fuel 0 hash-map-empty variables of
+      Some (count, remaining) -> valid-root-lists remaining width (nodes + 2) left right
+      None -> False
+valid-root-lists: Nat -> Nat -> Nat -> List Nat -> List Nat -> Bool
+valid-root-lists fuel width next left right = case valid-roots fuel width next left of
+  Some last -> case valid-roots last width next right of Some unused -> left == right; None -> False
+  None -> False
 
 prove-equality: Nat -> BvExpr -> BvExpr -> Option BvCertificate
 prove-equality fuel left right = case derive-diagram fuel left right of
-  Some certificate -> case certificate of BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+  Some certificate -> case certificate of
+    BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+    other -> None
   None -> None
 -- Replay is deliberately from fresh state and the actual derived expressions,
 -- not from certificate nodes or claimed roots. Exact deterministic comparison
--- binds every serialized node (even intermediate ones) and the full mapping.
+-- binds the full mapping, the roots and the number of nodes derived.
 -- Resource failure is rejection, never a proof or an assertion marker.
+-- A goal's proof and replay: its shared values are counted once.
+prove-goal: Nat -> BvExpr -> Option BvCertificate
+prove-goal fuel goal = case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of
+  Some certificate -> case certificate of
+    BvCertificateData width variables nodes first second -> if first == second then Some certificate else None
+    other -> None
+  None -> None
+check-goal: Nat -> BvExpr -> BvCertificate -> Bool
+check-goal fuel goal certificate = if not (valid-certificate fuel certificate) then False else
+  case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of Some actual -> same-certificate certificate actual; None -> False
 check-equality: Nat -> BvExpr -> BvExpr -> BvCertificate -> Bool
 check-equality fuel left right certificate = if not (valid-certificate fuel certificate) then False else
   case derive-diagram fuel left right of Some actual -> same-certificate certificate actual; None -> False
@@ -573,10 +741,85 @@ materialized-roots: Int -> List Nat -> Option Int
 materialized-roots place roots = case roots of
   [] -> Some 0
   first : rest -> if first > 1 then None else case materialized-roots (place * 2) rest of Some more -> Some (nat-to-int first * place + more); None -> None
+-- A byte that is the zero extension of one bit is a canonical Boolean by
+-- its shape, so no diagram is needed to say so.
+one-bit-widened: BvExpr -> Bool
+one-bit-widened expression = case expression of
+  BvResize 8 False inner -> expression-width inner == 1
+  other -> False
+
+-- The values worth trying on every variable at once: all ones, and the
+-- first few literals the word itself mentions, since a comparison
+-- against a literal changes its answer there. Each shared value is
+-- visited once.
+#[diverges]
+probe-values: Nat -> List BvExpr -> HashMap String Bool -> List Int -> List Int
+probe-values fuel pending seen found = case pending of
+  [] -> found
+  first : rest -> if fuel == 0 || list-length found >= 6 then found else
+    let left = saturating-sub fuel 1 in
+    (case first of
+      BvConstant _ value -> probe-values left rest seen (if value == 0 || probe-known value found then found else value : found)
+      BvNot _ value -> probe-values left (value : rest) seen found
+      BvBinary _ _ a b -> probe-values left (a : b : rest) seen found
+      BvShift _ _ value amount -> probe-values left (case amount of BvLimited _ source -> value : source : rest; BvLiteral _ -> value : rest) seen found
+      BvComparison _ a b -> probe-values left (a : b : rest) seen found
+      BvResize _ _ value -> probe-values left (value : rest) seen found
+      BvSelect _ condition yes no -> probe-values left (condition : yes : no : rest) seen found
+      BvPack _ _ values -> probe-values left (values <> rest) seen found
+      BvShared key _ _ value -> (case hash-map-lookup key seen of
+        Some _ -> probe-values left rest seen found
+        None -> probe-values left (value : rest) (hash-map-insert key True seen) found)
+      other -> probe-values left rest seen found)
+
+probe-known: Int -> List Int -> Bool
+probe-known value found = case found of [] -> False; first : rest -> first == value || probe-known value rest
+
+probe-word: BvExpr -> List (String, Nat) -> Int -> Option (List Bool)
+probe-word expression variables value =
+  let env = probe-env value variables
+  in eval-bv-expr (shared-values env [expression] hash-map-empty) env expression
+
+probe-env: Int -> List (String, Nat) -> List (String, Nat, List Bool)
+probe-env value variables = case variables of
+  [] -> []
+  (key, width) : rest -> (key, width, bv-const-bool width value) : probe-env value rest
+
+-- Each variable given its place in the list, counted up by `step` from
+-- `start`, so two variables compared with each other are told apart.
+probe-ranked: Int -> Int -> List (String, Nat) -> List (String, Nat, List Bool)
+probe-ranked start step variables = case variables of
+  [] -> []
+  (key, width) : rest -> (key, width, bv-const-bool width start) : probe-ranked (start + step) step rest
+
+probe-ranked-differs: BvExpr -> List (String, Nat) -> List Bool -> Int -> Int -> Bool
+probe-ranked-differs expression variables base start step =
+  let env = probe-ranked start step variables
+  in case eval-bv-expr (shared-values env [expression] hash-map-empty) env expression of Some bits -> not (bv-eq-bool base bits); None -> False
+
+probe-differs: BvExpr -> List (String, Nat) -> List Bool -> List Int -> Bool
+probe-differs expression variables base values = case values of
+  [] -> False
+  value : rest -> (case probe-word expression variables value of Some bits -> not (bv-eq-bool base bits); None -> False)
+    || probe-differs expression variables base rest
+
+-- Whether two valuations of the variables give the word different
+-- values. That shows it is no constant without a diagram, which is what
+-- nearly every branch condition met by symbolic evaluation comes to. A
+-- word the probes agree on is still decided by its diagram.
+varies: Nat -> BvExpr -> Bool
+varies fuel expression = case collect fuel [] expression of
+  None -> False
+  Some (width, variables, remaining) -> case probe-word expression variables 0 of
+    None -> False
+    Some base -> probe-ranked-differs expression variables base 1 1
+      || probe-ranked-differs expression variables base (nat-to-int (list-length variables)) (0 - 1)
+      || probe-differs expression variables base (probe-values fuel [expression] hash-map-empty [0 - 1])
+
 constant-value: Nat -> BvExpr -> Option Int
-constant-value fuel expression = case derive-diagram fuel expression (BvConstant (expression-width expression) 0) of
+constant-value fuel expression = if varies fuel expression then None else case derive-diagram fuel expression (BvConstant (expression-width expression) 0) of
   Some (BvCertificateData width variables nodes roots ignored) -> materialized-roots 1 roots
-  None -> None
+  other -> None
 
 natural-json: Nat -> Json
 natural-json value = JNum (nat-to-int value)
@@ -586,13 +829,13 @@ variables-json: List BvVariableBit -> Json
 variables-json variables = case variables of
   [] -> JArrEnd
   BvBit width key bit : rest -> JArr (JArr (natural-json width) (JArr (JStr key) (JArr (natural-json bit) JArrEnd))) (variables-json rest)
-nodes-json: List BvDiagramNode -> Json
-nodes-json nodes = case nodes of
-  [] -> JArrEnd
-  BvNode id rank low high : rest -> JArr (JArr (natural-json id) (JArr (natural-json rank) (JArr (natural-json low) (JArr (natural-json high) JArrEnd)))) (nodes-json rest)
 certificate-to-json: BvCertificate -> Json
-certificate-to-json (BvCertificateData width variables nodes left right) =
-  JArr (JStr "cinch.bv.bdd.v1") (JArr (natural-json width) (JArr (variables-json variables) (JArr (nodes-json nodes) (JArr (roots-json left) (JArr (roots-json right) JArrEnd)))))
+certificate-to-json certificate = case certificate of
+  BvCertificateData width variables nodes left right -> seal-json width variables (list-length nodes) left right
+  BvCertificateSeal width variables nodes left right -> seal-json width variables nodes left right
+seal-json: Nat -> List BvVariableBit -> Nat -> List Nat -> List Nat -> Json
+seal-json width variables nodes left right =
+  JArr (JStr "cinch.bv.bdd.v2") (JArr (natural-json width) (JArr (variables-json variables) (JArr (natural-json nodes) (JArr (roots-json left) (JArr (roots-json right) JArrEnd)))))
 read-natural: Json -> Option Nat
 read-natural value = case value of JNum integer -> if integer < 0 then None else Some (nat-from-int integer); other -> None
 read-roots: Json -> Option (List Nat)
@@ -621,7 +864,10 @@ read-nodes value = case value of
 read-certificate: Json -> Option BvCertificate
 read-certificate value = case value of
   JArr (JStr tag) (JArr width (JArr variables (JArr nodes (JArr left (JArr right JArrEnd))))) ->
-    if tag /= "cinch.bv.bdd.v1" then None else
+    if tag == "cinch.bv.bdd.v2" then (case (read-natural width, read-variables variables, read-natural nodes, read-roots left, read-roots right) of
+      (Some actual, Some mapping, Some count, Some first, Some second) -> Some (BvCertificateSeal actual mapping count first second)
+      other -> None)
+    else if tag /= "cinch.bv.bdd.v1" then None else
     case (read-natural width, read-variables variables, read-nodes nodes, read-roots left, read-roots right) of
       (Some actual, Some mapping, Some diagram, Some first, Some second) -> Some (BvCertificateData actual mapping diagram first second)
       other -> None
@@ -783,16 +1029,16 @@ bv-resize-bool width signed bits =
     bits <> bv-repeat-bool (saturating-sub width (size bits)) fill
 
 #[diverges]
-eval-bv-expr: List (String, Nat, List Bool) -> BvExpr -> Option (List Bool)
-eval-bv-expr env expr = case expr of
+eval-bv-expr: HashMap String (List Bool) -> List (String, Nat, List Bool) -> BvExpr -> Option (List Bool)
+eval-bv-expr shared env expr = case expr of
   BvVariable width key -> case lookup-var-bits key env of
     Some bs -> Some (bv-resize-bool width False bs)
     None -> Some (bv-zeros-bool width)
   BvConstant width bits -> Some (bv-const-bool width bits)
-  BvNot _ inner -> case eval-bv-expr env inner of
+  BvNot _ inner -> case eval-bv-expr shared env inner of
     Some bs -> Some (bv-map-not bs)
     None -> None
-  BvBinary width op l r -> case (eval-bv-expr env l, eval-bv-expr env r) of
+  BvBinary width op l r -> case (eval-bv-expr shared env l, eval-bv-expr shared env r) of
     (Some a, Some b) -> Some (case op of
       BvAnd -> bv-zip-bool (\x y -> x && y) a b
       BvOr -> bv-zip-bool (\x y -> x || y) a b
@@ -801,14 +1047,14 @@ eval-bv-expr env expr = case expr of
       BvSub -> bv-add-bool True a (bv-map-not b)
       BvMul -> bv-mul-step a b (bv-zeros-bool width))
     _ -> None
-  BvShift width op v amt -> case eval-bv-expr env v of
+  BvShift width op v amt -> case eval-bv-expr shared env v of
     None -> None
     Some vbits -> case amt of
       BvLiteral n -> Some (bv-apply-shift op width n vbits)
-      BvLimited mask src -> case eval-bv-expr env src of
+      BvLimited mask src -> case eval-bv-expr shared env src of
         Some abits -> Some (bv-apply-shift op width (bv-bits-to-nat (bv-take-bool mask abits) 1 0) vbits)
         None -> None
-  BvComparison cmp l r -> case (eval-bv-expr env l, eval-bv-expr env r) of
+  BvComparison cmp l r -> case (eval-bv-expr shared env l, eval-bv-expr shared env r) of
     (Some a, Some b) -> Some [case cmp of
       BvEqual -> bv-eq-bool a b
       BvUnsignedLess -> bv-ult-bool a b False
@@ -817,29 +1063,52 @@ eval-bv-expr env expr = case expr of
             sb = bv-last-bool b False
         in if sa /= sb then sa else bv-ult-bool a b False]
     _ -> None
-  BvResize width signed v -> case eval-bv-expr env v of
+  BvResize width signed v -> case eval-bv-expr shared env v of
     Some bs -> Some (bv-resize-bool width signed bs)
     None -> None
-  BvSelect _ c y n -> case eval-bv-expr env c of
-    Some [True] -> eval-bv-expr env y
-    Some [False] -> eval-bv-expr env n
+  BvSelect _ c y n -> case eval-bv-expr shared env c of
+    Some [True] -> eval-bv-expr shared env y
+    Some [False] -> eval-bv-expr shared env n
     _ -> None
-  BvPack _ _ xs -> eval-bv-pack env xs
+  BvPack _ _ xs -> eval-bv-pack shared env xs
   BvPoison _ -> None
+  BvShared key _ _ value -> case hash-map-lookup key shared of
+    Some bits -> Some bits
+    None -> eval-bv-expr shared env value
+
+-- Every shared value under an expression, evaluated once and innermost
+-- first, so the evaluation above finds each by its key.
+#[diverges]
+shared-values: List (String, Nat, List Bool) -> List BvExpr -> HashMap String (List Bool) -> HashMap String (List Bool)
+shared-values env pending shared = case pending of
+  [] -> shared
+  first : rest -> shared-values env rest (case first of
+    BvNot _ value -> shared-values env [value] shared
+    BvBinary _ _ left right -> shared-values env [left, right] shared
+    BvShift _ _ value amount -> shared-values env (case amount of BvLimited _ source -> [value, source]; BvLiteral _ -> [value]) shared
+    BvComparison _ left right -> shared-values env [left, right] shared
+    BvResize _ _ value -> shared-values env [value] shared
+    BvSelect _ condition yes no -> shared-values env [condition, yes, no] shared
+    BvPack _ _ values -> shared-values env values shared
+    BvShared key _ _ value -> case hash-map-lookup key shared of
+      Some bits -> shared
+      None -> let inner = shared-values env [value] shared in
+        (case eval-bv-expr inner env value of Some bits -> hash-map-insert key bits inner; None -> inner)
+    other -> shared)
 
 bv-map-not: List Bool -> List Bool
 bv-map-not bs = case bs of [] -> []; b : r -> not b : bv-map-not r
 
 #[diverges]
-eval-bv-pack: List (String, Nat, List Bool) -> List BvExpr -> Option (List Bool)
-eval-bv-pack env xs = case xs of
+eval-bv-pack: HashMap String (List Bool) -> List (String, Nat, List Bool) -> List BvExpr -> Option (List Bool)
+eval-bv-pack shared env xs = case xs of
   [] -> Some []
-  h : t -> case (eval-bv-expr env h, eval-bv-pack env t) of
+  h : t -> case (eval-bv-expr shared env h, eval-bv-pack shared env t) of
     (Some hb, Some tb) -> Some (hb <> tb)
     _ -> None
 
 find-falsifying-assignment: Nat -> BvExpr -> Option (List (String, Nat, List Bool))
-find-falsifying-assignment fuel goal = case derive-diagram fuel goal (BvConstant 1 1) of
+find-falsifying-assignment fuel goal = case derive-sized shared-size-budget fuel goal (BvConstant 1 1) of
   None -> None
   Some (BvCertificateData width variables nodes left _) -> case left of
     [root] ->
@@ -852,7 +1121,8 @@ find-falsifying-assignment fuel goal = case derive-diagram fuel goal (BvConstant
             let bit-map = build-bit-assign-map 0 variables pairs hash-map-empty
                 uniq = collect-unique-var-widths variables hash-map-empty []
                 out-list = build-var-bit-values uniq bit-map []
-            in case eval-bv-expr out-list goal of
+            in case eval-bv-expr (shared-values out-list [goal] hash-map-empty) out-list goal of
               Some [False] -> Some out-list
               _ -> None
     _ -> None
+  Some other -> None

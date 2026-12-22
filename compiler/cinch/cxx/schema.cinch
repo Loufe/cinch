@@ -1,0 +1,735 @@
+-- | cinch/cxx/schema: typed bindings schema, strict JSON parsing, validation,
+-- and project-local Godot script source loading matching `seed/src/cxx.rs` and
+-- `seed/src/cxx/script.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/ast (Decl, DForeign, DFun, DSig, Module, Program, module-decls)
+import cinch/document (Json, JArr, JBool, JFloat, JNull, JNum, JObj, JObjEnd, JStr, parse-json)
+import cinch/parse (parse-program-with-index)
+import data/bool (not)
+import data/char (char-code, is-ascii-alpha, is-ascii-alpha-numeric, is-ascii-digit, is-ascii-lower, is-ascii-upper)
+import data/hash-map (hash-map-empty)
+import data/list (List, all, any, elem, filter, foldl, map, reverse)
+import data/option (Option, None, Some)
+import data/path (path-dirname, path-from-string, path-join, path-to-string)
+import data/string (pack, string-from-bytes, string-to-bytes, unpack)
+import effect/fs (fs-read)
+import text/parse (Failed, Parsed)
+import text/scan (string-contains, string-ends-with, string-join, string-split-on, string-starts-with)
+
+export DirectImport (..), CxxFunction (..), CxxClass (..)
+export ExportFunction (..), ExportMethod (..), ExportField (..), ExportHook (..), ExportSignal (..), ExportClass (..), GodotSpec (..)
+export Bindings (..)
+export cpp-scalar, is-reserved-opaque, is-valid-cpp-name, is-valid-ident, is-valid-module-path
+export has-bad-header-char, is-reserved-keyword
+export file-stem-of, symbol-stem-of, heap-name, capitalize-word, fn-type-str, json-escape-string
+export validate-direct-declaration, qualified-function
+export parse-bindings-json, load-bindings-file
+
+data DirectImport = {
+  di-name: String,
+  di-symbol: String,
+  di-signature: String,
+}
+
+data CxxFunction = {
+  cf-name: String,
+  cf-cpp: String,
+  cf-params: List String,
+  cf-result: String,
+}
+
+data CxxClass = {
+  cc-name: String,
+  cc-cpp: String,
+  cc-ctor: String,
+  cc-dtor: String,
+  cc-params: List String,
+  cc-methods: List CxxFunction,
+}
+
+data ExportFunction = {
+  ef-name: String,
+  ef-symbol: Option String,
+  ef-function: String,
+  ef-params: List String,
+  ef-result: String,
+  ef-effects: List String,
+}
+
+data ExportMethod = {
+  em-name: String,
+  em-function: String,
+  em-params: List String,
+  em-result: String,
+  em-effects: List String,
+  em-override: Bool,
+}
+
+data ExportField = {
+  efd-name: String,
+  efd-ty: String,
+  efd-initial: Json,
+}
+
+data ExportHook = {
+  eh-function: String,
+  eh-effects: List String,
+}
+
+data ExportSignal = {
+  es-name: String,
+  es-params: List String,
+}
+
+data ExportClass = {
+  ec-name: String,
+  ec-cpp: String,
+  ec-base: Option String,
+  ec-tool: Bool,
+  ec-script: Option String,
+  ec-signals: List ExportSignal,
+  ec-fields: List ExportField,
+  ec-methods: List ExportMethod,
+  ec-native-methods: List CxxFunction,
+  ec-ctor: Option ExportHook,
+  ec-dtor: Option ExportHook,
+}
+
+data GodotSpec = {
+  gs-entry-symbol: String,
+  gs-godot-cpp: Option String,
+}
+
+data Bindings = {
+  b-module: String,
+  b-header: String,
+  b-imports: List DirectImport,
+  b-opaque-types: List String,
+  b-functions: List CxxFunction,
+  b-classes: List CxxClass,
+  b-exports: List ExportFunction,
+  b-export-classes: List ExportClass,
+  b-export-headers: List String,
+  b-sources: List String,
+  b-native-sources: List String,
+  b-libraries: List String,
+  b-godot: Option GodotSpec,
+  b-script-sources: List (String, String),
+}
+
+-- ------------------------------------------------------- JSON object helpers
+
+obj-fields: Json -> Result String (List (String, Json))
+obj-fields doc = case doc of
+  JObj k v rest -> case obj-fields rest of
+    Err e -> Err e
+    Ok fs -> Ok ((k, v) : fs)
+  JObjEnd -> Ok []
+  _ -> Err "C++ bindings: expected a JSON object"
+
+arr-items: Json -> Result String (List Json)
+arr-items doc = case doc of
+  JArr x rest -> case arr-items rest of
+    Err e -> Err e
+    Ok xs -> Ok (x : xs)
+  _ -> Ok []
+
+lookup-field: String -> List (String, Json) -> Option Json
+lookup-field key fs = case fs of
+  [] -> None
+  (k, v) : rest -> if k == key then Some v else lookup-field key rest
+
+check-allowed-keys: String -> List String -> List (String, Json) -> Result String Unit
+check-allowed-keys ctx allowed fs = case fs of
+  [] -> Ok ()
+  (k, _) : rest ->
+    if elem k allowed then check-allowed-keys ctx allowed rest
+    else Err ("C++ bindings: unknown field `" <> k <> "` in " <> ctx)
+
+req-str-field: String -> String -> List (String, Json) -> Result String String
+req-str-field ctx key fs = case lookup-field key fs of
+  Some (JStr s) -> Ok s
+  Some _ -> Err ("C++ bindings: field `" <> key <> "` in " <> ctx <> " must be a string")
+  None -> Err ("C++ bindings: missing field `" <> key <> "` in " <> ctx)
+
+opt-str-field: String -> String -> List (String, Json) -> Result String (Option String)
+opt-str-field ctx key fs = case lookup-field key fs of
+  None -> Ok None
+  Some JNull -> Ok None
+  Some (JStr s) -> Ok (Some s)
+  Some _ -> Err ("C++ bindings: field `" <> key <> "` in " <> ctx <> " must be a string")
+
+def-str-field: String -> String -> String -> List (String, Json) -> Result String String
+def-str-field ctx key dflt fs = case opt-str-field ctx key fs of
+  Err e -> Err e
+  Ok (Some s) -> Ok s
+  Ok None -> Ok dflt
+
+def-bool-field: String -> String -> Bool -> List (String, Json) -> Result String Bool
+def-bool-field ctx key dflt fs = case lookup-field key fs of
+  None -> Ok dflt
+  Some (JBool b) -> Ok b
+  Some _ -> Err ("C++ bindings: field `" <> key <> "` in " <> ctx <> " must be a boolean")
+
+parse-str-list: String -> List Json -> Result String (List String)
+parse-str-list ctx items = case items of
+  [] -> Ok []
+  JStr s : rest -> case parse-str-list ctx rest of
+    Err e -> Err e
+    Ok rs -> Ok (s : rs)
+  _ -> Err ("C++ bindings: expected string array element in " <> ctx)
+
+def-str-list: String -> String -> List (String, Json) -> Result String (List String)
+def-str-list ctx key fs = case lookup-field key fs of
+  None -> Ok []
+  Some v -> case v of
+    JArr _ _ -> case arr-items v of
+      Err e -> Err e
+      Ok xs -> parse-str-list (ctx <> "." <> key) xs
+    _ -> case arr-items-strict v of
+      Err _ -> Err ("C++ bindings: field `" <> key <> "` in " <> ctx <> " must be an array")
+      Ok [] -> Ok []
+      Ok _ -> Err ("C++ bindings: field `" <> key <> "` in " <> ctx <> " must be an array")
+
+arr-items-strict: Json -> Result String (List Json)
+arr-items-strict v = case v of
+  JArr x rest -> case arr-items-strict rest of
+    Err e -> Err e
+    Ok xs -> Ok (x : xs)
+  _ -> case is-arr-end v of
+    True -> Ok []
+    False -> Err "C++ bindings: expected a JSON array"
+
+is-arr-end: Json -> Bool
+is-arr-end v = case v of
+  JObj _ _ _ -> False
+  JObjEnd -> False
+  JNull -> False
+  JBool _ -> False
+  JNum _ -> False
+  JFloat _ -> False
+  JStr _ -> False
+  JArr _ _ -> False
+  _ -> True
+
+def-obj-list: String -> String -> (Json -> Result String a) -> List (String, Json) -> Result String (List a)
+def-obj-list ctx key parser fs = case lookup-field key fs of
+  None -> Ok []
+  Some v -> case arr-items-strict v of
+    Err _ -> Err ("C++ bindings: field `" <> key <> "` in " <> ctx <> " must be an array")
+    Ok xs -> map-result parser xs
+
+map-result: (a -> Result String b) -> List a -> Result String (List b)
+map-result f xs = case xs of
+  [] -> Ok []
+  x : rest -> case f x of
+    Err e -> Err e
+    Ok y -> case map-result f rest of
+      Err e -> Err e
+      Ok ys -> Ok (y : ys)
+
+-- ------------------------------------------------------- name / type helpers
+
+file-stem-of: String -> String
+file-stem-of mod-path = string-join "_" (string-split-on "/" mod-path)
+
+symbol-stem-of: String -> String
+symbol-stem-of mod-path =
+  let joined = string-join "_" (string-split-on "/" mod-path)
+  in string-join "_" (string-split-on "-" joined)
+
+capitalize-word: String -> String
+capitalize-word w = case unpack w of
+  [] -> ""
+  c : rest -> pack (to-upper-char c : rest)
+
+to-upper-char: Char -> Char
+to-upper-char c =
+  if c == 'a' then 'A' else if c == 'b' then 'B' else if c == 'c' then 'C'
+  else if c == 'd' then 'D' else if c == 'e' then 'E' else if c == 'f' then 'F'
+  else if c == 'g' then 'G' else if c == 'h' then 'H' else if c == 'i' then 'I'
+  else if c == 'j' then 'J' else if c == 'k' then 'K' else if c == 'l' then 'L'
+  else if c == 'm' then 'M' else if c == 'n' then 'N' else if c == 'o' then 'O'
+  else if c == 'p' then 'P' else if c == 'q' then 'Q' else if c == 'r' then 'R'
+  else if c == 's' then 'S' else if c == 't' then 'T' else if c == 'u' then 'U'
+  else if c == 'v' then 'V' else if c == 'w' then 'W' else if c == 'x' then 'X'
+  else if c == 'y' then 'Y' else if c == 'z' then 'Z'
+  else c
+
+concat-strs: List (List String) -> List String
+concat-strs xss = case xss of
+  [] -> []
+  xs : rest -> xs <> concat-strs rest
+
+heap-name: String -> String -> String
+heap-name mod-path cls =
+  let segs = string-split-on "/" mod-path
+      words = concat-strs (map (\s -> string-split-on "-" s) segs)
+      pascal = string-join "" (map capitalize-word words)
+  in pascal <> cls <> "Heap"
+
+cpp-scalar: String -> Result String String
+cpp-scalar s = case s of
+  "Unit" -> Ok "void"
+  "I8" -> Ok "std::int8_t"
+  "U8" -> Ok "std::uint8_t"
+  "I16" -> Ok "std::int16_t"
+  "U16" -> Ok "std::uint16_t"
+  "I32" -> Ok "std::int32_t"
+  "U32" -> Ok "std::uint32_t"
+  "I64" -> Ok "std::int64_t"
+  "U64" -> Ok "std::uint64_t"
+  "F32" -> Ok "float"
+  "F64" -> Ok "double"
+  _ -> Err ("C++ bindings: unsupported boundary type `" <> s <> "`; use a fixed-width scalar")
+
+is-reserved-opaque: String -> Bool
+is-reserved-opaque name = case cpp-scalar name of
+  Ok _ -> True
+  Err _ ->
+    elem name
+      [ "Owned", "Borrowed", "RawPtr", "Retained", "Out", "MaybeNull"
+      , "Int", "Nat", "Bool", "Type"
+      ]
+
+is-reserved-keyword: String -> Bool
+is-reserved-keyword s =
+  elem s
+    [ "signature", "data", "codata", "let", "in", "if", "then", "else"
+    , "case", "of", "do", "where", "module", "import", "export", "foreign"
+    , "opaque", "instance", "class", "effect", "forall", "open", "extend"
+    , "machine", "contract", "refines", "proof", "spec", "law", "prim"
+    , "static", "type", "shape", "effects", "letrec", "handle", "with"
+    , "deriving", "record", "codata", "by", "prop", "total", "linear"
+    , "affine", "shared", "as", "hiding", "qualified", "infix", "infixl"
+    , "infixr", "macro", "stage", "rewrite", "corec", "family"
+    ]
+
+is-valid-cpp-name: String -> Bool
+is-valid-cpp-name s =
+  s /= "" && all is-cpp-seg (string-split-on "::" s)
+
+is-cpp-seg: String -> Bool
+is-cpp-seg seg = case unpack seg of
+  c : rest -> (is-ascii-alpha c || c == '_') && all (\ch -> is-ascii-alpha-numeric ch || ch == '_') rest
+  [] -> False
+
+is-valid-ident: Bool -> String -> Bool
+is-valid-ident upper s = case unpack s of
+  c : rest ->
+    (if upper then is-ascii-upper c else is-ascii-lower c)
+      && all (\ch -> is-ascii-alpha-numeric ch || ch == '_') rest
+      && (upper || not (is-reserved-keyword s))
+  [] -> False
+
+is-valid-module-path: String -> Bool
+is-valid-module-path s =
+  s /= "" && all is-mod-seg (string-split-on "/" s)
+
+is-mod-seg: String -> Bool
+is-mod-seg seg = case unpack seg of
+  c : rest ->
+    is-ascii-lower c
+      && all (\ch -> is-ascii-lower ch || is-ascii-digit ch || ch == '-') rest
+      && not (is-reserved-keyword seg)
+  [] -> False
+
+has-control-char: String -> Bool
+has-control-char s = any (\c -> char-code c < 32 || char-code c == 127) (unpack s)
+
+has-bad-header-char: String -> Bool
+has-bad-header-char s =
+  has-control-char s || string-contains "\"" s || string-contains "\\" s
+
+fn-type-str: List String -> String -> List String -> String
+fn-type-str params result effs =
+  let prefix = case params of
+        [] -> ""
+        _ -> string-join " -> " params <> " -> "
+      eff-part = case effs of
+        [] -> ""
+        _ -> "[" <> string-join ", " effs <> "] "
+  in prefix <> eff-part <> result
+
+hex-digit: Nat -> Char
+hex-digit n = case n of
+  0 -> '0'; 1 -> '1'; 2 -> '2'; 3 -> '3'; 4 -> '4'; 5 -> '5'; 6 -> '6'; 7 -> '7'
+  8 -> '8'; 9 -> '9'; 10 -> 'a'; 11 -> 'b'; 12 -> 'c'; 13 -> 'd'; 14 -> 'e'; _ -> 'f'
+
+escape-json-char: Char -> List Char
+escape-json-char c =
+  let code = char-code c in
+  if code == 34 then ['\\', '"']
+  else if code == 92 then ['\\', '\\']
+  else if code == 10 then ['\\', 'n']
+  else if code == 13 then ['\\', 'r']
+  else if code == 9 then ['\\', 't']
+  else if code < 32 then
+    let hi = code / 16
+        lo = code % 16
+    in ['\\', 'u', '0', '0', hex-digit hi, hex-digit lo]
+  else [c]
+
+json-escape-string: String -> String
+json-escape-string s = "\"" <> pack (concat-char-lists (map escape-json-char (unpack s))) <> "\""
+
+concat-char-lists: List (List Char) -> List Char
+concat-char-lists xss = case xss of
+  [] -> []
+  xs : rest -> xs <> concat-char-lists rest
+
+-- | Validate and build a direct foreign import declaration using the real Cinch parser.
+-- Note: `cinch/parse/decl` desugars nullary effectful imports (`name: [E] T`) into
+-- `[DForeign ... (name <> "-foreign-entry"), DSig ... name, DFun ... name]`.
+validate-direct-declaration: String -> String -> String -> Result String String
+validate-direct-declaration name sym sig =
+  if sym == "" || has-control-char sym then
+    Err "C++ bindings: a direct import needs a nonempty linker symbol without control characters"
+  else
+    let qsym = json-escape-string sym
+        decl = "foreign import ccall " <> qsym <> " " <> name <> ": " <> sig <> "\n"
+    in case parse-program-with-index "<direct>" (string-to-bytes decl) hash-map-empty of
+      Failed _ -> Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
+      Parsed _ (_ : _) -> Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
+      Parsed prog [] -> case prog.modules of
+        [m] -> case module-decls m of
+          [DForeign _ "import" "ccall" parsed-sym parsed-name _] ->
+            if parsed-name == name && parsed-sym == sym then Ok decl
+            else Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
+          [DForeign _ "import" "ccall" parsed-sym parsed-entry _, DSig _ sig-name _, DFun _ fn-name _] ->
+            if parsed-sym == sym && parsed-entry == name <> "-foreign-entry" && sig-name == name && fn-name == name then Ok decl
+            else Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
+          _ -> Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
+        _ -> Err "C++ bindings: a direct import signature must contain exactly one foreign declaration"
+
+is-valid-fn-ident: String -> Bool
+is-valid-fn-ident s = case unpack s of
+  c : rest ->
+    is-ascii-lower c
+      && all (\ch -> is-ascii-alpha-numeric ch || ch == '_' || ch == '-') rest
+      && not (is-reserved-keyword s)
+  [] -> False
+
+split-last-slash: List Char -> List Char -> Option (String, String)
+split-last-slash rev-before rev-after = case rev-before of
+  [] -> None
+  c : rest ->
+    if c == '/' then Some (pack (reverse rest), pack rev-after)
+    else split-last-slash rest (c : rev-after)
+
+-- | Split `module/function` into `(module, function)`.
+qualified-function: String -> Result String (String, String)
+qualified-function name = case split-last-slash (reverse (unpack name)) [] of
+  None -> Err "C++ bindings: an exported implementation must be module/function"
+  Some (mod-path, fn-name) ->
+    if not (is-valid-module-path mod-path) || not (is-valid-fn-ident fn-name) then
+      Err ("C++ bindings: invalid Cinch implementation `" <> name <> "`")
+    else Ok (mod-path, fn-name)
+
+-- ------------------------------------------------------------ JSON decoding
+
+parse-direct-import: Json -> Result String DirectImport
+parse-direct-import doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "import" ["name", "symbol", "signature"] fs of
+    Err e -> Err e
+    Ok () -> case (req-str-field "import" "name" fs, req-str-field "import" "symbol" fs, req-str-field "import" "signature" fs) of
+      (Ok nm, Ok sym, Ok sig) -> Ok (DirectImport nm sym sig)
+      (Err e, _, _) -> Err e
+      (_, Err e, _) -> Err e
+      (_, _, Err e) -> Err e
+
+parse-cxx-function: Json -> Result String CxxFunction
+parse-cxx-function doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "function" ["name", "cpp", "params", "result"] fs of
+    Err e -> Err e
+    Ok () -> case (req-str-field "function" "name" fs, req-str-field "function" "cpp" fs, def-str-list "function" "params" fs, req-str-field "function" "result" fs) of
+      (Ok nm, Ok cpp, Ok ps, Ok res) -> Ok (CxxFunction nm cpp ps res)
+      (Err e, _, _, _) -> Err e
+      (_, Err e, _, _) -> Err e
+      (_, _, Err e, _) -> Err e
+      (_, _, _, Err e) -> Err e
+
+parse-cxx-class: Json -> Result String CxxClass
+parse-cxx-class doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "class" ["name", "cpp", "constructor", "destructor", "params", "methods"] fs of
+    Err e -> Err e
+    Ok () ->
+      let r-name = req-str-field "class" "name" fs
+          r-cpp = req-str-field "class" "cpp" fs
+          r-ctor = req-str-field "class" "constructor" fs
+          r-dtor = req-str-field "class" "destructor" fs
+          r-ps = def-str-list "class" "params" fs
+          r-ms = def-obj-list "class" "methods" parse-cxx-function fs
+      in case (r-name, r-cpp, r-ctor, r-dtor, r-ps, r-ms) of
+        (Ok nm, Ok cpp, Ok ct, Ok dt, Ok ps, Ok ms) -> Ok (CxxClass nm cpp ct dt ps ms)
+        (Err e, _, _, _, _, _) -> Err e
+        (_, Err e, _, _, _, _) -> Err e
+        (_, _, Err e, _, _, _) -> Err e
+        (_, _, _, Err e, _, _) -> Err e
+        (_, _, _, _, Err e, _) -> Err e
+        (_, _, _, _, _, Err e) -> Err e
+
+parse-export-function: Json -> Result String ExportFunction
+parse-export-function doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "export" ["name", "symbol", "function", "params", "result", "effects"] fs of
+    Err e -> Err e
+    Ok () ->
+      let r-nm = req-str-field "export" "name" fs
+          r-sym = opt-str-field "export" "symbol" fs
+          r-fn = req-str-field "export" "function" fs
+          r-ps = def-str-list "export" "params" fs
+          r-res = req-str-field "export" "result" fs
+          r-effs = def-str-list "export" "effects" fs
+      in case (r-nm, r-sym, r-fn, r-ps, r-res, r-effs) of
+        (Ok nm, Ok sym, Ok fn, Ok ps, Ok res, Ok effs) -> Ok (ExportFunction nm sym fn ps res effs)
+        (Err e, _, _, _, _, _) -> Err e
+        (_, Err e, _, _, _, _) -> Err e
+        (_, _, Err e, _, _, _) -> Err e
+        (_, _, _, Err e, _, _) -> Err e
+        (_, _, _, _, Err e, _) -> Err e
+        (_, _, _, _, _, Err e) -> Err e
+
+parse-export-method: Json -> Result String ExportMethod
+parse-export-method doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "export method" ["name", "function", "params", "result", "effects", "override"] fs of
+    Err e -> Err e
+    Ok () ->
+      let r-nm = req-str-field "export method" "name" fs
+          r-fn = req-str-field "export method" "function" fs
+          r-ps = def-str-list "export method" "params" fs
+          r-res = req-str-field "export method" "result" fs
+          r-effs = def-str-list "export method" "effects" fs
+          r-ov = def-bool-field "export method" "override" False fs
+      in case (r-nm, r-fn, r-ps, r-res, r-effs, r-ov) of
+        (Ok nm, Ok fn, Ok ps, Ok res, Ok effs, Ok ov) -> Ok (ExportMethod nm fn ps res effs ov)
+        (Err e, _, _, _, _, _) -> Err e
+        (_, Err e, _, _, _, _) -> Err e
+        (_, _, Err e, _, _, _) -> Err e
+        (_, _, _, Err e, _, _) -> Err e
+        (_, _, _, _, Err e, _) -> Err e
+        (_, _, _, _, _, Err e) -> Err e
+
+parse-export-field: Json -> Result String ExportField
+parse-export-field doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "export field" ["name", "type", "initial"] fs of
+    Err e -> Err e
+    Ok () ->
+      let init = case lookup-field "initial" fs of
+            Some v -> v
+            None -> JNull
+      in case (req-str-field "export field" "name" fs, req-str-field "export field" "type" fs) of
+        (Ok nm, Ok ty) -> Ok (ExportField nm ty init)
+        (Err e, _) -> Err e
+        (_, Err e) -> Err e
+
+parse-export-hook: Json -> Result String ExportHook
+parse-export-hook doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "export hook" ["function", "effects"] fs of
+    Err e -> Err e
+    Ok () -> case (req-str-field "export hook" "function" fs, def-str-list "export hook" "effects" fs) of
+      (Ok fn, Ok effs) -> Ok (ExportHook fn effs)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+opt-hook-field: String -> List (String, Json) -> Result String (Option ExportHook)
+opt-hook-field key fs = case lookup-field key fs of
+  None -> Ok None
+  Some JNull -> Ok None
+  Some v -> case parse-export-hook v of
+    Err e -> Err e
+    Ok h -> Ok (Some h)
+
+parse-export-signal: Json -> Result String ExportSignal
+parse-export-signal doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "signal" ["name", "params"] fs of
+    Err e -> Err e
+    Ok () -> case (req-str-field "signal" "name" fs, def-str-list "signal" "params" fs) of
+      (Ok nm, Ok ps) -> Ok (ExportSignal nm ps)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+parse-export-class: Json -> Result String ExportClass
+parse-export-class doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "export class" ["name", "cpp", "base", "tool", "script", "signals", "fields", "methods", "native_methods", "constructor", "destructor"] fs of
+    Err e -> Err e
+    Ok () ->
+      let r-nm = req-str-field "export class" "name" fs
+          r-cpp = req-str-field "export class" "cpp" fs
+          r-base = opt-str-field "export class" "base" fs
+          r-tool = def-bool-field "export class" "tool" False fs
+          r-script = opt-str-field "export class" "script" fs
+          r-sigs = def-obj-list "export class" "signals" parse-export-signal fs
+          r-flds = def-obj-list "export class" "fields" parse-export-field fs
+          r-ms = def-obj-list "export class" "methods" parse-export-method fs
+          r-nms = def-obj-list "export class" "native_methods" parse-cxx-function fs
+          r-ct = opt-hook-field "constructor" fs
+          r-dt = opt-hook-field "destructor" fs
+      in case (r-nm, r-cpp, r-base, r-tool, r-script) of
+        (Ok nm, Ok cpp, Ok base, Ok tool, Ok script) ->
+          case (r-sigs, r-flds, r-ms, r-nms, r-ct, r-dt) of
+            (Ok sigs, Ok flds, Ok ms, Ok nms, Ok ct, Ok dt) ->
+              Ok (ExportClass nm cpp base tool script sigs flds ms nms ct dt)
+            (Err e, _, _, _, _, _) -> Err e
+            (_, Err e, _, _, _, _) -> Err e
+            (_, _, Err e, _, _, _) -> Err e
+            (_, _, _, Err e, _, _) -> Err e
+            (_, _, _, _, Err e, _) -> Err e
+            (_, _, _, _, _, Err e) -> Err e
+        (Err e, _, _, _, _) -> Err e
+        (_, Err e, _, _, _) -> Err e
+        (_, _, Err e, _, _) -> Err e
+        (_, _, _, Err e, _) -> Err e
+        (_, _, _, _, Err e) -> Err e
+
+parse-godot-spec: Json -> Result String GodotSpec
+parse-godot-spec doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "godot" ["entry_symbol", "godot_cpp"] fs of
+    Err e -> Err e
+    Ok () -> case (def-str-field "godot" "entry_symbol" "cinch_godot_init" fs, opt-str-field "godot" "godot_cpp" fs) of
+      (Ok entry, Ok sdk) -> Ok (GodotSpec entry sdk)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+opt-godot-field: List (String, Json) -> Result String (Option GodotSpec)
+opt-godot-field fs = case lookup-field "godot" fs of
+  None -> Ok None
+  Some JNull -> Ok None
+  Some v -> case parse-godot-spec v of
+    Err e -> Err e
+    Ok g -> Ok (Some g)
+
+top-keys: List String
+top-keys =
+  [ "module", "header", "imports", "opaque_types", "functions", "classes"
+  , "exports", "export_classes", "export_headers", "sources"
+  , "native_sources", "libraries", "godot"
+  ]
+
+parse-bindings-json: Json -> Result String Bindings
+parse-bindings-json doc = case obj-fields doc of
+  Err e -> Err e
+  Ok fs -> case check-allowed-keys "bindings" top-keys fs of
+    Err e -> Err e
+    Ok () ->
+      let r-mod = req-str-field "bindings" "module" fs
+          r-hdr = def-str-field "bindings" "header" "" fs
+          r-imps = def-obj-list "bindings" "imports" parse-direct-import fs
+          r-ops = def-str-list "bindings" "opaque_types" fs
+          r-fns = def-obj-list "bindings" "functions" parse-cxx-function fs
+          r-cls = def-obj-list "bindings" "classes" parse-cxx-class fs
+          r-exps = def-obj-list "bindings" "exports" parse-export-function fs
+          r-ecls = def-obj-list "bindings" "export_classes" parse-export-class fs
+          r-ehds = def-str-list "bindings" "export_headers" fs
+          r-srcs = def-str-list "bindings" "sources" fs
+          r-nsrcs = def-str-list "bindings" "native_sources" fs
+          r-libs = def-str-list "bindings" "libraries" fs
+          r-gd = opt-godot-field fs
+      in case (r-mod, r-hdr, r-imps, r-ops, r-fns, r-cls) of
+        (Ok m, Ok h, Ok imps, Ok ops, Ok fns, Ok cls) ->
+          case (r-exps, r-ecls, r-ehds, r-srcs, r-nsrcs, r-libs, r-gd) of
+            (Ok exps, Ok ecls, Ok ehds, Ok srcs, Ok nsrcs, Ok libs, Ok gd) ->
+              Ok (Bindings m h imps ops fns cls exps ecls ehds srcs nsrcs libs gd [])
+            (Err e, _, _, _, _, _, _) -> Err e
+            (_, Err e, _, _, _, _, _) -> Err e
+            (_, _, Err e, _, _, _, _) -> Err e
+            (_, _, _, Err e, _, _, _) -> Err e
+            (_, _, _, _, Err e, _, _) -> Err e
+            (_, _, _, _, _, Err e, _) -> Err e
+            (_, _, _, _, _, _, Err e) -> Err e
+        (Err e, _, _, _, _, _) -> Err e
+        (_, Err e, _, _, _, _) -> Err e
+        (_, _, Err e, _, _, _) -> Err e
+        (_, _, _, Err e, _, _) -> Err e
+        (_, _, _, _, Err e, _) -> Err e
+        (_, _, _, _, _, Err e) -> Err e
+
+-- ------------------------------------------------------------ script loading
+
+is-bad-script-path: String -> Bool
+is-bad-script-path p =
+  p == ""
+    || string-starts-with "/" p
+    || string-contains "\\" p
+    || string-contains ":" p
+    || has-control-char p
+    || not (string-ends-with ".cinch" p)
+    || any (\seg -> seg == "" || seg == "." || seg == "..") (string-split-on "/" p)
+
+has-assoc: String -> List (String, String) -> Bool
+has-assoc k xs = case xs of
+  [] -> False
+  (k1, _) : rest -> k1 == k || has-assoc k rest
+
+load-class-scripts: String -> Option GodotSpec -> List ExportClass -> List String -> List String -> List (String, String) -> [IO] Result String (List String, List (String, String))
+load-class-scripts root gd cls seen srcs loaded = case cls of
+  [] -> Ok (srcs, reverse loaded)
+  c : rest -> case c.ec-script of
+    None -> load-class-scripts root gd rest seen srcs loaded
+    Some rel -> case gd of
+      None -> Err "C++ bindings: Godot value types, scripts, and signals require godot output"
+      Some _ ->
+        if is-bad-script-path rel || elem rel seen then
+          Err "C++ bindings: each script must have a unique project-relative .cinch path without .."
+        else
+          let full = path-to-string (path-join (path-from-string root) (path-from-string rel))
+          in case fs-read (path-from-string full) of
+            Err _ -> Err ("C++ bindings: " <> rel <> ": cannot read script source")
+            Ok bs -> case string-from-bytes bs of
+              None -> Err ("C++ bindings: " <> rel <> ": invalid UTF-8")
+              Some txt ->
+                let next-srcs = if elem rel srcs then srcs else srcs <> [rel]
+                in load-class-scripts root gd rest (rel : seen) next-srcs ((rel, txt) : loaded)
+
+load-remaining-godot-sources: String -> List String -> List (String, String) -> [IO] Result String (List (String, String))
+load-remaining-godot-sources root srcs loaded = case srcs of
+  [] -> Ok loaded
+  rel : rest ->
+    if has-assoc rel loaded then load-remaining-godot-sources root rest loaded
+    else
+      let full = path-to-string (path-join (path-from-string root) (path-from-string rel))
+      in case fs-read (path-from-string full) of
+        Err _ -> Err ("C++ bindings: " <> rel <> ": cannot read source")
+        Ok bs -> case string-from-bytes bs of
+          None -> Err ("C++ bindings: " <> rel <> ": invalid UTF-8")
+          Some txt -> load-remaining-godot-sources root rest (loaded <> [(rel, txt)])
+
+load-script-sources: String -> Bindings -> [IO] Result String Bindings
+load-script-sources root b = do
+  r1 <- load-class-scripts root b.b-godot b.b-export-classes [] b.b-sources []
+  case r1 of
+    Err e -> Err e
+    Ok (srcs, loaded) -> case b.b-godot of
+      None -> Ok (Bindings { ..b, b-sources = srcs, b-script-sources = loaded })
+      Some _ -> do
+        r2 <- load-remaining-godot-sources root srcs loaded
+        case r2 of
+          Err e -> Err e
+          Ok all-loaded -> Ok (Bindings { ..b, b-sources = srcs, b-script-sources = all-loaded })
+
+-- | Load, strictly decode, and resolve script sources for a `bindings.json` path.
+load-bindings-file: String -> [IO] Result String (String, Bindings)
+load-bindings-file spec-path =
+  let raw-dir = path-dirname (path-from-string spec-path)
+      root = if raw-dir == "" then "." else raw-dir
+  in case fs-read (path-from-string spec-path) of
+    Err _ -> Err ("C++ bindings: cannot read `" <> spec-path <> "`")
+    Ok bs -> case parse-json spec-path bs of
+      Failed _ -> Err ("C++ bindings: invalid JSON in `" <> spec-path <> "`")
+      Parsed doc _ -> case parse-bindings-json doc of
+        Err e -> Err e
+        Ok b -> do
+          r <- load-script-sources root b
+          case r of
+            Err e -> Err e
+            Ok loaded -> Ok (root, loaded)

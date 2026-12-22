@@ -2,9 +2,15 @@
 -- Documents own one byte snap-range and an immutable navigation tape. Returned
 -- byte buffers are independent copies; scalar strings replace malformed UTF-8
 -- and unmatched surrogate escapes while number spellings remain exact.
+--
+-- Use json-document to validate once, then json-object-lookup or json-array-get
+-- to select a subtree. Lookup returns the last matching decoded name. For one
+-- pass in source order, json-object-fold and json-array-fold avoid building
+-- lists. Use json-object-cursor and json-next-member to stop partway through
+-- an object. Retaining a view or cursor also retains the source document.
 
 import text/json/binary32
-import data/array
+import data/array (array-get, array-length, array-singleton)
 import data/bool
 import data/bytes
 import data/bytes/word
@@ -44,15 +50,16 @@ export JsonDocument, JsonValue, json-document, json-document-value, json-documen
 export json-value-kind, json-value-start, json-value-end, json-value-source
 export json-value-bool, json-value-number, json-value-string
 export json-array-length, json-array-get, json-array-values
+export JsonObjectCursor, json-object-cursor, json-next-member, json-object-fold, json-array-fold
 export JsonMember, json-member-name, json-member-value, json-member-key, json-object-members, json-object-lookup
 export json-indent-bytes, json-append-indent-bytes
 export json-indent-prefix, json-prefix-next-offset
 export json-valid, json-compact, json-append-compact, json-indent, json-append-indent, json-html-escape, json-append-html-escape
 export json-quote, json-quote-bytes
-export JsonLexState, json-lex-start, JsonLexStep, JsonLexEnd, JsonLexNeedInput, JsonLexToken, JsonLexFailure
+export JsonLexState, json-lex-start, JsonLexStep (..)
 export JsonLexeme, json-lexeme-start, json-lexeme-end, json-lexeme-tag
-export JsonLexTag, JsonLexNull, JsonLexTrue, JsonLexFalse, JsonLexNumber, JsonLexString
-export JsonLexArrayStart, JsonLexArrayEnd, JsonLexObjectStart, JsonLexObjectEnd, JsonLexColon, JsonLexComma
+export json-lexeme-string, json-lexeme-int64
+export JsonLexTag (..)
 export json-lex-read, json-lex-read-positioned
 
 -- | The independent syntax or representability reason for a numeric conversion refusal.
@@ -603,7 +610,7 @@ data JsonKind
   -- | A non-value tape marker, never produced by successful public value construction.
   | JsonInvalidKind: JsonKind
 
--- | Private navigation categories distinguish value strings, member names and closing markers.
+-- | Private navigation categories distinguish value strings and member names.
 data NodeKind
   -- | Null node.
   | NNull: NodeKind
@@ -619,12 +626,8 @@ data NodeKind
   | NKey: NodeKind
   -- | Opening array node.
   | NArray: NodeKind
-  -- | Closing array marker.
-  | NArrayEnd: NodeKind
   -- | Opening object node.
   | NObject: NodeKind
-  -- | Closing object marker.
-  | NObjectEnd: NodeKind
 
   -- | An incomplete null token.
   | NPartialNull: NodeKind
@@ -640,19 +643,17 @@ data NodeKind
   | NPartialArray: NodeKind
   -- | An object whose closing grammar was refused.
   | NPartialObject: NodeKind
-  -- | Structural tape closure for an incomplete array, without synthesizing source bytes.
-  | NPartialArrayEnd: NodeKind
-  -- | Structural tape closure for an incomplete object, without synthesizing source bytes.
-  | NPartialObjectEnd: NodeKind
   -- | A value slot entered before a valid token was available.
   | NInvalid: NodeKind
 
 -- | Private direct-child indexes avoid repeatedly traversing nested subtrees.
 data ChildIndexes
-  -- | A scalar or closing marker has no child-index allocation.
+  -- | A scalar or object has no child-index allocation.
   | NoChildren: ChildIndexes
-  -- | Array element indexes or object member-name indexes in source order.
-  | Children: Array Nat -> ChildIndexes
+  -- | Scalar-only arrays have consecutive slots starting after their opener.
+  | Consecutive: Nat -> ChildIndexes
+  -- | Mixed arrays retain an exact-size directory of direct children.
+  | Children: Nat -> Array Nat -> ChildIndexes
 
 -- | A private immutable navigation node with byte interval and next-sibling jump.
 data JsonNode
@@ -662,7 +663,7 @@ data JsonNode
 -- | An immutable document retaining one owned source snap-range and its navigation tape.
 data JsonDocument
   -- | Private owned source, immutable navigation tape and selected root node.
-  | Document: Bytes -> Array JsonNode -> JsonNode -> JsonDocument
+  | Document: Bytes -> Tape -> JsonNode -> JsonDocument
 
 -- | An immutable value view retaining its document and selected node without copying the input.
 data JsonValue
@@ -932,6 +933,25 @@ json-lexeme-end token = case token of Lexeme tag start end -> end
 -- | Observe a lexical category without decoding its source bytes.
 json-lexeme-tag: JsonLexeme -> JsonLexTag
 json-lexeme-tag token = case token of Lexeme tag start end -> tag
+
+-- | Decode one string token in its original, zero-based buffer, without
+-- constructing a document or walking the surrounding record.
+json-lexeme-string: Bytes -> JsonLexeme -> Result JsonError String
+json-lexeme-string input token = case token of
+  Lexeme JsonLexString start end -> decode-node-string input (Node NString 0 start end 0 NoChildren)
+  _ -> Err (JsonValueError "String" "expected a JSON string")
+
+-- | Convert one lexed number, preserving range and syntax failures.
+json-lexeme-int64: Bytes -> JsonLexeme -> Result JsonError I64
+json-lexeme-int64 input token = case token of
+  Lexeme JsonLexNumber start end -> if start < end && end <= bytes-len input then
+    let spelling = snap-range input start (end - start)
+        negative = bytes-len spelling > 0 && bytes-get spelling 0 == 45
+    in case json-numeric-result (numeric-int-from spelling (if negative then 1 else 0) negative 0) of
+      Ok value -> Ok value
+      Err error -> Err (JsonNumberError error)
+    else Err (JsonEncodingError start "invalid JSON number interval")
+  _ -> Err (JsonValueError "I64" "expected a JSON number")
 
 -- | Private number grammar stages preserve ambiguous chunk endings without rescanning a prefix.
 data NumberStage
@@ -1317,7 +1337,7 @@ data ParsePhase
   -- | An object may begin with a member name or close immediately.
   | ObjectFirst: ParsePhase
   -- | A comma requires another object member name.
-  | ObjectNext: Nat -> ParsePhase
+  | ObjectNext: ParsePhase
   -- | A member name requires its colon.
   | ObjectColon: ParsePhase
   -- | A colon requires its member value.
@@ -1325,20 +1345,13 @@ data ParsePhase
   -- | A completed member requires comma or closing brace.
   | ObjectAfter: ParsePhase
 
--- | One parser frame retains its opening index and reversed direct-child indexes.
+-- | Parser stack from the current container to the document root.
 data ParseFrame
-  -- | Private grammar phase, opening tape index and direct-child indexes.
-  | Frame: ParsePhase -> Nat -> List Nat -> ParseFrame
-
--- | An intermediate token event is paired with complete or explicitly partial container-end metadata.
-data TapeEvent
-  -- | Private node kind/index/source interval and closing-container direct children.
-  | Event: NodeKind -> Nat -> Nat -> Nat -> ChildIndexes -> TapeEvent
-
--- | Closing metadata used by one reverse pass over the event tape.
-data Closing
-  -- | Array/object kind, closing tape index, source end and direct children.
-  | Close: NodeKind -> Nat -> Nat -> ChildIndexes -> Closing
+  -- | At the document root.
+  | NoFrame: ParseFrame
+  -- | Phase, opening tape index, phase-specific position and enclosing stack.
+  -- Arrays count elements. Objects retain the key index or pending comma offset.
+  | Frame: ParsePhase -> Nat -> Nat -> ParseFrame -> ParseFrame
 
 -- | Internal validation outcomes distinguish syntax-only scans from constructed documents.
 data ParseResult
@@ -1351,21 +1364,99 @@ data ParseResult
   -- | Original syntax or internal representation failure.
   | ParseRefused: JsonError -> ParseResult
 
--- | Append one event only when the caller requested a navigable document.
-save-event: Bool -> NodeKind -> Nat -> Nat -> Nat -> ChildIndexes -> List TapeEvent -> List TapeEvent
-save-event build kind index start end children events = if build then Cons (Event kind index start end children) events else events
+-- | Private contiguous storage for the scanner. No array alias leaves
+-- this module. Only the initialized prefix may be read, and publishing
+-- a document permanently ends all writes into its tape.
+data Tape
+  -- | No token consumed, including the validation-only path.
+  | EmptyTape: Tape
+  -- | Backing storage and initialized length.
+  | Slots: Array JsonNode -> Nat -> Tape
+  -- | An offset was not representable by the underlying slot store.
+  | TapeOverflow: Tape
+
+-- | Allocate an uninitialized private directory or tape.
+foreign import ccall "cinch.runtime.slotsNew" slots-new: forall a. U64 -> Array a
+-- | Initialize a slot or replace an opening node before publishing its document.
+foreign import ccall "cinch.runtime.slotsWrite" slots-write: forall a. Array a -> U64 -> a -> Unit
+-- | Copy initialized slots into a fresh larger buffer, preserving references.
+foreign import ccall "cinch.runtime.slotsCopy" slots-copy: forall a. Array a -> U64 -> Array a -> U64 -> U64 -> Unit
+
+-- | Check the initialized prefix as well as the storage extent.
+tape-get: Tape -> Nat -> Option JsonNode
+tape-get tape index = case tape of
+  EmptyTape -> None
+  TapeOverflow -> None
+  Slots slots count -> if index < count then array-get slots index else None
+
+-- | Grow geometrically, copying only the initialized prefix.
+push-node: Tape -> JsonNode -> Tape
+push-node tape node = case tape of
+  EmptyTape ->
+    let slots = slots-new 8
+        written = slots-write slots 0 node
+    in Slots slots 1
+  TapeOverflow -> TapeOverflow
+  Slots slots count ->
+    if count > 9223372036854775807 then TapeOverflow else
+      let index = wrapping-i64-to-u64 (nat-to-i64 count) in
+      if count < array-length slots then
+        let written = slots-write slots index node in Slots slots (count + 1)
+      else case checked-nat-to-i64 (count + count) of
+        None -> TapeOverflow
+        Some capacity ->
+          let grown = slots-new (wrapping-i64-to-u64 capacity)
+              copied = slots-copy grown 0 slots 0 index
+              written = slots-write grown index node
+          in Slots grown (count + 1)
+
+-- | Scalars are final on arrival. Containers start with the same single-token
+-- extent, patched when their matching delimiter is reached.
+save-node: Bool -> NodeKind -> Nat -> Nat -> Nat -> Tape -> Tape
+save-node build kind index start end tape =
+  if build then push-node tape (Node kind index start end (index + 1) NoChildren) else tape
 
 -- | Advance tape indexes only in document-building scans.
 advance-index: Bool -> Nat -> Nat
 advance-index build index = if build then index + 1 else index
 
--- | Record one direct child without allocating per-element metadata during syntax-only validation.
-save-child: Bool -> Nat -> List Nat -> List Nat
-save-child build index children = if build then Cons index children else children
+-- | Jump over each nested value once and initialize the exact-size
+-- directory in source order. The directory cannot escape until complete.
+collect-slots: Tape -> Nat -> Nat -> U64 -> Array Nat -> Option (Array Nat)
+collect-slots tape at count position slots =
+  if count == 0 then Some slots else case tape-get tape at of
+    None -> None
+    Some (Node kind index start end next children) ->
+      let written = slots-write slots position at in
+      collect-slots tape next (count - 1) (wrapping-add-u64 position 1) slots
 
--- | Construct an immutable child-index array once, avoiding an array allocation for empty containers.
-child-indexes: Bool -> List Nat -> ChildIndexes
-child-indexes build children = if build then (case children of Nil -> NoChildren; Cons first rest -> Children (array-from-list (reverse children))) else NoChildren
+-- | Scalars, objects and flat arrays require no index allocation.
+child-indexes: Tape -> Nat -> Nat -> Nat -> Option ChildIndexes
+child-indexes tape first limit count =
+  if count == 0 then Some NoChildren
+  else if first + count == limit then Some (Consecutive count)
+  else case checked-nat-to-i64 count of
+    None -> None
+    Some size -> case collect-slots tape first count 0 (slots-new (wrapping-i64-to-u64 size)) of
+      None -> None
+      Some slots -> Some (Children count slots)
+
+-- | The parser stack identifies the opening slot. Set its subtree jump
+-- directly, without replaying token events or reversing the document.
+close-node: NodeKind -> Nat -> Nat -> Nat -> Nat -> Tape -> Option Tape
+close-node kind opening index end children tape =
+  case tape of
+    Slots slots count ->
+      if opening >= count || opening > 9223372036854775807 then None
+      else case array-get slots opening of
+        None -> None
+        Some node -> case child-indexes tape (opening + 1) index children of
+          None -> None
+          Some keys ->
+            let patched = slots-write slots (wrapping-i64-to-u64 (nat-to-i64 opening))
+                  (Node kind opening (node-start node) end index keys)
+            in Some tape
+    other -> None
 
 -- | Invariant parse configuration carried across tail-recursive grammar steps.
 data ParseCfg
@@ -1374,7 +1465,7 @@ data ParseCfg
 
 -- | Run strict grammar with optional tape construction and no partial result exposure.
 parse-run: Bytes -> Bool -> ParseResult
-parse-run input build = parse-loop (ParseCfg input build False) 0 Nil False 0 0 Nil
+parse-run input build = parse-loop (ParseCfg input build False) 0 NoFrame False 0 0 EmptyTape
 
 -- | Validate and snap-range one complete JSON document, preserving all original source spellings.
 json-document: Bytes -> Result JsonError JsonDocument
@@ -1390,7 +1481,7 @@ json-document input =
 json-scan-document: Bytes -> JsonScanResult
 json-scan-document input =
   let owned = snap-range input 0 (bytes-len input) in
-  case parse-loop (ParseCfg owned True True) 0 Nil False 0 0 Nil of
+  case parse-loop (ParseCfg owned True True) 0 NoFrame False 0 0 EmptyTape of
     DocumentValid document -> Scanned (json-document-value document) None
     DocumentPartial document error -> case document of Document bytes tape root -> Scanned (Value document root (Some error)) (Some error)
     ParseRefused error -> failed-scan owned error
@@ -1400,7 +1491,7 @@ json-scan-document input =
 failed-scan: Bytes -> JsonError -> JsonScanResult
 failed-scan input error =
   let root = Node NInvalid 0 0 0 1 NoChildren in
-  let document = Document input (array-from-list [root]) root in
+  let document = Document input (Slots (array-singleton root) 1) root in
   Scanned (Value document root (Some error)) (Some error)
 
 -- | Validate JSON byte grammar without constructing a document or decoding scalar strings.
@@ -1428,48 +1519,61 @@ data StopPhase
 parse-lex: Bool -> Bytes -> Nat -> JsonLexStep
 parse-lex retain input at = if retain then json-lex-read-positioned LexIdle input at 0 True else json-lex-read LexIdle input at 0 True
 
--- | Share the exact grammar while deciding only whether failure retains navigation state.
+-- | Separate one grammar transition from its tail-recursive driver.
+-- This keeps native stack usage independent of the number of tokens.
+data ParseStep
+  -- | Next byte, active frames, depth, next tape slot and owned tape.
+  | ContinueScan: Nat -> ParseFrame -> Nat -> Nat -> Tape -> ParseStep
+  -- | Final result including any retained refusal.
+  | ScanDone: ParseResult -> ParseStep
+
+-- | Only the first transition can begin with no root token consumed.
 #[diverges]
-parse-loop: ParseCfg -> Nat -> List ParseFrame -> Bool -> Nat -> Nat -> List TapeEvent -> ParseResult
-parse-loop cfg at frames started depth index events = case cfg of
+parse-loop: ParseCfg -> Nat -> ParseFrame -> Bool -> Nat -> Nat -> Tape -> ParseResult
+parse-loop cfg at frames started depth index events =
+  case parse-step cfg at frames started depth index events of
+    ScanDone result -> result
+    ContinueScan next pending level slot tape -> parse-loop cfg next pending True level slot tape
+
+-- | Share the exact grammar while deciding only whether failure retains navigation state.
+parse-step: ParseCfg -> Nat -> ParseFrame -> Bool -> Nat -> Nat -> Tape -> ParseStep
+parse-step cfg at frames started depth index events = case cfg of
   ParseCfg input build retain ->
     let next = if at < bytes-len input && white-byte (bytes-get input at) then run-end input at 0 else at in
     if next >= bytes-len input then case frames of
-      Nil -> if started then if build then finish-tape input events else SyntaxValid at
-        else parse-stop input next next frames index build retain events StopGrammar (JsonSyntaxError next "unexpected end of JSON input")
-      Cons first rest -> parse-stop input next next frames index build retain events StopGrammar (JsonSyntaxError next "unexpected end of JSON input")
+      NoFrame -> if started then ScanDone (if build then finish-tape input (Some events) else SyntaxValid at)
+        else ScanDone (parse-stop input next next frames index build retain events StopGrammar (JsonSyntaxError next "unexpected end of JSON input"))
+      Frame phase opening children rest -> ScanDone (parse-stop input next next frames index build retain events StopGrammar (JsonSyntaxError next "unexpected end of JSON input"))
     else let byte = bytes-get input next in case frames of
-      Nil -> if started then parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "after top-level value")
-        else parse-value cfg next Nil depth index events
-      Cons first rest -> case first of
-        Frame phase opening children -> case phase of
-          ArrayFirst -> if byte == 93 then close-array cfg next rest depth index events children
-            else parse-value cfg next (Cons (Frame ArrayAfter opening (save-child build index children)) rest) depth index events
-          ArrayNext -> parse-value cfg next (Cons (Frame ArrayAfter opening (save-child build index children)) rest) depth index events
-          ArrayAfter -> if byte == 44 then parse-loop cfg (next + 1) (Cons (Frame ArrayNext opening children) rest) True depth index events
-            else if byte == 93 then close-array cfg next rest depth index events children
-            else parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 (if build then "after array element" else "after array value"))
-          ObjectFirst -> if byte == 125 then close-object cfg next rest depth index events children
-            else if byte == 34 then parse-key cfg next rest opening children depth index events
-            else parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "looking for beginning of object key string")
-          ObjectNext separator -> if byte == 34 then parse-key cfg next rest opening children depth index events
-            else parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "looking for beginning of object key string")
-          ObjectColon -> if byte == 58 then parse-loop cfg (next + 1) (Cons (Frame ObjectValue opening children) rest) True depth index events
-            else parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "after object key")
-          ObjectValue -> parse-value cfg next (Cons (Frame ObjectAfter opening children) rest) depth index events
-          ObjectAfter -> if byte == 44 then parse-loop cfg (next + 1) (Cons (Frame (ObjectNext next) opening children) rest) True depth index events
-            else if byte == 125 then close-object cfg next rest depth index events children
-            else parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "after object key:value pair")
-
+      NoFrame -> if started then ScanDone (parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "after top-level value"))
+        else parse-value cfg next NoFrame depth index events
+      Frame phase opening children rest -> case phase of
+        ArrayFirst -> if byte == 93 then close-container cfg NArray next rest opening depth index events children
+          else parse-value cfg next (Frame ArrayAfter opening (advance-index build children) rest) depth index events
+        ArrayNext -> parse-value cfg next (Frame ArrayAfter opening (advance-index build children) rest) depth index events
+        ArrayAfter -> if byte == 44 then ContinueScan (next + 1) (Frame ArrayNext opening children rest) depth index events
+          else if byte == 93 then close-container cfg NArray next rest opening depth index events children
+          else ScanDone (parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 (if build then "after array element" else "after array value")))
+        ObjectFirst -> if byte == 125 then close-container cfg NObject next rest opening depth index events 0
+          else if byte == 34 then parse-key cfg next rest opening children depth index events
+          else ScanDone (parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "looking for beginning of object key string"))
+        ObjectNext -> if byte == 34 then parse-key cfg next rest opening children depth index events
+          else ScanDone (parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "looking for beginning of object key string"))
+        ObjectColon -> if byte == 58 then ContinueScan (next + 1) (Frame ObjectValue opening children rest) depth index events
+          else ScanDone (parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "after object key"))
+        ObjectValue -> parse-value cfg next (Frame ObjectAfter opening children rest) depth index events
+        ObjectAfter -> if byte == 44 then ContinueScan (next + 1) (Frame ObjectNext opening next rest) depth index events
+          else if byte == 125 then close-container cfg NObject next rest opening depth index events 0
+          else ScanDone (parse-stop input next next frames index build retain events StopGrammar (syntax-source input next 0 "after object key:value pair"))
 -- | Retain only completed member names before their following value slot is entered.
-parse-key: ParseCfg -> Nat -> List ParseFrame -> Nat -> List Nat -> Nat -> Nat -> List TapeEvent -> ParseResult
+parse-key: ParseCfg -> Nat -> ParseFrame -> Nat -> Nat -> Nat -> Nat -> Tape -> ParseStep
 parse-key cfg at rest opening children depth index events = case cfg of
   ParseCfg input build retain -> case parse-lex retain input at of
     JsonLexToken token next ->
-      let saved = save-event build NKey index (json-lexeme-start token) (json-lexeme-end token) NoChildren events in
-      parse-loop cfg next (Cons (Frame ObjectColon opening (save-child build index children)) rest) True depth (advance-index build index) saved
-    JsonLexFailure error next -> parse-stop input at next (Cons (Frame ObjectFirst opening children) rest) index build retain events StopKey error
-    other -> parse-stop input at (bytes-len input) (Cons (Frame ObjectFirst opening children) rest) index build retain events StopKey (JsonSyntaxError (bytes-len input) "unexpected end of JSON input")
+      let saved = save-node build NKey index (json-lexeme-start token) (json-lexeme-end token) events in
+      ContinueScan next (Frame ObjectColon opening index rest) depth (advance-index build index) saved
+    JsonLexFailure error next -> ScanDone (parse-stop input at next (Frame ObjectFirst opening children rest) index build retain events StopKey error)
+    other -> ScanDone (parse-stop input at (bytes-len input) (Frame ObjectFirst opening children rest) index build retain events StopKey (JsonSyntaxError (bytes-len input) "unexpected end of JSON input"))
 
 -- | Preserve the existing strict document reader's incomplete-number checkpoint adaptation.
 document-lex-error: Bytes -> Nat -> Nat -> Bool -> JsonError -> JsonError
@@ -1483,42 +1587,38 @@ document-lex-error input start next build error =
   else error
 
 -- | Consume one scalar or opening container, sharing token validation and bounded scans.
-parse-value: ParseCfg -> Nat -> List ParseFrame -> Nat -> Nat -> List TapeEvent -> ParseResult
+parse-value: ParseCfg -> Nat -> ParseFrame -> Nat -> Nat -> Tape -> ParseStep
 parse-value cfg at frames depth index events = case cfg of
   ParseCfg input build retain -> case parse-lex retain input at of
-    JsonLexFailure error next -> parse-stop input at next frames index build retain events StopValue (if retain then error else document-lex-error input at next build error)
+    JsonLexFailure error next -> ScanDone (parse-stop input at next frames index build retain events StopValue (if retain then error else document-lex-error input at next build error))
     JsonLexToken token next -> case token of
       Lexeme tag start end -> case tag of
-        JsonLexNull -> parse-loop cfg next frames True depth (advance-index build index) (save-event build NNull index start end NoChildren events)
-        JsonLexTrue -> parse-loop cfg next frames True depth (advance-index build index) (save-event build NTrue index start end NoChildren events)
-        JsonLexFalse -> parse-loop cfg next frames True depth (advance-index build index) (save-event build NFalse index start end NoChildren events)
-        JsonLexNumber -> parse-loop cfg next frames True depth (advance-index build index) (save-event build NNumber index start end NoChildren events)
-        JsonLexString -> parse-loop cfg next frames True depth (advance-index build index) (save-event build NString index start end NoChildren events)
-        JsonLexArrayStart -> if depth >= 10000 then parse-stop input start next frames index build retain events StopValue (token-error input token "exceeded max depth")
-          else parse-loop cfg next (Cons (Frame ArrayFirst index Nil) frames) True (depth + 1) (advance-index build index) (save-event build NArray index start end NoChildren events)
-        JsonLexObjectStart -> if depth >= 10000 then parse-stop input start next frames index build retain events StopValue (token-error input token "exceeded max depth")
-          else parse-loop cfg next (Cons (Frame ObjectFirst index Nil) frames) True (depth + 1) (advance-index build index) (save-event build NObject index start end NoChildren events)
-        other -> parse-stop input start next frames index build retain events StopValue (token-error input token "looking for beginning of value")
-    other -> parse-stop input at (bytes-len input) frames index build retain events StopValue (JsonSyntaxError (bytes-len input) "unexpected end of JSON input")
+        JsonLexNull -> ContinueScan next frames depth (advance-index build index) (save-node build NNull index start end events)
+        JsonLexTrue -> ContinueScan next frames depth (advance-index build index) (save-node build NTrue index start end events)
+        JsonLexFalse -> ContinueScan next frames depth (advance-index build index) (save-node build NFalse index start end events)
+        JsonLexNumber -> ContinueScan next frames depth (advance-index build index) (save-node build NNumber index start end events)
+        JsonLexString -> ContinueScan next frames depth (advance-index build index) (save-node build NString index start end events)
+        JsonLexArrayStart -> if depth >= 10000 then ScanDone (parse-stop input start next frames index build retain events StopValue (token-error input token "exceeded max depth"))
+          else ContinueScan next (Frame ArrayFirst index 0 frames) (depth + 1) (advance-index build index) (save-node build NArray index start end events)
+        JsonLexObjectStart -> if depth >= 10000 then ScanDone (parse-stop input start next frames index build retain events StopValue (token-error input token "exceeded max depth"))
+          else ContinueScan next (Frame ObjectFirst index 0 frames) (depth + 1) (advance-index build index) (save-node build NObject index start end events)
+        other -> ScanDone (parse-stop input start next frames index build retain events StopValue (token-error input token "looking for beginning of value"))
+    other -> ScanDone (parse-stop input at (bytes-len input) frames index build retain events StopValue (JsonSyntaxError (bytes-len input) "unexpected end of JSON input"))
 
--- | Close one completely recognized array without retaining any partial marker.
-close-array: ParseCfg -> Nat -> List ParseFrame -> Nat -> Nat -> List TapeEvent -> List Nat -> ParseResult
-close-array cfg at rest depth index events children = case cfg of
+-- | Validation without navigation bypasses both appending and patching.
+close-container: ParseCfg -> NodeKind -> Nat -> ParseFrame -> Nat -> Nat -> Nat -> Tape -> Nat -> ParseStep
+close-container cfg kind at rest opening depth index events children = case cfg of
   ParseCfg input build retain ->
-    let saved = save-event build NArrayEnd index at (at + 1) (child-indexes build children) events in
-    if depth > 0 then parse-loop cfg (at + 1) rest True (depth - 1) (advance-index build index) saved else ParseRefused (JsonValueError "array" "closing frame has no opening container")
+    if depth == 0 then ScanDone (ParseRefused (JsonValueError "document" "closing frame has no opening container"))
+    else if not build then ContinueScan (at + 1) rest (depth - 1) index events
+    else case close-node kind opening index (at + 1) children events of
+      None -> ScanDone (ParseRefused (JsonValueError "document" "missing opening tape slot"))
+      Some saved -> ContinueScan (at + 1) rest (depth - 1) index saved
 
--- | Close one completely recognized object without retaining any partial marker.
-close-object: ParseCfg -> Nat -> List ParseFrame -> Nat -> Nat -> List TapeEvent -> List Nat -> ParseResult
-close-object cfg at rest depth index events children = case cfg of
-  ParseCfg input build retain ->
-    let saved = save-event build NObjectEnd index at (at + 1) (child-indexes build children) events in
-    if depth > 0 then parse-loop cfg (at + 1) rest True (depth - 1) (advance-index build index) saved else ParseRefused (JsonValueError "object" "closing frame has no opening container")
-
--- | Prepared partial frames, next tape index and immutable reversed events.
+-- | Prepared partial frames, next tape index and source-ordered tape.
 data PartialBuild
   -- | Private partial construction state before structural closure.
-  | PartialState: List ParseFrame -> Nat -> List TapeEvent -> PartialBuild
+  | PartialState: ParseFrame -> Nat -> Tape -> PartialBuild
 
 -- | Retain the lexical category of an incomplete scalar without constructing a validated scalar token.
 partial-kind: Bytes -> Nat -> NodeKind
@@ -1531,55 +1631,51 @@ partial-kind input at =
   else NInvalid
 
 -- | Add an entered value slot only where the grammar and typed decoder had selected one.
-prepare-stop: Bytes -> Nat -> Nat -> List ParseFrame -> Nat -> List TapeEvent -> StopPhase -> PartialBuild
+prepare-stop: Bytes -> Nat -> Nat -> ParseFrame -> Nat -> Tape -> StopPhase -> PartialBuild
 prepare-stop input at next frames index events phase = case phase of
-  StopValue -> PartialState frames (index + 1) (Cons (Event (partial-kind input at) index at next NoChildren) events)
+  StopValue -> PartialState frames (index + 1) (save-node True (partial-kind input at) index at next events)
   StopKey -> PartialState frames index events
   StopGrammar -> case frames of
-    Nil -> case events of Nil -> PartialState frames (index + 1) (Cons (Event NInvalid index at next NoChildren) events); other -> PartialState frames index events
-    Cons first rest -> case first of
-      Frame expected opening children -> case expected of
-        ArrayFirst -> partial-array-slot at next opening children rest index events
-        ArrayNext -> partial-array-slot at next opening children rest index events
-        ArrayAfter -> partial-array-slot at next opening children rest index events
-        ObjectColon -> PartialState frames (index + 1) (Cons (Event NInvalid index at next NoChildren) events)
-        ObjectValue -> PartialState frames (index + 1) (Cons (Event NInvalid index at next NoChildren) events)
-        other -> PartialState frames index events
-
+    NoFrame -> if index == 0 then PartialState frames (index + 1) (save-node True NInvalid index at next events) else PartialState frames index events
+    Frame expected opening children rest -> case expected of
+      ArrayFirst -> partial-array-slot at next opening children rest index events
+      ArrayNext -> partial-array-slot at next opening children rest index events
+      ArrayAfter -> partial-array-slot at next opening children rest index events
+      ObjectColon -> PartialState frames (index + 1) (save-node True NInvalid index at next events)
+      ObjectValue -> PartialState frames (index + 1) (save-node True NInvalid index at next events)
+      other -> PartialState frames index events
 -- | Represent the array slot initialized before a missing delimiter or element is discovered.
-partial-array-slot: Nat -> Nat -> Nat -> List Nat -> List ParseFrame -> Nat -> List TapeEvent -> PartialBuild
-partial-array-slot at next opening children rest index events = PartialState (Cons (Frame ArrayAfter opening (Cons index children)) rest) (index + 1) (Cons (Event NInvalid index at next NoChildren) events)
+partial-array-slot: Nat -> Nat -> Nat -> Nat -> ParseFrame -> Nat -> Tape -> PartialBuild
+partial-array-slot at next opening children rest index events = PartialState (Frame ArrayAfter opening (children + 1) rest) (index + 1) (save-node True NInvalid index at next events)
 
 -- | Close incomplete container metadata in linear time without adding bytes to the original input.
-close-partial-frames: List ParseFrame -> Nat -> Nat -> List TapeEvent -> List TapeEvent
+close-partial-frames: ParseFrame -> Nat -> Nat -> Tape -> Option Tape
 close-partial-frames frames next index events = case frames of
-  Nil -> events
-  Cons first rest -> case first of
-    Frame phase opening children ->
-      let kind = case phase of ArrayFirst -> NPartialArrayEnd; ArrayNext -> NPartialArrayEnd; ArrayAfter -> NPartialArrayEnd; other -> NPartialObjectEnd in
-      close-partial-frames rest next (index + 1) (Cons (Event kind index next next (child-indexes True children)) events)
-
--- | Count the selected array slot without traversing any nested subtree.
-partial-index-count: List Nat -> Nat -> Nat
-partial-index-count indexes count = case indexes of Nil -> count; Cons first rest -> partial-index-count rest (count + 1)
-
+  NoFrame -> Some events
+  Frame phase opening children rest ->
+    let array = case phase of ArrayFirst -> True; ArrayNext -> True; ArrayAfter -> True; other -> False
+        kind = if array then NPartialArray else NPartialObject
+    in case close-node kind opening index next (if array then children else 0) events of
+      None -> None
+      Some saved -> close-partial-frames rest next index saved
 -- | Decode a completed member name by its already retained constant-time tape index.
-partial-key-name: JsonDocument -> List Nat -> Option String
-partial-key-name document children = case children of
-  Nil -> None
-  Cons index rest -> case document of
-    Document input tape root -> case array-get tape index of None -> None; Some node -> case decode-node-string input node of Err error -> None; Ok name -> Some name
+partial-key-name: JsonDocument -> Nat -> Option String
+partial-key-name document key = case document of
+  Document input tape root -> case tape-get tape key of
+    None -> None
+    Some node -> case decode-node-string input node of Err error -> None; Ok name -> Some name
 
 -- | Select one active grammar component independently from its eventual diagnostic formatting.
 partial-frame-name: JsonDocument -> ParseFrame -> Bool -> Option String
 partial-frame-name document frame skip = case frame of
-  Frame phase opening children ->
+  NoFrame -> None
+  Frame phase opening children rest ->
     if skip then case phase of ObjectColon -> partial-key-name document children; ObjectValue -> partial-key-name document children; other -> None
     else case phase of
       ObjectColon -> partial-key-name document children
       ObjectValue -> partial-key-name document children
       ObjectAfter -> partial-key-name document children
-      ArrayAfter -> let count = partial-index-count children 0 in if count > 0 then Some (nat-to-string (count - 1)) else None
+      ArrayAfter -> if children > 0 then Some (nat-to-string (children - 1)) else None
       other -> None
 
 -- | Escape a pointer component once, retaining literal conventional names in their separate metadata.
@@ -1589,33 +1685,32 @@ partial-pointer-component chars reversed = case chars of
   Cons first rest -> partial-pointer-component rest (Cons (if char-code first == 126 then "~0" else if char-code first == 47 then "~1" else pack [first]) reversed)
 
 -- | Render the original active path only on refusal, with one indexed key lookup per frame.
-partial-pointer: JsonDocument -> List ParseFrame -> Bool -> List String -> String
+partial-pointer: JsonDocument -> ParseFrame -> Bool -> List String -> String
 partial-pointer document frames skip pieces = case frames of
-  Nil -> string-concat-all pieces
-  Cons first rest -> case partial-frame-name document first skip of
+  NoFrame -> string-concat-all pieces
+  Frame phase opening children rest -> case partial-frame-name document frames skip of
     None -> partial-pointer document rest False pieces
     Some name -> partial-pointer document rest False (Cons (string-concat "/" (partial-pointer-component (unpack name) Nil)) pieces)
 
 -- | Retain a distinct uncommitted token refusal when a trailing comma precedes an object end.
-token-checkpoint: JsonDocument -> List ParseFrame -> StopPhase -> Nat -> Option TokenCheckpoint
+token-checkpoint: JsonDocument -> ParseFrame -> StopPhase -> Nat -> Option TokenCheckpoint
 token-checkpoint document frames phase at = case phase of
   StopGrammar -> case frames of
-    Nil -> None
-    Cons first rest -> case first of
-      Frame expected opening children -> case expected of
-        ObjectNext separator -> case document of
-          Document input tape root ->
-            if at < bytes-len input && bytes-get input at == 125 then case array-get tape opening of
-              None -> None
-              Some node -> case syntax-source input separator 0 "looking for beginning of value" of
-                JsonSyntaxError diagnostic message -> Some (TokenCheckpoint (node-start node) separator diagnostic message)
-                other -> None
-            else None
-        other -> None
+    NoFrame -> None
+    Frame expected opening separator rest -> case expected of
+      ObjectNext -> case document of
+        Document input tape root ->
+          if at < bytes-len input && bytes-get input at == 125 then case tape-get tape opening of
+            None -> None
+            Some node -> case syntax-source input separator 0 "looking for beginning of value" of
+              JsonSyntaxError diagnostic message -> Some (TokenCheckpoint (node-start node) separator diagnostic message)
+              other -> None
+          else None
+      other -> None
   other -> None
 
 -- | Retain partial navigation and exact source context only in explicitly requested partial scans.
-parse-stop: Bytes -> Nat -> Nat -> List ParseFrame -> Nat -> Bool -> Bool -> List TapeEvent -> StopPhase -> JsonError -> ParseResult
+parse-stop: Bytes -> Nat -> Nat -> ParseFrame -> Nat -> Bool -> Bool -> Tape -> StopPhase -> JsonError -> ParseResult
 parse-stop input at next frames index build retain events phase error =
   if not retain then ParseRefused error
   else case prepare-stop input at next frames index events phase of
@@ -1629,39 +1724,13 @@ parse-stop input at next frames index build retain events phase error =
       ParseRefused internal -> ParseRefused internal
       other -> ParseRefused (JsonValueError "document" "partial navigation tape was not constructed")
 
--- | Pair container ends in one reverse traversal before constructing the immutable tape.
-finish-tape: Bytes -> List TapeEvent -> ParseResult
-finish-tape input events = pair-events input events Nil Nil
-
--- | Construct forward nodes while carrying only unmatched closing-container metadata.
-pair-events: Bytes -> List TapeEvent -> List Closing -> List JsonNode -> ParseResult
-pair-events input events closes nodes = case events of
-  Nil -> case closes of
-    Cons first rest -> ParseRefused (JsonValueError "document" "unmatched closing tape marker")
-    Nil -> let tape = array-from-list nodes in case array-get tape 0 of
-      Some root -> DocumentValid (Document input tape root)
-      None -> ParseRefused (JsonValueError "document" "missing root tape node")
-  Cons first rest -> case first of
-    Event kind index start end children -> case kind of
-      NArrayEnd -> pair-events input rest (Cons (Close NArray index end children) closes) (Cons (Node kind index start end (index + 1) NoChildren) nodes)
-      NPartialArrayEnd -> pair-events input rest (Cons (Close NPartialArray index end children) closes) (Cons (Node kind index start end (index + 1) NoChildren) nodes)
-      NPartialObjectEnd -> pair-events input rest (Cons (Close NPartialObject index end children) closes) (Cons (Node kind index start end (index + 1) NoChildren) nodes)
-      NObjectEnd -> pair-events input rest (Cons (Close NObject index end children) closes) (Cons (Node kind index start end (index + 1) NoChildren) nodes)
-      NArray -> case closes of
-        Cons closing more -> case closing of
-          Close close-kind close-index close-end close-children -> case close-kind of
-            NArray -> pair-events input rest more (Cons (Node kind index start close-end (close-index + 1) close-children) nodes)
-            NPartialArray -> pair-events input rest more (Cons (Node NPartialArray index start close-end (close-index + 1) close-children) nodes)
-            other -> ParseRefused (JsonValueError "array" "mismatched tape closing marker")
-        Nil -> ParseRefused (JsonValueError "array" "missing tape closing marker")
-      NObject -> case closes of
-        Cons closing more -> case closing of
-          Close close-kind close-index close-end close-children -> case close-kind of
-            NObject -> pair-events input rest more (Cons (Node kind index start close-end (close-index + 1) close-children) nodes)
-            NPartialObject -> pair-events input rest more (Cons (Node NPartialObject index start close-end (close-index + 1) close-children) nodes)
-            other -> ParseRefused (JsonValueError "object" "mismatched tape closing marker")
-        Nil -> ParseRefused (JsonValueError "object" "missing tape closing marker")
-      other -> pair-events input rest closes (Cons (Node kind index start end (index + 1) NoChildren) nodes)
+-- | Publish the completed tape without copying its node storage.
+finish-tape: Bytes -> Option Tape -> ParseResult
+finish-tape input events = case events of
+  None -> ParseRefused (JsonValueError "document" "missing opening tape slot")
+  Some tape -> case tape-get tape 0 of
+    Some root -> DocumentValid (Document input tape root)
+    None -> ParseRefused (JsonValueError "document" "missing root tape node")
 
 -- | The invariant exact integer-zero number, usable as a total descriptor default.
 json-zero-number: JsonNumber
@@ -1964,73 +2033,138 @@ json-array-length: JsonValue -> Option Nat
 json-array-length value = case value of
   Value document node refusal -> case node of
     Node kind index start end next children -> case kind of
-      NArray -> case children of NoChildren -> Some 0; Children indexes -> Some (array-length indexes)
-      NPartialArray -> case children of NoChildren -> Some 0; Children indexes -> Some (array-length indexes)
+      NArray -> case children of NoChildren -> Some 0; Consecutive count -> Some count; Children count indexes -> Some count
+      NPartialArray -> case children of NoChildren -> Some 0; Consecutive count -> Some count; Children count indexes -> Some count
       other -> None
+
+-- | Map an array position to its absolute tape index.
+array-slot: ChildIndexes -> Nat -> Nat -> Option Nat
+array-slot children opening wanted = case children of
+  NoChildren -> None
+  Consecutive count -> if wanted < count then Some (opening + 1 + wanted) else None
+  Children count indexes -> array-get indexes wanted
 
 -- | Read one direct array element by zero-based index, retaining its original document owner.
 json-array-get: JsonValue -> Nat -> Option JsonValue
 json-array-get value wanted = case value of
-  Value document node refusal -> case node of
-    Node kind index start end next children -> case kind of
-      NArray -> case children of
-        NoChildren -> None
-        Children indexes -> case array-get indexes wanted of
+  Value document (Node kind index start end next children) refusal ->
+    case array-slot children index wanted of
+      None -> None
+      Some selected -> case document of
+        Document input tape root -> case tape-get tape selected of
           None -> None
-          Some selected -> case document of Document input tape root -> case array-get tape selected of Some child -> Some (Value document child refusal); None -> None
-      NPartialArray -> case children of
-        NoChildren -> None
-        Children indexes -> case array-get indexes wanted of
-          None -> None
-          Some selected -> case document of Document input tape root -> case array-get tape selected of Some child -> Some (Value document child refusal); None -> None
-      other -> None
+          Some child -> Some (Value document child refusal)
 
--- | Collect array element views in source order without copying their payload bytes.
+-- | Traverse only direct children. Nested arrays and objects are single
+-- views, with the next sibling already recorded on the tape.
+json-array-fold: forall a. (a -> JsonValue -> a) -> a -> JsonValue -> Option a
+json-array-fold step initial source = case json-array-length source of
+  None -> None
+  Some count -> case source of
+    Value document (Node kind index start end next children) refusal ->
+      fold-array-from step initial document refusal (index + 1) count
+
+-- | Advance one subtree jump per direct array element.
+fold-array-from: forall a. (a -> JsonValue -> a) -> a -> JsonDocument -> Option JsonError -> Nat -> Nat -> Option a
+fold-array-from step acc document refusal at remaining =
+  if remaining == 0 then Some acc else case document of
+    Document input tape root -> case tape-get tape at of
+      None -> None
+      Some node -> case node of
+        Node kind index start end next children ->
+          fold-array-from step (step acc (Value document node refusal)) document refusal next (remaining - 1)
+
+-- | Materialize views only for callers requesting a list.
 json-array-values: JsonValue -> Option (List JsonValue)
-json-array-values value = case json-array-length value of None -> None; Some count -> Some (array-values-from value 0 count Nil)
+json-array-values value = case json-array-fold (\items item -> Cons item items) Nil value of
+  None -> None
+  Some items -> Some (reverse items)
 
--- | Tail-recursively collect direct array views before restoring their original order.
-array-values-from: JsonValue -> Nat -> Nat -> List JsonValue -> List JsonValue
-array-values-from value at count reversed =
-  if at < count then case json-array-get value at of
-    Some child -> array-values-from value (at + 1) count (Cons child reversed)
-    None -> reverse reversed
-  else reverse reversed
+-- | A forward cursor retains its source, refusal and exclusive end index.
+-- Stepping skips a complete subtree without touching any nested keys.
+data JsonObjectCursor
+  -- | Owner, optional refusal, next key and exclusive subtree limit.
+  | Members: JsonDocument -> Option JsonError -> Nat -> Nat -> JsonObjectCursor
+
+-- | Start a single-pass projection over a complete or partial object.
+json-object-cursor: JsonValue -> Option JsonObjectCursor
+json-object-cursor source = case source of
+  Value document (Node kind index start end next children) refusal -> case kind of
+    NObject -> Some (Members document refusal (index + 1) next)
+    NPartialObject -> Some (Members document refusal (index + 1) next)
+    other -> None
+
+-- | Decode just the next key, leaving the associated value in the document.
+json-next-member: JsonObjectCursor -> Option (JsonMember, JsonObjectCursor)
+json-next-member cursor = case cursor of
+  Members document refusal at limit ->
+    if at + 1 >= limit then None else case document of
+      Document input tape root -> case tape-get tape at of
+        None -> None
+        Some key -> case decode-node-string input key of
+          Err error -> None
+          Ok name -> case tape-get tape (at + 1) of
+            None -> None
+            Some node -> case node of
+              Node kind index start end next children ->
+                Some (Member name (Value document node refusal), Members document refusal next limit)
+
+-- | Combine several projections in one pass by carrying them in the accumulator.
+json-object-fold: forall a. (a -> JsonMember -> a) -> a -> JsonValue -> Option a
+json-object-fold step initial source = case json-object-cursor source of
+  None -> None
+  Some cursor -> fold-members step initial cursor
+
+-- | Advance a query accumulator through the remaining member slots.
+#[diverges]
+fold-members: forall a. (a -> JsonMember -> a) -> a -> JsonObjectCursor -> Option a
+fold-members step acc cursor = case json-next-member cursor of
+  None -> Some acc
+  Some (member, rest) -> fold-members step (step acc member) rest
 
 -- | Read object members in original order, preserving repeated decoded names.
 json-object-members: JsonValue -> Option (List JsonMember)
-json-object-members value = case value of
-  Value document node refusal -> case node of
-    Node kind index start end next children -> case kind of
-      NObject -> case children of NoChildren -> Some Nil; Children indexes -> Some (object-members-from document refusal indexes 0 Nil)
-      NPartialObject -> case children of NoChildren -> Some Nil; Children indexes -> Some (object-members-from document refusal indexes 0 Nil)
-      other -> None
+json-object-members value = case json-object-fold (\items item -> Cons item items) Nil value of
+  None -> None
+  Some items -> Some (reverse items)
 
--- | Decode member names once per returned member, retaining each member value's document.
+-- | Compare ordinary ASCII names in the document. Escape sequences and
+-- non-ASCII input use the same Unicode replacement rules as member iteration.
+key-matches: Bytes -> JsonNode -> String -> Bytes -> Bool
+key-matches input key wanted bytes =
+  let start = node-start key in let end = node-end key in
+  if start + 2 <= end && end <= bytes-len input then
+    let begin = start + 1 in
+    if run-end input begin 3 == end - 1 then
+      begin <= bytes-len input && begin + bytes-len bytes + 1 == end &&
+        bytes-match-range input (nat-to-i64 begin) bytes 0 (bytes-len-i64 bytes)
+    else case decode-node-string input key of
+      Ok name -> name == wanted
+      Err error -> False
+  else False
+
+-- | Jump over each unselected subtree without constructing member views.
+-- Keep just the last matching node so equivalent escaped keys still override.
 #[diverges]
-object-members-from: JsonDocument -> Option JsonError -> Array Nat -> Nat -> List JsonMember -> List JsonMember
-object-members-from document refusal indexes at reversed =
-  if at < array-length indexes then case array-get indexes at of
-    None -> reverse reversed
-    Some key-index -> case document of
-      Document input tape root -> case array-get tape key-index of
-        None -> reverse reversed
-        Some key-node -> case array-get tape (key-index + 1) of
-          None -> reverse reversed
-          Some value-node -> case decode-node-string input key-node of
-            Err error -> reverse reversed
-            Ok name -> object-members-from document refusal indexes (at + 1) (Cons (Member name (Value document value-node refusal)) reversed)
-  else reverse reversed
+lookup-member-node: Bytes -> Tape -> String -> Bytes -> Nat -> Nat -> Option JsonNode -> Option JsonNode
+lookup-member-node input tape wanted bytes at limit found =
+  if at + 1 >= limit then found else case tape-get tape at of
+    None -> found
+    Some key -> case tape-get tape (at + 1) of
+      None -> found
+      Some node -> case node of
+        Node kind index start end next children ->
+          let selected = if key-matches input key wanted bytes then Some node else found in
+          lookup-member-node input tape wanted bytes next limit selected
 
--- | Find the final exact decoded member name; later duplicates replace earlier matches.
+-- | Later exact matches replace earlier ones, including escaped equivalent names.
 json-object-lookup: JsonValue -> String -> Option JsonValue
-json-object-lookup value wanted = case json-object-members value of None -> None; Some members -> lookup-member members wanted None
-
--- | Preserve the last exact match while visiting each member once.
-lookup-member: List JsonMember -> String -> Option JsonValue -> Option JsonValue
-lookup-member members wanted selected = case members of
-  Nil -> selected
-  Cons first rest -> case first of Member name value -> lookup-member rest wanted (if name == wanted then Some value else selected)
+json-object-lookup value wanted = case json-object-cursor value of
+  None -> None
+  Some (Members document refusal at limit) -> case document of
+    Document input tape root -> case lookup-member-node input tape wanted (string-to-bytes wanted) at limit None of
+      None -> None
+      Some node -> Some (Value document node refusal)
 
 -- | Decode a string value without exposing mutable source storage.
 json-value-string: JsonValue -> Option String
@@ -2441,7 +2575,7 @@ json-indent-bytes input prefix step = json-append-indent-bytes (bytes-new 0) inp
 -- | Select a private member-name tape node while retaining its original source owner.
 member-key-at: JsonDocument -> Option JsonError -> Nat -> Option JsonValue
 member-key-at document refusal at = case document of
-  Document input tape root -> case array-get tape at of
+  Document input tape root -> case tape-get tape at of
     None -> None
     Some node -> case node of
       Node kind index start end next children -> case kind of NKey -> Some (Value document node refusal); other -> None

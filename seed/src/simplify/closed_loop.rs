@@ -34,7 +34,7 @@ pub(super) fn consume_callbacks(
         .fns
         .iter()
         .filter(|f| {
-            specs.callbacks.contains(&f.id.0)
+            specs.callbacks.contains(&f.id.symbol())
                 && f.prim.is_none()
                 && f.ctor.is_none()
                 && !f.meta.prim_body
@@ -51,7 +51,7 @@ pub(super) fn consume_callbacks(
         })
         .map(|f| {
             (
-                f.id.0,
+                f.id.symbol(),
                 Callback {
                     guarded: f.meta.ev_noinline,
                     isa: f.hints.required_isa,
@@ -65,7 +65,7 @@ pub(super) fn consume_callbacks(
         return;
     }
     for f in &mut program.fns {
-        if !specs.workers.contains(&f.id.0) {
+        if !specs.workers.contains(&f.id.symbol()) {
             continue;
         }
         let classes = unit_classes(f);
@@ -148,10 +148,10 @@ fn guarded_case(
     let Core::Ctor(name, _) = h else {
         return None;
     };
-    if is_identity_bearing(&name.0) || uses_of(rest, result) != 1 {
+    if is_identity_bearing(&name.symbol()) || uses_of(rest, result) != 1 {
         return None;
     }
-    let (tag, _) = tables.ctors.get(name.0.as_str())?;
+    let (tag, _) = tables.ctors.get(name.as_str())?;
     let mut out = rest.clone();
     let Core::Let(_, _, _, branch) = &mut out else {
         return None;
@@ -205,7 +205,7 @@ fn fuse(
     let Core::Global(name, _) = head.as_ref() else {
         return None;
     };
-    let cb = callbacks.get(&name.0)?;
+    let cb = callbacks.get(&name.symbol())?;
     if args.len() != cb.arity || isa & cb.isa != cb.isa {
         return None;
     }
@@ -232,8 +232,8 @@ fn fuse(
         let mut primitives = HashSet::new();
         if let Core::App(h, _) = test.as_ref() {
             if let Core::Global(g, _) = h.as_ref() {
-                if matches!(prim_machine_global_op(&g.0), Some(PrimOp::Cmp { .. })) {
-                    primitives.insert(g.0.to_string());
+                if matches!(prim_machine_global_op(&g.symbol()), Some(PrimOp::Cmp { .. })) {
+                    primitives.insert(g.to_string());
                 }
             }
         }
@@ -328,7 +328,7 @@ fn fuse(
         let Core::Ctor(name, _) = ctor else {
             return None;
         };
-        let &(tag, _) = tables.ctors.get(name.0.as_str())?;
+        let &(tag, _) = tables.ctors.get(name.as_str())?;
         let mut decision = Core::Case {
             scrut: Box::new(tail.clone()),
             alts: alts.clone(),
@@ -371,7 +371,7 @@ pub(super) fn rejoin_continuations(
     if let Core::App(head, args) = term {
         if let Core::Global(id, _) = head.as_ref() {
             if let Some(def) = candidates
-                .get(id.0.as_str())
+                .get(id.as_str())
                 .filter(|f| f.meta.ev_continuation)
             {
                 let size = nodes(&def.body);
@@ -426,7 +426,18 @@ pub(super) fn fallthrough(result: LocalId, body: &Core) -> Option<&Core> {
     else {
         return None;
     };
-    let bubble = |e: &Core| matches!(e, Core::Bubble | Core::Zero(_));
+    // Tracing only observes an abort. A proven non-yielding call never
+    // reaches the site. Keep the original arm on every suspending path.
+    let bubble = |mut e: &Core| {
+        while let Core::Let(_, Class::Raw, site, rest) = e {
+            if !matches!(site.as_ref(), Core::App(h, _) if matches!(h.as_ref(),
+                Core::Prim(PrimOp::Ev { op: crate::core::EvOp::TraceSite, .. }))) {
+                return false;
+            }
+            e = rest;
+        }
+        matches!(e, Core::Bubble | Core::Zero(_))
+    };
     match op {
         CmpOp::Ne
             if bubble(&yes.body) && matches!(no.body.as_ref(), Core::Var(v) if *v == result) =>
@@ -466,7 +477,7 @@ pub(super) fn guard_tails(program: &mut Program, fresh: &mut Fresh) {
         {
             continue;
         }
-        let target = GlobalId::new(format!("{}#guarded", f.id.0));
+        let target = GlobalId::new(format!("{}#guarded", f.id.symbol()));
         if !symbols.insert(target) {
             continue;
         }

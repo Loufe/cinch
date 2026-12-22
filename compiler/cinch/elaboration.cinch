@@ -1,4 +1,6 @@
 
+import cinch/core/scheme (scheme-equivalent)
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/type/syntax (IntrinsicOrigin, KType, Quant, TypeFamilyRuleSet, UCon, UEnd, UError, UFun, UIndex, UPi, URefine, URow, UType)
 import cinch/type/pretty (empty-store)
@@ -18,16 +20,13 @@ import data/string (string-compare)
 import prim/machine (ge-i64, lt-i64)
 import cinch/core/syntax (CLocal, CUse, CoreData, CoreEffect, CoreGiven, CoreTerm)
 import cinch/core/ops (CoreDefinition, ProofScope, TotalCoreSources)
-import cinch/core/total (make-proof-scope, proof-variable, with-checked-body-bindings)
+import cinch/core/obligations (make-proof-scope, proof-variable, with-checked-body-bindings)
 import cinch/core/grind/simplex (with-guarded-bindings, with-proof-core-sources)
 import cinch/core/reduce (core-definition-checked-contracts-closed-with-sources)
 import cinch/core/bytes (scoped-prove-refinement)
-import cinch/core (core-definition-typed-contracts-closed, total-core-sources-with-declarations)
+import cinch/core (core-definition-typed-contracts-closed, core-definition-typed-contracts-refusal, total-core-sources-with-declarations)
 import cinch/instance
-import cinch/global
-import cinch/export-type (export-global)
-import cinch/typing/context (TypingContext)
-import cinch/typing (mutation-copyable)
+import cinch/export-type (defining-identity, export-global)
 import cinch/builtin (intrinsic-contract, ScalarOperation)
 import cinch/builtin/names (ScalarShape)
 import cinch/runtime-abi (runtime-abi-int)
@@ -48,11 +47,12 @@ import data/hash-map (
   hash-map-insert-str, hash-map-lookup-str
 )
 import cinch/target (TargetProfile)
-import cinch/mutation-core (CheckedMutationLaw, MutationGlobal, defining-identity)
 import cinch/closed-mutation (ClosedMutationQuote)
 import cinch/native-primitive (checked-native-primitive)
 import data/list (all, any, elem, filter, filter-map, find, foldl, reverse)
 
+export CheckedMutationLaw (..), MutationGlobal (..)
+export CheckedProgram (..), with-generated
 export BindingTable (..), CheckedBinding, CheckedRewrite (..), ConditionalOrigin, ConstructorFamilies (..), DataFamilyInfo (..), Elaboration (..)
 export EnvCache (..), FamilyContext (..), FamilyIndex (..), ImportedMethod, MkBodyBinding
 export MkBodyContext, MkBvContext, MkCapabilityBinding, MkCheckedBinding, MkCheckedBodies
@@ -72,9 +72,9 @@ export elaboration-core-sources, elaboration-data, elaboration-data-families, el
 export elaboration-declarations, elaboration-effects, elaboration-instances, elaboration-intrinsic-origins
 export elaboration-law-observations, elaboration-method-scope, elaboration-mutation-copyable
 export elaboration-mutation-globals, elaboration-mutation-laws, elaboration-native-core
-export elaboration-promoted-ctors, elaboration-promoted-fns, elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns
+export elaboration-promoted-ctors, elaboration-promoted-fns, elaboration-divergence, elaboration-proof-todos, elaboration-redundant-diverges, elaboration-redundant-patterns
 export elaboration-repr-assumptions, elaboration-repr-sites, elaboration-rewrite-assumptions
-export elaboration-type-families, elaboration-typed-contracts-representable, env-body-context
+export elaboration-type-families, elaboration-unrepresented-contract, env-body-context
 export env-guarded-bindings, family-ctors, function-clauses, guarded-members, has-definition
 export lookup-binding, mutation-global-bindings, native-primitive-definitions
 export portable-default-export-global, portable-default-export-lookup, portable-default-export-table
@@ -363,6 +363,17 @@ data TemporalRow = {
   row-result: String,
 
 }
+-- The checker's result pairs the resolved source with its retained
+-- elaboration. Backends consume this contract independently of inference.
+data CheckedProgram = {
+  surface: Program,
+  elaboration: Elaboration,
+  generated: List (String, List String),
+
+}
+with-generated: List (String, List String) -> CheckedProgram -> CheckedProgram
+with-generated names checked = case checked of CheckedProgram surface typed generated -> CheckedProgram surface typed names
+
 data Elaboration = {
   errors: List Diagnostic,
   source-bindings: List CheckedBinding,
@@ -382,11 +393,27 @@ data Elaboration = {
   mutation-state: MutationState,
   source-profile: Option TargetProfile,
 }
+data MutationGlobal = {
+  identity: String,
+  term: CoreTerm,
+  scheme: Scheme,
+
+}
+-- These are checked equations, not the observational sample report. A
+-- dictionary and its private self binding remain attached to the equation.
+data CheckedMutationLaw = {
+  identity: String,
+  dictionary: CoreInstance,
+  equation: CoreDefinition,
+  proof-todos: Result String (List String),
+
+}
+
 data MutationState = {
   laws: List CheckedMutationLaw,
   origins: List IntrinsicOrigin,
   quotes: List ClosedMutationQuote,
-  copy-contexts: List (List String, TypingContext),
+  copy-checks: List (List String, (List CoreGiven -> UType -> Bool)),
 }
 elaboration-mutation-laws: Elaboration -> List CheckedMutationLaw
 elaboration-mutation-laws e = case e.errors of [] -> e.mutation-state.laws; other -> []
@@ -405,7 +432,13 @@ elaboration-redundant-diverges e = case e.errors of [] -> extract-redundant-dive
 elaboration-redundant-patterns: Elaboration -> List (String, String)
 elaboration-redundant-patterns e = case e.errors of [] -> extract-redundant-patterns (e.proof-todos); other -> []
 filter-non-repr-sites: List (String, String) -> List (String, String)
-filter-non-repr-sites xs = filter (\(k, v) -> not (string-starts-with "#repr-site:" k || string-starts-with "#repr-assump:" k || string-starts-with "#redundant-diverges:" k || string-starts-with "#redundant-pattern:" k)) xs
+filter-non-repr-sites xs = filter (\(k, v) -> not (string-starts-with "#repr-site:" k || string-starts-with "#repr-assump:" k || string-starts-with "#redundant-diverges:" k || string-starts-with "#may-diverge:" k || string-starts-with "#redundant-pattern:" k)) xs
+-- | Each definition that says it may diverge or reaches one that does,
+-- by `module.name`, with the assertion fact its interface records.
+elaboration-divergence: Elaboration -> List (String, String)
+elaboration-divergence e = case e.errors of
+  [] -> filter-map (\(k, v) -> if string-starts-with "#may-diverge:" k then Some (string-drop 13 k, v) else None) (e.proof-todos)
+  other -> []
 extract-redundant-diverges: List (String, String) -> List (String, String)
 extract-redundant-diverges xs = filter-map (\(k, v) -> if string-starts-with "#redundant-diverges:" k then Some (string-drop 20 k, v) else None) xs
 extract-redundant-patterns: List (String, String) -> List (String, String)
@@ -424,10 +457,10 @@ mutation-global-binding: CheckedBinding -> Option MutationGlobal
 mutation-global-binding binding =
   let scheme = checked-scheme binding in
   case binding of
-    MkIntrinsicBinding name sc runtime -> Some (MutationGlobal name (CUse zero (scheme-body sc) runtime "intrinsic" []) sc)
-    MkCheckedBinding name sc role -> if role == "compiler-core-value" || role == "closed-proof" then None else Some (MutationGlobal name (CUse zero (scheme-body sc) name role []) sc)
-    MkForeignBinding name sc plan -> Some (MutationGlobal name (CUse zero (scheme-body sc) name "foreign" []) sc)
-    MkBodyBinding body -> Some (MutationGlobal (checked-name binding) (CUse zero (scheme-body scheme) (checked-name binding) (checked-role binding) []) scheme)
+    MkIntrinsicBinding name sc runtime -> Some (MutationGlobal name (CUse zero (scheme-body sc) (GlobalSymbol runtime) "intrinsic" []) sc)
+    MkCheckedBinding name sc role -> if role == "compiler-core-value" || role == "closed-proof" then None else Some (MutationGlobal name (CUse zero (scheme-body sc) (GlobalSymbol name) role []) sc)
+    MkForeignBinding name sc plan -> Some (MutationGlobal name (CUse zero (scheme-body sc) (GlobalSymbol name) "foreign" []) sc)
+    MkBodyBinding body -> Some (MutationGlobal (checked-name binding) (CUse zero (scheme-body scheme) (GlobalSymbol (checked-name binding)) (checked-role binding) []) scheme)
     other -> None
 mutation-global-bindings: List CheckedBinding -> List MutationGlobal
 mutation-global-bindings bindings = filter-map mutation-global-binding bindings
@@ -459,15 +492,22 @@ closed-elaboration-definitions-with-sources families promoted bodies guards effe
 
 -- Portable AST/interface representation retains explicit assumptions.
 -- This is distinct from the strict proof/body authority above.
-elaboration-typed-contracts-representable: Elaboration -> Bool
-elaboration-typed-contracts-representable result = case elaboration-core-sources result of
+-- | The first native body whose typed contracts do not replay closed from
+-- the retained elaboration, by name; `None` when every body does.
+elaboration-unrepresented-contract: Elaboration -> Option String
+elaboration-unrepresented-contract result = case elaboration-core-sources result of
   Some sources -> let bindings = result.source-bindings in
-    represented-elaboration-definitions ((result.fams).tfs) ((result.fams).pfs)
+    unrepresented-elaboration-definition ((result.fams).tfs) ((result.fams).pfs)
       (env-body-context bindings) (env-guarded-bindings bindings) (result.effects) (Some sources) (result.source-core)
-  None -> False
-represented-elaboration-definitions: List TypeFamilyRuleSet -> List PromotedFn -> BodyBindings -> List GuardedBinding -> List CoreEffect -> Option TotalCoreSources -> List CoreDefinition -> Bool
-represented-elaboration-definitions families promoted bodies guards effects sources =
-  all (core-definition-typed-contracts-closed families promoted bodies guards effects sources)
+  None -> Some "<no core sources>"
+unrepresented-elaboration-definition: List TypeFamilyRuleSet -> List PromotedFn -> BodyBindings -> List GuardedBinding -> List CoreEffect -> Option TotalCoreSources -> List CoreDefinition -> Option String
+unrepresented-elaboration-definition families promoted bodies guards effects sources definitions = case definitions of
+  [] -> None
+  d : rest -> if core-definition-typed-contracts-closed families promoted bodies guards effects sources d
+    then unrepresented-elaboration-definition families promoted bodies guards effects sources rest
+    else Some (case core-definition-typed-contracts-refusal families promoted bodies guards effects sources d of
+      Some reason -> string-concat-all [(d: CoreDefinition).name, ": ", reason]
+      None -> (d: CoreDefinition).name)
 
 -- Only a successful elaboration exposes its defining declarations.
 -- Interface provenance comes from these resolved, checked definitions.
@@ -526,7 +566,7 @@ source-class-default-clauses description member ds = case ds of
 portable-default-global: String -> Option String
 portable-default-global name =
   if starts-with-b-dot name then Some name
-  else if starts-with-m-dot name || starts-with-i-dot name then
+  else if starts-with-m-dot name || starts-with-i-dot name || string-starts-with "#effect." name then
     (case export-global name of Ok identity -> Some (interface-global identity); Err error -> None)
   else if name == "True" || name == "False" then Some name
   else None
@@ -722,14 +762,12 @@ elaboration-closed-mutation-quotes elaboration = case elaboration.errors of [] -
 
 elaboration-mutation-copyable: Elaboration -> String -> Result String (List CoreGiven -> UType -> Bool)
 elaboration-mutation-copyable elaboration owner = case elaboration.errors of
-  [] -> case selected-mutation-copy-context owner (elaboration.mutation-state.copy-contexts) None of
-    Err message -> Err message
-    Ok context -> Ok (\givens -> \carrier -> mutation-copyable context givens carrier)
+  [] -> selected-mutation-copy-check owner (elaboration.mutation-state.copy-checks) None
   other -> Err "mutation ownership requires an error-free checked elaboration"
-selected-mutation-copy-context: String -> List (List String, TypingContext) -> Option TypingContext -> Result String TypingContext
-selected-mutation-copy-context owner contexts found = case contexts of
-  [] -> case found of Some context -> Ok context; None -> Err "mutation target has no retained ordinary typing context"
-  (names, context) : rest -> if elem owner names then (case found of
+selected-mutation-copy-check: String -> List (List String, (List CoreGiven -> UType -> Bool)) -> Option (List CoreGiven -> UType -> Bool) -> Result String (List CoreGiven -> UType -> Bool)
+selected-mutation-copy-check owner checks found = case checks of
+  [] -> case found of Some check -> Ok check; None -> Err "mutation target has no retained ordinary typing context"
+  (names, check) : rest -> if elem owner names then (case found of
     Some previous -> Err "mutation target has ambiguous retained ordinary typing contexts"
-    None -> selected-mutation-copy-context owner rest (Some context))
-    else selected-mutation-copy-context owner rest found
+    None -> selected-mutation-copy-check owner rest (Some check))
+    else selected-mutation-copy-check owner rest found

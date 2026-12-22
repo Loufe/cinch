@@ -61,13 +61,15 @@ fn checks(rows: &[Value]) -> Vec<String> {
 fn run(checks: &[String], optimization: u8, override_source: bool, repetitions: usize) {
     let directory = tempfile::tempdir().unwrap();
     for (name, module) in [
-        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
-            "Data.Bytes.Word",
+            "data/bytes/word",
             include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
-        std::fs::write(directory.path().join(format!("{name}.cinch")), module).unwrap();
+        let module_path = directory.path().join(format!("{name}.cinch"));
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, module).unwrap();
     }
     let mut source = format!(
         "{}\n{EXTRA}\n",
@@ -92,7 +94,9 @@ fn run(checks: &[String], optimization: u8, override_source: bool, repetitions: 
         STRING.to_owned()
     };
     if override_source {
-        std::fs::write(directory.path().join("data/string.cinch"), &selected).unwrap();
+        let module_path = directory.path().join("data/string.cinch");
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, &selected).unwrap();
     }
     let entry = directory.path().join("Main.cinch");
     std::fs::write(&entry, source).unwrap();
@@ -122,7 +126,7 @@ fn run(checks: &[String], optimization: u8, override_source: bool, repetitions: 
         .unwrap()
         .unwrap();
     let interface = cinch::interface::read_package(&directory.path().join("build/Main.cpk")).unwrap()
-        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "Data.String").unwrap();
+        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "data/string").unwrap();
     assert_eq!(
         interface.source_hash,
         cinch::interface::content_hash(&selected)
@@ -180,10 +184,10 @@ fn rust_string_join_fresh_embedded_epoch_passes_o0_deep_lists() {
 #[test]
 fn string_join_added_declarations_have_canonical_documentation() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("Data.String"), "Data.String", None, false)
+        common::stage3_cli::doc_extract(STRING, Some("data/string"), "data/string")
             .unwrap();
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in ["string-clone", "join-size", "join-copy", "string-join"] {
         let declaration = declarations.iter().find(|d| d.name == name).unwrap();
         let doc = declaration.doc.as_ref().unwrap();

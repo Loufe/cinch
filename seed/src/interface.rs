@@ -145,7 +145,7 @@ pub(crate) fn check_coherence_iter<'a>(ifaces: impl IntoIterator<Item = &'a Ifac
     let mut seen: HashMap<(&str, &str), &str> = HashMap::new();
     for f in by_module.values() {
         for inst in &f.exports.instances {
-            if !inst.implicit {
+            if !inst.implicit || inst.resolve_ladder.is_some() {
                 continue;
             }
             let key = (inst.class.as_str(), inst.target.as_str());
@@ -784,6 +784,9 @@ pub struct InstanceExport {
     /// dictionary is selected by name and may coexist with other
     /// implementations of the same class).
     pub implicit: bool,
+    /// Ordered `resolve instance` ladder name and clause rank.
+    pub resolve_ladder: Option<String>,
+    pub resolve_rank: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1278,7 +1281,8 @@ pub struct Iface {
     pub(crate) provenance: Option<JsonValue>,
 }
 
-/// Read the checked contracts in a CINCHPK1 package in manifest order.
+/// Read checked contracts in manifest order. The second element is the
+/// verified on-disk contract identity, before any schema migration.
 pub fn read_package(path: &std::path::Path) -> crate::Result<Vec<(Iface, String)>> {
     crate::package_interfaces::read_interfaces(path)
 }
@@ -1709,6 +1713,8 @@ impl Iface {
                         ("ctx", (&inst.ctx).into()),
                         ("methods", (&inst.methods).into()),
                         ("implicit", inst.implicit.into()),
+                        ("resolve_ladder", match &inst.resolve_ladder { Some(ladder) => JsonValue::Str(ladder.clone()), None => JsonValue::Null }),
+                        ("resolve_rank", JsonValue::Num(inst.resolve_rank as u64)),
                     ]);
                     // Omit the field when the instance supplies no body authority.
                     if !inst.method_bodies.is_empty() {
@@ -2054,6 +2060,23 @@ impl Iface {
         Self::from_document_with_legacy(v, false)
     }
 
+    /// Schema 10 hashes the original contract, including fields that a
+    /// conversion to the current in-memory schema can no longer reproduce.
+    pub(crate) fn package_hash(&self, mut document: JsonValue) -> String {
+        if let JsonValue::Obj(fields) = &mut document {
+            if fields.get("schema") == Some(&JsonValue::Num(10)) {
+                for key in ["compiler", "source_hash"] {
+                    fields.insert(key.into(), "".into());
+                }
+                fields.insert("units".into(), JsonValue::Arr(Vec::new()));
+                let mut hash = ContractHash(FNV_OFFSET);
+                document.write_canonical_to(&mut hash).expect("hashing canonical bytes cannot fail");
+                return hash.0.to_string();
+            }
+        }
+        self.iface_hash()
+    }
+
     pub(crate) fn from_document_with_legacy(v: &JsonValue, allow_legacy: bool) -> Result<Iface, ParseError> {
         let obj = v
             .as_object()
@@ -2329,6 +2352,14 @@ impl Iface {
                 ctx: field_list(o, "ctx")?,
                 methods: field_list(o, "methods")?,
                 implicit: field_bool(o, "implicit")?,
+                resolve_ladder: match o.get("resolve_ladder") {
+                    Some(JsonValue::Str(ladder)) => Some(ladder.clone()),
+                    _ => None,
+                },
+                resolve_rank: match o.get("resolve_rank") {
+                    Some(JsonValue::Num(rank)) => *rank as usize,
+                    _ => 0,
+                },
             });
             let instance = instances.last().unwrap();
             if instance.id.is_empty() || instance.class.is_empty() || instance.target.is_empty()
@@ -2604,10 +2635,11 @@ impl Iface {
                 extra.insert(key.to_string(), v.clone());
             }
         }
-        if !legacy_schema10 {
-            if let Some(table) = extra.get("native_module") {
-                validate_native_module(table, get("module")?.as_str()?, get("source_hash")?.as_str()?, &values)?;
+        if let Some(table) = extra.get_mut("native_module") {
+            if legacy_schema10 {
+                migrate_legacy_native(table, get("module")?.as_str()?, get("source_hash")?.as_str()?)?;
             }
+            validate_native_module(table, get("module")?.as_str()?, get("source_hash")?.as_str()?, &values)?;
         }
         let quoted_totals = if legacy_schema10 {
             None
@@ -3599,6 +3631,30 @@ pub(crate) fn native_resolved_from_json(value: &JsonValue) -> Result<ResolvedSch
         .ok_or_else(|| ParseError("native binding needs a resolved scheme".into()))
 }
 
+/// The schema-1 portable syntax is not the seed's declaration language.
+/// Keep its public contracts, but explicitly mark the old implementations
+/// unavailable for re-elaboration. Never pass v1 syntax to a v2 consumer.
+fn migrate_legacy_native(value: &mut JsonValue, module: &str, source_hash: &str) -> Result<(), ParseError> {
+    let fields = value.as_object()?;
+    if field_num(fields, "schema")? != 1 { return Ok(()); }
+    if fields.len() != 6 || field_str(fields, "module")? != module || field_str(fields, "source_hash")? != source_hash {
+        return Err(ParseError("legacy native module envelope disagrees with its defining interface".into()));
+    }
+    fields.get("declarations").ok_or_else(|| ParseError("missing legacy declarations".into()))?.as_array()?;
+    let mut unavailable = field_list(fields, "unsupported")?;
+    for binding in fields.get("bindings").ok_or_else(|| ParseError("missing legacy bindings".into()))?.as_array()? {
+        unavailable.push(field_str(binding.as_object()?, "identity")?);
+    }
+    *value = JsonValue::obj([
+        ("schema", JsonValue::Num(crate::native_wire::SCHEMA)),
+        ("module", module.into()), ("source_hash", source_hash.into()),
+        ("declarations", JsonValue::Arr(vec![])), ("bindings", JsonValue::Arr(vec![])),
+        ("unsupported", unavailable.into()),
+        ("unsupported_headers", JsonValue::Arr(vec!["legacy declaration headers".into()])),
+    ]);
+    Ok(())
+}
+
 #[crate::grows_stack]
 fn validate_native_module(
     value: &JsonValue, module: &str, source_hash: &str, exports: &[ValueExport],
@@ -4287,6 +4343,8 @@ mod tests {
             ctx: vec![],
             methods: vec!["Main.Add_Int.+".into()],
             implicit: true,
+            resolve_ladder: None,
+            resolve_rank: 0,
         });
         f.exports.fixities.push(FixityExport {
             op: "+".into(),
@@ -4630,6 +4688,8 @@ mod tests {
             ctx: vec![],
             methods: vec![],
             implicit: true,
+            resolve_ladder: None,
+            resolve_rank: 0,
         });
         assert!(check_coherence(&[f.clone(), g.clone()]).is_err());
         g.exports.instances[0].target = "Add Bool".into();

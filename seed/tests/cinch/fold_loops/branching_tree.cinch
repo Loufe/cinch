@@ -1,0 +1,83 @@
+-- expect: run 0
+import data/nat
+import data/int
+import data/list
+import data/result
+import data/string
+import effect/process
+
+data Tree
+  | Tip: Nat -> Tree
+  | Fork: Tree -> Tree -> Tree
+
+-- Swapping the children or reassociating can change the answer.
+combine: Nat -> Nat -> Nat
+combine l r = if l < r then r else l + r + 1
+
+original: Tree -> Nat
+original tree = case tree of
+  Tip n -> n
+  Fork l r -> combine (original l) (original r)
+
+-- Pending contexts of the two calls in original, in evaluation order.
+data Frame
+  | Finish: Frame
+  | AwaitLeft: Tree -> Frame -> Frame
+  | AwaitRight: Nat -> Frame -> Frame
+
+#[diverges]
+machine: Tree -> Frame -> Nat
+machine focus k = case focus of
+  Fork l r -> machine l (AwaitLeft r k)
+  Tip x -> case k of
+    Finish -> x
+    AwaitLeft r rest -> machine r (AwaitRight x rest)
+    AwaitRight l rest -> machine (Tip (combine l x)) rest
+
+-- Independent postorder interpreter with separate task and operand stacks.
+data WorkItem
+  | Stop: WorkItem
+  | Visit: Tree -> WorkItem -> WorkItem
+  | Merge: WorkItem -> WorkItem
+
+#[diverges]
+manual: WorkItem -> List Nat -> Nat
+manual todo values = case todo of
+  Stop -> case values of
+    Cons result Nil -> result
+    _ -> 0
+  Visit tree rest -> case tree of
+    Tip n -> manual rest (Cons n values)
+    Fork l r -> manual (Visit l (Visit r (Merge rest))) values
+  Merge rest -> case values of
+    Cons r (Cons l tail) -> manual rest (Cons (combine l r) tail)
+    _ -> 0
+
+#[decreases(n)]
+skew: Bool -> Nat -> Tree -> Tree
+skew left n tree = if n == 0 then tree else
+  skew left (n - 1) (if left then Fork tree (Tip 1) else Fork (Tip 1) tree)
+
+#[decreases(n)]
+balanced: Nat -> Tree
+balanced n = if n == 0 then Tip 1 else Fork (balanced (n - 1)) (balanced (n - 1))
+
+check: String -> Tree -> Nat -> Bool
+check mode tree expected =
+  if mode == "machine" then machine tree Finish == expected else
+  if mode == "manual" then manual (Visit tree Stop) Nil == expected else
+  if mode == "original" then original tree == expected else False
+
+run: String -> String -> Bool
+run mode shape =
+  if shape == "left" then check mode (skew True 100000 (Tip 1)) 200001 else
+  if shape == "right" then check mode (skew False 100000 (Tip 1)) 3 else
+  if shape == "balanced" then check mode (balanced 17) 262143 else False
+
+main: [IO] Int
+main = case process-args of
+  Ok (Cons mode (Cons shape Nil)) -> if run mode shape then 0 else 1
+  Ok Nil ->
+    let tree = Fork (Fork (Tip 7) (Tip 2)) (Fork (Tip 9) (Tip 8)) in
+    if check "machine" tree (original tree) && check "manual" tree (original tree) then 0 else 1
+  _ -> 2

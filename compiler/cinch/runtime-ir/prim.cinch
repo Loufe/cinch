@@ -1,9 +1,11 @@
+import cinch/runtime-ir/loop-captures (load-capture)
+import cinch/nominal (GlobalSymbol)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/elaboration (scalar-intrinsic-scheme)
 import cinch/body-contract (ForeignParameter, PrimUseContract, PrimitiveFragment, RuntimePrimVariant, InlinePrimitive)
 import cinch/object (object-unit, llvm-object-symbol, llvm-data-bytes)
-import cinch/core/syntax (CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPrimitive, CString, CUse, CoreData, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-type, mutable-borrow)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CInt, CLet, CLocal, CPrimitive, CString, CUse, CoreData, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, TransparentData, UnpackedRecord, ValueField, core-constructor-fields, core-data-constructors, core-data-layout, core-data-name, core-type, mutable-borrow)
 import cinch/core/ops (CoreClause, CoreDefinition, borrowed-carrier)
 import cinch/foreign
 import cinch/source-emission
@@ -27,28 +29,37 @@ import cinch/document
 import cinch/target (isa-llvm-features)
 import cinch/runtime-ir/plan (Writer, argument-words, arguments, array-symbol, base, call, cat, constructor, data-declaration, decimal-bytes, definition-context, definition-parameters, fresh, global, global-parts, insn-parts, insn2, insn3, insn4, insn5, insn6, is-val-class, is-value-type, join, line, line-label, list-non-empty, named, number, program-arch, program-wasm, program-word-bits, proof-stage-arities, raw-integer, refuse, specialized-name, symbol, type-value-size-align, value-llvm, value-llvms, value-parameters, wide-scalar, wide-type, word-class, worker-definition, worker-linkage, worker-open, writer-program)
 import cinch/runtime-ir/llvm (builtin-classes, class-vector, count-op, data-descriptor, emit-gep-offset, load-word, machine-integer-builtin, nat-runtime-extern, request-data, runtime-number, shape-description, store-fields, term-uses, unsupported, val-code, wide-code, wrapping-worker-plan)
-import cinch/runtime-ir/ownership (any-borrowed-local, apply-one, array-argument-classes, array-head-class, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-result-class, builtin-result-llvm, builtin-saved-tys, compare-typed, compare-word, count-line, deferred-constructor, drop-if, drop-locals, drop-terms, emit-stack-borrow-mut, erased-constructor-call, extract-option-alts, fast-bytes-builtin, foreign-c-parameter-types-for, foreign-c-result, foreign-marshal-one, is-int-const, is-local-id, mvar-argument-classes, mvar-monomorphic, request-layout, request-tuple-shape, resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-deep-unique)
+import cinch/runtime-ir/ownership (writer-type-is-non-nullary-unique, any-borrowed-local, apply-one, array-argument-classes, array-head-class, borrowed-local-word, builtin-arguments, builtin-borrow-mask, builtin-result-class, builtin-result-llvm, builtin-saved-tys, compare-typed, compare-word, count-line, deferred-constructor, drop-if, drop-locals, drop-terms, emit-stack-borrow-mut, erased-constructor-call, extract-option-alts, fast-bytes-builtin, foreign-c-parameter-types-for, foreign-c-result, foreign-marshal-one, is-int-const, is-local-id, mvar-argument-classes, mvar-monomorphic, request-layout, request-tuple-shape, resolve-array-op, take-terms, term-types, typed-arguments, typed-call, typed-values, val-refusal, wide-refusal, writer-type-is-deep-unique, apply-one-returning, inline-arithmetic, inline-nat-sub)
 import cinch/runtime-ir/array (array-binder-field, array-drop-arguments, array-drop-classes, array-element-class, array-list-abi, atomic-runtime-extern, builtin-inline-attr, builtin-result-attr, bytes-access-worker, bytes-access-worker-ex, count-call, description-word, float-compare-word, length-word, mvar-drop-arguments, mvar-runtime-mode, mvar-runtime-operation, pair-classes, par-entry, pattern-types, platform-arguments, platform-drops, prelude-declared-intrinsic, prelude-declared-use, primitive-arguments, primitive-worker-isa, result-binder-fields, scalar-comparison-predicate, scalar-worker-operands, scalar-worker-to-u32, slot-lower, starts-with-dot-range, wrapping-word-worker)
 import cinch/runtime-ir/foreign (ascii-word, comparison, emit-prim-runtime-dispatcher, float-nonneg-word, float-nonzero-word, float-positive-word, float-pred-word, foreign-parameter-types, machine-ordering, ordered-word, primitive-register, primitive-registers, resolve-runtime-value-path, scalar, stack-cell-local, val-array-element, value-align-up, wide-array-element, wide-parallel-refusal)
 import cinch/runtime-ir/alloc (ExprHooks, allocate, allocate-typed, allocate-typed-fields, borrowed-operand, closure, closure-with, demand-worker, emit-load-at, emit-store-at, eval-borrow-args, foreign-result-word, inline-nat-mul, materialize-value-ptr, read-slot, request-demand, scalar-worker-shift, shaped-allocation)
 
 export allocate-constructor-fields, array-call, array-worker, builtin-borrow-worker, builtin-call, builtin-worker, flatten-unpacked-terms, foreign-worker, fuse-array-case, memo-scope, mvar-call, mvar-worker, primitive, primitive-intrinsic-worker, store-value-fields
 
+array-class-actuals: Nat -> List UType -> List UType
+array-class-actuals operation actuals =
+  if operation == 106 || (operation >= 110 && operation <= 112) then (case actuals of _ : tail -> tail; [] -> [])
+  else if operation == 113 then (case actuals of _ : _ : _ : tail -> tail; _ -> [])
+  else actuals
+
 array-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> (Writer, String)
 array-call hooks definitions locals w sp name actuals givens args = case array-plan name of
   Some (operation, format, scheme) ->
-    let class-actuals = if operation == 106 then (case actuals of _ : tail -> tail; [] -> []) else actuals in
+    let class-actuals = array-class-actuals operation actuals in
     case class-vector (w.context) class-actuals of
     -- An array element is one scanned word.
     Some classes -> if wide-code classes then
       unsupported w sp (if operation == 13 then "`columnarZip` requires a wide tuple layout bridge for an I128/U128 tuple field" else wide-refusal)
       else if val-code classes then unsupported w sp val-refusal
-      else if list-non-empty givens || list-length classes /= (if format /= 0 then 0 else if operation == 13 || operation == 17 || operation == 18 then 2 else 1) then
+      else if list-non-empty givens || list-length classes /= (if format /= 0 then 0 else if operation == 13 || operation == 17 || operation == 18 || operation == 113 then 2 else 1) then
       unsupported w sp "array intrinsic needs its exact checked representation parameters" else
       let parameters = array-argument-classes operation classes
           count = list-length parameters
           worker = array-symbol name classes
-      in case hooks.hook-exprs definitions locals (request-demand (ArrayDemand name classes) w) (take-terms count args) of
+      in if operation == 115 && list-length args >= 1 then
+        case (eval-borrow-args hooks) definitions locals w (take-terms 1 args) [True] of
+          (ready, _, post-drops) -> hooks.hook-apply-terms definitions locals (drop-locals post-drops ready) "0" (drop-terms 1 args)
+      else case hooks.hook-exprs definitions locals (request-demand (ArrayDemand name classes) w) (take-terms count args) of
         (ready, values) -> if list-length values < count then closure sp worker parameters values ready else
           case call ready (symbol worker) values of (done, result) -> hooks.hook-apply-terms definitions locals done result (drop-terms count args)
     None -> unsupported w sp "array element needs a checked runtime representation"
@@ -124,6 +135,14 @@ array-lower w operation format classes =
   else if operation == 105 then (case call w "@cinch_nat_to_len" ["%arg1"] of
     (ready, index) -> array-null-option ready sp "@cinch_array_put_slot" "" ["%arg0", index, "%arg2"])
   else if operation == 106 then call w "@cinch_run_mut" ["%arg0"]
+  else if operation == 107 || operation == 108 || operation == 109 then
+    call w "@cinch_finalized_new" ["%arg1", "%arg0", if element == 0 then "0" else "1"]
+  else if operation == 110 || operation == 111 || operation == 112 then
+    call w "@cinch_finalized_borrow" ["%arg0", if element == 0 then "0" else "1"]
+  else if operation == 113 then
+    call w "@cinch_finalized_owned_with_mut" ["%arg0", "%arg1", if element == 0 then "0" else "1"]
+  else if operation == 114 then call w "@cinch_finalized_into_raw" ["%arg0"]
+  else if operation == 115 then (w, "0")
   else if operation >= 30 then array-compute-lower w sp operation storage
   else if operation >= 20 then slot-lower w operation element
   else unsupported w sp "unknown checked array operation"
@@ -277,7 +296,7 @@ array-worker name classes w = case array-plan name of
   Some (operation, format, scheme) ->
     let parameters = array-argument-classes operation classes
         drop-params = array-drop-classes operation classes
-        started = line (line w (cat ["define ", worker-linkage w (array-symbol name classes), "i64 ", symbol (array-symbol name classes), "(", join (argument-words (value-parameters (list-length parameters) 0)), ")", worker-open w])) "entry:"
+        started = line (line w (cat ["define ", worker-linkage w (array-symbol name classes), "i64 ", symbol (array-symbol name classes), "(", join (argument-words (value-parameters (list-length parameters) 0)), ")", if operation == 115 then " alwaysinline" else "", worker-open w])) "entry:"
     in case array-lower started operation format classes of
       (made, result) -> let done = array-drop-arguments drop-params 0 made in line (insn2 done "  ret i64 " result) "}"
 
@@ -611,12 +630,18 @@ flatten-unpacked-terms hooks definitions locals w slots args = case (slots, args
             (loaded, physical) -> case (flatten-unpacked-terms hooks) definitions locals (count-op False ty word loaded) more rest of
               (ready, tail) -> (ready, physical <> tail))))
   other -> (refuse w (Span 0 0 1 1) "logical constructor arity disagrees with unpack layout", [])
-allocate-constructor-fields: CoreData -> Writer -> Nat -> List UType -> List String -> (Writer, String)
+allocate-constructor-fields: CoreData -> Writer -> BlockShape -> List UType -> List String -> (Writer, String)
 allocate-constructor-fields d w descriptor tys values = case core-data-layout d of
   UnpackedRecord slots -> allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
   TransparentData label bytes align | bytes < 8 -> allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
-  other -> allocate-typed-fields w descriptor tys values
-allocate-constructor: CoreData -> Writer -> Nat -> List (String, String) -> (Writer, String)
+  -- Linear and affine declarations can skip uniqueness checks even
+  -- through a parameter. Never hoist their payload into a constant.
+  other ->
+    let owner = UCon (core-data-name d) KType in
+    if writer-type-is-non-nullary-unique w owner || writer-type-is-deep-unique w owner then
+      allocate-constructor d w descriptor (typed-values (value-llvms (w.context) tys) values)
+    else allocate-typed-fields w descriptor tys values
+allocate-constructor: CoreData -> Writer -> BlockShape -> List (String, String) -> (Writer, String)
 allocate-constructor d w descriptor values = case core-data-layout d of
   UnpackedRecord slots -> (case flatten-values slots values w of (ready, physical) -> allocate-typed ready descriptor physical)
   TransparentData label bytes align | bytes < 8 -> (case values of
@@ -789,15 +814,15 @@ scalar-worker-convert w source destination value =
 -- | Mask the canonical U32 shift count before any LLVM shift can observe an oversized operand.
 view-proxy-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 view-proxy-primitive hooks definitions locals w sp ty op args = case args of
-  CArgument _ carrier (CArgument _ (CUse _ _ step-name _ _) (CArgumentsEnd _)) | op == "view-proxy-new-obj" || op == "view-proxy-new-raw" ->
+  CArgument _ carrier (CArgument _ (CUse _ _ (GlobalSymbol step-name) _ _) (CArgumentsEnd _)) | op == "view-proxy-new-obj" || op == "view-proxy-new-raw" ->
     case hooks.hook-expr definitions locals w carrier of
       (w1, carrier-w) ->
         let w2 = demand-worker step-name [] w1 in
         let (w3, step-w) = fresh w2 "%vpstep" in
         let w4 = insn-parts w3 ["  ", step-w, " = ptrtoint ptr ", symbol step-name, " to i64"]
             desc = if op == "view-proxy-new-obj" then 1022 else 766
-        in allocate w4 desc [carrier-w, "0", step-w]
-  CArgument _ scrut (CArgument _ (CUse _ _ step-name _ _) (CArgumentsEnd _)) | op == "view-proxy-is" ->
+        in allocate w4 (InlineShape desc) [carrier-w, "0", step-w]
+  CArgument _ scrut (CArgument _ (CUse _ _ (GlobalSymbol step-name) _ _) (CArgumentsEnd _)) | op == "view-proxy-is" ->
     case hooks.hook-expr definitions locals w scrut of
       (w1, sv) ->
         let w2 = demand-worker step-name [] w1 in
@@ -933,21 +958,19 @@ closure-is-impl hooks definitions locals w sp clo fn-name env-opt =
       None -> unsupported w sp "closure-is target definition not found"
 closure-primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 closure-primitive hooks definitions locals w sp ty op args = case args of
-  CArgument _ clo (CArgument _ (CUse _ _ fn-name "value" _) (CArgument _ (CInt _ _ env-text) (CArgumentsEnd _))) | op == "#closure-is" ->
+  CArgument _ clo (CArgument _ (CUse _ _ (GlobalSymbol fn-name) "value" _) (CArgument _ (CInt _ _ env-text) (CArgumentsEnd _))) | op == "#closure-is" ->
     (closure-is-impl hooks) definitions locals w sp clo fn-name (Some env-text)
-  CArgument _ clo (CArgument _ (CUse _ _ fn-name "value" _) (CArgumentsEnd _)) | op == "#closure-is-fn" ->
+  CArgument _ clo (CArgument _ (CUse _ _ (GlobalSymbol fn-name) "value" _) (CArgumentsEnd _)) | op == "#closure-is-fn" ->
     (closure-is-impl hooks) definitions locals w sp clo fn-name None
   CArgument _ clo (CArgument _ (CInt _ _ slot-text) (CArgumentsEnd _)) | op == "#closure-env" ->
     if wide-type (w.context) ty then unsupported w sp wide-refusal
     else if is-value-type (w.context) ty then unsupported w sp val-refusal
     else case (borrowed-operand hooks) definitions locals w clo of
       (w1, clo-word, clo-drop) ->
-        let (w2, ptr-reg) = fresh w1 "%clop" in
-        let w3 = insn5 w2 "  " ptr-reg " = inttoptr i64 " clo-word " to ptr" in
-        (case load-word w3 ptr-reg slot-text of
+        case load-capture w1 locals clo-word slot-text of
           (w4, field-word) ->
             let w5 = count-op True ty field-word w4 in
-            (drop-if clo-drop (core-type clo) clo-word w5, field-word))
+            (drop-if clo-drop (core-type clo) clo-word w5, field-word)
   other -> unsupported w sp "malformed closure primitive"
 primitive: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> String -> CoreTerm -> (Writer, String)
 
@@ -956,6 +979,15 @@ primitive hooks definitions locals w sp ty op args =
   else if string-starts-with "view-proxy-" op then (view-proxy-primitive hooks) definitions locals w sp ty op args
   else if op == "#closure-is" || op == "#closure-is-fn" || op == "#closure-env" then (closure-primitive hooks) definitions locals w sp ty op args
   else case args of
+  -- Compiler-generated Nat counters use the ordinary checked fast
+  -- paths, including boxed overflow. Predecessor is guarded by nonzero.
+  CArgument _ input (CArgumentsEnd _) | op == "#nat-succ" || op == "#nat-pred" || op == "#nat-zero" ->
+    (case hooks.hook-expr definitions locals w input of
+      (ready, value) ->
+        if op == "#nat-succ" then inline-arithmetic ready ty "NatAdd" "@cinch_nat_add" value True "3" False
+        else if op == "#nat-pred" then inline-nat-sub ready value True "3" False
+        else case compare-word ready "eq" value "1" of
+          (done, flag) -> (count-line False value done, flag))
   CArgumentsEnd at | (op == "#unhandled-operation") -> let (ready, dead) = fresh w "afterfault" in
     (line (line (line ready "  call void @cinch_blackhole()") "  unreachable") (dead <> ":"), "poison")
   CArgument at input (CArgumentsEnd end) | (op == "#kernel.ordered") -> (case hooks.hook-expr definitions locals w input of
@@ -982,7 +1014,7 @@ primitive hooks definitions locals w sp ty op args =
     else if op == "memo-demand" then (memo-demand hooks) definitions locals w sp ty input
     else if op == "borrow" || op == "thunk-delay" then hooks.hook-expr definitions locals w input
     else if op == "thunk-force" then (case hooks.hook-expr definitions locals w input of
-      (ready, closure-word) -> apply-one ready closure-word "0")
+      (ready, closure-word) -> apply-one-returning ready closure-word "0" (case word-class (ready.context) ty of Some c -> c; None -> 0))
     else if wide-type (w.context) (core-type input) && (op == "mut-borrow" || op == "thunk-force") then unsupported w sp wide-refusal
     else if wide-type (w.context) ty && (op == "thunk-force" || op == "memo-demand") then unsupported w sp wide-refusal
     else if is-value-type (w.context) (core-type input) && (op == "mut-borrow" || op == "thunk-force") then unsupported w sp val-refusal

@@ -6,7 +6,7 @@ fn state(e: &Core) -> Option<(&GlobalId, &[Class], &[Core])> {
     let Core::Ctor(id, ts) = &**h else {
         return None;
     };
-    (!fields.is_empty() && fields.len() <= 8 && !is_identity_bearing(&id.0))
+    (!fields.is_empty() && fields.len() <= 8 && !is_identity_bearing(&id.symbol()))
         .then_some((id, ts, fields))
 }
 fn same_static(a: &Core, b: &Core) -> bool {
@@ -40,7 +40,7 @@ fn inert(e: &Core) -> bool {
 // Only discard the marker if the entire case disappears.
 pub(super) fn logical_scrutinee(e: &Core) -> &Core {
     if let Core::App(h, args) = e {
-        if matches!(&**h, Core::Global(id, _) if id.0.starts_with("$poly_niche_scrut$"))
+        if matches!(&**h, Core::Global(id, _) if id.symbol().starts_with("$poly_niche_scrut$"))
             && args.len() == 1
         {
             return &args[0];
@@ -54,7 +54,7 @@ pub(super) fn logical_scrutinee(e: &Core) -> &Core {
 fn scrutinized(v: LocalId, body: &Core, defs: &HashMap<String, &FnDef>) -> bool {
     match body {
         Core::Case { scrut, .. } => matches!(logical_scrutinee(scrut), Core::Var(x) if *x == v),
-        Core::App(h, args) if matches!(&**h, Core::Global(id, _) if defs.get(id.0.as_str()).is_some_and(|f| f.meta.ev_continuation)) =>
+        Core::App(h, args) if matches!(&**h, Core::Global(id, _) if defs.get(id.as_str()).is_some_and(|f| f.meta.ev_continuation)) =>
         {
             matches!(args.last(), Some(Core::Var(x)) if *x == v)
         }
@@ -87,7 +87,7 @@ impl Driver<'_, '_> {
             _ => (e, &[][..]),
         };
         let Core::Global(id, _) = h else { return None };
-        let f = self.defs.get(id.0.as_str())?;
+        let f = self.defs.get(id.as_str())?;
 
         if args.is_empty() {
             if !f.meta.no_evidence_yield || core_has_ev_or_bubble(&f.body) || f.params.is_empty() {
@@ -113,7 +113,7 @@ impl Driver<'_, '_> {
         let Core::Global(id, ts) = &**h else {
             return None;
         };
-        let f = self.defs.get(id.0.as_str())?;
+        let f = self.defs.get(id.as_str())?;
         if f.params.len() != args.len()
             || f.prim.is_some()
             || f.meta.prim_body
@@ -147,7 +147,7 @@ impl Driver<'_, '_> {
     }
 
     fn inline(&mut self, id: &GlobalId, classes: &[Class], args: &[Core]) -> Option<Core> {
-        let f = *self.defs.get(id.0.as_str())?;
+        let f = *self.defs.get(id.as_str())?;
 
         if f.params.len() != args.len()
             || f.repr.params.len() != args.len()
@@ -177,7 +177,7 @@ impl Driver<'_, '_> {
             if matches!(arg, Core::Var(_) | Core::Unit | Core::Global(..))
                 || nullary(arg)
                 || (self.split_fields(arg).is_some() && state(arg)?.2.iter().all(inert))
-                || matches!(arg,Core::App(h,saved) if matches!(&**h,Core::Global(g,_) if self.callbacks.contains(g) && self.defs[g.0.as_str()].params.len()>saved.len()))
+                || matches!(arg,Core::App(h,saved) if matches!(&**h,Core::Global(g,_) if self.callbacks.contains(g) && self.defs[g.as_str()].params.len()>saved.len()))
             {
                 subst(&mut copy, v, arg);
             } else {
@@ -272,7 +272,7 @@ impl Driver<'_, '_> {
                 let Core::Global(id, _) = &**h else {
                     return false;
                 };
-                self.defs.get(id.0.as_str()).is_some_and(|cont| {
+                self.defs.get(id.as_str()).is_some_and(|cont| {
                     cont.meta.ev_continuation && self.constructs_result(&cont.body, remaining - 1)
                 })
             }
@@ -293,7 +293,7 @@ impl Driver<'_, '_> {
             let Core::Global(id, _) = &**h else {
                 return false;
             };
-            let Some(cont) = self.defs.get(id.0.as_str()) else {
+            let Some(cont) = self.defs.get(id.as_str()) else {
                 return false;
             };
             if !cont.meta.ev_continuation || !self.constructs_result(&cont.body, 16) {
@@ -351,7 +351,7 @@ impl Driver<'_, '_> {
             }
             Core::App(mut h, mut args) => {
                 while let Core::App(head, mut saved) = *h {
-                    if !matches!(&*head,Core::Global(id,_) if self.callbacks.contains(id) && saved.len()<self.defs[id.0.as_str()].params.len())
+                    if !matches!(&*head,Core::Global(id,_) if self.callbacks.contains(id) && saved.len()<self.defs[id.as_str()].params.len())
                     {
                         return None;
                     }
@@ -363,7 +363,7 @@ impl Driver<'_, '_> {
                     if id == &self.source {
                         if self.unrolling
                             || ts != &self.types
-                            || args.len() != self.defs[id.0.as_str()].params.len()
+                            || args.len() != self.defs[id.as_str()].params.len()
                             || !self.fixed.iter().zip(&args).all(|(x, y)| same_static(x, y))
                         {
                             return None;
@@ -389,7 +389,7 @@ impl Driver<'_, '_> {
                     if self.callbacks.contains(id)
                         || self
                             .defs
-                            .get(id.0.as_str())
+                            .get(id.as_str())
                             .is_some_and(|f| f.meta.ev_continuation)
                     {
                         return self.inline(id, ts, &args);
@@ -454,7 +454,7 @@ impl StaticValues<'_> {
             return None;
         }
         let (id, _, args) = state(value)?;
-        let (tag, arity) = self.defs.get(id.0.as_str())?.ctor?;
+        let (tag, arity) = self.defs.get(id.as_str())?.ctor?;
         let [alt] = alts.as_slice() else { return None };
         let CPat::Con {
             tag: pat, fields, ..
@@ -477,7 +477,7 @@ impl StaticValues<'_> {
         match e {
             Core::Var(v) => env.get(v).cloned(),
             Core::Int(_) | Core::ConstBig { .. } | Core::Unit | Core::Bool(_) => Some(e.clone()),
-            Core::Global(id, _) if !self.defs.get(id.0.as_str())?.params.is_empty() => {
+            Core::Global(id, _) if !self.defs.get(id.as_str())?.params.is_empty() => {
                 Some(e.clone())
             }
             Core::Let(v, _, rhs, body) => {
@@ -499,12 +499,12 @@ impl StaticValues<'_> {
                 match &**h {
                     Core::Ctor(id, _)
                         if state(e).is_some()
-                            && self.defs.get(id.0.as_str())?.ctor?.1 == args.len() =>
+                            && self.defs.get(id.as_str())?.ctor?.1 == args.len() =>
                     {
                         Some(Core::App(h.clone(), values))
                     }
                     Core::Global(id, ts) => {
-                        let f = *self.defs.get(id.0.as_str())?;
+                        let f = *self.defs.get(id.as_str())?;
                         if !f.meta.linear.is_empty() || f.hints.required_isa != 0 {
                             return None;
                         }
@@ -598,7 +598,7 @@ fn worker(
     let Core::Global(id, ts) = &**h else {
         return None;
     };
-    let def = *defs.get(id.0.as_str())?;
+    let def = *defs.get(id.as_str())?;
     if def.params.len() != args.len()
         || def.repr.params.len() != args.len()
         || ts.iter().any(|c| c.is_param())
@@ -606,8 +606,8 @@ fn worker(
     {
         return None;
     }
-    let target = GlobalId(format!("{}.pipeline{}", id.0, index).into());
-    if defs.contains_key(target.0.as_str()) {
+    let target = GlobalId::new(format!("{}.pipeline{}", id.symbol(), index));
+    if defs.contains_key(target.as_str()) {
         return None;
     }
     fresh.unit = Some(target.clone());
@@ -633,7 +633,7 @@ fn worker(
         }
         match a {
             Core::Global(..) => {}
-            Core::App(h, saved) if matches!(&**h,Core::Global(g,_) if defs.get(g.0.as_str()).is_some_and(|f| f.params.len()>saved.len())) =>
+            Core::App(h, saved) if matches!(&**h,Core::Global(g,_) if defs.get(g.as_str()).is_some_and(|f| f.params.len()>saved.len())) =>
             {
                 partial = true;
             }
@@ -672,7 +672,7 @@ fn worker(
     let last = inputs.last()?;
     let st = d.initial(last).unwrap_or_else(|| last.clone());
     if let Some((ctor, classes, fields)) = state(&st) {
-        let ctor_def = defs.get(ctor.0.as_str())?;
+        let ctor_def = defs.get(ctor.as_str())?;
         let layout: Vec<_> = ctor_def
             .repr
             .fields
@@ -773,7 +773,7 @@ pub(super) fn specialize(
         .iter()
         .filter(|f| f.ctor.is_some())
         .chain(program.fns.iter())
-        .map(|f| (f.id.0.to_string(), f))
+        .map(|f| (f.id.to_string(), f))
         .collect();
     let mut changes = vec![];
     let mut workers = vec![];
@@ -805,10 +805,10 @@ pub(super) fn specialize(
         program.fns[i].body = b
     }
     for f in workers {
-        tables.arity.insert(f.id.0.to_string(), f.params.len());
+        tables.arity.insert(f.id.to_string(), f.params.len());
         tables
             .params
-            .insert(f.id.0.to_string(), f.repr.params.clone());
+            .insert(f.id.to_string(), f.repr.params.clone());
         program.fns.push(f);
     }
 }

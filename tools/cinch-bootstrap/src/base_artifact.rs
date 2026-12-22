@@ -70,6 +70,13 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
             compiler_sources.insert(comp_main.to_string_lossy().into_owned(), bytes);
         }
     }
+    let compiler_sources = if !compiler_sources.is_empty()
+        && ctx.root.join("packages/stdlib/package.toml").is_file()
+    {
+        crate::stdlib_closure::resolve_stdlib_closure(&ctx.root, &compiler_sources)?
+    } else {
+        compiler_sources
+    };
     let library = output.join("library"); fs::create_dir(&library).map_err(|e| e.to_string())?;
     let entry = library.join("CinchBaseObject.cinch");
     let entry_bytes = bootstrap_objects::artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources);
@@ -237,6 +244,10 @@ pub struct LibraryIr {
 
 /// Authenticate provider LLVM against both its retained receipt and packed object ABI.
 pub fn library_ir(provider: &crate::bootstrap::ProviderInfo) -> Result<LibraryIr, String> {
+    library_ir_bytes(provider).map(|(ir, _)| ir)
+}
+
+pub(crate) fn library_ir_bytes(provider: &crate::bootstrap::ProviderInfo) -> Result<(LibraryIr, Vec<u8>), String> {
     let directory = provider.object.parent().ok_or("invalid provider object path")?;
     let path = sys::resolve_path(&directory.join("library.ll"));
     let expected = provider.identity.get("artifacts").and_then(|a| a.get_str("library.ll"))
@@ -250,5 +261,5 @@ pub fn library_ir(provider: &crate::bootstrap::ProviderInfo) -> Result<LibraryIr
     if metadata.get_str("ir_content_hash") != Some(content_hash(&bytes).as_str()) {
         return Err("selected library LLVM differs from its object ABI".into());
     }
-    Ok(LibraryIr { path, sha256: expected.into() })
+    Ok((LibraryIr { path, sha256: expected.into() }, bytes))
 }

@@ -1,4 +1,5 @@
-import cinch/type/syntax (KFun, KType, Quant, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UFun, UIndex, UIndexForget, UIndexMath, UIndexPromote, UPi, URefine, URequire, URigid, URow, UType, integer-literal-valid, value-carrier, value-kind)
+import cinch/nominal (GlobalSymbol)
+import cinch/type/syntax (KFun, KType, Quant, Store, UApp, UArg, UBound, UCompare, UCon, UEnd, UFun, UIndex, UIndexForget, UIndexMath, UIndexPromote, UPi, URefine, URequire, URigid, URow, UType, integer-bounds, integer-literal-valid, promotable-carrier, value-carrier, value-kind)
 import cinch/type/pretty (empty-store, enter-level)
 import cinch/type/subst (fresh-meta, kind-equal, normalize, store-errors, type-kind, typed-index-admissible, unify, valid-type)
 import cinch/type (MkScheme, generalize, mono, open-pi, scheme-body, scheme-params, substitute-bound, without-index-levels)
@@ -33,6 +34,17 @@ family: UType -> UType
 family value = UApp (UCon "Family" (KFun (type-kind value) KType)) value
 provable: List (Nat, UType) -> UType -> Bool
 provable gamma proposition = case prove-predicates gamma Nil (URequire (UArg proposition UEnd) nat) of Some evidence -> True; None -> False
+check-range: String -> Int -> Int -> Bool
+check-range name low high =
+  let carrier = UCon name KType in
+  case integer-bounds carrier of
+    None -> False
+    Some (lo, hi) -> lo == low && hi == high
+      && not (integer-literal-valid carrier (low - 1))
+      && integer-literal-valid carrier low
+      && integer-literal-valid carrier high
+      && not (integer-literal-valid carrier (high + 1))
+
 checks: Nat -> List Bool
 checks nonce =
   let id = nonce + 1 in
@@ -70,7 +82,7 @@ checks nonce =
   let bound-index = UBound (q.id) "n" (value-kind nat) in
   let consumer-type = UFun (family bound-index) integer in
   let consumer-scheme = MkScheme [q] consumer-type in
-  let consumer = CUse sp consumer-type "consume" "value" [bound-index] in
+  let consumer = CUse sp consumer-type (GlobalSymbol "consume") "value" [bound-index] in
   let answer body = CoreDefinition sp "answer" (mono integer) Nil Nil Nil [CoreClause sp Nil body] in
   let constant = CInt sp integer "7" in
   let consumer-local = nonce + 51 in
@@ -81,9 +93,9 @@ checks nonce =
   , core-definition-closed (answer (CLet sp integer consumer-local "consume" consumer-scheme nested constant))
   , core-definition-closed (answer (CLet sp integer consumer-local "consume" consumer-scheme lambda constant))
   , not (core-definition-closed (answer (CLet sp integer consumer-local "consume" (mono consumer-type) consumer constant)))
-  , not (core-definition-closed (answer (CLet sp integer consumer-local "consume" consumer-scheme consumer (CUse sp integer "outside" "value" [bound-index]))))
+  , not (core-definition-closed (answer (CLet sp integer consumer-local "consume" consumer-scheme consumer (CUse sp integer (GlobalSymbol "outside") "value" [bound-index]))))
   , not (core-definition-closed (answer (CLet sp (family bound-index) consumer-local "consume" consumer-scheme consumer constant)))
-  , not (core-definition-closed (answer (CLet sp integer consumer-local "consume" consumer-scheme (CUse sp consumer-type "wrong" "value" [UBound (nonce + 99) "n" (value-kind nat)]) constant)))
+  , not (core-definition-closed (answer (CLet sp integer consumer-local "consume" consumer-scheme (CUse sp consumer-type (GlobalSymbol "wrong") "value" [UBound (nonce + 99) "n" (value-kind nat)]) constant)))
   , valid-type arg
   , valid-type projected
   , kind-equal (type-kind projected) (value-kind nat)
@@ -95,7 +107,10 @@ checks nonce =
   , bad projected (UIndex nat (IBound id "arg"))
   , not (valid-type (UIndexForget variable))
   , not (valid-type (UIndexPromote number))
-  , not (valid-type (UIndexPromote (UIndex (UCon "F64" KType) (IBound id "float"))))
+  -- Float indices participate in proofs without becoming integer carriers.
+  , valid-type (UIndexPromote (UIndex (UCon "F64" KType) (IBound id "float")))
+  , not (promotable-carrier (UCon "F64" KType))
+  , not (valid-type (UIndexPromote (UIndex (UCon "Bool" KType) (IBound id "boolean"))))
   , valid-type (UIndexPromote (UIndex word-type (IBound id "machine")))
   -- This bootstrap target is 64-bit: word-sized scalar projections now
   -- have checked carriers, with the same explicit range refusals.
@@ -108,6 +123,16 @@ checks nonce =
   , integer-literal-valid (UCon "Usize" KType) 18446744073709551615
   , not (integer-literal-valid (UCon "Usize" KType) -1)
   , not (integer-literal-valid (UCon "Usize" KType) 18446744073709551616)
+  , check-range "I8" (-128) 127
+  , check-range "U8" 0 255
+  , check-range "I16" (-32768) 32767
+  , check-range "U16" 0 65535
+  , check-range "I32" (-2147483648) 2147483647
+  , check-range "U32" 0 4294967295
+  , check-range "I64" (-9223372036854775808) 9223372036854775807
+  , check-range "U64" 0 18446744073709551615
+  , check-range "I128" (-170141183460469231731687303715884105728) 170141183460469231731687303715884105727
+  , check-range "U128" 0 340282366920938463463374607431768211455
   , not (valid-type (UIndexMath "+" projected number))
   , not (valid-type (UIndexMath "+" (UIndex word-type (IBound id "m")) (UIndex word-type (IBound other "n"))))
   , not (valid-type (UIndexMath "/" promoted number))
@@ -155,7 +180,7 @@ checks nonce =
   ]
 verdict: List Bool -> Int -> Int
 verdict rows next = case rows of Nil -> 0; Cons True rest -> verdict rest (next + 1); Cons False rest -> next
-main: [IO r] Int
-main unit = with (io = newIO ()) in case fs-read (path-from-string "nonce.txt") of
+main: [IO] Int
+main = case fs-read (path-from-string "nonce.txt") of
   Err error -> 90
   Ok bytes -> verdict (checks (bytes-len bytes + 340282366920938463463374607431768211456)) 1

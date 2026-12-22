@@ -374,19 +374,19 @@ impl Tables {
             prims: HashMap::new(),
         };
         for f in &program.fns {
-            tables.arity.insert(f.id.0.to_string(), f.params.len());
-            tables.params.insert(f.id.0.to_string(), f.repr.params.clone());
+            tables.arity.insert(f.id.to_string(), f.params.len());
+            tables.params.insert(f.id.to_string(), f.repr.params.clone());
             if f.meta.prim_body {
-                tables.prim_bodies.insert(f.id.0.to_string());
+                tables.prim_bodies.insert(f.id.to_string());
             }
             if let Some(op) = f.prim {
-                tables.prims.insert(f.id.0.to_string(), op);
+                tables.prims.insert(f.id.to_string(), op);
             }
-            if is_lambda_unit(&f.id.0) && f.prim.is_none() && f.ctor.is_none() {
-                tables.lambdas.insert(f.id.0.to_string(), (f.repr.params.clone(), f.body.clone()));
+            if is_lambda_unit(&f.id.symbol()) && f.prim.is_none() && f.ctor.is_none() {
+                tables.lambdas.insert(f.id.to_string(), (f.repr.params.clone(), f.body.clone()));
             }
             if let Some((tag, fields)) = f.ctor {
-                tables.ctors.insert(f.id.0.to_string(), (tag, fields));
+                tables.ctors.insert(f.id.to_string(), (tag, fields));
             }
         }
         // Static records close their lambdas, which reads every unit's arity:
@@ -397,14 +397,14 @@ impl Tables {
                     if matches!(&**head, Core::Ctor(..)) && args.iter().all(static_field) {
                         let mut record = f.body.clone();
                         close_lambdas(&mut record, &tables.arity);
-                        tables.static_records.insert(f.id.0.to_string(), record);
+                        tables.static_records.insert(f.id.to_string(), record);
                     } else if let Core::Global(g, _) = &**head {
-                        if g.0 != f.id.0
+                        if g.symbol() != f.id.symbol()
                             && !args.is_empty()
-                            && tables.arity.get(g.0.as_str()).is_some_and(|a| *a > args.len())
+                            && tables.arity.get(g.as_str()).is_some_and(|a| *a > args.len())
                             && args.iter().all(static_field)
                         {
-                            tables.static_wrappers.insert(f.id.0.to_string(), f.body.clone());
+                            tables.static_wrappers.insert(f.id.to_string(), f.body.clone());
                         }
                     }
                 }
@@ -413,7 +413,7 @@ impl Tables {
         for inst in &program.instances {
             tables
                 .instances
-                .insert(inst.id.0.to_string(), (inst.subdict_count, inst.methods.clone()));
+                .insert(inst.id.to_string(), (inst.subdict_count, inst.methods.clone()));
         }
         for (sym, u) in &program.imported_units {
             tables.arity.entry(sym.clone()).or_insert(u.params.len());
@@ -431,7 +431,7 @@ impl Tables {
                     let methods = dict
                         .methods
                         .iter()
-                        .map(|(m, _)| GlobalId(m.as_str().into()))
+                        .map(|(m, _)| GlobalId::new(m))
                         .collect();
                     (dict.context_arity, methods)
                 });
@@ -450,16 +450,16 @@ impl Tables {
     /// the admission rule and to a saturated copy.
     fn extend(&mut self, foreign: &[FnDef]) {
         for f in foreign {
-            self.arity.insert(f.id.0.to_string(), f.params.len());
-            self.params.insert(f.id.0.to_string(), f.repr.params.clone());
+            self.arity.insert(f.id.to_string(), f.params.len());
+            self.params.insert(f.id.to_string(), f.repr.params.clone());
             if f.meta.prim_body {
-                self.prim_bodies.insert(f.id.0.to_string());
+                self.prim_bodies.insert(f.id.to_string());
             }
             if let Some(op) = f.prim {
-                self.prims.insert(f.id.0.to_string(), op);
+                self.prims.insert(f.id.to_string(), op);
             }
             if let Some((tag, fields)) = f.ctor {
-                self.ctors.insert(f.id.0.to_string(), (tag, fields));
+                self.ctors.insert(f.id.to_string(), (tag, fields));
             }
         }
     }
@@ -1189,10 +1189,10 @@ fn eval_domain_depth(e: &Core, scope: &Scope, tables: &Tables, depth: u8) -> Opt
                 return eval_prim_domain(op, args, scope, tables, depth - 1);
             }
             if let Core::Global(id, _) = &**head {
-                if let Some(op) = prim_machine_divrem_rot_op(&id.0) {
+                if let Some(op) = prim_machine_divrem_rot_op(&id.symbol()) {
                     return eval_prim_domain(op, args, scope, tables, depth - 1);
                 }
-                match id.0.as_str() {
+                match id.as_str() {
                     "cinch.runtime.bytesLenI64"
                     | "cinch.runtime.arrayLenI64"
                     | "cinch.runtime.natToI64"
@@ -1756,7 +1756,7 @@ fn droppable_in_domain(e: &Core, scope: &Scope, tables: &Tables, depth: u8) -> b
     let Core::App(head, args) = e else { return false };
     let op = resolve_prim_op(head, tables).or_else(|| {
         if let Core::Global(id, _) = &**head {
-            prim_machine_divrem_rot_op(&id.0)
+            prim_machine_divrem_rot_op(&id.symbol())
         } else {
             None
         }
@@ -2133,7 +2133,7 @@ fn gvn_atom_depth(e: &Core, scope: &Scope, tables: &Tables, depth: u8) -> Option
                     Core::Int(n) => Some(GvnAtom::Int(*n)),
                     Core::Unit => Some(GvnAtom::Unit),
                     Core::ConstBig { nat, digits } => Some(GvnAtom::Big(*nat, digits.clone())),
-                    Core::Global(id, _) => Some(GvnAtom::Global(id.0.to_string())),
+                    Core::Global(id, _) => Some(GvnAtom::Global(id.to_string())),
                     _ => Some(GvnAtom::Var(root.0)),
                 }
             } else {
@@ -2144,14 +2144,14 @@ fn gvn_atom_depth(e: &Core, scope: &Scope, tables: &Tables, depth: u8) -> Option
         Core::Bool(b) => Some(GvnAtom::Bool(*b)),
         Core::Unit => Some(GvnAtom::Unit),
         Core::ConstBig { nat, digits } => Some(GvnAtom::Big(*nat, digits.clone())),
-        Core::Global(id, _) => Some(GvnAtom::Global(id.0.to_string())),
+        Core::Global(id, _) => Some(GvnAtom::Global(id.to_string())),
         Core::App(head, args) if depth > 0 && args.len() == 2 => {
             let is_nat = match resolve_prim_op(head, tables) {
                 Some(PrimOp::Nat(NatOp::Cmp)) => Some(true),
                 Some(PrimOp::Int(IntOp::Cmp)) => Some(false),
                 _ => match &**head {
-                    Core::Global(id, _) if id.0 == "cinch.runtime.natCmp" => Some(true),
-                    Core::Global(id, _) if id.0 == "cinch.runtime.intCmp" => Some(false),
+                    Core::Global(id, _) if id.symbol() == "cinch.runtime.natCmp" => Some(true),
+                    Core::Global(id, _) if id.symbol() == "cinch.runtime.intCmp" => Some(false),
                     _ => None,
                 },
             }?;
@@ -2172,7 +2172,7 @@ fn gvn_key_with(e: &Core, scope: &Scope, tables: &Tables, allow_let_only: bool) 
             return None;
         }
     } else if let Core::Global(id, _) = &**head {
-        match id.0.as_str() {
+        match id.as_str() {
             "cinch.runtime.bytesLen"
             | "cinch.runtime.bytesLenI64"
             | "cinch.runtime.arrayLen"
@@ -2183,8 +2183,8 @@ fn gvn_key_with(e: &Core, scope: &Scope, tables: &Tables, allow_let_only: bool) 
             | "cinch.runtime.intSub"
             | "cinch.runtime.intMul"
             | "cinch.runtime.intNeg"
-            | "cinch.runtime.intCmp" => GvnOp::PureGlobal(id.0.to_string()),
-            "cinch.runtime.natSub" if allow_let_only => GvnOp::PureGlobal(id.0.to_string()),
+            | "cinch.runtime.intCmp" => GvnOp::PureGlobal(id.to_string()),
+            "cinch.runtime.natSub" if allow_let_only => GvnOp::PureGlobal(id.to_string()),
             _ => return None,
         }
     } else {
@@ -2600,9 +2600,9 @@ fn is_value(e: &Core, tables: &Tables) -> bool {
         | Core::SyntaxLit(..) => true,
         // A nullary reference executes its body instead of producing a
         // function value. Its work cannot move past another strict binding.
-        Core::Global(id, _) => tables.arity.get(id.0.as_str()).is_some_and(|arity| *arity > 0),
+        Core::Global(id, _) => tables.arity.get(id.as_str()).is_some_and(|arity| *arity > 0),
         Core::App(head, args) => {
-            matches!(&**head, Core::Ctor(id, _) if tables.ctors.contains_key(id.0.as_str()))
+            matches!(&**head, Core::Ctor(id, _) if tables.ctors.contains_key(id.as_str()))
                 && args.iter().all(|a| is_value(a, tables))
         }
         _ => false,
@@ -2617,13 +2617,13 @@ fn ctor_app(e: &Core, tables: &Tables) -> Option<usize> {
     match e {
         Core::App(head, args) => match &**head {
             Core::Ctor(id, _) => {
-                let (tag, _) = *tables.ctors.get(id.0.as_str())?;
+                let (tag, _) = *tables.ctors.get(id.as_str())?;
                 args.iter().all(|a| is_value(a, tables)).then_some(tag)
             }
             _ => None,
         },
         Core::Ctor(id, _) => {
-            let (tag, 0) = *tables.ctors.get(id.0.as_str())? else { return None };
+            let (tag, 0) = *tables.ctors.get(id.as_str())? else { return None };
             Some(tag)
         }
         _ => None,
@@ -2637,7 +2637,7 @@ fn pure_ctor_app(e: &Core, tables: &Tables) -> Option<usize> {
     match e {
         Core::App(head, args) => match &**head {
             Core::Ctor(id, _) => {
-                let (tag, arity) = *tables.ctors.get(id.0.as_str())?;
+                let (tag, arity) = *tables.ctors.get(id.as_str())?;
                 (arity == args.len()
                     && args.iter().all(|a| is_value(a, tables) || pure_construction(a)))
                     .then_some(tag)
@@ -2645,7 +2645,7 @@ fn pure_ctor_app(e: &Core, tables: &Tables) -> Option<usize> {
             _ => None,
         },
         Core::Ctor(id, _) => {
-            let (tag, 0) = *tables.ctors.get(id.0.as_str())? else { return None };
+            let (tag, 0) = *tables.ctors.get(id.as_str())? else { return None };
             Some(tag)
         }
         _ => None,
@@ -2924,6 +2924,8 @@ fn speculatable(e: &Core, tables: &Tables) -> bool {
 fn is_droppable_scalar_prim(op: PrimOp) -> bool {
     match op {
         PrimOp::NotBool | PrimOp::AndBool | PrimOp::OrBool | PrimOp::EqBool | PrimOp::NeBool => true,
+        PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)
+        | PrimOp::Array { op: crate::arrays::ArrayOp::Len, .. } => true,
         PrimOp::Arith { ty, mode: ArithMode::Wrapping, .. }
         | PrimOp::Neg { ty, mode: ArithMode::Wrapping }
         | PrimOp::Bit { ty, .. }
@@ -2937,17 +2939,6 @@ fn is_droppable_scalar_prim(op: PrimOp) -> bool {
             fixed_scalar_bits(from).is_some() && fixed_scalar_bits(to).is_some()
         }
         PrimOp::CharToU32 => true,
-        _ => false,
-    }
-}
-
-fn is_keepalive_len_gvn_op(op: &GvnOp) -> bool {
-    match op {
-        GvnOp::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)) => true,
-        GvnOp::PureGlobal(name) => matches!(
-            name.as_str(),
-            "cinch.runtime.bytesLen" | "cinch.runtime.bytesLenI64" | "cinch.runtime.arrayLen"
-        ),
         _ => false,
     }
 }
@@ -3137,16 +3128,7 @@ fn pass(
             let let_class = concrete(*l_class);
             let mut gvn_replaced = false;
             if let Some(key) = gvn_key_with(value, scope, tables, true) {
-                // Never GVN-replace an unused `bytes-len`/`array-len` binding:
-                // `sys-held b x = case bytes-len b of _ -> x` relies on that
-                // read to keep `b` alive across raw-pointer FFI calls.
-                let keepalive_unused = is_keepalive_len_gvn_op(&key.op)
-                    && occ.get(l).is_none_or(|c| c.uses == 0);
-                let gvn_hit = if keepalive_unused {
-                    None
-                } else {
-                    gvn_self_fold(&key).or_else(|| scope.gvn.get(&key).cloned())
-                };
+                let gvn_hit = gvn_self_fold(&key).or_else(|| scope.gvn.get(&key).cloned());
                 if let Some(existing) = gvn_hit {
                     let ok = match &existing {
                         Core::Bool(_) | Core::Int(_) | Core::Unit => matches!(let_class, Class::Raw),
@@ -3183,7 +3165,7 @@ fn pass(
             let dict = matches!(&**value, Core::InstDict(_, subs, _) if subs.iter().all(capture_value));
             let lam = matches!(&**value, Core::Lam { env, .. } if env.iter().all(capture_value));
             let is_const = matches!(&**value, Core::Bool(_) | Core::Int(_) | Core::Unit)
-                || matches!(&**value, Core::Global(id, _) if tables.arity.get(id.0.as_str()).is_some_and(|a| *a > 0));
+                || matches!(&**value, Core::Global(id, _) if tables.arity.get(id.as_str()).is_some_and(|a| *a > 0));
             let gvn_entry = if gvn_replaced || !matches!(let_class, Class::Raw | Class::TObj | Class::Obj) {
                 None
             } else {
@@ -3676,9 +3658,10 @@ fn resolve_prim_op(head: &Core, tables: &Tables) -> Option<PrimOp> {
         Core::Prim(op) => Some(*op),
         Core::Global(id, _) => tables
             .prims
-            .get(id.0.as_str())
+            .get(id.as_str())
             .copied()
-            .or_else(|| prim_machine_global_op(&id.0)),
+            .or_else(|| prim_machine_global_op(&id.symbol()))
+            .or_else(|| PrimOp::from_symbol(&id.symbol())),
         _ => None,
     }
 }
@@ -5263,7 +5246,7 @@ fn simplify_prim(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
         // fixed-width (`I8..U64`) scalars directly to `Core::Prim(op)` so
         // downstream passes and codegen emit inline single-instruction workers
         // rather than external calls into `base.o`.
-        if matches!(&**head, Core::Global(id, inst) if inst.is_empty() && id.0.starts_with("prim/machine."))
+        if matches!(&**head, Core::Global(id, inst) if inst.is_empty() && id.as_str().starts_with("prim/machine."))
             && fixed_prim_machine_canonical_arity(op) == Some(args.len())
         {
             Some(Core::App(Box::new(Core::Prim(op)), args.clone()))
@@ -5353,7 +5336,7 @@ fn weighted(e: &Core, tables: &Tables) -> usize {
         Core::If(..) => 20,
         Core::Global(..) => 10,
         Core::Ctor(id, _) => {
-            if tables.ctors.get(id.0.as_str()).is_some_and(|(_, fields)| *fields == 0) {
+            if tables.ctors.get(id.as_str()).is_some_and(|(_, fields)| *fields == 0) {
                 0
             } else {
                 60
@@ -5391,7 +5374,7 @@ fn interesting_arg(e: &Core, tables: &Tables) -> bool {
         | Core::Lam { .. }
         | Core::Prim(_) => true,
         Core::Ctor(..) => true,
-        Core::Global(id, _) => tables.ctors.contains_key(id.0.as_str()) || tables.prim_bodies.contains(id.0.as_str()),
+        Core::Global(id, _) => tables.ctors.contains_key(id.as_str()) || tables.prim_bodies.contains(id.as_str()),
         _ => matches!(e, Core::App(head, _) if matches!(&**head, Core::Ctor(..))),
     }
 }
@@ -5644,7 +5627,7 @@ fn body_ends_in_known_ctor(mut e: &Core, tables: &Tables) -> bool {
         head = f;
     }
     match head {
-        Core::Global(id, _) => tables.ctors.contains_key(id.0.as_str()),
+        Core::Global(id, _) => tables.ctors.contains_key(id.as_str()),
         Core::Bool(_) | Core::Int(_) | Core::Unit => true,
         _ => false,
     }
@@ -6233,8 +6216,8 @@ fn known_constructor_computed(
         Core::Case { scrut, alts } => match &**scrut {
             Core::App(head, args) => match &**head {
                 Core::Ctor(id, _) => {
-                    let Some((tag, _)) = tables.ctors.get(id.0.as_str()).copied() else { return false };
-                    (args.clone(), tag, id.0.clone(), alts.clone())
+                    let Some((tag, _)) = tables.ctors.get(id.as_str()).copied() else { return false };
+                    (args.clone(), tag, id.symbol().clone(), alts.clone())
                 }
                 _ => return false,
             },
@@ -6253,12 +6236,12 @@ fn known_constructor_computed(
             }
             let Core::App(head, args) = &**value else { return false };
             let Core::Ctor(id, _) = &**head else { return false };
-            let Some((tag, _)) = tables.ctors.get(id.0.as_str()).copied() else { return false };
+            let Some((tag, _)) = tables.ctors.get(id.as_str()).copied() else { return false };
             // The block's only reader is the decision this rule deletes.
             if uses_of(body, *x) != 1 {
                 return false;
             }
-            (args.clone(), tag, id.0.clone(), alts.clone())
+            (args.clone(), tag, id.symbol().clone(), alts.clone())
         }
         _ => return false,
     };
@@ -6336,7 +6319,7 @@ fn late_known_constructor(program: &mut Program, tables: &Tables, fresh: &mut Fr
             continue;
         }
         let classes = unit_classes(f);
-        CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+        CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.as_str()); });
         if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
         let mut body = std::mem::replace(&mut f.body, Core::Unit);
         late_fold(&mut body, tables, &classes, fresh, ticks);
@@ -6439,7 +6422,7 @@ fn projection(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
     };
     let Core::App(head, args) = &record else { return false };
     let Core::Ctor(id, _) = &**head else { return false };
-    let Some((_, fields)) = tables.ctors.get(id.0.as_str()).copied() else { return false };
+    let Some((_, fields)) = tables.ctors.get(id.as_str()).copied() else { return false };
     if fields != args.len() || field.slot >= fields {
         return false;
     }
@@ -6555,16 +6538,16 @@ fn arg_shape(
         let resolved = resolve_local(e, local_env);
         let from_local = from_local || !std::ptr::eq(resolved, e);
         match resolved {
-            Core::Global(g, v) if tables.arity.get(g.0.as_str()).is_some_and(|a| *a > 0) => {
+            Core::Global(g, v) if tables.arity.get(g.as_str()).is_some_and(|a| *a > 0) => {
                 *has_func = true;
-                Some((format!("g:{}", g.0), Core::Global(g.clone(), v.clone())))
+                Some((format!("g:{}", g.symbol()), Core::Global(g.clone(), v.clone())))
             }
             Core::Global(..) | Core::App(..) if static_record_of(resolved, tables).is_some() => {
                 let record = static_record_of(resolved, tables)?;
                 go(&record, local_env, tables, fns, base, free, classes, depth + 1, true, has_func, has_computed)
             }
             Core::Lam { fn_id, env, classes: v } if env.iter().all(capture_value) => {
-                let (params, _) = fns.get(fn_id.0.as_str())?;
+                let (params, _) = fns.get(fn_id.as_str())?;
                 if free.len() + env.len() > SHAPE_MAX_FREE {
                     return None;
                 }
@@ -6579,16 +6562,16 @@ fn arg_shape(
                     classes.push(class);
                 }
                 *has_func = true;
-                Some((format!("l:{}/{}", fn_id.0, env.len()), Core::Lam { fn_id: fn_id.clone(), env: slots.into(), classes: v.clone() }))
+                Some((format!("l:{}/{}", fn_id.symbol(), env.len()), Core::Lam { fn_id: fn_id.clone(), env: slots.into(), classes: v.clone() }))
             }
             Core::Bool(b) => Some((format!("b:{b}"), Core::Bool(*b))),
             Core::Int(n) => Some((format!("i:{n}"), Core::Int(*n))),
-            Core::Ctor(c, v) if tables.ctors.get(c.0.as_str()).is_some_and(|(_, ar)| *ar == 0) => {
-                Some((format!("c:{}", c.0), Core::Ctor(c.clone(), v.clone())))
+            Core::Ctor(c, v) if tables.ctors.get(c.as_str()).is_some_and(|(_, ar)| *ar == 0) => {
+                Some((format!("c:{}", c.symbol()), Core::Ctor(c.clone(), v.clone())))
             }
             Core::App(head, args) if depth < SHAPE_MAX_DEPTH => {
                 let Core::Ctor(c, v) = &**head else { return None };
-                let (params, fields) = fns.get(c.0.as_str())?;
+                let (params, fields) = fns.get(c.as_str())?;
                 let field_classes = if fields.len() == args.len() { fields } else { params };
                 if field_classes.len() != args.len() {
                     return None;
@@ -6627,7 +6610,7 @@ fn arg_shape(
                         }
                     }
                 }
-                Some((format!("c:{}({})", c.0, keys.join(",")), Core::App(Box::new(Core::Ctor(c.clone(), v.clone())), built)))
+                Some((format!("c:{}({})", c.symbol(), keys.join(",")), Core::App(Box::new(Core::Ctor(c.clone(), v.clone())), built)))
             }
             _ => None,
         }
@@ -6652,6 +6635,38 @@ fn arg_shape(
     Some(ArgShape { kind, key, template, free, classes })
 }
 
+/// A formal embedded strictly beneath constructors on a tail edge
+/// remains embedded after substitution, even for callback-bearing data.
+#[crate::grows_stack]
+fn grows_on_tail(term: &Core, unit: &str, position: usize) -> bool {
+    fn wraps(term: &Core, formal: LocalId) -> bool {
+        let mut pending = vec![term];
+        while let Some(Core::App(head, fields)) = pending.pop() {
+            if matches!(&**head, Core::Ctor(..)) {
+                for field in fields {
+                    if matches!(field, Core::Var(id) if *id == formal) {
+                        return true;
+                    }
+                    if matches!(field, Core::App(..)) {
+                        pending.push(field);
+                    }
+                }
+            }
+        }
+        false
+    }
+    let go = |body: &Core| grows_on_tail(body, unit, position);
+    match term {
+        Core::Let(_, _, _, body) => go(body),
+        Core::If(_, yes, no) => go(&yes.body) || go(&no.body),
+        Core::Case { alts, .. } => alts.iter().any(|alt| go(&alt.body)),
+        Core::App(head, args) if matches!(&**head, Core::Global(g, _) if g.as_str() == unit) => {
+            args.get(position).is_some_and(|arg| wraps(arg, LocalId(position)))
+        }
+        _ => false,
+    }
+}
+
 /// Whether a parameter is used in a way a known static shape helps:
 /// - `Func`: applied, decided on, projected, or passed on unchanged by a self-call.
 /// - `Ctor`: scrutinized by `Case` or projected by `Proj`.
@@ -6664,7 +6679,7 @@ fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: Sh
         let mut pending = vec![e];
         while let Some(node) = pending.pop() {
             if let Core::App(head, args) = node {
-                if matches!(&**head, Core::Global(g, _) if g.0 == unit)
+                if matches!(&**head, Core::Global(g, _) if g.symbol() == unit)
                     && !matches!(args.get(position), Some(Core::Var(x)) if *x == p)
                 {
                     return false;
@@ -6692,7 +6707,7 @@ fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: Sh
                         if matches!(&**head, Core::Var(x) if aliases.contains(x)) {
                             return true;
                         }
-                        if matches!(&**head, Core::Global(g, _) if g.0 == unit)
+                        if matches!(&**head, Core::Global(g, _) if g.symbol() == unit)
                             && matches!(args.get(position), Some(Core::Var(x)) if aliases.contains(x))
                         {
                             return true;
@@ -6713,11 +6728,11 @@ fn interesting_param(e: &Core, p: LocalId, unit: &str, position: usize, kind: Sh
                         ) || matches!(
                             &**head,
                             Core::Global(g, _)
-                                if g.0.contains("Eq_")
-                                    || g.0.contains("Ord_")
-                                    || g.0.contains("Add_")
-                                    || g.0.contains("Sub_")
-                                    || g.0.contains("Mul_")
+                                if g.as_str().contains("Eq_")
+                                    || g.as_str().contains("Ord_")
+                                    || g.as_str().contains("Add_")
+                                    || g.as_str().contains("Sub_")
+                                    || g.as_str().contains("Mul_")
                         );
                         if is_int_op && args.iter().any(|a| matches!(a, Core::Var(x) if aliases.contains(x))) {
                             return true;
@@ -6806,7 +6821,7 @@ fn replace_parameter_meta(f: &FnDef, pi: usize, k: usize) -> crate::core::FnMeta
 #[crate::grows_stack]
 fn redirect_self_calls(e: &mut Core, unit: &str, arity: usize, position: usize, p: LocalId, copy: &GlobalId, free: &[Core], erase: bool) {
     if let Core::App(head, args) = e {
-        if args.len() == arity && matches!(&**head, Core::Global(g, _) if g.0 == unit) && matches!(args.get(position), Some(Core::Var(x)) if *x == p) {
+        if args.len() == arity && matches!(&**head, Core::Global(g, _) if g.symbol() == unit) && matches!(args.get(position), Some(Core::Var(x)) if *x == p) {
             let Core::Global(_, classes) = &**head else { unreachable!() };
             let classes = classes.clone();
             if erase { args.remove(position); } else { args[position] = Core::Unit; }
@@ -6826,11 +6841,11 @@ fn redirect_self_calls(e: &mut Core, unit: &str, arity: usize, position: usize, 
 fn is_bindable_shape(e: &Core, tables: &Tables) -> bool {
     match e {
         Core::Var(_) | Core::Bool(_) | Core::Int(_) => true,
-        Core::Global(g, _) => tables.arity.get(g.0.as_str()).is_some_and(|a| *a > 0) || tables.static_records.contains_key(g.0.as_str()),
-        Core::Ctor(c, _) => tables.ctors.get(c.0.as_str()).is_some_and(|(_, ar)| *ar == 0),
+        Core::Global(g, _) => tables.arity.get(g.as_str()).is_some_and(|a| *a > 0) || tables.static_records.contains_key(g.as_str()),
+        Core::Ctor(c, _) => tables.ctors.get(c.as_str()).is_some_and(|(_, ar)| *ar == 0),
         Core::Lam { env, .. } => env.iter().all(capture_value),
         Core::App(head, args) => {
-            matches!(&**head, Core::Ctor(c, _) if tables.ctors.contains_key(c.0.as_str()))
+            matches!(&**head, Core::Ctor(c, _) if tables.ctors.contains_key(c.as_str()))
                 && args.iter().all(|a| capture_value(a) || is_bindable_shape(a, tables))
         }
         _ => false,
@@ -6868,9 +6883,9 @@ fn collect_spec_sites(
         }
         Core::App(head, args) => {
             if let Core::Global(g, _) = &**head {
-                if let Some(&def) = candidates.get(g.0.as_str()) {
+                if let Some(&def) = candidates.get(g.as_str()) {
                     if def.params.len() == args.len() {
-                        let callee_base = spec_base(&g.0);
+                        let callee_base = spec_base(g.as_str());
                         let mut best: Option<(usize, ArgShape)> = None;
                         for (i, a) in args.iter().enumerate() {
                             if def.meta.linear.iter().any(|(k, _)| *k == i) { continue; }
@@ -6884,11 +6899,14 @@ fn collect_spec_sites(
                                 {
                                     continue;
                                 }
-                                let memoized = specs.copies.contains_key(&(g.0.to_string(), i, shape.key.clone()));
+                                let memoized = specs.copies.contains_key(&(g.to_string(), i, shape.key.clone()));
                                 if !memoized && caller_base == callee_base && matches!(shape.kind, ShapeKind::Int | ShapeKind::Ctor) {
                                     continue;
                                 }
-                                if !memoized && !interesting_param(&def.body, LocalId(i), &g.0, i, shape.kind, tables) {
+                                if !memoized && shape.kind == ShapeKind::Func && grows_on_tail(&def.body, g.as_str(), i) {
+                                    continue;
+                                }
+                                if !memoized && !interesting_param(&def.body, LocalId(i), &g.symbol(), i, shape.kind, tables) {
                                     continue;
                                 }
                                 let replace = best.as_ref().is_none_or(|(_, prev)| shape.kind < prev.kind);
@@ -6898,7 +6916,7 @@ fn collect_spec_sites(
                             }
                         }
                         if let Some((i, shape)) = best {
-                            out.push((ui, g.0.to_string(), i, shape));
+                            out.push((ui, g.to_string(), i, shape));
                         }
                     }
                 }
@@ -6943,7 +6961,7 @@ fn used_for_func_spec(
                     return true;
                 }
                 if let Core::Global(g, _) = &**head {
-                    if let Some(def) = candidates.get(g.0.as_str()) {
+                    if let Some(def) = candidates.get(g.as_str()) {
                         if def.arity == args.len() {
                             for (i, a) in args.iter().enumerate() {
                                 if matches!(a, Core::Var(v) if aliases.contains(v))
@@ -7048,7 +7066,7 @@ fn split_func_branches_in(
         Core::App(head, args) => {
             if *budget > 0 {
                 let split_pos = if let Core::Global(g, _) = &**head {
-                    candidates.get(g.0.as_str()).and_then(|def| {
+                    candidates.get(g.as_str()).and_then(|def| {
                         if def.arity != args.len() {
                             return None;
                         }
@@ -7131,7 +7149,7 @@ fn split_func_branches_in(
 /// parameter calls a memoized specialized copy of the callee.
 fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut Fresh, specs: &mut SpecState, t: &mut Ticks, callbacks_only: bool) {
     let shapes: HashMap<String, (Vec<Class>, Vec<Class>)> =
-        program.fns.iter().map(|f| (f.id.0.to_string(), (f.repr.params.clone(), f.repr.fields.clone()))).collect();
+        program.fns.iter().map(|f| (f.id.to_string(), (f.repr.params.clone(), f.repr.fields.clone()))).collect();
     // First split bounded `if` expressions carrying `ShapeKind::Func` shapes so
     // each branch exposes its static closure/record shape to specialization.
     if !callbacks_only {
@@ -7142,21 +7160,21 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 && !f.meta.prim_body
                 && !f.params.is_empty()
                 && nodes(&f.body) <= SPEC_MAX_NODES
-                && !is_lambda_unit(&f.id.0))
+                && !is_lambda_unit(&f.id.symbol()))
             {
                 return None;
             }
             let interesting_func_params: Vec<bool> = (0..f.params.len())
                 .map(|i| {
                     !f.meta.linear.iter().any(|(k, _)| *k == i)
-                        && interesting_param(&f.body, LocalId(i), &f.id.0, i, ShapeKind::Func, tables)
+                        && interesting_param(&f.body, LocalId(i), &f.id.symbol(), i, ShapeKind::Func, tables)
                 })
                 .collect();
             if !interesting_func_params.iter().any(|&b| b) {
                 return None;
             }
             Some((
-                f.id.0.to_string(),
+                f.id.to_string(),
                 SplitCand {
                     arity: f.params.len(),
                     interesting_func_params,
@@ -7179,18 +7197,18 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 }
                 let mut local_env: HashMap<LocalId, Core> = HashMap::new();
                 let mut body = std::mem::replace(&mut f.body, Core::Unit);
-                CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+                CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.as_str()); });
                 split_func_branches_in(&mut body, &mut local_env, &cand_meta, tables, &shapes, fresh, &mut split_budget, t);
                 f.body = body;
             }
         }
     }
     let fn_index: HashMap<crate::core::InternedStr, usize> =
-        program.fns.iter().enumerate().map(|(idx, f)| (f.id.0, idx)).collect();
+        program.fns.iter().enumerate().map(|(idx, f)| (f.id.symbol(), idx)).collect();
     let candidates: HashMap<String, &FnDef> = program.fns.iter()
         .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body && !f.params.is_empty()
-            && nodes(&f.body) <= SPEC_MAX_NODES && !is_lambda_unit(&f.id.0))
-        .map(|f| (f.id.0.to_string(), f))
+            && nodes(&f.body) <= SPEC_MAX_NODES && !is_lambda_unit(&f.id.symbol()))
+        .map(|f| (f.id.to_string(), f))
         .collect();
     #[cfg(not(target_os = "wasi"))]
     let sites: Vec<(usize, String, usize, ArgShape)> = {
@@ -7203,7 +7221,7 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 let mut out = Vec::new();
                 if f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body {
                     let mut local_env: HashMap<LocalId, Core> = HashMap::new();
-                    let caller_base = spec_base(&f.id.0);
+                    let caller_base = spec_base(f.id.as_str());
                     collect_spec_sites(&f.body, ui, caller_base, &candidates, &mut local_env, tables, &shapes, specs, &mut out);
                 }
                 out
@@ -7229,12 +7247,21 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
     };
     let mut new_fns: Vec<FnDef> = Vec::new();
     let mut redirects: Vec<(usize, String, usize, String, String)> = Vec::new();
+    // Reserve the last two callback slots for shapes requested more than
+    // once in this round. Count before rewriting so the first caller also
+    // records its capture projection, even when the next site is elsewhere.
+    let mut demand = HashMap::new();
+    for (_, callee, i, shape) in &sites {
+        if shape.kind == ShapeKind::Func && (!callbacks_only || specs.workers.contains(callee.as_str())) {
+            *demand.entry((callee.clone(), *i, shape.key.clone())).or_insert(0usize) += 1;
+        }
+    }
     for (ui, callee, i, shape) in sites {
         if callbacks_only && (shape.kind != ShapeKind::Func || !specs.workers.contains(callee.as_str())) {
             continue;
         }
         let key = (callee.clone(), i, shape.key.clone());
-        let caller_base = spec_base(&program.fns[ui].id.0).to_string();
+        let caller_base = spec_base(&program.fns[ui].id.symbol()).to_string();
         let callee_base = spec_base(&callee).to_string();
         let name = match specs.copies.get(&key) {
             Some(n) => n.clone(),
@@ -7246,10 +7273,22 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 if caller_base == callee_base && matches!(shape.kind, ShapeKind::Int | ShapeKind::Ctor) {
                     continue;
                 }
-                if specs.made >= SPEC_TOTAL || specs.per_callee.get(&callee_base).copied().unwrap_or(0) >= SPEC_PER_CALLEE { continue; }
+                let count = specs.per_callee.get(&callee_base).copied().unwrap_or(0);
+                if specs.made >= SPEC_TOTAL || count >= SPEC_PER_CALLEE { continue; }
                 let Some(&def_idx) = fn_index.get(callee.as_str()) else { continue };
                 let def = &program.fns[def_idx];
                 if def.hints.inline == Some(crate::core::InlineHint::Never) || def.hints.cold {
+                    continue;
+                }
+                // A single call site can feed multiple child edges. Reserve
+                // slots for repeated shapes when the formal has at most
+                // the ordinary one invocation and one forwarding use.
+                if shape.kind == ShapeKind::Func && count + 2 >= SPEC_PER_CALLEE
+                    // Allow an admitted worker to close a further argument.
+                    && callee == callee_base
+                    && demand.get(&key).copied().unwrap_or(0) < 2
+                    && uses_of(&def.body, LocalId(i)) <= 2
+                {
                     continue;
                 }
                 if def.meta.linear.iter().any(|(k, _)| *k == i) { continue; }
@@ -7261,7 +7300,7 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 }
                 if !interesting_param(&def.body, LocalId(i), &callee, i, shape.kind, tables) { continue; }
                 let n = def.params.len();
-                let copy_id = GlobalId(format!("{callee}.sp{}", specs.made).into());
+                let copy_id = GlobalId::from_interned(format!("{callee}.sp{}", specs.made).into());
                 fresh.local = fresh.local.max(n + shape.free.len());
                 let mut body = def.body.clone();
                 let mut renames: HashMap<LocalId, LocalId> = HashMap::new();
@@ -7271,10 +7310,10 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                 // Specializing the consumer can discharge the last yield
                 // guard before a producer unpacked by case becomes visible.
                 // Keep tracking its worker through that second clone.
-                if shape.kind == ShapeKind::Func && (def.meta.ev_noinline || specs.workers.contains(&def.id.0) || matches!(shape.template, Core::Global(..))) {
-                    specs.workers.insert(copy_id.0);
+                if shape.kind == ShapeKind::Func && (def.meta.ev_noinline || specs.workers.contains(&def.id.symbol()) || matches!(shape.template, Core::Global(..))) {
+                    specs.workers.insert(copy_id.symbol());
                     if let Core::Global(id, _) = &shape.template {
-                        specs.callbacks.insert(id.0);
+                        specs.callbacks.insert(id.symbol());
                     }
                 }
                 let mut continuations = Vec::new();
@@ -7338,18 +7377,18 @@ fn specialise_arguments(program: &mut Program, tables: &mut Tables, fresh: &mut 
                         projection.mark_dead_scalar_parameter(&copy, i, bound);
                     }
                 }
-                tables.arity.insert(copy_id.0.to_string(), copy.params.len());
-                tables.params.insert(copy_id.0.to_string(), copy.repr.params.clone());
-                specs.copies.insert(key, copy_id.0.to_string());
+                tables.arity.insert(copy_id.to_string(), copy.params.len());
+                tables.params.insert(copy_id.to_string(), copy.repr.params.clone());
+                specs.copies.insert(key, copy_id.to_string());
                 *specs.per_callee.entry(callee_base).or_default() += 1;
                 specs.made += 1;
                 new_fns.push(copy);
-                copy_id.0.to_string()
+                copy_id.to_string()
             }
         };
         if let Some(projection) = fresh.projection.as_deref_mut() {
             let n = candidates[&callee].params.len();
-            let target = GlobalId(name.clone().into());
+            let target = GlobalId::from_interned(name.clone().into());
             for (j, expression) in shape.free.iter().enumerate() {
                 projection.meet_capture(&target, LocalId(n + j), &program.fns[ui].id, expression);
             }
@@ -7395,7 +7434,7 @@ fn rewrite_sites(
         }
         Core::App(head, args) => {
             let hit = match &**head {
-                Core::Global(g, classes) if g.0 == callee && tables.arity.get(callee) == Some(&args.len()) => args
+                Core::Global(g, classes) if g.symbol() == callee && tables.arity.get(callee) == Some(&args.len()) => args
                     .get(i)
                     .and_then(|a| arg_shape(a, local_env, tables, shapes, args.len()))
                     .filter(|shape| shape.key == key)
@@ -7444,7 +7483,7 @@ fn rewrite_sites(
                         }
                         args[i] = Core::Unit;
                         args.extend(shape.free);
-                        **head = Core::Global(GlobalId(name.to_string().into()), classes);
+                        **head = Core::Global(GlobalId::from_interned(name.to_string().into()), classes);
                         t.fire(Rule::SpecialiseArgument);
                         for (_, _, val) in &mut bindings {
                             rewrite_sites(val, callee, i, key, name, local_env, tables, shapes, fresh, t);
@@ -7464,7 +7503,7 @@ fn rewrite_sites(
                         args[i] = Core::Unit;
                     }
                     args.extend(shape.free);
-                    **head = Core::Global(GlobalId(name.to_string().into()), classes);
+                    **head = Core::Global(GlobalId::from_interned(name.to_string().into()), classes);
                     t.fire(Rule::SpecialiseArgument);
                 }
             }
@@ -7481,9 +7520,9 @@ fn rewrite_sites(
 /// it (`default-hooks`, as a value or as its nullary call).
 fn static_record_of(e: &Core, tables: &Tables) -> Option<Core> {
     match e {
-        Core::Global(g, _) => tables.static_records.get(g.0.as_str()).cloned(),
+        Core::Global(g, _) => tables.static_records.get(g.as_str()).cloned(),
         Core::App(head, args) if args.is_empty() => match &**head {
-            Core::Global(g, _) => tables.static_records.get(g.0.as_str()).cloned(),
+            Core::Global(g, _) => tables.static_records.get(g.as_str()).cloned(),
             _ => None,
         },
         _ => None,
@@ -7500,7 +7539,7 @@ fn closed_lambda(e: &mut Core, arity: &HashMap<String, usize>) -> bool {
     // a parameter: a zero-arity unit's reference *is* its evaluation, so a
     // closure whose every parameter is erased (`I64 %0 -> Int`) stays a
     // closure, applied later with no words.
-    if !env.is_empty() || !arity.get(fn_id.0.as_str()).is_some_and(|n| *n > 0) {
+    if !env.is_empty() || !arity.get(fn_id.as_str()).is_some_and(|n| *n > 0) {
         return false;
     }
     *e = Core::Global(fn_id.clone(), classes.to_vec());
@@ -7544,7 +7583,7 @@ fn known_closure_call(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
             };
             let Core::App(ctor_head, ctor_args) = &record else { return false };
             let Core::Ctor(id, _) = &**ctor_head else { return false };
-            let Some((_, arity)) = tables.ctors.get(id.0.as_str()).copied() else { return false };
+            let Some((_, arity)) = tables.ctors.get(id.as_str()).copied() else { return false };
             if arity != ctor_args.len() || field.slot >= arity {
                 return false;
             }
@@ -7557,7 +7596,7 @@ fn known_closure_call(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
             if !env.iter().all(capture_value) {
                 return false;
             }
-            let Some(arity) = tables.arity.get(fn_id.0.as_str()).copied() else { return false };
+            let Some(arity) = tables.arity.get(fn_id.as_str()).copied() else { return false };
             if arity != env.len() + args.len() || args.is_empty() {
                 return false;
             }
@@ -7568,7 +7607,7 @@ fn known_closure_call(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
             true
         }
         Core::Global(fn_id, classes) if matches!(&**head, Core::Proj(..)) => {
-            let Some(arity) = tables.arity.get(fn_id.0.as_str()).copied() else { return false };
+            let Some(arity) = tables.arity.get(fn_id.as_str()).copied() else { return false };
             if arity != args.len() || args.is_empty() {
                 return false;
             }
@@ -7609,10 +7648,10 @@ fn is_lambda_unit(name: &str) -> bool {
 fn contify(e: &mut Core, tables: &Tables, fresh: &mut Fresh, inside: &[String]) -> Option<String> {
     let Core::Let(k, _, value, body) = &*e else { return None };
     let Core::Lam { fn_id, env, .. } = &**value else { return None };
-    if inside.iter().any(|x| x == fn_id.0.as_str()) {
+    if inside.iter().any(|x| x == fn_id.as_str()) {
         return None;
     }
-    let (classes, unit_body) = tables.lambdas.get(fn_id.0.as_str())?;
+    let (classes, unit_body) = tables.lambdas.get(fn_id.as_str())?;
     if classes.len() < env.len() || !env.iter().all(capture_value) || carries_join(unit_body) {
         return None;
     }
@@ -7625,7 +7664,7 @@ fn contify(e: &mut Core, tables: &Tables, fresh: &mut Fresh, inside: &[String]) 
         _ => return None,
     }
     let k = *k;
-    let lam = fn_id.0.clone();
+    let lam = fn_id.symbol().clone();
     let mut copy = unit_body.clone();
     let mut renames: HashMap<LocalId, LocalId> = HashMap::new();
     rename_binders(&mut copy, &mut renames, fresh);
@@ -7782,12 +7821,12 @@ fn direct_dict_call(e: &mut Core, scope: &Scope, tables: &Tables) -> bool {
             other => other,
         };
         let Core::InstDict(inst, subs, _) = built else { return false };
-        let Some((subdicts, methods)) = tables.instances.get(inst.0.as_str()) else { return false };
+        let Some((subdicts, methods)) = tables.instances.get(inst.as_str()) else { return false };
         if *subdicts != subs.len() || !subs.iter().all(capture_value) {
             return false;
         }
         let Some(method) = methods.get(*idx) else { return false };
-        let Some(arity) = tables.arity.get(method.0.as_str()).copied() else { return false };
+        let Some(arity) = tables.arity.get(method.as_str()).copied() else { return false };
         // A strict slot (arity equal to the captures) holds a value the
         // dictionary computed once; only a closure slot is a call.
         if arity <= subs.len() || arity != subs.len() + args.len() {
@@ -7860,9 +7899,9 @@ fn saturate_partial(
     if let Core::App(outer_head, extra) = e {
         if !extra.is_empty() {
             let wrapper_name = match &**outer_head {
-                Core::Global(w, _) => Some(w.0.as_str()),
+                Core::Global(w, _) => Some(w.as_str()),
                 Core::App(inner, empty) if empty.is_empty() => match &**inner {
-                    Core::Global(w, _) => Some(w.0.as_str()),
+                    Core::Global(w, _) => Some(w.as_str()),
                     _ => None,
                 },
                 _ => None,
@@ -7870,7 +7909,7 @@ fn saturate_partial(
             if let Some(wrapper_body) = wrapper_name.and_then(|w| tables.static_wrappers.get(w)) {
                 if let Core::App(inner_head, given) = wrapper_body {
                     let arity = match &**inner_head {
-                        Core::Global(id, _) => tables.arity.get(id.0.as_str()).copied(),
+                        Core::Global(id, _) => tables.arity.get(id.as_str()).copied(),
                         _ => None,
                     };
                     if let Some(arity) = arity {
@@ -7895,9 +7934,9 @@ fn saturate_partial(
         }
         if let Core::App(inner_head, given) = &**outer_head {
             let arity = match &**inner_head {
-                Core::Global(id, _) => tables.arity.get(id.0.as_str()).copied(),
+                Core::Global(id, _) => tables.arity.get(id.as_str()).copied(),
                 Core::Prim(op) => Some(op.arity()),
-                Core::Ctor(id, _) => tables.ctors.get(id.0.as_str()).map(|(_, a)| *a),
+                Core::Ctor(id, _) => tables.ctors.get(id.as_str()).map(|(_, a)| *a),
                 _ => None,
             };
             if let Some(arity) = arity {
@@ -7932,16 +7971,16 @@ fn saturate_partial(
             }
         }
     }
-    let Core::Let(l, _, value, body) = e else { return false };
+    let Core::Let(l, class, value, body) = e else { return false };
     let count = occ.get(l).copied().unwrap_or_default();
-    if count.uses != 1 || count.in_join {
+    if !matches!(count.uses, 1 | 2) || count.in_join {
         return false;
     }
     let Core::App(head, given) = &**value else { return false };
     let (arity, params) = match &**head {
         Core::Global(id, classes) => (
-            tables.arity.get(id.0.as_str()).copied(),
-            tables.params.get(id.0.as_str()).map(|params| params.iter().map(|c| c.subst(classes)).collect::<Vec<_>>()),
+            tables.arity.get(id.as_str()).copied(),
+            tables.params.get(id.as_str()).map(|params| params.iter().map(|c| c.subst(classes)).collect::<Vec<_>>()),
         ),
         Core::Prim(op) => (Some(op.arity()), Some(crate::codegen::prim_param_classes(*op))),
         _ => return false,
@@ -7949,6 +7988,38 @@ fn saturate_partial(
     let Some(arity) = arity else { return false };
     if given.len() >= arity {
         return false;
+    }
+    // Two exclusive uses of a proper prefix. Only move already
+    // evaluated captures. The other branch keeps the original let,
+    // including its class, so it may publish or retain the closure.
+    if count.uses == 2 {
+        let Core::If(cond, _, _) = &**body else { return false };
+        if given.is_empty() || !given.iter().all(|arg| matches!(arg,
+            Core::Var(_) | Core::Int(_) | Core::ConstBig { .. } | Core::Bool(_) | Core::Unit
+        ))
+            || mentions(cond, *l) || carries_quote(body)
+        {
+            return false;
+        }
+        let Core::If(_, yes, no) = &mut **body else { unreachable!() };
+        if uses_of(&yes.body, *l) != 1 || uses_of(&no.body, *l) != 1 {
+            return false;
+        }
+        let fuse = |arm: &Core| {
+            if !spine_only(arm, *l, true) { return None; }
+            let mut merged = arm.clone();
+            merge_in_head(&mut merged, *l, head, given, arity).then_some(merged)
+        };
+        let (direct, saved, merged) = match (fuse(&yes.body), fuse(&no.body)) {
+            (Some(call), None) => (yes, no, call),
+            (None, Some(call)) => (no, yes, call),
+            _ => return false,
+        };
+        direct.0.body = Box::new(merged);
+        let rest = std::mem::replace(&mut saved.0.body, Box::new(Core::Unit));
+        saved.0.body = Box::new(Core::Let(*l, *class, value.clone(), rest));
+        *e = std::mem::replace(&mut **body, Core::Unit);
+        return true;
     }
     // The partial closure can move to its single unconditional read once
     // every saved computation remains bound at the closure's old position.
@@ -8118,7 +8189,7 @@ struct SpecTarget {
 fn resolve_static(e: &Core, env: &[(LocalId, Core)], tables: &Tables) -> Option<Core> {
     match e {
         Core::Var(x) => env.iter().rev().find(|(l, _)| l == x).map(|(_, v)| v.clone()),
-        Core::Global(g, _) => tables.arity.get(g.0.as_str()).is_some_and(|a| *a > 0).then(|| e.clone()),
+        Core::Global(g, _) => tables.arity.get(g.as_str()).is_some_and(|a| *a > 0).then(|| e.clone()),
         Core::InstDict(g, subs, classes) => {
             let subs = subs.iter().map(|s| resolve_static(s, env, tables)).collect::<Option<Vec<_>>>()?;
             Some(Core::InstDict(g.clone(), subs.into(), classes.clone()))
@@ -8173,7 +8244,7 @@ fn spec_walk(
             }
             changed |= spec_walk(head, env, targets, tables, state, requests);
             let Core::Global(g, classes) = &**head else { return changed };
-            let Some(target) = targets.get(&g.0) else { return changed };
+            let Some(target) = targets.get(&g.symbol()) else { return changed };
             if target.arity != args.len() {
                 return changed;
             }
@@ -8185,17 +8256,17 @@ fn spec_walk(
                 if !holds_dict(&value) {
                     continue;
                 }
-                let key = format!("{}|{:?}|{}|{:?}", g.0, classes, i, value);
+                let key = format!("{}|{:?}|{}|{:?}", g.symbol(), classes, i, value);
                 let name = match state.memo.get(&key) {
                     Some(name) => name.clone(),
                     None => {
-                        let made = state.per_unit.entry(spec_source(&g.0).to_string()).or_default();
+                        let made = state.per_unit.entry(spec_source(&g.symbol()).to_string()).or_default();
                         if *made >= SPEC_CLONES_PER_UNIT {
                             continue;
                         }
                         *made += 1;
                         state.clones += 1;
-                        let name = format!("{}$s{}", g.0, state.clones);
+                        let name = format!("{}$s{}", g.symbol(), state.clones);
                         state.memo.insert(key, name.clone());
                         requests.push((name.clone(), target.index, i, value));
                         name
@@ -8203,7 +8274,7 @@ fn spec_walk(
                 };
                 let classes = classes.clone();
                 args.remove(i);
-                **head = Core::Global(GlobalId(name.into()), classes);
+                **head = Core::Global(GlobalId::from_interned(name.into()), classes);
                 return true;
             }
             changed
@@ -8223,7 +8294,7 @@ fn spec_walk(
 fn spec_clone(src: &FnDef, name: String, i: usize, value: Core, fresh: &mut Fresh) -> FnDef {
     let mut body = src.body.clone();
     let mut renames: HashMap<LocalId, LocalId> = HashMap::new();
-    CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(src.id.0.as_str()); });
+    CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(src.id.as_str()); });
     rename_binders(&mut body, &mut renames, fresh);
     let bound = fresh.local();
     subst(&mut body, LocalId(i), &Core::Var(bound));
@@ -8232,7 +8303,7 @@ fn spec_clone(src: &FnDef, name: String, i: usize, value: Core, fresh: &mut Fres
     }
     let class = src.repr.params.get(i).copied().unwrap_or(Class::Obj);
     let mut out = src.clone();
-    out.id = GlobalId(name.into());
+    out.id = GlobalId::from_interned(name.into());
     out.body = Core::Let(bound, class, Box::new(value), Box::new(body));
     out.params.remove(i);
     if i < out.repr.params.len() {
@@ -8257,7 +8328,7 @@ fn spec_clone(src: &FnDef, name: String, i: usize, value: Core, fresh: &mut Fres
 }
 
 fn spec_target_for(index: usize, f: &FnDef, main: Option<crate::core::InternedStr>) -> Option<SpecTarget> {
-    if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body || f.params.is_empty() || main == Some(f.id.0) {
+    if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body || f.params.is_empty() || main == Some(f.id.symbol()) {
         return None;
     }
     let size = nodes(&f.body);
@@ -8289,11 +8360,11 @@ fn spec_target_for(index: usize, f: &FnDef, main: Option<crate::core::InternedSt
 /// arguments have clones, create the clones that are missing, repeat over
 /// the new clones. `true` when anything changed.
 fn spec_static_args(program: &mut Program, tables: &mut Tables, fresh: &mut Fresh, state: &mut DictSpecState) -> bool {
-    let main = program.main.as_ref().map(|m| m.0);
+    let main = program.main.as_ref().map(|m| m.symbol());
     let mut targets: HashMap<crate::core::InternedStr, SpecTarget> = HashMap::new();
     for (index, f) in program.fns.iter().enumerate() {
         if let Some(t) = spec_target_for(index, f, main) {
-            targets.insert(f.id.0, t);
+            targets.insert(f.id.symbol(), t);
         }
     }
     let mut any = false;
@@ -8332,10 +8403,10 @@ fn spec_static_args(program: &mut Program, tables: &mut Tables, fresh: &mut Fres
         for (name, index, i, value) in requests {
             let clone = spec_clone(&program.fns[index], name, i, value, fresh);
             let new_idx = program.fns.len();
-            tables.arity.insert(clone.id.0.to_string(), clone.params.len());
-            tables.params.insert(clone.id.0.to_string(), clone.repr.params.clone());
+            tables.arity.insert(clone.id.to_string(), clone.params.len());
+            tables.params.insert(clone.id.to_string(), clone.repr.params.clone());
             if let Some(t) = spec_target_for(new_idx, &clone, main) {
-                targets.insert(clone.id.0, t);
+                targets.insert(clone.id.symbol(), t);
             }
             program.fns.push(clone);
             next_active.push(new_idx);
@@ -8382,7 +8453,7 @@ fn sweep_units(program: &mut Program, tables: &Tables, opts: &SimplifyOptions, f
                 let mut scope = Scope::default();
                 let classes = unit_classes(f);
                 let mut body = std::mem::replace(&mut f.body, Core::Unit);
-                CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+                CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.as_str()); });
                 let mut occ: HashMap<LocalId, Occ> = HashMap::new();
                 if opts.occurrence {
                     occurrences(&body, false, &mut occ);
@@ -8412,7 +8483,7 @@ fn sweep_units(program: &mut Program, tables: &Tables, opts: &SimplifyOptions, f
             let mut scope = Scope::default();
             let classes = unit_classes(f);
             let mut body = std::mem::replace(&mut f.body, Core::Unit);
-            CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+            CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.as_str()); });
             if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
             let mut occ: HashMap<LocalId, Occ> = HashMap::new();
             if opts.occurrence {
@@ -8459,6 +8530,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
 ) {
     report.max_iterations = opts.max_iterations as usize;
     if opts.max_iterations == 0 {
+        expose_trace_loops(program);
         return;
     }
     let mut tables = Tables::new(program);
@@ -8523,14 +8595,14 @@ pub(crate) fn simplify_with_foreign_and_projection(
                     if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
                         continue;
                     }
-                    CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.0.as_str()); });
+                    CURRENT.with(|c| { let mut s = c.borrow_mut(); s.clear(); s.push_str(f.id.as_str()); });
                     if fresh.projection.is_some() { fresh.unit = Some(f.id.clone()); }
                     let mut body = std::mem::replace(&mut f.body, Core::Unit);
                     let mut here = InlineFacts::default();
                     let mut stack: Vec<String> = Vec::new();
-                    let loop_body = table.is_loop(&f.id.0);
+                    let loop_body = table.is_loop(&f.id.symbol());
                     let own = allowances
-                        .entry(f.id.0.to_string())
+                        .entry(f.id.to_string())
                         .or_insert_with(|| nodes(&body) / UNIT_ALLOWANCE_DIVISOR + UNIT_ALLOWANCE_FLOOR);
                     let before = *own;
                     let mut remaining = before;
@@ -8555,7 +8627,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
                     *own = remaining;
                     f.body = body;
                     if here.sites > 0 {
-                        let entry = facts.entry(f.id.0.to_string()).or_default();
+                        let entry = facts.entry(f.id.to_string()).or_default();
                         entry.sites += here.sites;
                         entry.nodes += here.nodes;
                         entry.callees.extend(here.callees);
@@ -8571,6 +8643,16 @@ pub(crate) fn simplify_with_foreign_and_projection(
             ticks.lss.merge_from(&lss_stats);
             prev_devirt = devirt;
             if devirt > 0 {
+                // Closure lowering adds constructors and can remove
+                // aliases. Refresh layout facts by identity so the next
+                // sweep recognizes calls lowered to case reads.
+                for f in &program.fns {
+                    if let Some(layout) = f.ctor {
+                        if !tables.ctors.contains_key(f.id.as_str()) {
+                            tables.ctors.insert(f.id.to_string(), layout);
+                        }
+                    }
+                }
                 // Devirtualization closed-world specializes bodies against the
                 // current call graph; invalidate specialization caches so later
                 // iterations never redirect new callers with different closures
@@ -8605,6 +8687,7 @@ pub(crate) fn simplify_with_foreign_and_projection(
     if opts.late_known_constructor && !opts.known_constructor_computed {
         late_known_constructor(program, &tables, &mut fresh, &mut ticks);
     }
+    expose_trace_loops(program);
     if opts.inline && opts.specialise_arguments {
         closed_loop::guard_tails(program, &mut fresh);
         accumulator::lower(program, &mut fresh);
@@ -8844,15 +8927,15 @@ fn code_size(e: &Core, tables: &Tables) -> usize {
             // A constructor application: one block, five units plus a field
             // each (a nullary constructor is a static block, so nothing).
             Core::Ctor(id, _) => {
-                let fields = tables.ctors.get(id.0.as_str()).map_or(args.len(), |(_, f)| *f);
+                let fields = tables.ctors.get(id.as_str()).map_or(args.len(), |(_, f)| *f);
                 if fields == 0 {
                     args.iter().map(|a| code_size(a, tables)).sum()
                 } else {
                     5 + fields + args.iter().map(|a| code_size(a, tables)).sum::<usize>()
                 }
             }
-            Core::Global(g, _) if tables.ctors.contains_key(g.0.as_str()) => {
-                let fields = tables.ctors.get(g.0.as_str()).map_or(args.len(), |(_, f)| *f);
+            Core::Global(g, _) if tables.ctors.contains_key(g.as_str()) => {
+                let fields = tables.ctors.get(g.as_str()).map_or(args.len(), |(_, f)| *f);
                 if fields == 0 {
                     args.iter().map(|a| code_size(a, tables)).sum()
                 } else {
@@ -8860,7 +8943,7 @@ fn code_size(e: &Core, tables: &Tables) -> usize {
                 }
             }
             // An inline `prim` fragment's instruction sequence, priced like `Core::Prim`.
-            Core::Global(g, _) if tables.prim_bodies.contains(g.0.as_str()) => 1 + args.iter().map(|a| code_size(a, tables)).sum::<usize>(),
+            Core::Global(g, _) if tables.prim_bodies.contains(g.as_str()) => 1 + args.iter().map(|a| code_size(a, tables)).sum::<usize>(),
             // A direct call: four units, which is Flambda 2's price for
             // `Apply` with a `Direct` call kind.
             Core::Global(..) => 4 + args.iter().map(|a| code_size(a, tables)).sum::<usize>(),
@@ -9114,7 +9197,7 @@ pub fn unfoldable_names(program: &Program) -> std::collections::BTreeSet<String>
     for f in &program.fns {
         let mut out = Vec::new();
         collect_refs(&f.body, &tables.arity, false, &mut calls, &mut values, &mut out);
-        edges.insert(f.id.0.to_string(), out);
+        edges.insert(f.id.to_string(), out);
     }
     let recursive = recursive_units(&edges);
     unfoldable_units(program, &[], &tables, &recursive).into_keys().collect()
@@ -9137,7 +9220,7 @@ fn inline_table(
     for f in &program.fns {
         let mut out = Vec::new();
         collect_refs(&f.body, &tables.arity, false, &mut calls, &mut values, &mut out);
-        edges.insert(f.id.0.to_string(), out);
+        edges.insert(f.id.to_string(), out);
     }
     for f in foreign {
         // A foreign body's own calls are not sites of this program: only a
@@ -9154,7 +9237,7 @@ fn inline_table(
             &mut scratch_values,
             &mut out,
         );
-        edges.insert(f.id.0.to_string(), out);
+        edges.insert(f.id.to_string(), out);
     }
     let recursive = recursive_units(&edges);
     let unfold = unfoldable_units(program, foreign, tables, &recursive);
@@ -9166,7 +9249,7 @@ fn inline_table(
     table.loops = program
         .fns
         .iter()
-        .map(|f| f.id.0.to_string())
+        .map(|f| f.id.to_string())
         .filter(|name| name.contains("#tail") || recursive.contains(name.as_str()))
         .collect();
     let eval_candidate = |f: &FnDef| -> Option<(String, InlineBody)> {
@@ -9176,7 +9259,7 @@ fn inline_table(
         if f.hints.inline == Some(crate::core::InlineHint::Never) || f.hints.cold {
             return None;
         }
-        let name = &f.id.0;
+        let name = &f.id.symbol();
         let sites = calls.get(name.as_str()).copied().unwrap_or(0);
         let n = nodes(&f.body);
         let admit = candidate(f, program, tables, &values, &recursive, &unfold, sites, n, opts);
@@ -9352,11 +9435,11 @@ fn candidate(
     n: usize,
     opts: &SimplifyOptions,
 ) -> Result<Admitted, Refused> {
-    let name = &f.id.0;
+    let name = &f.id.symbol();
     // The entry unit is called from the generated exit glue, which is not
     // Core: inlining it anywhere is pointless, and keeping it out keeps the
     // entry visible.
-    if program.main.as_ref().is_some_and(|m| &m.0 == name) {
+    if program.main.as_ref().is_some_and(|m| &m.symbol() == name) {
         return Err(Refused::Entry);
     }
     // An unresolved parameter class (`Param`, which the collector left in a
@@ -9599,18 +9682,18 @@ fn collect_refs(
 ) {
     match e {
         Core::Global(g, _) => {
-            values.insert(g.0.to_string());
-            edges.push(g.0.to_string());
+            values.insert(g.to_string());
+            edges.push(g.to_string());
         }
         Core::ClosureIs { fn_id, .. } => {
-            values.insert(fn_id.0.to_string());
-            edges.push(fn_id.0.to_string());
+            values.insert(fn_id.to_string());
+            edges.push(fn_id.to_string());
         }
         Core::App(head, args) => {
             match &**head {
-                Core::Global(g, _) if !quoted && arity.get(g.0.as_str()) == Some(&args.len()) => {
-                    *calls.entry(g.0.to_string()).or_insert(0) += 1;
-                    edges.push(g.0.to_string());
+                Core::Global(g, _) if !quoted && arity.get(g.as_str()) == Some(&args.len()) => {
+                    *calls.entry(g.to_string()).or_insert(0) += 1;
+                    edges.push(g.to_string());
                 }
                 other => collect_refs(other, arity, quoted, calls, values, edges),
             }
@@ -9703,7 +9786,7 @@ fn unfold_body(
         Core::Global(..) | Core::Prim(_) | Core::Foreign(_) => true,
         // A constructor with no fields is a static block, so a copy of it is
         // a constant. One with fields allocates per copy.
-        Core::Ctor(id, _) => tables.ctors.get(id.0.as_str()).is_some_and(|(_, fields)| *fields == 0),
+        Core::Ctor(id, _) => tables.ctors.get(id.as_str()).is_some_and(|(_, fields)| *fields == 0),
         Core::Proj(inner, _)
         | Core::DictProj(inner, ..)
         | Core::ClosureIs { closure: inner, .. }
@@ -9715,7 +9798,7 @@ fn unfold_body(
             Core::Global(g, _) => {
                 // A constructor unit is an allocation, admitted only where
                 // the decision over it folds.
-                if tables.ctors.contains_key(g.0.as_str()) {
+                if tables.ctors.contains_key(g.as_str()) {
                     return scrutinee && args.iter().all(|a| value(a, shape));
                 }
                 // An inline `prim` declaration (`f.meta.prim_body` / `program.prims`)
@@ -9723,14 +9806,14 @@ fn unfold_body(
                 // sequence rather than an out-of-line function call: admit it as a
                 // primitive leaf without marking `shape.chain`, so user-defined and
                 // stdlib `prim`-backed typeclass methods always unfold cleanly.
-                if tables.prim_bodies.contains(g.0.as_str())
-                    || tables.prims.contains_key(g.0.as_str())
-                    || prim_machine_global_op(g.0.as_str()).is_some_and(|op| op.arity() == args.len())
+                if tables.prim_bodies.contains(g.as_str())
+                    || tables.prims.contains_key(g.as_str())
+                    || prim_machine_global_op(g.as_str()).is_some_and(|op| op.arity() == args.len())
                 {
                     return args.iter().all(|a| value(a, shape));
                 }
                 shape.chain = true;
-                admit(&g.0) && args.iter().all(|a| value(a, shape))
+                admit(&g.symbol()) && args.iter().all(|a| value(a, shape))
             }
             Core::Ctor(..) => scrutinee && args.iter().all(|a| value(a, shape)),
             // A call through a local, a projection or a closure is not a
@@ -9804,11 +9887,11 @@ fn unfoldable_units(
                 && f.hints.inline != Some(crate::core::InlineHint::Never)
                 && !f.hints.cold
         })
-        .map(|f| (f.id.0.as_str(), &f.body))
+        .map(|f| (f.id.as_str(), &f.body))
         .collect();
     let mut known: HashMap<String, Option<Shape>> = HashMap::new();
     for f in program.fns.iter().chain(foreign.iter()) {
-        let name = f.id.0.to_string();
+        let name = f.id.to_string();
         if known.contains_key(name.as_str()) {
             continue;
         }
@@ -9827,8 +9910,8 @@ fn unfoldable_units(
 fn body_callees(e: &Core, out: &mut Vec<String>) {
     if let Core::App(head, args) = e {
         if let Core::Global(g, _) = &**head {
-            if !out.iter().any(|x| x == g.0.as_str()) {
-                out.push(g.0.to_string());
+            if !out.iter().any(|x| x == g.as_str()) {
+                out.push(g.to_string());
             }
         }
         body_callees(head, out);
@@ -10068,8 +10151,8 @@ fn inline_unit(
     }
     let Core::App(head, args) = e else { return };
     let Core::Global(g, _) = &**head else { return };
-    let Some(callee) = table.get(&g.0) else { return };
-    if tables.arity.get(g.0.as_str()) != Some(&args.len()) {
+    let Some(callee) = table.get(&g.symbol()) else { return };
+    if tables.arity.get(g.as_str()) != Some(&args.len()) {
         return;
     }
     // SIGILL soundness guard: never inline a function requiring ISA extensions
@@ -10081,9 +10164,9 @@ fn inline_unit(
     // unfolded again, so a cycle of admitted units cannot recurse without
     // end. Independent of it, the depth cap bounds a long acyclic chain and
     // the unit's allowance bounds its growth.
-    if depth >= opts.inline_depth || stack.iter().any(|name| name == &g.0) {
+    if depth >= opts.inline_depth || stack.iter().any(|name| name == &g.symbol()) {
         tally.refused_chain += 1;
-        trace_refusal("chain", &g.0);
+        trace_refusal("chain", &g.symbol());
         return;
     }
     // A callee in a recursive group is refused at every site: its body
@@ -10093,7 +10176,7 @@ fn inline_unit(
     // what makes the benefit model's admission safe.
     if callee.recursive {
         tally.refused_recursive += 1;
-        trace_refusal("recursive", &g.0);
+        trace_refusal("recursive", &g.symbol());
         return;
     }
     // A decision-bearing body is copied only where the decision folds: a
@@ -10110,7 +10193,7 @@ fn inline_unit(
         });
     if callee.fold && duplicated && !all_cases_known {
         tally.refused_fold += 1;
-        trace_refusal("fold", &g.0);
+        trace_refusal("fold", &g.symbol());
         return;
     }
     let added = callee.nodes;
@@ -10132,7 +10215,7 @@ fn inline_unit(
                 }
                 if callee.weight.saturating_sub(discount) > opts.inline_use_threshold {
                     tally.refused_size += 1;
-                    trace_refusal("size", &g.0);
+                    trace_refusal("size", &g.symbol());
                     return;
                 }
             }
@@ -10167,7 +10250,7 @@ fn inline_unit(
                 };
                 if growth.saturating_sub(removed) > allowance {
                     tally.refused_size += 1;
-                    trace_refusal("size", &g.0);
+                    trace_refusal("size", &g.symbol());
                     return;
                 }
             }
@@ -10182,7 +10265,7 @@ fn inline_unit(
     if callee.charge {
         if growth > *budget {
             tally.refused_budget += 1;
-            trace_refusal("budget", &g.0);
+            trace_refusal("budget", &g.symbol());
             return;
         }
         *budget -= growth;
@@ -10194,19 +10277,19 @@ fn inline_unit(
         eprintln!(
             "cinch-inline: {} <= {} ({} nodes, {} site(s))",
             current_unit(),
-            g.0,
+            g.symbol(),
             added,
             facts.sites
         );
     }
-    facts.callees.push(g.0.to_string());
+    facts.callees.push(g.to_string());
     t.fire(Rule::Inline);
-    let name = g.0.clone();
+    let name = g.symbol().clone();
     let args = args.clone();
     let mut copy = callee.body.clone();
     let mut renames: HashMap<LocalId, LocalId> = HashMap::new();
     rename_binders(&mut copy, &mut renames, fresh);
-    if fresh.projection.is_some() { fresh.copied(&GlobalId(name.clone()), &renames); }
+    if fresh.projection.is_some() { fresh.copied(&GlobalId::from_interned(name.clone()), &renames); }
     // The parameters are renamed to fresh ids before any substitution. The
     // copy is then closed over ids no caller expression can mention: the
     // parameters are `LocalId(0..arity)`, and a caller's own locals use the
@@ -10250,7 +10333,7 @@ fn inline_unit(
         let t = fresh.local();
         let class = callee.params.get(i).copied().unwrap_or(Class::Raw);
         subst(&mut copy, p, &Core::Var(t));
-        if fresh.projection.is_some() { fresh.copied_local(&GlobalId(name.clone()), LocalId(i), t); }
+        if fresh.projection.is_some() { fresh.copied_local(&GlobalId::from_interned(name.clone()), LocalId(i), t); }
         bound.push((t, class, a.clone()));
     }
     for (t, class, value) in bound.into_iter().rev() {
@@ -10469,6 +10552,62 @@ fn only_scrutinized_or_proj(e: &Core, l: LocalId) -> bool {
     }
 }
 
+// Before counting, a lifted lambda or under-saturated global with only
+// captured values is just a record. Moving it across an independent test
+// cannot move a computation. The stack pass still checks every transfer.
+fn callback_record(e: &Core, tables: &Tables) -> bool {
+    match e {
+        Core::Lam { env, .. } => env.iter().all(capture_value),
+        Core::App(head, args) => matches!(&**head, Core::Global(id, _)
+            if tables.arity.get(id.as_str()).is_some_and(|n| args.len() < *n))
+            && !args.is_empty() && args.iter().all(capture_value),
+        _ => false,
+    }
+}
+
+#[derive(PartialEq)]
+enum Destination<'a> {
+    Return,
+    Capture,
+    Store,
+    Invoke,
+    Slot(&'a str, usize),
+    Unknown,
+}
+
+fn destination<'a>(e: &'a Core, id: LocalId, tables: &Tables) -> Destination<'a> {
+    let local = |v: &Core| matches!(v, Core::Var(k) if *k == id);
+    match e {
+        Core::Let(alias, _, rhs, rest) if local(rhs) && !mentions(rest, id) =>
+            destination(rest, *alias, tables),
+        // Observe the destination beyond independent work, including a
+        // possible suspension. Sinking retains the entire arm under the
+        // binding so the frame pass still sees every capture.
+        Core::Let(key, _, rhs, rest) if *key != id && !mentions(rhs, id) =>
+            destination(rest, id, tables),
+        _ if local(e) => Destination::Return,
+        Core::Lam { .. } if mentions(e, id) => Destination::Capture,
+        _ if ctor_app(e, tables).is_some() && mentions(e, id) => Destination::Store,
+        Core::App(head, args) if local(head) && !args.iter().any(|a| mentions(a, id)) =>
+            Destination::Invoke,
+        Core::App(head, args) => {
+            if let (Core::Global(g, _), Some(i)) = (&**head, args.iter().position(local)) {
+                return Destination::Slot(g.as_str(), i);
+            }
+            Destination::Unknown
+        }
+        _ => Destination::Unknown,
+    }
+}
+
+fn split_callback(id: LocalId, yes: &Core, no: &Core, tables: &Tables) -> bool {
+    use Destination::*;
+    let a = destination(yes, id, tables);
+    let b = destination(no, id, tables);
+    a != b && a != Unknown && b != Unknown
+        && (matches!(a, Invoke | Slot(..)) || matches!(b, Invoke | Slot(..)))
+}
+
 /// Partial escape split (pre-RC SROA): sink `let l = Ctor a1..ak in If/Case`
 /// into only the branches that mention `l` when either at least one branch does
 /// not mention `l` (dead-branch sinking) or at least one branch only scrutinizes
@@ -10476,16 +10615,34 @@ fn only_scrutinized_or_proj(e: &Core, l: LocalId) -> bool {
 /// the allocation completely on the non-escaping path).
 fn sink_partial_escape(e: &mut Core, tables: &Tables, fresh: &mut Fresh) -> bool {
     let Core::Let(l, c, value, body) = e else { return false };
-    if ctor_app(value, tables).is_none() || carries_quote(body) {
+    let callback = callback_record(value, tables);
+    if (!callback && ctor_app(value, tables).is_none()) || carries_quote(body) {
         return false;
     }
-    let l = *l;
+    let mut l = *l;
+    let mut body = body;
+    if callback {
+        // Follow only exclusive, representation-preserving copies. On
+        // success the final alias becomes the binder on the first arm.
+        while matches!(&**body, Core::Let(..)) {
+            let Core::Let(alias, class, rhs, rest) = &mut **body else { unreachable!() };
+            if class != c || !matches!(&**rhs, Core::Var(k) if *k == l) || mentions(rest, l) {
+                return false;
+            }
+            l = *alias;
+            body = rest;
+        }
+        let Core::If(_, yes, no) = &**body else { return false };
+        if !split_callback(l, &yes.body, &no.body, tables) {
+            return false;
+        }
+    }
     let c = *c;
     match &**body {
         Core::If(cond, th, el) if !mentions(cond, l) => {
             let in_t = mentions(&th.body, l);
             let in_e = mentions(&el.body, l);
-            let should_sink = (in_t ^ in_e)
+            let should_sink = callback || (in_t ^ in_e)
                 || (in_t && in_e && (only_scrutinized_or_proj(&th.body, l) || only_scrutinized_or_proj(&el.body, l)));
             if !should_sink {
                 return false;
@@ -10584,8 +10741,8 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
                     for (pi, arg) in args.iter().enumerate() {
                         if let Core::App(ch, cargs) = arg {
                             if let Core::Ctor(cid, _) = &**ch {
-                                if let Some(&(tag, k)) = tables.ctors.get(cid.0.as_str()) {
-                                    if cargs.len() == k && !plans.contains_key(cid.0.as_str()) {
+                                if let Some(&(tag, k)) = tables.ctors.get(cid.as_str()) {
+                                    if cargs.len() == k && !plans.contains_key(cid.as_str()) {
                                         sites.insert((g.clone(), arity, pi, tag, k));
                                     }
                                 }
@@ -10681,9 +10838,9 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
                     if args.len() == arity {
                         let matches_ctor = match &args[param_idx] {
                             Core::App(ch, cargs) => matches!(&**ch, Core::Ctor(cid, _)
-                                if tables.ctors.get(cid.0.as_str()) == Some(&(tag, k))
+                                if tables.ctors.get(cid.as_str()) == Some(&(tag, k))
                                     && cargs.len() == k
-                                    && !plans.contains_key(cid.0.as_str())),
+                                    && !plans.contains_key(cid.as_str())),
                             _ => false,
                         };
                         if matches_ctor {
@@ -10780,7 +10937,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
             || f.ctor.is_some()
             || f.meta.prim_body
             || program.main.as_ref() == Some(&f.id)
-            || f.id.0.matches("#ww").count() >= 2
+            || f.id.symbol().matches("#ww").count() >= 2
             || f.repr.params.len() != f.arity()
             || f.repr.params.contains(&Class::Wide)
             || f.repr.result == Some(Class::Wide)
@@ -10810,8 +10967,8 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
         if !ctor_call_sites.contains(&(f.id.clone(), f.arity(), pi, *tag, k)) {
             continue;
         }
-        let ww_name = format!("{}#ww", f.id.0);
-        if existing.contains(&GlobalId(ww_name.as_str().into())) {
+        let ww_name = format!("{}#ww", f.id.symbol());
+        if existing.contains(&GlobalId::from_interned(ww_name.as_str().into())) {
             continue;
         }
         if carries_quote(&f.body) || mentions(&alts[0].body, LocalId(pi)) {
@@ -10819,7 +10976,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
         }
         candidates.push(Candidate {
             fn_idx: idx,
-            name: f.id.0.to_string(),
+            name: f.id.to_string(),
             param_idx: pi,
             tag: *tag,
             fields: fields.clone().into_vec(),
@@ -10886,7 +11043,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
         }
 
         let ww_def = FnDef {
-            id: GlobalId(ww_name.clone().into()),
+            id: GlobalId::from_interned(ww_name.clone().into()),
             params: ww_params,
             body: *ww_body,
             prim: None,
@@ -10928,7 +11085,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
                     fields: (wrapper_fields).into(),
                     classes: (cand.classes).into(),
                 },
-                body: Box::new(Core::App(Box::new(Core::Global(GlobalId(ww_name.clone().into()), vec![])), call_args)),
+                body: Box::new(Core::App(Box::new(Core::Global(GlobalId::from_interned(ww_name.clone().into()), vec![])), call_args)),
                 weight: None,
             }],
         };
@@ -10944,7 +11101,7 @@ fn unbox_product_params(program: &mut Program, tables: &mut Tables, fresh: &mut 
     program.fns.extend(new_workers);
     let rewrite_map: HashMap<GlobalId, (GlobalId, usize, usize, usize, usize)> = rewrites
         .into_iter()
-        .map(|(target, ww, arity, pi, tag, k)| (GlobalId(target.into()), (GlobalId(ww.into()), arity, pi, tag, k)))
+        .map(|(target, ww, arity, pi, tag, k)| (GlobalId::from_interned(target.into()), (GlobalId::from_interned(ww.into()), arity, pi, tag, k)))
         .collect();
     for f in program.fns.iter_mut() {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
@@ -11062,7 +11219,7 @@ pub fn prune(program: &mut Program, keep: &[String]) -> PruneReport {
 /// reaches them.
 pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSet<String>) -> PruneReport {
     let in_excluded = |name: &str| symbol_has_module_prefix(name, excluded);
-    let present: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let present: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
     let mut live: HashSet<String> = HashSet::new();
     let mut work: Vec<String> = Vec::new();
     let root = |name: &str, live: &mut HashSet<String>, work: &mut Vec<String>| {
@@ -11071,7 +11228,7 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
         }
     };
     if let Some(main) = &program.main {
-        root(&main.0, &mut live, &mut work);
+        root(&main.symbol(), &mut live, &mut work);
     }
     if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
         &program.global_allocator
@@ -11095,21 +11252,21 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
     // An instance of an excluded module lives only when a live body builds
     // its dictionary; the rest are roots with their methods.
     let methods_of: HashMap<&str, &Vec<GlobalId>> =
-        program.instances.iter().map(|i| (i.id.0.as_str(), &i.methods)).collect();
+        program.instances.iter().map(|i| (i.id.as_str(), &i.methods)).collect();
     let mut live_instances: HashSet<String> = HashSet::new();
     for inst in &program.instances {
-        if in_excluded(&inst.id.0) {
+        if in_excluded(&inst.id.symbol()) {
             continue;
         }
-        live_instances.insert(inst.id.0.to_string());
-        root(&inst.id.0, &mut live, &mut work);
+        live_instances.insert(inst.id.to_string());
+        root(&inst.id.symbol(), &mut live, &mut work);
         for m in &inst.methods {
-            root(&m.0, &mut live, &mut work);
+            root(&m.symbol(), &mut live, &mut work);
         }
     }
     for f in &program.fns {
-        if (f.ctor.is_some() || f.prim.is_some() || f.meta.prim_body) && !in_excluded(&f.id.0) {
-            root(&f.id.0, &mut live, &mut work);
+        if (f.ctor.is_some() || f.prim.is_some() || f.meta.prim_body) && !in_excluded(&f.id.symbol()) {
+            root(&f.id.symbol(), &mut live, &mut work);
         }
     }
     // A root also covers every unit derived from it: a representation
@@ -11117,7 +11274,7 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
     // a member or companion symbol (`name.clo`, `name.app`,
     // `name.object-closure`), and a tail worker (`name#tail`). Missing the
     // `@` variants is what left a demanded unit out of the object.
-    let mut names: Vec<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let mut names: Vec<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
     names.sort_unstable();
     for name in keep {
         let start = names.partition_point(|unit| *unit < name.as_str());
@@ -11135,7 +11292,7 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
         .fns
         .iter()
         .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body)
-        .map(|f| (f.id.0.as_str(), &f.body))
+        .map(|f| (f.id.as_str(), &f.body))
         .collect();
     let mut mentioned: Vec<String> = Vec::new();
     // Every name a live body mentions, units or not: the foreign wrappers
@@ -11155,8 +11312,8 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
             if let Some(methods) = methods_of.get(name.as_str()) {
                 if live_instances.insert(name.clone()) {
                     for m in methods.iter() {
-                        if present.contains(m.0.as_str()) && live.insert(m.0.to_string()) {
-                            work.push(m.0.to_string());
+                        if present.contains(m.as_str()) && live.insert(m.to_string()) {
+                            work.push(m.to_string());
                         }
                     }
                 }
@@ -11168,23 +11325,23 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
     // bodies to follow). Code generation builds some prelude types itself
     // and checks every constructor's payload against what it builds.
     let siblings = |f: &FnDef| {
-        f.repr.data.as_ref().map(|d| (d.clone(), f.id.0[crate::repr::base_unit(&f.id.0).len()..].to_string()))
+        f.repr.data.as_ref().map(|d| (d.clone(), f.id.symbol()[crate::repr::base_unit(&f.id.symbol()).len()..].to_string()))
     };
     let live_types: HashSet<(String, String)> = program
         .fns
         .iter()
-        .filter(|f| f.ctor.is_some() && live.contains(f.id.0.as_str()))
+        .filter(|f| f.ctor.is_some() && live.contains(f.id.as_str()))
         .filter_map(siblings)
         .collect();
     for f in &program.fns {
         if f.ctor.is_some() && siblings(f).is_some_and(|k| live_types.contains(&k)) {
-            live.insert(f.id.0.to_string());
+            live.insert(f.id.to_string());
         }
     }
     let before: usize = program.fns.len();
     let mut removed_nodes = 0;
     program.fns.retain(|f| {
-        let keep = live.contains(f.id.0.as_str());
+        let keep = live.contains(f.id.as_str());
         if !keep {
             removed_nodes += nodes(&f.body);
         }
@@ -11195,7 +11352,7 @@ pub fn prune_excluding(program: &mut Program, keep: &[String], excluded: &HashSe
     program.frame.retain(|unit, _| live.contains(unit));
     if !excluded.is_empty() {
         program.foreigns.retain(|name, plan| plan.export || !in_excluded(name) || reached.contains(name));
-        program.instances.retain(|i| !in_excluded(&i.id.0) || live_instances.contains(i.id.0.as_str()));
+        program.instances.retain(|i| !in_excluded(&i.id.symbol()) || live_instances.contains(i.id.as_str()));
     }
     PruneReport { kept: program.fns.len(), removed: before - program.fns.len(), removed_nodes }
 }
@@ -11233,15 +11390,15 @@ pub fn units_quoted(e: &Core, out: &mut Vec<String>) {
 #[crate::grows_stack]
 fn unit_mentions(e: &Core, out: &mut Vec<String>) {
     match e {
-        Core::Global(g, _) | Core::Ctor(g, _) => out.push(g.0.to_string()),
+        Core::Global(g, _) | Core::Ctor(g, _) => out.push(g.to_string()),
         // The instance whose dictionary this builds (its methods are
         // reached through it, `prune_excluding`).
-        Core::InstDict(g, ..) => out.push(g.0.to_string()),
+        Core::InstDict(g, ..) => out.push(g.to_string()),
         // A string literal is a static block of its representation
         // constructor, and a reuse allocates the constructor it names.
-        Core::ConstString { ctor, .. } | Core::Reuse { ctor, .. } => out.push(ctor.0.to_string()),
+        Core::ConstString { ctor, .. } | Core::Reuse { ctor, .. } => out.push(ctor.to_string()),
         Core::Foreign(name) => out.push(name.clone()),
-        Core::Lam { fn_id, .. } | Core::ClosureIs { fn_id, .. } => out.push(fn_id.0.to_string()),
+        Core::Lam { fn_id, .. } | Core::ClosureIs { fn_id, .. } => out.push(fn_id.to_string()),
         Core::App(h, args) => {
             unit_mentions(h, out);
             for a in args {
@@ -11265,6 +11422,25 @@ fn unit_mentions(e: &Core, out: &mut Vec<String>) {
     }
 }
 
+// Preserve guarded self calls until specialization has had a chance
+// to prove the callbacks cannot yield and erase their abort arms.
+fn expose_trace_loops(program: &mut Program) {
+    for f in &mut program.fns {
+        crate::check::expose_traced_self_calls(&mut f.body, &f.id, f.params.len());
+    }
+}
+
+fn prim_may_yield(prim: &PrimOp) -> bool {
+    use crate::core::EvOp;
+    match prim {
+        // Forcing an effectful computation can abort during acquisition,
+        // before a resource exists to be released.
+        PrimOp::Force => true,
+        PrimOp::Ev { op, .. } => !matches!(op, EvOp::IsYielding | EvOp::TraceSite),
+        _ => false,
+    }
+}
+
 /// Eliminate `evIsYielding` bubble guards around expressions that cannot
 /// yield after specialization (e.g., `SeqResult.bind` / `SeqOption.bind`
 /// specialized to a pure continuation), and restore inlining on functions
@@ -11272,7 +11448,7 @@ fn unit_mentions(e: &Core, out: &mut Vec<String>) {
 fn strip_dead_ev_checks(program: &mut Program, foreign: &[FnDef]) -> bool {
     let mut defined: HashSet<String> = HashSet::new();
     for f in program.fns.iter().chain(foreign.iter()) {
-        defined.insert(f.id.0.to_string());
+        defined.insert(f.id.to_string());
     }
     let mut may_yield: HashSet<String> = HashSet::new();
     let mut edges: Vec<(String, Vec<String>)> = Vec::new();
@@ -11291,9 +11467,9 @@ fn strip_dead_ev_checks(program: &mut Program, foreign: &[FnDef]) -> bool {
         let mut callees = Vec::new();
         collect_yield_info(&f.body, &defined, &mut direct, &mut callees);
         if direct {
-            may_yield.insert(f.id.0.to_string());
+            may_yield.insert(f.id.to_string());
         } else if !callees.is_empty() {
-            edges.push((f.id.0.to_string(), callees));
+            edges.push((f.id.to_string(), callees));
         }
     }
     loop {
@@ -11334,7 +11510,7 @@ fn collect_yield_info(
     callees: &mut Vec<String>,
 ) {
     match e {
-        Core::Prim(PrimOp::Ev { op, .. }) if *op != crate::core::EvOp::IsYielding => {
+        Core::Prim(prim) if prim_may_yield(prim) => {
             *direct = true;
             return;
         }
@@ -11345,13 +11521,13 @@ fn collect_yield_info(
         Core::App(head, args) => {
             match head.as_ref() {
                 Core::Global(g, _) => {
-                    if defined.contains(g.0.as_str()) {
-                        callees.push(g.0.to_string());
+                    if defined.contains(g.as_str()) {
+                        callees.push(g.to_string());
                     } else {
                         *direct = true;
                     }
                 }
-                Core::Prim(PrimOp::Ev { op, .. }) if *op != crate::core::EvOp::IsYielding => {
+                Core::Prim(prim) if prim_may_yield(prim) => {
                     *direct = true;
                 }
                 Core::Prim(_) | Core::Ctor(..) => {}
@@ -11384,13 +11560,13 @@ fn collect_yield_info(
 #[crate::grows_stack]
 fn expr_may_yield(e: &Core, may_yield: &HashSet<String>, defined: &HashSet<String>) -> bool {
     match e {
-        Core::Prim(PrimOp::Ev { op, .. }) if *op != crate::core::EvOp::IsYielding => return true,
+        Core::Prim(prim) if prim_may_yield(prim) => return true,
         Core::EvAllocEntry | Core::Demand(..) | Core::Foreign(_) => return true,
         Core::App(head, args) => {
             let head_yields = match head.as_ref() {
-                Core::Global(g, _) => !defined.contains(g.0.as_str()) || may_yield.contains(g.0.as_str()),
-                Core::Prim(PrimOp::Ev { op, .. }) => *op != crate::core::EvOp::IsYielding,
-                Core::Prim(_) | Core::Ctor(..) => false,
+                Core::Global(g, _) => !defined.contains(g.as_str()) || may_yield.contains(g.as_str()),
+                Core::Prim(prim) => prim_may_yield(prim),
+                Core::Ctor(..) => false,
                 _ => true,
             };
             if head_yields {
@@ -11534,6 +11710,35 @@ mod prim_fold_tests {
         }
     }
 
+    #[test]
+    fn local_escape_destinations() {
+        use Destination::*;
+        let mut tables = empty_tables();
+        tables.ctors.insert("Cell".into(), (0, 1));
+        let id = LocalId(1);
+        let alias = LocalId(2);
+        let through = |body| Core::Let(alias, Class::Obj, Box::new(Core::Var(id)), Box::new(body));
+        let call = |head| Core::App(Box::new(head), vec![Core::Var(alias)]);
+        let invoke = Core::App(Box::new(Core::Var(alias)), vec![Core::Int(3)]);
+        let stored = call(Core::Ctor(GlobalId::new("Cell"), vec![]));
+        let captured = Core::Lam {
+            fn_id: GlobalId::new("worker"),
+            env: vec![Core::Var(alias)].into(),
+            classes: vec![].into(),
+        };
+        let passed = call(Core::Global(GlobalId::new("callee"), vec![]));
+        let prefix = |rhs| Core::Let(LocalId(3), Class::Obj, Box::new(rhs), Box::new(Core::Var(id)));
+        assert!(destination(&prefix(Core::Int(1)), id, &tables) == Return);
+        assert!(destination(&prefix(call(Core::Var(id))), id, &tables) == Unknown);
+        assert!(destination(&through(invoke), id, &tables) == Invoke);
+        assert!(destination(&through(Core::Var(alias)), id, &tables) == Return);
+        assert!(destination(&through(stored), id, &tables) == Store);
+        assert!(destination(&through(captured), id, &tables) == Capture);
+        assert!(destination(&through(passed), id, &tables) == Slot("callee", 0));
+        assert!(destination(&through(call(Core::Var(LocalId(3)))), id, &tables) == Unknown);
+        assert!(destination(&through(call(Core::Var(id))), id, &tables) == Unknown);
+    }
+
     fn run_pass(mut e: Core) -> Core {
         let tables = empty_tables();
         let mut scope = Scope::default();
@@ -11650,13 +11855,13 @@ mod prim_fold_tests {
         assert!(alpha_eq(&run_pass(bad_shift.clone()), &bad_shift));
 
         // Effectful / possibly-trapping operand in mul(call, 0) must NEVER be dropped
-        let call = Core::App(Box::new(Core::Global(GlobalId("side_effect".into()), vec![])), vec![Core::Int(1)]);
+        let call = Core::App(Box::new(Core::Global(GlobalId::new("side_effect"), vec![])), vec![Core::Int(1)]);
         let mul = PrimOp::Arith { ty: Scalar::I64, op: ArithOp::Mul, mode: ArithMode::Wrapping };
         let eff_mul = prim_app(mul, vec![call.clone(), Core::Int(0)]);
         assert!(alpha_eq(&run_pass(eff_mul.clone()), &eff_mul));
 
         // Prim.Machine global folding works, while raw-sdiv-i64 is NEVER folded
-        let g_and = Core::Global(GlobalId("prim/machine.bit-and-i64".into()), vec![]);
+        let g_and = Core::Global(GlobalId::new("prim/machine.bit-and-i64"), vec![]);
         let x = Core::Var(LocalId(0));
         let nested_g = Core::App(
             Box::new(g_and.clone()),
@@ -11671,7 +11876,7 @@ mod prim_fold_tests {
         );
         assert!(alpha_eq(&run_pass(nested_g), &expected_g));
 
-        let g_sdiv = Core::Global(GlobalId("prim/machine.raw-sdiv-i64".into()), vec![]);
+        let g_sdiv = Core::Global(GlobalId::new("prim/machine.raw-sdiv-i64"), vec![]);
         let sdiv_zero = Core::App(Box::new(g_sdiv), vec![Core::Int(10), Core::Int(0)]);
         assert!(alpha_eq(&run_pass(sdiv_zero.clone()), &sdiv_zero));
     }
@@ -11923,30 +12128,46 @@ mod prim_fold_tests {
             &prim_app(ge_i64, vec![Core::Var(a), Core::Var(b)]),
         ));
 
-        // Keep-alive barrier (`sys-held b x = let _ = bytes-len b in x`):
-        // an unused `bytes-len b` must NEVER be dropped or GVN-replaced, even
-        // when dominated by an earlier `bytes-len b`.
+        // Dedicated Perceus FFI keep-alive barrier (`cinch.runtime.keepAlive`):
+        // an unused `keepAlive(buf)` must NEVER be dropped or GVN-replaced,
+        // whereas a dominated unused `bytes-len buf` IS now GVN-folded and
+        // eliminated by `DeadBinder`.
         let buf = LocalId(10);
         let l1 = LocalId(11);
-        let keepalive = LocalId(12);
+        let dead_len = LocalId(12);
+        let keepalive = LocalId(13);
         let blen = PrimOp::Bytes(BytesOp::Len);
+        let ka_op = PrimOp::Managed {
+            op: crate::managed::ManagedOp::KeepAlive,
+            classes: [Class::Obj, Class::Raw],
+        };
         let hold_expr = Core::Let(
             l1,
             Class::TObj,
             Box::new(prim_app(blen, vec![Core::Var(buf)])),
             Box::new(Core::Let(
-                keepalive,
+                dead_len,
                 Class::TObj,
                 Box::new(prim_app(blen, vec![Core::Var(buf)])),
-                Box::new(Core::Var(l1)),
+                Box::new(Core::Let(
+                    keepalive,
+                    Class::Raw,
+                    Box::new(prim_app(ka_op, vec![Core::Var(buf)])),
+                    Box::new(Core::Var(l1)),
+                )),
             )),
         );
         let after_hold = run_pass(hold_expr);
         let hold_text = format!("{after_hold:?}");
         assert_eq!(
             hold_text.matches("Bytes(Len)").count(),
-            2,
-            "unused bytes-len keep-alive barrier must not be dropped or GVN-replaced: {hold_text}"
+            1,
+            "unused dominated bytes-len should be eliminated now that keepAlive is dedicated: {hold_text}"
+        );
+        assert_eq!(
+            hold_text.matches("KeepAlive").count(),
+            1,
+            "unused cinch.runtime.keepAlive barrier must not be dropped or GVN-replaced: {hold_text}"
         );
     }
 
@@ -12442,7 +12663,7 @@ mod int_domain_tests {
         let wrap_cmp = prim_app(gt_u8, vec![prim_app(add_u8, vec![Core::Var(x), Core::Int(1)]), Core::Var(x)]);
         assert!(alpha_eq(&run_pass_with_classes(wrap_cmp.clone(), classes.clone()), &wrap_cmp));
 
-        let call = Core::App(Box::new(Core::Global(GlobalId("side_effect".into()), vec![])), vec![Core::Int(1)]);
+        let call = Core::App(Box::new(Core::Global(GlobalId::new("side_effect"), vec![])), vec![Core::Int(1)]);
         let eff_cmp = prim_app(lt_u64, vec![prim_app(and_u64, vec![call.clone(), Core::Int(0xff)]), Core::Int(256)]);
         assert!(alpha_eq(&run_pass_with_classes(eff_cmp.clone(), classes.clone()), &eff_cmp));
 
@@ -13396,14 +13617,14 @@ mod join_copy_tests {
         let mut program = crate::driver::check_sources(source, "<join-copy-inliner>")
             .expect("actual source matrix checks before optimization");
         for function in &program.fns {
-            validate_targets_in(&function.body, &mut Vec::new(), &mut HashSet::new(), &function.id.0);
+            validate_targets_in(&function.body, &mut Vec::new(), &mut HashSet::new(), &function.id.symbol());
         }
-        let choose = program.fns.iter().find(|function| function.id.0 == "Main.choose")
+        let choose = program.fns.iter().find(|function| function.id.symbol() == "Main.choose")
             .expect("the source matrix definition exists");
         let mut original_targets = HashSet::new();
         validate_targets(&choose.body, &mut Vec::new(), &mut original_targets);
         assert!(!original_targets.is_empty(), "the copied source must contain actual joins");
-        let before = program.fns.iter().find(|function| function.id.0 == "Main.caller")
+        let before = program.fns.iter().find(|function| function.id.symbol() == "Main.caller")
             .expect("the original dynamic caller exists");
         let mut calls = Vec::new();
         units_mentioned(&before.body, &mut calls);
@@ -13416,15 +13637,15 @@ mod join_copy_tests {
         let mut report = SimplifyReport::default();
         simplify(&mut program, &options, &mut report);
         for function in &program.fns {
-            validate_targets_in(&function.body, &mut Vec::new(), &mut HashSet::new(), &function.id.0);
+            validate_targets_in(&function.body, &mut Vec::new(), &mut HashSet::new(), &function.id.symbol());
         }
-        let caller = program.fns.iter().find(|function| function.id.0 == "Main.caller")
+        let caller = program.fns.iter().find(|function| function.id.symbol() == "Main.caller")
             .expect("the dynamic caller remains available");
         let mut remaining_calls = Vec::new();
         units_mentioned(&caller.body, &mut remaining_calls);
         assert!(remaining_calls.iter().any(|name| name == "Main.choose"),
             "existing carry-join admission must retain this scoped callee");
-        let retained = program.fns.iter().find(|function| function.id.0 == "Main.choose")
+        let retained = program.fns.iter().find(|function| function.id.symbol() == "Main.choose")
             .expect("the refused scoped callee remains available");
         let mut targets = HashSet::new();
         validate_targets(&retained.body, &mut Vec::new(), &mut targets);

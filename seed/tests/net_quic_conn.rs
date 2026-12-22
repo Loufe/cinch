@@ -82,10 +82,10 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn net_quic_conn_manifest_and_no_alloc() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
-        ("Net.Quic.Stream", "Net/Quic/Stream.cinch"),
-        ("Net.Quic.Conn", "Net/Quic/Conn.cinch"),
-        ("Net.Quic.Endpoint", "Net/Quic/Endpoint.cinch"),
-        ("Net.Quic.Spec", "Net/Quic/Spec.cinch"),
+        ("net/quic/stream", "net/quic/stream.cinch"),
+        ("net/quic/conn", "net/quic/conn.cinch"),
+        ("net/quic/endpoint", "net/quic/endpoint.cinch"),
+        ("net/quic/spec", "net/quic/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -139,7 +139,7 @@ fn formal_model_m8_quic_machine_verifies_uncapped_zero_violations() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let spec_path = manifest_dir.join("../packages/stdlib/net/quic/spec.cinch");
     let spec_str = spec_path.to_string_lossy().into_owned();
-    let cinch_bin = env!("CARGO_BIN_EXE_cinch");
+    let cinch_bin = common::stage3_cli::stage3_compiler();
 
     // 1. Check via `common::drive_with_profile_opts` with `model_fail_on_capped = true`
     let dir = fresh_dir("m8-spec-check");

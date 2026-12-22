@@ -620,6 +620,7 @@ pub mod platform;
 #[cfg(not(target_os = "unknown"))]
 pub mod pty;
 pub mod rc;
+pub mod finalized;
 pub mod sched;
 pub mod slots;
 mod small;

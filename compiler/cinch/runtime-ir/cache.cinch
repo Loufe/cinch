@@ -12,12 +12,12 @@ import cinch/source-emission (SourceWorker, SourceEmissionTrace)
 import cinch/type/syntax (UType)
 import data/hash-map (HashMap, hash-map-empty)
 
-export LayoutPlan (..), Local (..), MovedLocal, Discard, Borrowed, KnotLocal, GivenLocal, SelfValue, KnownSelf
-export DeferredConstructor, LoopMarker, IsaScope, EvScope, EvFunction, StackCell, KnownWorker
+export BlockShape (..), InlineShape, ExtendedShape, LayoutPlan (..), Local (..), MovedLocal, Discard, Borrowed, KnotLocal, GivenLocal, SelfValue, KnownSelf, DiscardCounted
+export DeferredConstructor, LoopCapture, LoopMarker, IsaScope, EvScope, EvFunction, StackCell, KnownWorker
 export RecursiveWorker (..), TailContext, LocalTail, GlobalTail, ValueTail, UnboxedAccTail, TrmcTail
-export Demand (..), SourceDemand, ConstructorDemand, LambdaDemand, RecursiveDemand, StubDemand, DictionaryDemand
+export Demand (..), SourceDemand, ConstructorDemand, LambdaDemand, RecursiveDemand, StubDemand, ApplyShapeDemand, DictionaryDemand
 export ArrayDemand, MVarDemand, BuiltinDemand, SymbolEquality, MemoWorker
-export ExternalDemand, ExternalLentDemand, ExternalDictDemand, ForeignDemand, ForeignNullFault
+export ExternalDemand, ExternalWordDemand, ExternalDictDemand, ForeignDemand, ForeignNullFault
 export PrimitiveIntrinsicDemand, PrimitiveUseDemand
 export CprDemand, CprWwDemand, CsrDemand, WwDemand, BorrowDemand, BuiltinBorrowDemand
 export EvDemand, EvDispatchDemand, EvCatchDispatchDemand, ArenaHelperDemand, MemcpyDemand, MemsetDemand
@@ -25,25 +25,37 @@ export MethodVersion (..), MethodSlot (..), FunctionHints (..)
 export OwnershipPlan (..), empty-ownership-plan
 export EmittedUnit (..), UnitIrCache (..), empty-unit-ir-cache
 
+-- The extended form retains the complete symbol and declaration. Its
+-- pointer mask can span any number of machine words.
+data BlockShape
+  | InlineShape: Nat -> BlockShape
+  | ExtendedShape: String -> String -> BlockShape
+
 data LayoutPlan = {
-  field0: List (String, List Nat),
+  field0: List (String, List BlockShape),
 
 }
 data Local
   | Local: Nat -> UType -> String -> Local
   | MovedLocal: Nat -> UType -> String -> Local
   | Discard: UType -> String -> Local
+  -- A counted register payload with no field type in a wildcard pattern.
+  | DiscardCounted: String -> Local
   | Borrowed: Nat -> UType -> String -> Local
   | KnotLocal: Nat -> UType -> UType -> String -> Local
   | GivenLocal: String -> UType -> String -> Local
   | SelfValue: String -> Nat -> UType -> String -> Local
   | KnownSelf: String -> String -> List Nat -> List CoreGiven -> Local
   | DeferredConstructor: Nat -> UType -> String -> List UType -> List CoreTerm -> Local
+  | LoopCapture: String -> String -> String -> Local
   | LoopMarker: Local
   | IsaScope: Nat -> Bool -> Local
   | EvScope: String -> Local
   | EvFunction: String -> List (UType, String) -> Local
   | StackCell: Nat -> UType -> String -> Local
+  | TracePrompt
+  | CauseScope
+  | UsingCleanup: UType -> String -> UType -> String -> String -> Local
   | KnownWorker: Nat -> String -> List (UType, String) -> List UType -> UType -> Local
 
 data RecursiveWorker = {
@@ -59,7 +71,7 @@ data TailContext
   | GlobalTail: Nat -> Nat -> Option (String, String) -> List Bool -> TailContext
   | ValueTail: String -> List Nat -> List UType -> String -> Option (String, Nat, Nat) -> TailContext
   | UnboxedAccTail: String -> List Nat -> Nat -> Nat -> String -> Nat -> Nat -> Option (String, String) -> TailContext
-  | TrmcTail: String -> List Nat -> Nat -> Option (String, String) -> List Bool -> String -> String -> Option (String, Bool, Nat, Nat, List (Option Nat, UType, String)) -> TailContext
+  | TrmcTail: String -> List Nat -> Nat -> Option (String, String) -> List Bool -> String -> String -> Option (String, Bool, Nat, BlockShape, List (Option Nat, UType, String)) -> TailContext
 
 data Demand
   | SourceDemand: Demand -> SourceWorker -> Demand
@@ -68,6 +80,7 @@ data Demand
   | LambdaDemand: String -> List (Nat, Nat) -> List (Nat, Nat) -> List Local -> List CorePattern -> CoreTerm -> Demand
   | RecursiveDemand: RecursiveWorker -> List RecursiveWorker -> List (Nat, Nat) -> List (Nat, Nat) -> List Local -> Demand
   | StubDemand: String -> List Nat -> Nat -> Demand
+  | ApplyShapeDemand: String -> List Nat -> Nat -> Demand
   | DictionaryDemand: String -> List Nat -> Demand
   | ArrayDemand: String -> List Nat -> Demand
   | MVarDemand: String -> List Nat -> Demand
@@ -75,7 +88,7 @@ data Demand
   | SymbolEquality: Demand
   | MemoWorker: Demand
   | ExternalDemand: RuntimeUnit -> Demand
-  | ExternalLentDemand: RuntimeUnit -> Demand
+  | ExternalWordDemand: String -> Nat -> Demand
   | ExternalDictDemand: RuntimeUnit -> Demand
   | ForeignDemand: ForeignPlan -> Demand
   | ForeignNullFault: Demand
@@ -128,11 +141,11 @@ empty-ownership-plan = OwnershipPlan hash-map-empty hash-map-empty hash-map-empt
 data EmittedUnit = {
   key: String,
   g: String,
-  s: List (Nat, String),
+  s: List (String, String),
   c: String,
   m: Nat,
   e: List Diagnostic,
-  l: List (String, List Nat),
+  l: List (String, List BlockShape),
   p: List Demand,
   v: List MethodVersion,
   d: Bool,

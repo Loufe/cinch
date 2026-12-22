@@ -110,7 +110,7 @@ fn assert_headerless_documented(name: &str, source: &str) {
         source.trim_start().starts_with("-- |"),
         "{name}: missing leading `-- |` module documentation block"
     );
-    let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+    let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
     assert!(parsed.diagnostics.is_empty(), "{name}: {:?}", parsed.diagnostics);
     let raw_lines: Vec<&str> = source.lines().collect();
     for declaration in &parsed.declarations {

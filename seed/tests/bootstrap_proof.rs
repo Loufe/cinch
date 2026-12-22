@@ -200,8 +200,8 @@ fn arithmetic_search_requires_independently_rechecked_evidence() {
     ));
     let disjunction = format!(r#"["or",["lt",{x},["int",0]],["gt",{x},["int",0]]]"#);
     let goal = format!(r#"["ne",{x},["int",0]]"#);
-    let left = r#"["farkas",[[1,["case",0,0]],[1,["goal",1]]]]"#;
-    let right = r#"["farkas",[[1,["case",0,0]],[1,["goal",0]]]]"#;
+    let left = r#"["farkas",[[1,["case",0,0]],[1,["goal",0]]]]"#;
+    let right = r#"["farkas",[[1,["case",0,0]],[1,["goal",1]]]]"#;
     packets.push((
         "both split contexts",
         packet(

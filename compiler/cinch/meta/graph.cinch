@@ -1,0 +1,108 @@
+-- | cinch/meta/graph: renders relational meta rule dependency graphs, strata,
+-- and table populations in text, Graphviz DOT, and JSON formats.
+
+import algebra/semigroup ((<>))
+import cinch/ast (DMeta, Decl, MetaLint, MetaRule, Module, Program, module-decls)
+import cinch/document (Json, JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
+import cinch/meta/types (MetaTableStore, table-rows)
+import data/hash-map (hash-map-keys)
+import data/list (List, map, reverse)
+import data/nat (nat-to-int)
+import data/option (Option, None, Some)
+import data/string (string-from-bytes)
+import text/scan (string-join)
+import text/show (nat-to-string)
+
+export MetaGraphFormat (..), render-meta-graph
+
+data MetaGraphFormat
+  | GraphText: MetaGraphFormat
+  | GraphDot: MetaGraphFormat
+  | GraphJson: MetaGraphFormat
+  | GraphStrata: MetaGraphFormat
+
+data RuleNode = {
+  rn-module: String,
+  rn-name: String,
+  rn-step: String,
+}
+
+mod-name: Module -> String
+mod-name m = m.name
+
+collect-rules: List Module -> List RuleNode -> List RuleNode
+collect-rules mods acc = case mods of
+  [] -> reverse acc
+  m : rest -> collect-rules rest (collect-decl-rules (mod-name m) (module-decls m) acc)
+
+collect-decl-rules: String -> List Decl -> List RuleNode -> List RuleNode
+collect-decl-rules mname decls acc = case decls of
+  [] -> acc
+  d : rest -> case d of
+    DMeta _ (MetaRule _ _ rname _ _) ->
+      collect-decl-rules mname rest (RuleNode mname rname "rule" : acc)
+    DMeta _ (MetaLint _ _ lname _ _) ->
+      collect-decl-rules mname rest (RuleNode mname lname "lint" : acc)
+    _ -> collect-decl-rules mname rest acc
+
+list-len-local: forall a. List a -> Nat
+list-len-local xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + list-len-local rest
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+jobj-of: List (String, Json) -> Json
+jobj-of xs = case xs of
+  [] -> JObjEnd
+  (k, v) : rest -> JObj k v (jobj-of rest)
+
+render-dot: Program -> List RuleNode -> String
+render-dot prog rules =
+  let header = "digraph MetaGraph {\n  rankdir=LR;\n"
+      mod-lines = map (\m -> "  \"" <> mod-name m <> "\" [shape=box];\n") prog.modules
+      rule-lines = map (\r -> "  \"" <> r.rn-module <> "." <> r.rn-name <> "\" [label=\"" <> r.rn-step <> ": " <> r.rn-name <> "\"];\n  \"" <> r.rn-module <> "\" -> \"" <> r.rn-module <> "." <> r.rn-name <> "\";\n") rules
+  in header <> string-join "" mod-lines <> string-join "" rule-lines <> "}\n"
+
+render-json: Program -> MetaTableStore -> List RuleNode -> String
+render-json prog store rules =
+  let sccs = jarr-of (map (\m -> jarr-of [JStr (mod-name m)]) prog.modules)
+      edges = jarr-of (map (\r -> jobj-of
+        [ ("kind", JStr "meta_rule")
+        , ("rule", JStr (r.rn-module <> "." <> r.rn-name))
+        , ("step", JStr r.rn-step)
+        , ("from", JStr r.rn-module)
+        , ("to", JStr r.rn-module)
+        ]) rules)
+      tnames = hash-map-keys store.store-map
+      tables = jobj-of (map (\tn -> (tn, JNum (nat-to-int (list-len-local (table-rows tn store))))) tnames)
+      doc = jobj-of [("sccs", sccs), ("edges", edges), ("tables", tables)]
+  in case string-from-bytes (ordered-json-bytes doc) of
+    Some s -> s
+    None -> "{}"
+
+render-text: MetaGraphFormat -> Program -> MetaTableStore -> List RuleNode -> String
+render-text fmt prog store rules =
+  let mod-header = "Module SCCs (" <> nat-to-string (list-len-local prog.modules) <> "):"
+      mod-lines = map (\m -> "  " <> mod-name m) prog.modules
+      strata-lines = case fmt of
+        GraphStrata ->
+          "Meta Strata & Rule Edges:"
+            : map (\r -> "  [" <> r.rn-step <> "] " <> r.rn-module <> "." <> r.rn-name) rules
+        _ -> []
+      tnames = hash-map-keys store.store-map
+      tbl-header = "Populated Meta Tables (" <> nat-to-string (list-len-local tnames) <> "):"
+      tbl-lines = map (\tn -> "  " <> tn <> ": " <> nat-to-string (list-len-local (table-rows tn store)) <> " rows") tnames
+  in string-join "\n" ((mod-header : mod-lines) <> strata-lines <> (tbl-header : tbl-lines))
+
+render-meta-graph: MetaGraphFormat -> Program -> MetaTableStore -> String
+render-meta-graph fmt prog store =
+  let rules = collect-rules prog.modules []
+  in case fmt of
+    GraphDot -> render-dot prog rules
+    GraphJson -> render-json prog store rules
+    GraphText -> render-text fmt prog store rules
+    GraphStrata -> render-text fmt prog store rules

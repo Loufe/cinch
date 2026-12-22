@@ -9,6 +9,7 @@
 --   4. `walk-loan-seq` passes `cont-stack: List (List LoanNode)` (`O(1)` cons push,
 --      zero continuation list copying) and skips loan filtering when `loans == []`.
 
+import cinch/nominal (GlobalSymbol)
 import cinch/type/syntax (KRegion, KType, Quant, UApp, UBound, UCon, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URigid, UType, UUsageArrow, UsageAffine, UsageOne, quants-list)
 import cinch/type/subst (borrow-type-parts, kind-equal)
 import cinch/type (Scheme, lazy-parts, scheme-body, scheme-params, scheme-requirements, substitute-bound, thunk-parts)
@@ -281,7 +282,7 @@ collect-term-metas: TypingContext -> CoreTerm -> MetaMap -> MetaMap
 collect-term-metas context term acc = case term of
   CLet _ _ lid lname sc rhs body ->
     let ty = scheme-body sc
-        m = LocalMeta lid lname (context-type-is-restricted context ty) (collect-utype-regions ty [])
+        m = LocalMeta lid lname (string-starts-with "#using:" lname || context-type-is-restricted context ty) (collect-utype-regions ty [])
     in collect-term-metas context body (collect-term-metas context rhs (insert-meta m acc))
   CLambda _ _ pat body ->
     collect-term-metas context body (pattern-bind-metas context False pat acc)
@@ -389,8 +390,8 @@ callee-diverges context head n-args ret-ty =
   else if n-args == 0 then False
   else
     let name-opt = case head of
-          CUse _ _ n _ _ -> Some n
-          CQualifiedUse _ _ n _ _ _ -> Some n
+          CUse _ _ (GlobalSymbol n) _ _ -> Some n
+          CQualifiedUse _ _ (GlobalSymbol n) _ _ _ -> Some n
           _ -> None
     in case name-opt of
       None -> False
@@ -612,6 +613,8 @@ extract-term-loans-acc context metas term rev-acc = case extract-record-field-pl
       case extract-term-loans-acc context metas tok rev-acc of
         Err e -> Err e
         Ok acc1 -> extract-oneshot-callback-acc context True metas cb acc1
+    CPrimitive _ _ "using-unwind" (CArgument _ body (CArgument _ _ (CArgument _ _ (CArgumentsEnd _)))) ->
+      extract-term-loans-acc context metas body rev-acc
     CPrimitive sp pty op args ->
       if elem op ["auto-borrow-ref", "auto-borrow-mut", "auto-borrow-mut-esc"] then
         (case args of

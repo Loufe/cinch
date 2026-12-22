@@ -77,7 +77,7 @@ fn utf8_text_matches_804_independent_observations_without_sdk() {
     let groups: Vec<_> = source
         .lines()
         .filter_map(|line| {
-            let name = line.strip_prefix("  ")?.strip_suffix(" :: Unit -> Bool")?;
+            let name = line.strip_suffix(": Unit -> Bool")?;
             (name.starts_with("rows-") || name.starts_with("long-")).then_some(name)
         })
         .collect();
@@ -97,12 +97,12 @@ fn utf8_text_matches_804_independent_observations_without_sdk() {
 fn utf8_text_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/text/utf8.cinch");
     let name = "text/utf8";
-    let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+    let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     assert_eq!(declarations.len(), 6);
     for declaration in declarations {
         let doc = declaration

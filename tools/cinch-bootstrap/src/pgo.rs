@@ -10,7 +10,9 @@ use crate::json::{self, Json};
 use crate::sha256;
 use crate::sys;
 
-pub const SCHEMA: i64 = 2;
+// Private LLVM function names now use the logical source_filename.
+// A path-qualified profile would silently miss them on a new build.
+pub const SCHEMA: i64 = 3;
 pub const TOOLKIT: &[&str] = &[
     "text/lex",
     "text/scan",
@@ -40,9 +42,10 @@ pub fn file_digest(path: &Path) -> Result<String, String> {
 pub fn workload_source(root: &Path) -> Result<(Vec<u8>, String), String> {
     let mut manifest = String::from("# cinch-pgo-paths\n");
     let mut identity = String::from("# cinch-pgo-paths\n");
+    let library = crate::bootstrap::base_library_root(root);
     for &name in TOOLKIT {
         let relative = format!("packages/stdlib/{name}.cinch");
-        let p = root.join(&relative);
+        let p = library.join(format!("{name}.cinch"));
         let digest = file_digest(&p)?;
         manifest.push_str(&format!("{}\t{digest}\n", p.display()));
         identity.push_str(&format!("{relative}\t{digest}\n"));
@@ -217,8 +220,8 @@ pub fn train_measured(
         let _ = fs::remove_dir_all(&raw);
     }
     fs::create_dir_all(&raw).map_err(|e| format!("create {}: {e}", raw.display()))?;
-    let diagnostics = work.join("workload.diagnostics");
-    let _ = fs::remove_file(&diagnostics);
+    let output = work.join("workload.out");
+    let diagnostics = work.join("workload.out.diagnostics");
 
     let mut process_env = env.clone();
     process_env.insert(
@@ -238,43 +241,40 @@ pub fn train_measured(
     };
 
     let mut train_usage = sys::ProcUsage::default();
-    let mut last_code = 0i32;
+    let mut failure = None;
+    let mut code = 0;
     let mut combined = Vec::new();
     for target in &targets {
         let _ = fs::remove_file(&diagnostics);
+        let _ = fs::remove_file(&output);
         let mut cmd = Command::new(compiler);
         cmd.args([
             "--check",
             "--interfaces",
             &package.to_string_lossy(),
             &target.to_string_lossy(),
-            &diagnostics.to_string_lossy(),
+            &output.to_string_lossy(),
         ])
         .current_dir(work)
         .env_clear()
         .envs(&process_env);
-        let (usage, mut out_buf, err_buf) = sys::run_command_output_measured(&mut cmd)
+        let (usage, out_buf, err_buf) = sys::run_command_output_measured(&mut cmd)
             .map_err(|e| format!("run trainer {}: {e}", compiler.display()))?;
         train_usage.wall_ms = train_usage.wall_ms.saturating_add(usage.wall_ms);
         train_usage.user_cpu_ms = train_usage.user_cpu_ms.saturating_add(usage.user_cpu_ms);
         train_usage.sys_cpu_ms = train_usage.sys_cpu_ms.saturating_add(usage.sys_cpu_ms);
         train_usage.max_rss_bytes = train_usage.max_rss_bytes.max(usage.max_rss_bytes);
-        last_code = usage.exit_code;
         combined.extend_from_slice(&out_buf);
         combined.extend_from_slice(&err_buf);
-        out_buf.clear();
-        if last_code != 0 {
+        code = usage.exit_code;
+        let report = fs::read_to_string(&diagnostics).unwrap_or_default();
+        if code != 0 || !report.trim().is_empty() {
+            combined.extend_from_slice(report.as_bytes());
+            failure = Some(target);
             break;
-        }
-        if diagnostics.is_file() && fs::metadata(&diagnostics).map(|m| m.len() > 0).unwrap_or(false) {
-            return Err(format!(
-                "the training workload produced diagnostics: {}",
-                diagnostics.display()
-            ));
         }
     }
     let seconds = train_usage.wall_ms as f64 / 1000.0;
-    let code = last_code;
     let output_text = String::from_utf8_lossy(&combined);
 
     if let Some(parent) = log.parent() {
@@ -286,15 +286,14 @@ pub fn train_measured(
             let _ = writeln!(stream, "{output_text}");
         }
     }
-    if code != 0 {
+    if let Some(target) = failure {
+        // Keep the full log and include the failing module and its diagnostics
+        // in CI even when the sandbox discards the build directory.
         let trimmed = output_text.trim();
-        let tail = if trimmed.len() > 2000 {
-            &trimmed[trimmed.len() - 2000..]
-        } else {
-            trimmed
-        };
+        let start = trimmed.char_indices().rev().nth(1999).map_or(0, |(i, _)| i);
         return Err(format!(
-            "the instrumented compiler failed the training workload (exit {code}): {tail}"
+            "the instrumented compiler failed the training workload {} (exit {code}): {}",
+            target.display(), &trimmed[start..]
         ));
     }
     let mut raws: Vec<PathBuf> = fs::read_dir(&raw)

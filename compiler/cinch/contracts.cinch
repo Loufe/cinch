@@ -6,15 +6,15 @@ import cinch/ast
 import cinch/ast/codec (portable-default-clauses, portable-law-syntax)
 import cinch/builtin (builtin-syntax-metadata)
 import cinch/export-type (export-global)
-import cinch/native-mutation (native-expansion, native-expansion-partition, native-proof-expansion-partition, native-root-requested)
+import cinch/native-mutation (NativePool, native-expansion, native-expansion-partition, native-proof-expansion-partition, native-root-requested)
 import cinch/load
 import cinch/parse/type (parse-scheme)
-import cinch/nominal (global-stage-str-nat, global-stage-str-append, global-stage-nat-str, global-stage-str-len, interface-global, resolved-text, qualify-resolved, encode-identity, global-data-core-cons, global-data-core-nil, global-data-fromlist-fromlist, global-data-fromlist-fromlist-from-list)
+import cinch/nominal (global-stage-str-nat, global-stage-str-append, global-stage-nat-str, global-stage-str-len, interface-global, resolved-text, qualify-resolved, object-global, global-data-core-cons, global-data-core-nil, global-data-fromlist-fromlist, global-data-fromlist-fromlist-from-list, global-data-core-ok, global-data-core-err)
 import cinch/nominal (global-stage-name-operation, global-stage-name-to-sym-operation, global-stage-rename-operation, global-stage-reify-type-operation, global-stage-parse-declarations-operation, global-stage-append-declarations-operation, global-stage-empty-declarations-operation)
 import cinch/report (Diagnostic)
 
-import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (filter, sort-by, elem, foldr, map, any, concat-map, filter-map, list-length)
+import data/hash-map (HashMap, hash-map-keys, hash-map-empty, hash-map-insert, hash-map-lookup)
+import data/list (sort-by, elem, foldr, map, any, concat-map, filter-map, list-length, filter)
 import data/nat (nat-from-int)
 import cinch/document
 import text/lex/token (Span)
@@ -25,8 +25,8 @@ export interface-headers, interface-fixity-header, interface-fixity-headers, int
 export overload-candidates, overload-references, sequencing-providers, materialize-externals, reference-index, reference-index-from, referenced, declaration-references, param-references, type-references, expr-references, imported-class-references, kernel-references
 export ImportedClasses (..), imported-classes, imported-class-row
 export prepare-imported-class-methods, imported-class-methods
-export PreparedExternals (..), prepare-externals, prepared-externals-all, select-externals, has-native-proof-roots
-export materialize-native-instances, materialize-native-instance-extension, materialize-native-proof-extension, restore-external
+export PreparedExternals (..), prepare-externals, extend-externals, prepared-externals-all, select-externals, has-native-proof-roots
+export materialize-native-instances, materialize-native-extension, restore-external
 
 zero: Span
 zero = Span 0 0 1 1
@@ -34,7 +34,7 @@ zero = Span 0 0 1 1
 public-global: LoadedInterface -> String -> String
 public-global i name = case loaded-identities i name of
   [identity] -> interface-global identity
-  other -> pack ('o' : '.' : encode-identity (unpack (i.name)) ('.' : (encode-identity (unpack name) [])))
+  other -> object-global (i.name) name
 
 entry-decl: LoadedInterface -> (String, String, String) -> Decl
 entry-decl i triple = case triple of
@@ -166,25 +166,31 @@ data PreparedExternals = {
   field0: List Decl,
   field1: List (Nat, Decl),
   field2: HashMap String (List (Nat, Decl)),
-  field3: Nat,
-
+  next-position: Nat,
 }
 prepare-externals: List Decl -> PreparedExternals
-prepare-externals declarations = index-externals declarations declarations 0 [] hash-map-empty
+prepare-externals declarations = extend-externals (PreparedExternals [] [] hash-map-empty 0) declarations
 
-index-externals: List Decl -> List Decl -> Nat -> List (Nat, Decl) -> HashMap String (List (Nat, Decl)) -> PreparedExternals
-index-externals original declarations position kept index = case declarations of
-  [] -> PreparedExternals original (reverse kept) index (position / 4)
+extend-externals: PreparedExternals -> List Decl -> PreparedExternals
+extend-externals prior additions = case additions of
+  [] -> prior
+  _ -> case prior of
+    PreparedExternals original kept index position ->
+      index-externals (original <> additions) kept additions position [] index
+
+index-externals: List Decl -> List (Nat, Decl) -> List Decl -> Nat -> List (Nat, Decl) -> HashMap String (List (Nat, Decl)) -> PreparedExternals
+index-externals original prefix declarations position kept index = case declarations of
+  [] -> PreparedExternals original (prefix <> reverse kept) index position
   declaration : rest -> case declaration of
     -- An operation can be the sole reference to its declaring effect.
     -- Keep candidate slot tables until materialization sees the full
     -- reference index. Retain each table at its original position once.
     DExternal _ _ "type" _ metadata | (case field "kind" metadata of JStr "effect" -> True; _ -> False) ->
-      index-externals original rest (position + 1) ((position, declaration) : kept) index
+      index-externals original prefix rest (position + 1) ((position, declaration) : kept) index
     DExternal sp name category syntax metadata ->
       let earlier = (case hash-map-lookup name index of Some prior -> prior; None -> []) in
-      index-externals original rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
-    other -> index-externals original rest (position + 1) ((position, declaration) : kept) index
+      index-externals original prefix rest (position + 1) kept (hash-map-insert name ((position, declaration) : earlier) index)
+    other -> index-externals original prefix rest (position + 1) ((position, declaration) : kept) index
 
 prepared-externals-all: PreparedExternals -> List Decl
 prepared-externals-all (PreparedExternals original _ _ _) = original
@@ -192,33 +198,28 @@ prepared-externals-all (PreparedExternals original _ _ _) = original
 has-native-proof-roots: List Decl -> Bool
 has-native-proof-roots = any (\d -> case d of DSource _ "#native-proof-roots" _ -> True; _ -> False)
 
-select-externals: List (List String) -> PreparedExternals -> List Decl
-select-externals used (PreparedExternals original kept index budget) =
-  if native-request-groups used original then original else
-    case collect-externals [] used budget index hash-map-empty [] of
+-- The resolution index already contains every distinct reference. Probe
+-- once per name, including native roots absent from the external index.
+-- Restore source order before merging so hash iteration cannot break ties.
+select-externals: HashMap String Bool -> PreparedExternals -> List Decl
+select-externals refs (PreparedExternals original kept index _) =
+  if native-root-requested (\name -> referenced name refs) original then original else
+    case foldr (collect-external index) (Some []) (hash-map-keys refs) of
       None -> original
       Some reached -> merge-external-positions kept (sort-by compare-external-position reached)
-native-request-groups: List (List String) -> List Decl -> Bool
-native-request-groups groups original = any (\names -> native-root-requested (\name -> elem name names) original || native-interface-mentioned names) groups
-native-interface-mentioned: List String -> Bool
-native-interface-mentioned names = any (\name -> case export-global name of
-  Ok identity -> elem identity ["effect/test/mutate.MutateCtx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
-  Err _ -> False) names
 
--- A source with a large reference list is cheaper to handle by scanning
--- the already ordered declarations. Stop probing at a fraction of that cost.
-#[diverges]
-collect-externals: List String -> List (List String) -> Nat -> HashMap String (List (Nat, Decl)) -> HashMap String Bool -> List (Nat, Decl) -> Option (List (Nat, Decl))
-collect-externals requests pending budget index seen found = case requests of
-  [] -> case pending of
-    [] -> Some found
-    next : groups -> collect-externals next groups budget index seen found
-  name : rest -> if budget == 0 then None else
-    let remaining = saturating-sub budget 1 in
-    if referenced name seen then collect-externals rest pending remaining index seen found else
-      (case hash-map-lookup name index of
-        None -> collect-externals rest pending remaining index seen found
-        Some declarations -> collect-externals rest pending remaining index (hash-map-insert name True seen) (declarations <> found))
+collect-external: HashMap String (List (Nat, Decl)) -> String -> Option (List (Nat, Decl)) -> Option (List (Nat, Decl))
+collect-external index name found = case found of
+  None -> None
+  Some reached -> if native-interface-mentioned name then None else
+    case hash-map-lookup name index of
+      None -> found
+      Some declarations -> Some (declarations <> reached)
+
+native-interface-mentioned: String -> Bool
+native-interface-mentioned name = case export-global name of
+  Ok identity -> elem identity ["effect/test/mutate.MutateCtx", "effect/test/mutate.CoreExpr", "effect/test/mutate.Mutant", "effect/test/mutate.core-value", "effect/test/property.Sample"]
+  Err _ -> False
 
 #[diverges]
 merge-external-positions: List (Nat, Decl) -> List (Nat, Decl) -> List Decl
@@ -271,20 +272,20 @@ materialize-externals refs ds seen =
   -- Otherwise admit only supported requests and their defining dependencies.
   let used = \name -> referenced name references in
   let expansion = case specialization-roots ds of
-        [] -> native-expansion used declaration-reference ds []
-        _ | native-root-requested used ds -> native-expansion used declaration-reference ds []
+        [] -> native-expansion used declaration-reference ds
+        _ | native-root-requested used ds -> native-expansion used declaration-reference ds
         roots ->
           let external = external-values ds hash-map-empty
               needed = \d -> filter (\name -> not (referenced name external) || elem name roots) (declaration-reference d)
-          in case native-proof-expansion-partition (\d -> d) used needed ds roots of
+          in case native-proof-expansion-partition ds used needed ds roots of
             Err errors -> Err errors
-            Ok (added, kept, _, dependencies, changed) -> Ok (added <> kept, declaration-references added <> dependencies, changed)
+            Ok (added, kept, _, dependencies, changed, _) -> Ok (added <> kept, declaration-references added <> dependencies, changed, False)
   in case expansion of
   Err errors -> (ds, errors)
-  Ok (expanded, dependencies, changed) ->
+  Ok (expanded, dependencies, changed, requested) ->
     let (extra-sigs, sig-errs) = if changed then synthesize-missing-native-sigs expanded else ([], []) in
     let needed = reference-index-from (declaration-references extra-sigs <> dependencies) references
-        native = native-root-requested (\name -> referenced name references) ds || has-native-proof-roots ds
+        native = requested || has-native-proof-roots ds
     in case materialize-externals-from-mode native needed (seen-index seen) (extra-sigs <> expanded) of
       (materialized, errs) -> (materialized, sig-errs <> errs)
 -- Preserve actual unselected contracts for later exact dictionary demand.
@@ -300,8 +301,8 @@ restore-external declaration = case declaration of
     other -> declaration
   other -> other
 materialize-native-instances: List String -> List Decl -> (List Decl, Bool, List Diagnostic)
-materialize-native-instances identities ds = case materialize-native-instance-extension identities ds of
-  (materialized, extension, retired, changed, errors) -> (materialized, changed, errors)
+materialize-native-instances identities ds = case materialize-native-extension True identities ds of
+  (materialized, extension, retired, changed, errors, pool) -> (materialized, changed, errors)
 -- Schema-2 `native_module` tables (emitted by the Rust seed) omit top-level
 -- `DSig` rows from `declarations` and record each function's checked scheme in
 -- `native_module.bindings` (materialized as `DExternal _ name "native-contract"`).
@@ -339,32 +340,26 @@ synthesize-missing-native-sigs added =
       contracts = native-contract-index added hash-map-empty
   in synthesize-missing-native-sigs-loop sigs contracts added
 
-materialize-native-instance-extension: List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic)
-materialize-native-instance-extension identities ds =
+materialize-native-extension: Bool -> List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic, Option NativePool)
+materialize-native-extension mutation identities ds =
   let viewed = map restore-external ds
       base-refs = reference-index (declaration-references viewed <> imported-class-references viewed)
       references = reference-index-from (core-value-abi-references base-refs) base-refs
-  in case native-expansion-partition restore-external (\name -> referenced name references) declaration-reference ds identities of
-    Err errors -> (ds, [], [], False, errors)
-    Ok (added, retained, retired, dependencies, changed) -> if not changed then (ds, [], [], False, []) else
+      used = \name -> referenced name references
+      partition = if mutation then native-expansion-partition viewed used declaration-reference ds identities
+                  else native-proof-expansion-partition viewed used declaration-reference ds identities
+  in case partition of
+    Err errors -> (ds, [], [], False, errors, None)
+    Ok (added, retained, retired, dependencies, changed, pool) -> if not changed then (ds, [], [], False, [], None) else
       let (extra-sigs, sig-errs) = synthesize-missing-native-sigs added in
       let full-added = extra-sigs <> added
           all-deps = declaration-references extra-sigs <> dependencies
       in case materialize-external-origins True (reference-index-from all-deps references) hash-map-empty (list-length full-added) (full-added <> retained) of
-        (materialized, extension, errors) -> (materialized, extension, retired, True, sig-errs <> errors)
-materialize-native-proof-extension: List String -> List Decl -> (List Decl, List Decl, List Decl, Bool, List Diagnostic)
-materialize-native-proof-extension identities ds =
-  let viewed = map restore-external ds
-      base-refs = reference-index (declaration-references viewed <> imported-class-references viewed)
-      references = reference-index-from (core-value-abi-references base-refs) base-refs
-  in case native-proof-expansion-partition restore-external (\name -> referenced name references) declaration-reference ds identities of
-    Err errors -> (ds, [], [], False, errors)
-    Ok (added, retained, retired, dependencies, changed) -> if not changed then (ds, [], [], False, []) else
-      let (extra-sigs, sig-errs) = synthesize-missing-native-sigs added in
-      let full-added = extra-sigs <> added
-          all-deps = declaration-references extra-sigs <> dependencies
-      in case materialize-external-origins True (reference-index-from all-deps references) hash-map-empty (list-length full-added) (full-added <> retained) of
-        (materialized, extension, errors) -> (materialized, extension, retired, True, sig-errs <> errors)
+        -- Retention preserves every DInterface in order. Only an extension
+        -- introducing another interface can change the defining pool.
+        (materialized, extension, errors) ->
+          let prepared = if any (\d -> case d of DInterface _ _ _ _ -> True; other -> False) extension then None else pool
+          in (materialized, extension, retired, True, sig-errs <> errors, prepared)
 materialize-externals-from: HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
 materialize-externals-from references seen ds = materialize-externals-from-mode False references seen ds
 materialize-externals-from-mode: Bool -> HashMap String Bool -> HashMap String (List String) -> List Decl -> (List Decl, List Diagnostic)
@@ -582,6 +577,7 @@ expr-references e = case e of
     other -> "data/enum.enum-from-then-to")) : (expr-references args))
   EList s args -> [global-data-core-nil, global-data-core-cons, global-data-fromlist-fromlist-from-list] <> expr-references args
   ESupplied s f a -> expr-references f <> expr-references a
+  EApp s (EApp _ (EVar _ "#try-catch") body) arms -> [interface-global "effect/throw.try-result", interface-global "effect/throw.Trace", interface-global "effect/throw.caught-cause", global-data-core-ok, global-data-core-err] <> expr-references body <> expr-references arms
   EApp s f a -> expr-references f <> expr-references a
   EBin s op a b -> expr-references a <> expr-references b
   ENeg s (ELitInt at text) -> []
@@ -604,6 +600,7 @@ expr-references e = case e of
   EWithRepr s ty inst body -> inst : (type-references ty <> expr-references body)
   EDoLet s simple bindings -> expr-references bindings
   EDo s statements -> sequencing-references sequencing-providers <> expr-references statements
+  EBind s "#meta" rhs -> interface-global "effect/throw.metadata-segment" : expr-references rhs
   EBind s name rhs -> expr-references rhs
   EHandle s body handled-by -> expr-references body <> expr-references handled-by
   EHandler s label clauses -> type-references label <> expr-references clauses
@@ -821,6 +818,7 @@ declaration-reference d = case d of
   DData s name params ctors -> param-references params <> ctor-references ctors
   DTypeFamily s name params rk closed eqs -> param-references params <> (case rk of None -> []; Some k -> type-references k) <> type-family-eq-references eqs
   DTypeInstance s fam args rhs -> fam : (type-references args <> type-references rhs)
+  DExtend s owner ctors -> owner : ctor-references ctors
   DDataFamily s name params -> param-references params
   DDataInstance s fam args ctors -> fam : (type-references args <> ctor-references ctors)
   DRecord s name params fields -> param-references params <> ctor-references fields

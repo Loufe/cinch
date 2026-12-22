@@ -110,7 +110,7 @@ impl Checker {
 
     fn compute_unpack_plans(&mut self) -> Result<()> {
         for (record, requested) in self.unpack_requests.clone() {
-            let (module, name) = record.0.rsplit_once('.').expect("qualified constructor");
+            let (module, name) = record.parts().expect("qualified constructor");
             let info = &self.qualified[&(module.to_string(), name.to_string())];
             let ValueKind::Ctor { field_binders, field_tys, field_erased, .. } = &info.kind else { unreachable!() };
             let mut fields = Vec::new();
@@ -245,7 +245,7 @@ impl UnpackedRecord {
     }
 
     fn storage_unit(id: &GlobalId) -> GlobalId {
-        GlobalId(format!("{}$unpacked", id.0).into())
+        GlobalId::from_interned(format!("{}$unpacked", id.symbol()).into())
     }
 
     fn units(&self, id: GlobalId, params: Vec<Class>, ck: &Checker) -> (FnDef, FnDef) {
@@ -299,7 +299,7 @@ impl UnpackedRecord {
             repr: crate::core::UnitRepr {
                 params: classes.clone(),
                 fields: classes,
-                data: Some(id.0.to_string()),
+                data: Some(id.to_string()),
                 result: Some(Class::Obj),
                 ..Default::default()
             },

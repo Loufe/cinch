@@ -2,12 +2,13 @@
 -- The regular specializer requires monomorphic definitions. A structural
 -- Nonempty witness has no callable methods, so when it is only forwarded
 -- to identical recursive calls the closed worker can omit it entirely.
+import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
 import cinch/core/syntax (CProved, CRefine, CForget, CCast, CDischarge, CArgument, CPrimitive, CRequire, CLet, CIf, CPVar, CPConstructor, CGuard, CorePattern, core-type, CAlternative, CAlternativesEnd, CApply, CApplyEff, CCase, CEGiven, CENonempty, CInt, CLocal, CQualifiedUse, CUse, CoreEvidence, CoreTerm)
 import cinch/partial-eval/env (pe-mentions-global, pe-term-simple-for-inline)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
-import cinch/partial-eval/domain (pe-discardable, pe-spine, pe-types-closed, pe-has-usage-arrow, pe-max-spec-nodes, pe-max-nat, pe-term-max-id, pe-term-nodes)
+import cinch/partial-eval/domain (pe-is-discardable-local-type, pe-spine, pe-types-closed, pe-has-usage-arrow, pe-max-spec-nodes, pe-max-nat, pe-term-max-id, pe-term-nodes)
 import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/type/subst (same-shape, substitute-rigid-types)
 import cinch/type/syntax (URigid, UType)
@@ -45,17 +46,23 @@ close-body: String -> Option String -> List UType -> String -> CoreTerm -> Optio
 close-body original witness actuals target term =
   let go = close-body original witness actuals target in
   case term of
-    CQualifiedUse sp ty name "value" args [CEGiven _ _ sym]
+    CQualifiedUse sp ty (GlobalSymbol name) "value" args [CEGiven _ _ sym]
       | name == original && Some sym == witness && same-actuals actuals args ->
-        Some (CUse sp ty target "value" [])
-    CUse sp ty name "value" args | name == original && witness == None && same-actuals actuals args ->
-        Some (CUse sp ty target "value" [])
+        Some (CUse sp ty (GlobalSymbol target) "value" [])
+    CUse sp ty (GlobalSymbol name) "value" args | name == original && witness == None && same-actuals actuals args ->
+        Some (CUse sp ty (GlobalSymbol target) "value" [])
     CApply sp ty f x -> case (go f, go x) of
       (Some h, Some a) -> Some (CApply sp ty h a)
       _ -> None
     CApplyEff sp ty row f x -> case (go f, go x) of
       (Some h, Some a) -> Some (CApplyEff sp ty row h a)
       _ -> None
+    -- map-term-types has already substituted the binder scheme. Retain
+    -- both strict child computations in order, even for an unused result.
+    CLet sp ty id name sc rhs body | list-length (scheme-params sc) == 0 && list-length (scheme-requirements sc) == 0 ->
+      case (go rhs, go body) of
+        (Some r, Some b) -> Some (CLet sp ty id name sc r b)
+        _ -> None
     CCase sp ty value arms -> case (go value, go arms) of
       (Some v, Some a) -> Some (CCase sp ty v a)
       _ -> None
@@ -111,7 +118,7 @@ consume-leaf alts term = case term of
     Some (tag, result) -> Some (tag, CLet sp (core-type result) id name sc rhs result)
     None -> None
   _ -> case pe-spine term [] of
-    (CUse _ _ name "constructor" _, args) -> case select-arm name args alts of
+    (CUse _ _ (GlobalSymbol name) "constructor" _, args) -> case select-arm name args alts of
       Some result -> Some (name, result)
       None -> None
     _ -> None
@@ -122,6 +129,7 @@ consume-leaf alts term = case term of
 operation-exit: CoreTerm -> CoreTerm -> Bool
 operation-exit alts term = case pe-spine term [] of
   (CUse _ _ _ "operation" _, _ : _) -> pe-term-nodes alts <= 48 && pe-term-simple-for-inline alts
+  (CQualifiedUse _ _ _ "operation" _ _, _ : _) -> pe-term-nodes alts <= 48 && pe-term-simple-for-inline alts
   _ -> False
 consume-result: CoreTerm -> CoreTerm -> Option CoreTerm
 consume-result alts term = case term of
@@ -142,7 +150,7 @@ consume-result alts term = case term of
 consume-callback: CoreDefinition -> Nat -> CoreTerm -> CoreTerm
 consume-callback callback off term = case term of
   CCase sp ty value arms -> case pe-spine value [] of
-    (CUse _ _ name "value" [], args) | name == callback.name ->
+    (CUse _ _ (GlobalSymbol name) "value" [], args) | name == callback.name ->
       (case pe-static-view sp off callback [] [] args of
         Some inlined -> case consume-result arms inlined of
           Some result -> result
@@ -170,7 +178,7 @@ propagate-aliases env term = case term of
   CLet sp ty id name sc rhs body ->
     let value = propagate-aliases env rhs
         next = case value of
-          CLocal _ t _ _ [] | pe-discardable hash-map-empty value && same-shape t (scheme-body sc) ->
+          CLocal _ t _ _ [] | pe-is-discardable-local-type t && same-shape t (scheme-body sc) ->
             hash-map-insert id value env
           _ -> env
     in CLet sp ty id name sc value (propagate-aliases next body)
@@ -195,7 +203,7 @@ propagate-aliases env term = case term of
 remove-tail-alias: CoreTerm -> CoreTerm
 remove-tail-alias term = case term of
   CLet _ _ id _ sc value body -> case (value, scheme-params sc, scheme-requirements sc) of
-    (CLocal _ ty _ _ [], [], []) | pe-discardable hash-map-empty value && same-shape ty (scheme-body sc) ->
+    (CLocal _ ty _ _ [], [], []) | pe-is-discardable-local-type ty && same-shape ty (scheme-body sc) ->
       let copy = propagate-aliases (hash-map-insert id value hash-map-empty) body
       in if term-uses-id id copy then term else copy
     _ -> term

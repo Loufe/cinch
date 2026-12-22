@@ -1,4 +1,5 @@
 //! Canonical color documentation and selected public compiler runtime regression.
+mod common;
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -248,13 +249,13 @@ impl Drop for ColorProject {
 fn image_color_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/image/color.cinch");
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Image.Color"), "Image.Color", None, false)
+        common::stage3_cli::doc_extract(source, Some("Image.Color"), "Image.Color")
             .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

@@ -1,3 +1,4 @@
+import cinch/runtime-ir/loop-captures (prepare-loop-captures)
 import cinch/runtime-ir/accumulator (accumulator-loop)
 
 import cinch/runtime-ir/cache
@@ -19,16 +20,17 @@ import text/lex/token (Span)
 import data/array
 import data/array-list (arraylist-empty, arraylist-pop)
 import cinch/document
-import data/hash-map (hash-map-lookup, hash-map-to-list)
+import data/hash-map (hash-map-empty, hash-map-lookup, hash-map-to-list)
 import cinch/runtime-ir/plan (RuntimeContext, WorkerQueue, Writer, allocate-loop-arguments, argument-words, arity, cat, class-bindings, continue-if, definition-rigids, demand-key, display-global-name, emit-lines, fresh, global, insn2, insn4, join, line, line-label, load-loop-arguments, loop-metadata, program-borrow-modes, program-wasm, refuse, runtime-parameters, scheme-supported, specialized-name, start-tail-worker, symbol, term-uses-ev, value-llvm, value-llvms, value-parameters, with-representations, word-type, worker-definition, worker-linkage, worker-open, writer-program)
 import cinch/runtime-ir/llvm (count-op, is-published-monomorphic-dict, is-source-dict-name, wide-code)
 import cinch/runtime-ir/ownership (drop-locals, typed-arguments, typed-values)
 import cinch/runtime-ir/array (all-i64-types, allocate-typed-loop-args, borrowed-parameter-roots, call-fastcc, capture-roots, capture-types, captured-bindings, def-isa-mask, definition-result-llvm, ev-root-pairs, foreign-null-declarations, function-hints, function-is-multiversion, known-rec-locals, llvm-hint, load-typed-loop-args, memo-worker, parameter-roots, pattern-types, plain-demand, recursive-width, runtime-source-captures, runtime-source-enter, runtime-source-reset, self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types, trmc-borrow-loop-safe, trmc-worker-eligible, typed-call-fastcc, value-param-llvms, value-sret-info, worker-open-isa, worker-uses-arena)
-import cinch/runtime-ir/alloc (runtime-source-demand, runtime-source-worker)
+import cinch/runtime-ir/alloc (finish-call-sites, runtime-source-demand, runtime-source-worker)
 import cinch/runtime-ir/ev (arena-helper-worker, ev-catch-dispatch-worker, ev-dispatch-worker)
 import cinch/runtime-ir/prim (array-worker, builtin-borrow-worker, builtin-worker, foreign-worker, mvar-worker, primitive-intrinsic-worker)
+import cinch/runtime-ir/foreign (move-result-inputs)
 import cinch/runtime-ir/match (match-clause, worker-result)
-import cinch/runtime-ir/expr (app-stub, dictionary-worker, expr-hooks, expression, external-dict-worker, external-lent-worker, external-worker, recursive-locals)
+import cinch/runtime-ir/expr (app-stub, apply-shape, dictionary-worker, expr-hooks, expression, external-dict-worker, external-word-worker, external-worker, recursive-locals)
 import cinch/runtime-ir/tail (constructor-worker, cpr-worker, cpr-ww-worker, csr-worker, ev-worker, global-tail-clauses, lambda-worker, self-loop-return, tail-borrow-operands, tail-result, trmc-loop-worker-borrowed, worker, worker-clauses, worker-clauses-arena, worker-clauses-sret, ww-worker)
 
 export dispatch-demand, workers
@@ -68,8 +70,9 @@ self-loop-worker-borrowed definitions classes d prefix roots types arity mask w 
             in line (self-loop-clauses-borrowed definitions (d.name) classes param-llvms result ((IsaScope 0 False) : (LoopMarker : prefix)) roots mask (d.clauses) base-looped) "}"
   else
   let started = line (line w (cat ["define private fastcc ", result, " ", symbol bname, "(", join (typed-arguments init-typed), ")", llvm-hint w (d.name), worker-open w])) "entry:"
-      looped = load-typed-loop-args typed (line (line (allocate-typed-loop-args typed started) "  br label %self.loop") "self.loop:")
-  in line (self-loop-clauses-borrowed definitions (d.name) classes param-llvms result (LoopMarker : prefix) roots mask (d.clauses) looped) "}"
+      (prepared, scoped) = prepare-loop-captures (d.name) (d.clauses) mask started prefix
+      looped = load-typed-loop-args typed (line (line (allocate-typed-loop-args typed prepared) "  br label %self.loop") "self.loop:")
+  in line (self-loop-clauses-borrowed definitions (d.name) classes param-llvms result (LoopMarker : scoped) roots mask (d.clauses) looped) "}"
 
 self-loop-clauses-borrowed: List CoreDefinition -> String -> List Nat -> List String -> String -> List Local -> List Local -> List Bool -> List CoreClause -> Writer -> Writer
 self-loop-clauses-borrowed definitions self classes param-llvms result prefix roots mask clauses w = case clauses of
@@ -95,11 +98,12 @@ self-loop-result-borrowed definitions self classes param-llvms result locals roo
       (ready, value) -> self-loop-result-borrowed definitions self classes param-llvms result locals roots mask (continue-if ready value failed) failed body)
   CLet sp ty id name sc rhs body -> case scheme-params sc of
     [] -> if scheme-supported (w.context) sc && word-type (w.context) (scheme-body sc) then
-      (case expression definitions locals w rhs of
+      let (inputs, remaining) = move-result-inputs locals roots w term in
+      (case expression definitions inputs w rhs of
         (ready, value) ->
           let bound = Local id (scheme-body sc) value in
           let scoped = bound : locals in
-          let owned = (Discard (scheme-body sc) value) : roots in
+          let owned = (Discard (scheme-body sc) value) : remaining in
           let (one, cleanup) = fresh ready "tailcleanup" in
           let emitted = self-loop-result-borrowed definitions self classes param-llvms result scoped owned mask one cleanup body
               released = count-op False (scheme-body sc) value (line-label emitted cleanup)
@@ -113,7 +117,7 @@ self-loop-result-borrowed definitions self classes param-llvms result locals roo
   CDischarge sp ty ev _ body -> self-loop-result-borrowed definitions self classes param-llvms result locals roots mask w failed body
   CForget sp ty body -> self-loop-result-borrowed definitions self classes param-llvms result locals roots mask w failed body
   other -> case self-loop-call-args self classes (list-length param-llvms) w term of
-    Some args -> case tail-borrow-operands definitions locals roots w args mask of
+    Some args -> case tail-borrow-operands definitions [] locals roots w args mask of
       (evaluated, values, remaining) ->
         let ready = drop-locals remaining evaluated in
         line (store-typed-loop-args param-llvms values 0 ready) "  br label %self.loop"
@@ -157,8 +161,9 @@ global-tail-worker-borrowed definitions d classes prefix roots w group width ari
             in line (global-tail-clauses definitions ((IsaScope 0 False) : (LoopMarker : prefix)) roots 0 (GlobalTail group arity (Some (base-name, md)) mask) (d.clauses) base-looped) "}"
   else
   let started = line (line prepared (cat ["define private fastcc i64 ", symbol bname, "(", join (argument-words init-params), ")", llvm-hint prepared (d.name), worker-open prepared])) "entry:"
-      looped = load-loop-arguments widened (line (line (allocate-loop-arguments widened started) "  br label %self.loop") "self.loop:")
-  in line (global-tail-clauses definitions (LoopMarker : prefix) roots 0 (GlobalTail group arity loop mask) (d.clauses) looped) "}"
+      (loaded, scoped) = prepare-loop-captures (d.name) (d.clauses) mask started prefix
+      looped = load-loop-arguments widened (line (line (allocate-loop-arguments widened loaded) "  br label %self.loop") "self.loop:")
+  in line (global-tail-clauses definitions (LoopMarker : scoped) roots 0 (GlobalTail group arity loop mask) (d.clauses) looped) "}"
 
 -- | Emit a private borrowed-parameter companion worker (`@"<spec>#b"`).
 borrow-worker: List CoreDefinition -> String -> List Nat -> Writer -> Writer
@@ -272,7 +277,11 @@ recursive-worker definitions member group bounds rigids saved w = case member of
               line (line (line-label done failed) "  unreachable") "}")
 #[diverges]
 dispatch-demand: List CoreDefinition -> Demand -> Writer -> Writer
-dispatch-demand definitions demand claimed = case demand of
+dispatch-demand definitions demand claimed = finish-call-sites (emit-demand definitions demand claimed)
+
+#[diverges]
+emit-demand: List CoreDefinition -> Demand -> Writer -> Writer
+emit-demand definitions demand claimed = case demand of
   SourceDemand actual source -> dispatch-demand-with-source definitions actual (runtime-source-worker source (runtime-source-reset claimed))
   actual -> let reset = runtime-source-reset claimed in
     case runtime-source-demand actual reset of
@@ -293,6 +302,7 @@ dispatch-demand-with-source definitions demand claimed = case demand of
   LambdaDemand name saved-bound saved-rigid saved parameter body -> lambda-worker definitions name saved-bound saved-rigid saved parameter body claimed
   RecursiveDemand member group saved-bound saved-rigid saved -> recursive-worker definitions member group saved-bound saved-rigid saved claimed
   StubDemand name classes ret-class -> app-stub name classes ret-class claimed
+  ApplyShapeDemand key classes ret-class -> apply-shape key classes ret-class claimed
   DictionaryDemand name classes -> dictionary-worker definitions name classes claimed
   ArrayDemand name classes -> array-worker name classes claimed
   MVarDemand name classes -> mvar-worker name classes claimed
@@ -300,7 +310,7 @@ dispatch-demand-with-source definitions demand claimed = case demand of
   SymbolEquality -> global claimed "define internal i64 @\"cinch.runtime.symEq\"(i64 %a, i64 %b) alwaysinline {\n  %same = icmp eq i64 %a, %b\n  %result = zext i1 %same to i64\n  ret i64 %result\n}"
   MemoWorker -> memo-worker claimed
   ExternalDemand unit -> external-worker unit claimed
-  ExternalLentDemand unit -> external-lent-worker unit claimed
+  ExternalWordDemand entry width -> external-word-worker entry width claimed
   ExternalDictDemand unit -> external-dict-worker unit claimed
   ForeignDemand plan -> foreign-worker plan claimed
   ForeignNullFault -> foreign-null-declarations claimed
@@ -322,13 +332,13 @@ dispatch-demand-with-source definitions demand claimed = case demand of
 #[diverges]
 workers: List CoreDefinition -> Writer -> Writer
 workers definitions w = case w of
-  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode) inlining) blk -> case arraylist-pop pending of
+  Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue pending keys dictionaries scope serial unit-mode _) inlining) blk ptrs ibounds -> case arraylist-pop pending of
     -- Between units nothing is in scope, so a later name is the module's.
-    None -> Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue arraylist-empty keys dictionaries "" serial unit-mode) inlining) blk
+    None -> Writer next globals code errors layouts (RuntimeContext datas bounds rigids (WorkerQueue arraylist-empty keys dictionaries "" serial unit-mode (0, "", [])) inlining) blk ptrs ibounds
     Some (rest, demand) ->
       let emitted-dictionary = dictionaries || (case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && not (is-published-monomorphic-dict datas name classes); other -> False) in
       -- A unit starts its own numbering and names what it lifts by its
       -- demand key, which is what makes the unit unique in the queue.
-      let claimed = Writer 0 globals code errors layouts (RuntimeContext datas [] [] (WorkerQueue rest keys emitted-dictionary (llvm-data-bytes (demand-key demand)) serial unit-mode) inlining) "entry" in
+      let claimed = Writer 0 globals code errors layouts (RuntimeContext datas [] [] (WorkerQueue rest keys emitted-dictionary (llvm-data-bytes (demand-key demand)) serial unit-mode (0, "", [])) inlining) "entry" [] hash-map-empty in
       workers definitions (dispatch-demand definitions demand claimed)
 

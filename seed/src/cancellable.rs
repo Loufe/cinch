@@ -190,7 +190,7 @@ impl LowerState {
 fn lower_dict_actual(actual: &DictActual, st: &LowerState) -> CExpr {
     match actual {
         DictActual::Instance(inst, subs) => CExpr::Dict {
-            inst: inst.0.to_string(),
+            inst: inst.to_string(),
             subs: subs.iter().map(|s| lower_dict_actual(s, st)).collect(),
         },
         DictActual::Opaque(cls) => CExpr::OpaqueDict(cls.clone()),
@@ -835,6 +835,7 @@ fn lower_prim_app(prim: &PrimOp, mut args: Vec<CExpr>, st: &mut LowerState) -> C
             apply_excess(CExpr::Ctor(0, vec![primal, tangent]), args)
         }
         PrimOp::Slots { .. }
+        | PrimOp::Managed { .. }
         | PrimOp::Array { .. }
         | PrimOp::Stm { .. }
         | PrimOp::MVar { .. }
@@ -871,18 +872,18 @@ fn lower_ecore_expr(
             (None, Some(actual)) => lower_dict_actual(actual, st),
             (None, None) => CExpr::Triv,
         },
-        ECore::Global(gid, _) => CExpr::Fn(gid.0.to_string()),
+        ECore::Global(gid, _) => CExpr::Fn(gid.to_string()),
         ECore::Foreign(_) => CExpr::ForeignCall(Vec::new()),
-        ECore::Ctor(gid, _) => build_ctor_ref(ctor_repr_of(gid.0.as_str()), st),
+        ECore::Ctor(gid, _) => build_ctor_ref(ctor_repr_of(gid.as_str()), st),
         ECore::Prim(p) => lower_prim_ref(p, st),
         ECore::MkClos { fn_id, env } => CExpr::MkClos(
-            fn_id.0.to_string(),
+            fn_id.to_string(),
             env.iter()
                 .map(|a| lower_ecore_expr(a, st, supplied_dicts, ctor_repr_of, zonk_ty))
                 .collect(),
         ),
         ECore::InstDict(inst, subs, _, _) => CExpr::Dict {
-            inst: inst.0.to_string(),
+            inst: inst.to_string(),
             subs: subs
                 .iter()
                 .map(|s| lower_ecore_expr(s, st, supplied_dicts, ctor_repr_of, zonk_ty))
@@ -907,11 +908,11 @@ fn lower_ecore_expr(
                 ECore::Prim(p) => lower_prim_app(p, args, st),
                 ECore::Foreign(_) => CExpr::ForeignCall(args),
                 ECore::Global(gid, _)
-                    if gid.0.starts_with("$poly_niche_scrut$") && args.len() == 1 =>
+                    if gid.as_str().starts_with("$poly_niche_scrut$") && args.len() == 1 =>
                 {
                     args.into_iter().next().unwrap()
                 }
-                ECore::Ctor(gid, _) => build_ctor_app(ctor_repr_of(gid.0.as_str()), args, st),
+                ECore::Ctor(gid, _) => build_ctor_app(ctor_repr_of(gid.as_str()), args, st),
                 _ => CExpr::App(
                     Box::new(lower_ecore_expr(head, st, supplied_dicts, ctor_repr_of, zonk_ty)),
                     args,
@@ -1179,16 +1180,16 @@ fn lower_core_expr(
         | Core::BoxClear(inner, _) => lower_core_expr(inner, st, ctor_repr_of),
         Core::Release(rel) => lower_core_expr(&rel.body, st, ctor_repr_of),
         Core::Var(l) => st.vars.get(l).copied().map_or(CExpr::Triv, CExpr::Var),
-        Core::Global(gid, _) => CExpr::Fn(gid.0.to_string()),
+        Core::Global(gid, _) => CExpr::Fn(gid.to_string()),
         Core::Foreign(_) => CExpr::ForeignCall(Vec::new()),
-        Core::Ctor(gid, _) => build_ctor_ref(ctor_repr_of(gid.0.as_str()), st),
+        Core::Ctor(gid, _) => build_ctor_ref(ctor_repr_of(gid.as_str()), st),
         Core::Prim(p) => lower_prim_ref(p, st),
         Core::Lam { fn_id, env, .. } => CExpr::MkClos(
-            fn_id.0.to_string(),
+            fn_id.to_string(),
             env.iter().map(|a| lower_core_expr(a, st, ctor_repr_of)).collect(),
         ),
         Core::InstDict(inst, subs, _) => CExpr::Dict {
-            inst: inst.0.to_string(),
+            inst: inst.to_string(),
             subs: subs.iter().map(|s| lower_core_expr(s, st, ctor_repr_of)).collect(),
         },
         Core::DictProj(d, slot, _, _) => {
@@ -1201,7 +1202,7 @@ fn lower_core_expr(
         ),
         Core::Reuse { ctor, args, .. } => {
             let largs: Vec<CExpr> = args.iter().map(|a| lower_core_expr(a, st, ctor_repr_of)).collect();
-            build_ctor_app(ctor_repr_of(ctor.0.as_str()), largs, st)
+            build_ctor_app(ctor_repr_of(ctor.as_str()), largs, st)
         }
         Core::App(_, _) => {
             let (head, raw_args) = flatten_core_app(e);
@@ -1213,11 +1214,11 @@ fn lower_core_expr(
                 Core::Prim(p) => lower_prim_app(p, args, st),
                 Core::Foreign(_) => CExpr::ForeignCall(args),
                 Core::Global(gid, _)
-                    if gid.0.starts_with("$poly_niche_scrut$") && args.len() == 1 =>
+                    if gid.as_str().starts_with("$poly_niche_scrut$") && args.len() == 1 =>
                 {
                     args.into_iter().next().unwrap()
                 }
-                Core::Ctor(gid, _) => build_ctor_app(ctor_repr_of(gid.0.as_str()), args, st),
+                Core::Ctor(gid, _) => build_ctor_app(ctor_repr_of(gid.as_str()), args, st),
                 _ => CExpr::App(Box::new(lower_core_expr(head, st, ctor_repr_of)), args),
             }
         }
@@ -1409,7 +1410,7 @@ pub(crate) fn lower_core_fn(
     if let Some((tag, _)) = fn_def.ctor {
         let mut st = LowerState::new(&param_ids);
         let args: Vec<CExpr> = (0..fn_def.params.len() as u32).map(CExpr::Var).collect();
-        let repr = match ctor_repr_of(fn_def.id.0.as_str()) {
+        let repr = match ctor_repr_of(fn_def.id.as_str()) {
             CtorFlowRepr::Unknown => CtorFlowRepr::Normal {
                 tag: tag as u16,
                 arity: fn_def.params.len() as u16,
@@ -7147,13 +7148,13 @@ mod tests {
         let body = ECore::Let(
             d_id,
             Box::new(ECore::InstDict(
-                crate::core::GlobalId("M.Inst".into()),
+                crate::core::GlobalId::new("M.Inst"),
                 vec![ECore::Var(opq_param)],
                 vec![],
                 false,
             )),
             Box::new(ECore::App(
-                Box::new(ECore::Ctor(crate::core::GlobalId("Pair".into()), vec![])),
+                Box::new(ECore::Ctor(crate::core::GlobalId::new("Pair"), vec![])),
                 vec![ECore::Var(d_id), ECore::Var(opq_param)],
             )),
         );
@@ -7161,7 +7162,7 @@ mod tests {
         supplied.insert(
             d_id,
             DictActual::Instance(
-                crate::core::GlobalId("M.Inst".into()),
+                crate::core::GlobalId::new("M.Inst"),
                 vec![DictActual::Unknown],
             ),
         );

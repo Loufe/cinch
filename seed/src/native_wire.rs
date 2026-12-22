@@ -153,6 +153,8 @@ fn decision_argument_document(mut value: J) -> J {
 struct Encoder<'a> {
     home: &'a str,
     resolve: Resolver<'a>,
+    // Alpha-rename hygienic local identities by encounter order in world templates.
+    world_locals: Option<std::cell::RefCell<Vec<ast::LocalBinding>>>,
     /// Spans recorded while encoding the current row, in visiting order.
     spans: std::cell::RefCell<Vec<Span>>,
     /// Set while a header row is encoded. A header may name a type or
@@ -804,6 +806,7 @@ fn header_label(home: &str, decl: &Decl) -> String {
         Decl::Module(_) => "module",
         Decl::Signature(_) => "class",
         Decl::Instance(_) => "instance",
+        Decl::Resolve(_) => "resolve instance",
         Decl::Data(_) => "data",
         Decl::Codata(_) => "codata",
         Decl::TypeAlias(_) => "type alias",
@@ -952,7 +955,7 @@ fn declaration_member(decl: &Decl) -> Option<&str> {
 pub(crate) fn spec_equation_hash(home: &str, eq: &ast::Equation, resolve: Resolver<'_>) -> R<String> {
     let encoder = Encoder {
         home, resolve, spans: Default::default(), header: std::cell::Cell::new(true),
-        meta_body: Default::default(), splice_scope: None,
+        meta_body: Default::default(), world_locals: None, splice_scope: None,
     };
     Ok(interface::content_hash(&encoder.equation(eq)?.to_canonical_string()))
 }
@@ -962,7 +965,7 @@ pub(crate) fn spec_equation_hash(home: &str, eq: &ast::Equation, resolve: Resolv
 pub(crate) fn inline_spec_hash(home: &str, lambda: &ast::Term, resolve: Resolver<'_>) -> R<String> {
     let encoder = Encoder {
         home, resolve, spans: Default::default(), header: std::cell::Cell::new(true),
-        meta_body: Default::default(), splice_scope: None,
+        meta_body: Default::default(), world_locals: None, splice_scope: None,
     };
     Ok(interface::content_hash(&encoder.carried_term(lambda, &[])?.to_canonical_string()))
 }
@@ -1042,7 +1045,7 @@ pub(crate) fn add_body_contracts<'a>(
 ) -> R<()> {
     let encoder = Encoder {
         home, resolve, spans: Default::default(), header: std::cell::Cell::new(true),
-        meta_body: Default::default(), splice_scope: None,
+        meta_body: Default::default(), world_locals: Some(Default::default()), splice_scope: None,
     };
     let J::Obj(fields) = table else { return Err(err("invalid world template table")) };
     let Some(J::Arr(rows)) = fields.get_mut("declarations") else { return Err(err("missing declarations")) };
@@ -1069,11 +1072,12 @@ pub(crate) fn add_body_contracts<'a>(
     }
     for (ordinal, eq) in equations {
         let member = &eq.name.text;
-        let Ok(body) = encoder.equation(eq) else {
+        let result = encoder.equation(eq);
+        let Ok(body) = result else {
             // Source checking does not depend on wire coverage. Refuse
             // the incomplete package only when a consumer imports it.
             encoder.spans.take();
-            unsupported.insert(format!("{home}.{member}: open-type template"));
+            unsupported.insert(format!("{home}.{member}: open-type template ({})", result.unwrap_err()));
             continue;
         };
         let row = node("DWorld", [encoder.definition(member), J::Num(ordinal as u64), J::Null, body]);
@@ -1084,7 +1088,7 @@ pub(crate) fn add_body_contracts<'a>(
         let encoded = clauses.iter().map(|eq| encoder.equation(eq)).collect::<R<Vec<_>>>();
         let spans = encoder.spans.take();
         let Ok(encoded) = encoded else {
-            unsupported.insert(format!("{id}: open-type method template"));
+            unsupported.insert(format!("{id}: open-type method template ({})", encoded.unwrap_err()));
             continue;
         };
         index += 1;
@@ -1134,7 +1138,7 @@ fn parameterized(module: &ast::Module, identity: &str, unsupported: &mut BTreeSe
 /// release `module.decls` before typechecking bodies.
 pub(crate) fn encode_decls(module: &ast::Module, identity: &str, resolve: Resolver<'_>) -> R<EncodedRows> {
     if module.name.text != identity { return Err(err("module identity mismatch")); }
-    let encoder = Encoder { home: identity, resolve, spans: Default::default(), header: Default::default(), meta_body: Default::default(), splice_scope: None };
+    let encoder = Encoder { home: identity, resolve, spans: Default::default(), header: Default::default(), meta_body: Default::default(), world_locals: None, splice_scope: None };
     let mut unsupported = BTreeSet::new();
     let mut headers = BTreeSet::new();
     let rows = if module.params.is_empty() {
@@ -1159,7 +1163,7 @@ pub(crate) fn encode_decls_to_writer(
     scratch: &mut String,
 ) -> R<(usize, BTreeSet<String>, BTreeSet<String>, Vec<(Vec<Span>, usize)>)> {
     if module.name.text != identity { return Err(err("module identity mismatch")); }
-    let encoder = Encoder { home: identity, resolve, spans: Default::default(), header: Default::default(), meta_body: Default::default(), splice_scope: None };
+    let encoder = Encoder { home: identity, resolve, spans: Default::default(), header: Default::default(), meta_body: Default::default(), world_locals: None, splice_scope: None };
     let mut unsupported = BTreeSet::new();
     let mut headers = BTreeSet::new();
     let mut provenance = Vec::new();
@@ -2175,6 +2179,7 @@ mod tests {
                 Decl::Fixity(d) => d.span,
                 Decl::Signature(d) => d.span,
                 Decl::Instance(d) => d.span,
+                Decl::Resolve(d) => d.span,
                 Decl::Prim(d) => d.span,
                 Decl::Equation { eq, .. } => eq.span,
                 Decl::Prop(d) => d.span,

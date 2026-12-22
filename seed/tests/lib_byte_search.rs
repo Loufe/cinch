@@ -130,6 +130,13 @@ fn exact_byte_queries_match_independent_offsets_and_counts() {
     );
 }
 
+/// The final substring window agrees with an independent scalar scan.
+#[test]
+fn substring_final_window_agrees_with_scalar() {
+    let source = common::cinch_corpus::source("lib_byte_search", "substring_final_window");
+    assert_eq!(common::source_frontend::run_source(&source).unwrap(), 0);
+}
+
 /// Bulk reductions count every lane and hand off correctly at block boundaries.
 #[test]
 fn exact_byte_count_crosses_bulk_boundaries() {
@@ -250,19 +257,13 @@ fn byte_search_kernels_compile_for_wasm_arm_and_big_endian_targets() {
 /// All new implementation declarations have canonical owned documentation.
 #[test]
 fn byte_search_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        SEARCH,
-        Some("Data.Bytes.Search"),
-        "Data.Bytes.Search",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(SEARCH, Some("Data.Bytes.Search"), "Data.Bytes.Search")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

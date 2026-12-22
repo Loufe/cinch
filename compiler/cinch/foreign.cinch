@@ -1,5 +1,6 @@
 -- C boundary plans are built from checked types. A source name or a display
 -- string never supplies a calling convention, ownership fact or total body.
+import cinch/core/scheme (contract-scheme-closed)
 import cinch/type/syntax (KEffect, KRegion, KType, Quant, UApp, UArg, UCon, UEnd, UFun, UFunEff, UPi, URefine, URequire, URow, UType)
 import cinch/type/subst (foreign-pointer, kind-equal, refinement-view, type-kind, valid-type)
 import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements, substitute-bound)
@@ -11,7 +12,6 @@ import cinch/prim-verify/sat (verify-prim-body-cached, verify-prim-cross-target)
 import cinch/prim-verify (verify-vector-memory-conditional)
 import cinch/body-contract (ForeignBoundary, ForeignParameter, PrimUseContract, PrimitiveFragment, RuntimePrimVariant, InlinePrimitive)
 import cinch/vector-memory (VectorContext, OrdinaryVl, StreamingVl, vector-selected-primitive-payload)
-import cinch/core/bytes (contract-scheme-closed)
 import cinch/export-type (export-type, export-global, export-display-scheme)
 import cinch/interface (fnv-source-hash)
 import cinch/document
@@ -145,6 +145,8 @@ parameter-for word-bits abstracts aggregates ty =
         Ok (ForeignParameter ty "ptr" (if name == "RawPtr" then "raw" else if name == "Borrowed" then "borrowed" else "maybe-null") pb pb False (name == "MaybeNull"))
       else if elem name ["Owned", "Retained", "Out"] then Err "foreign ownership, retention and out-cell protocols require their checked resource plans"
       else (case head-name ty of Some owner -> if elem owner abstracts then Ok (ForeignParameter ty "ptr" "opaque-handle" pb pb False False) else Err "aggregate or higher-order type has no supported C representation"; None -> Err "foreign carrier is not a recorded C representation")
+    UApp (UApp (UCon name _) _) _ | foreign-pointer ty ->
+      Ok (ForeignParameter ty "ptr" "owned" pb pb False False)
     other -> Err "refined, polymorphic, proof and function values cannot be assumed to have a C representation"
 region-quantifiers: List Quant -> Bool
 region-quantifiers qs = all (\q -> kind-equal (q.kind) KRegion) qs
@@ -255,7 +257,7 @@ checked-foreign-plan-for: Bool -> Nat -> List String -> List (String, Nat, Nat) 
 checked-foreign-plan-for importing word-bits abstracts aggregates has-byval has-sret is-jpl trust symbol scheme = if word-bits /= 32 && word-bits /= 64 then Err "foreign boundary target ABI is not supported"
   else if reserved-symbol symbol then Err (string-concat-all ["foreign symbol ", symbol, " is not a cinch intrinsic; only cinch.prim.* and cinch.runtime.* intrinsics are supported in the bootstrap slice"])
   else if string-length symbol == 0 then Err "foreign symbol is empty"
-  else if not importing && (string-starts-with "llvm." symbol || string-starts-with "cinch." symbol || string-starts-with "cinch_" symbol) then Err "reserved foreign export symbol"
+  else if not importing && (string-starts-with "llvm." symbol || string-starts-with "cinch." symbol || (string-starts-with "cinch_" symbol && not (string-starts-with "cinch_export_" symbol))) then Err "reserved foreign export symbol"
   else case (if symbol == "cinch_active_mutant_id" then None else envelope-error importing (scheme-body scheme)) of
     Some error -> Err error
     None -> if not (contract-scheme-closed scheme) then Err "foreign scheme has an unbound or unresolved contract"
@@ -274,6 +276,8 @@ primitive-carrier-for word-bits ty =
     URefine id name base pred -> primitive-carrier-for word-bits base
     UApp (UCon name kind) pointee | foreign-pointer ty ->
       Ok (ForeignParameter ty "ptr" (if name == "RawPtr" then "raw" else if name == "Borrowed" then "borrowed" else "maybe-null") pb pb False (name == "MaybeNull"))
+    UApp (UApp (UCon name _) _) _ | foreign-pointer ty ->
+      Ok (ForeignParameter ty "ptr" "owned" pb pb False False)
     UCon name KType -> if name == "Bool" then Ok (ForeignParameter ty "scalar" "value" 1 1 False False)
       else if name == "Char" then Ok (ForeignParameter ty "scalar" "value" 4 4 False False)
       else (case scalar-for word-bits name of

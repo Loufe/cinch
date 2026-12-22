@@ -430,7 +430,7 @@ pub fn for_module_in(
 ) -> Optimisation {
     let mut out = Optimisation::new(iface.module.clone(), iface.dependency_key(crate::interface::LoweringScope::Whole));
     let prefix = format!("{}.", iface.module);
-    let mut defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let mut defined: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
     defined.extend(program.prims.iter().map(|p| p.unit.as_str()));
     defined.extend(program.imported_units.keys().map(String::as_str));
     for f in &program.fns {
@@ -439,7 +439,7 @@ pub fn for_module_in(
             Some(crate::core::InlineHint::Always | crate::core::InlineHint::Inline)
         ) && !f.hints.cold
             && crate::core::size_of(&f.body) <= 256;
-        if !f.id.0.starts_with(&prefix) || (!class.contains(f.id.0.as_str()) && !explicit_inline) {
+        if !f.id.as_str().starts_with(&prefix) || (!class.contains(f.id.as_str()) && !explicit_inline) {
             continue;
         }
         if let Some(body) = exportable(f, &defined) {
@@ -482,7 +482,7 @@ impl<'a> ModuleBodyIndex<'a> {
         defined.extend(program.imported_units.keys().map(String::as_str));
         let mut candidates = HashMap::<&str, Vec<&FnDef>>::new();
         for function in &program.fns {
-            let name = function.id.0.as_str();
+            let name = function.id.as_str();
             defined.insert(name);
             let explicit_inline = matches!(
                 function.hints.inline,
@@ -501,7 +501,7 @@ impl<'a> ModuleBodyIndex<'a> {
         let mut templates = HashMap::<&str, Vec<&FnDef>>::new();
         if let Some(checked) = checked {
             for function in &checked.fns {
-                let name = function.id.0.as_str();
+                let name = function.id.as_str();
                 template_defined.insert(name);
                 let is_poly_fn = function.repr.tparams > 0
                     && function.prim.is_none()
@@ -559,7 +559,7 @@ impl<'a> ModuleBodyIndex<'a> {
     pub fn template_refusals(&self, module: &str) -> Vec<(String, String)> {
         let Some(tpls) = self.templates.get(module) else { return Vec::new() };
         tpls.iter()
-            .filter_map(|f| template_export(f, &self.template_defined).err().map(|reason| (f.id.0.to_string(), reason)))
+            .filter_map(|f| template_export(f, &self.template_defined).err().map(|reason| (f.id.to_string(), reason)))
             .collect()
     }
 }
@@ -580,7 +580,7 @@ fn template_export(f: &FnDef, defined: &HashSet<&str>) -> Result<Option<Template
             return Ok(None);
         }
         return Ok(Some(TemplateExport {
-            unit: f.id.0.to_string(),
+            unit: f.id.to_string(),
             tparams: f.repr.tparams,
             dictionary_values: Vec::new(),
             arity: f.params.len(),
@@ -615,7 +615,7 @@ fn template_export(f: &FnDef, defined: &HashSet<&str>) -> Result<Option<Template
         return Err(format!("its body does not roundtrip through the template codec ({reason})"));
     }
     Ok(Some(TemplateExport {
-        unit: f.id.0.to_string(),
+        unit: f.id.to_string(),
         tparams: f.repr.tparams,
         dictionary_values: f.repr.dictionary_values.clone(),
         arity: f.params.len(),
@@ -682,7 +682,7 @@ fn exportable(f: &FnDef, defined: &HashSet<&str>) -> Option<BodyExport> {
     }
     encode_core(&f.body)?;
     Some(BodyExport {
-        unit: f.id.0.to_string(),
+        unit: f.id.to_string(),
         arity: f.params.len(),
         params: f.repr.params.clone(),
         body: f.body.clone(),
@@ -777,7 +777,7 @@ fn free_walk(e: &Core, bound: &BTreeSet<usize>, visit: &mut impl FnMut(LocalId))
 #[crate::grows_stack]
 fn global_refs<'a>(e: &'a Core, out: &mut Vec<&'a str>) {
     match e {
-        Core::Global(g, _) | Core::Ctor(g, _) => out.push(&g.0),
+        Core::Global(g, _) | Core::Ctor(g, _) => out.push(g.as_str()),
         _ => {}
     }
     for child in crate::core::child_slots_imm(e) {
@@ -830,7 +830,7 @@ pub(crate) fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<J
         }
         Core::ConstString { ctor, bytes } => JsonValue::Arr(vec![
             "string".into(),
-            ctor.0.as_str().into(),
+            ctor.as_str().into(),
             JsonValue::Arr(byte_rows(bytes)),
         ]),
         Core::ConstSym(name) => JsonValue::Arr(vec!["sym".into(), name.as_str().into()]),
@@ -838,12 +838,12 @@ pub(crate) fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<J
         Core::Var(l) => JsonValue::Arr(vec!["var".into(), (l.0 as u64).into()]),
         Core::Global(g, classes) => JsonValue::Arr(vec![
             "global".into(),
-            g.0.as_str().into(),
+            g.as_str().into(),
             letters(classes).into(),
         ]),
         Core::Ctor(g, classes) => JsonValue::Arr(vec![
             "ctor".into(),
-            g.0.as_str().into(),
+            g.as_str().into(),
             letters(classes).into(),
         ]),
         Core::Prim(op) => JsonValue::Arr(vec!["prim".into(), op.symbol().into()]),
@@ -880,7 +880,7 @@ pub(crate) fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<J
             let mut arr = vec![
                 "closure-is".into(),
                 rec(closure)?,
-                fn_id.0.clone().into(),
+                fn_id.symbol().clone().into(),
                 (*env_len as u64).into(),
             ];
             if !*check_env_len {
@@ -943,17 +943,24 @@ pub(crate) fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<J
         ]),
         Core::Lam { fn_id, env, classes } if allow_template_nodes => JsonValue::Arr(vec![
             "lam".into(),
-            fn_id.0.as_str().into(),
+            fn_id.as_str().into(),
             encode_all(env, rec)?,
             letters(classes).into(),
         ]),
         Core::InstDict(id, subs, classes) if allow_template_nodes => JsonValue::Arr(vec![
             "instdict".into(),
-            id.0.as_str().into(),
+            id.as_str().into(),
             encode_all(subs, rec)?,
             letters(classes).into(),
         ]),
         Core::Bubble if allow_template_nodes => JsonValue::Arr(vec!["bubble".into()]),
+        Core::EvAllocEntry if allow_template_nodes => {
+            JsonValue::Arr(vec!["evalloc".into()])
+        }
+        Core::Fault if allow_template_nodes => JsonValue::Arr(vec!["fault".into()]),
+        Core::Zero(class) if allow_template_nodes => {
+            JsonValue::Arr(vec!["zero".into(), class_str(*class).into()])
+        }
         Core::Join { id, params, body, rest } if allow_template_nodes => JsonValue::Arr(vec![
             "join".into(),
             (id.0 as u64).into(),
@@ -1084,18 +1091,18 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
         "big" => Core::ConstBig { nat: arg(1)?.as_bool()?, digits: arg(2)?.as_str()?.to_string() },
         "bytes" => Core::ConstBytes(bytes(arg(1)?)?),
         "string" => Core::ConstString {
-            ctor: GlobalId(arg(1)?.as_str()?.to_string().into()),
+            ctor: GlobalId::from_interned(arg(1)?.as_str()?.to_string().into()),
             bytes: bytes(arg(2)?)?,
         },
         "sym" => Core::ConstSym(arg(1)?.as_str()?.to_string()),
         "lit" => Core::StrLit(arg(1)?.as_str()?.to_string()),
         "var" => Core::Var(local(1)?),
         "global" => Core::Global(
-            GlobalId(arg(1)?.as_str()?.to_string().into()),
+            GlobalId::from_interned(arg(1)?.as_str()?.to_string().into()),
             decode_classes_with(arg(2)?.as_str()?, allow_param)?,
         ),
         "ctor" => Core::Ctor(
-            GlobalId(arg(1)?.as_str()?.to_string().into()),
+            GlobalId::from_interned(arg(1)?.as_str()?.to_string().into()),
             decode_classes_with(arg(2)?.as_str()?, allow_param)?,
         ),
         "prim" => {
@@ -1135,7 +1142,7 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
         }
         "closure-is" => Core::ClosureIs {
             closure: Box::new(decode_core_with(arg(1)?, allow_param)?),
-            fn_id: GlobalId(arg(2)?.as_str()?.to_string().into()),
+            fn_id: GlobalId::from_interned(arg(2)?.as_str()?.to_string().into()),
             env_len: num(arg(3)?)?,
             check_env_len: parts.get(4).and_then(|v| v.as_bool().ok()).unwrap_or(true),
         },
@@ -1186,7 +1193,7 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
         "dup" => Core::Dup(local(1)?, one_class(2)?, Box::new(decode_core_with(arg(3)?, allow_param)?)),
         "drop" => Core::Drop(local(1)?, one_class(2)?, Box::new(decode_core_with(arg(3)?, allow_param)?)),
         "lam" if allow_param => {
-            let fn_id = GlobalId(arg(1)?.as_str()?.to_string().into());
+            let fn_id = GlobalId::from_interned(arg(1)?.as_str()?.to_string().into());
             let mut env = Vec::new();
             for e in arg(2)?.as_array()? {
                 env.push(decode_core_with(e, allow_param)?);
@@ -1195,7 +1202,7 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
             Core::Lam { fn_id, env: env.into(), classes: classes.into() }
         }
         "instdict" if allow_param => {
-            let id = GlobalId(arg(1)?.as_str()?.to_string().into());
+            let id = GlobalId::from_interned(arg(1)?.as_str()?.to_string().into());
             let mut subs = Vec::new();
             for s in arg(2)?.as_array()? {
                 subs.push(decode_core_with(s, allow_param)?);
@@ -1204,6 +1211,9 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
             Core::InstDict(id, subs.into(), classes.into())
         }
         "bubble" if allow_param => Core::Bubble,
+        "evalloc" if allow_param => Core::EvAllocEntry,
+        "fault" if allow_param => Core::Fault,
+        "zero" if allow_param => Core::Zero(one_class(1)?),
         "join" if allow_param => {
             let mut params = Vec::new();
             for p in arg(2)?.as_array()? {
@@ -1642,7 +1652,7 @@ pub fn template_defs(artifact: &Optimisation) -> Vec<FnDef> {
 fn template_def(tpl: TemplateExport) -> FnDef {
     let params = (0..tpl.arity).map(|i| format!("a{i}")).collect();
     FnDef {
-        id: GlobalId(tpl.unit.into()),
+        id: GlobalId::from_interned(tpl.unit.into()),
         params,
         body: tpl.body,
         prim: None,
@@ -1668,7 +1678,7 @@ fn template_def(tpl: TemplateExport) -> FnDef {
 fn body_def(body: BodyExport) -> FnDef {
     let params = (0..body.arity).map(|i| format!("a{i}")).collect();
     FnDef {
-        id: GlobalId(body.unit.into()),
+        id: GlobalId::from_interned(body.unit.into()),
         params,
         body: body.body,
         prim: None,

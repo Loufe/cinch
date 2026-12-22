@@ -228,7 +228,7 @@ fn physical_partial_next_segment(registry: &UfRegistry, previous: Option<usize>,
         }
     }
     let (checked, result) = view.checked_call_at(invocation.caller, invocation.site)
-        .map_err(|error| format!("partial worker={} supplied={} previous-prefix={start}: {error}", worker.id.0, supplied))?;
+        .map_err(|error| format!("partial worker={} supplied={} previous-prefix={start}: {error}", worker.id.symbol(), supplied))?;
     if let Some(previous) = previous {
         let residual = physical_segment_residual(previous.segments.last()
             .ok_or("partial creator source is absent")?, view)?;
@@ -238,8 +238,8 @@ fn physical_partial_next_segment(registry: &UfRegistry, previous: Option<usize>,
             let next_slot = old.source_start.checked_add(old.supplied).ok_or("partial source slot overflow")?;
             let remainder = physical_partial_argument_matches(view, invocation.caller, arguments, &original, next_slot);
             return Err(format!("actual later application Gamma differs from retained partial closure arrow: worker={} caller={} site={:?} captured={} prior-caller={} prior-result={:?} next-source-slot={} retained-residual={residual:?} actual-callee={:?} old-remainder={remainder:?}",
-                worker.id.0, invocation.caller.id.0, invocation.site, previous.supplied,
-                old.caller.0, old.result, next_slot, checked.callee_type()?));
+                worker.id.symbol(), invocation.caller.id.symbol(), invocation.site, previous.supplied,
+                old.caller.symbol(), old.result, next_slot, checked.callee_type()?));
         }
         // The value dispatched by the existing evaluator is this exact block;
         // an indirect source target does not supply independent worker authority.
@@ -338,7 +338,7 @@ fn record_physical_native_dictionary(g: &SemGraph, uf: &mut UfRegistry,
     let plan = crate::codegen::native_dictionary_emission(view.program(), caller, site,
         view.profile(), view.emit_modules()).map_err(|error| error.to_string())?;
     for (name, _) in plan.methods() {
-        let method = view.program().fns.iter().find(|method| method.id.0 == *name)
+        let method = view.program().fns.iter().find(|method| method.id.symbol() == *name)
             .ok_or("native dictionary method lost its actual counted definition")?;
         let original = view.original_unit(&method.id)?;
         if view.source_header().scheme(original).is_err() {
@@ -1113,7 +1113,7 @@ fn pod_for_actual_call<'a>(pod: PodContext<'a>, site: &'a Core,
         return Ok(PodContext { invocation: None, ..pod });
     }
     let owner = pod.proof_owner.ok_or("actual call has no checked/counting caller")?;
-    let caller = *definitions.get(owner.0.as_str()).ok_or("actual call lost its borrowed caller body")?;
+    let caller = *definitions.get(owner.as_str()).ok_or("actual call lost its borrowed caller body")?;
     if !std::ptr::eq(pod_checked_definition(pod, owner)?, caller) {
         return Err("runtime callsite caller is not the actual checked/counting definition".into());
     }
@@ -1712,7 +1712,7 @@ fn lower_core_fn_rich(
         let cls = match f.repr.params.get(idx) {
             Some(class) => class.clone(),
             None if !pod.has_checked_program() => Class::Raw,
-            None => return Err(format!("checked source parameter {idx} of `{}` has no ABI slot class", f.id.0)),
+            None => return Err(format!("checked source parameter {idx} of `{}` has no ABI slot class", f.id.symbol())),
         };
         if let Some(ty) = class_to_sem_ty(&cls) {
             let node = g.param(flat_idx, pname.clone(), ty);
@@ -1757,20 +1757,20 @@ fn lower_core_fn_rich(
                 let Some(source_ty) = &source_ty else {
                     return Err(format!(
                         "checked POD parameter {idx} of `{}` has no source type",
-                        f.id.0
+                        f.id.symbol()
                     ));
                 };
                 let Ty::Adt(adt_id, args) = source_ty.as_ref() else {
                     return Err(format!(
                         "checked POD parameter {idx} of `{}` (`{:?}`) is not a monomorphic value record",
-                        f.id.0,
+                        f.id.symbol(),
                         source_ty.as_ref()
                     ));
                 };
                 if !args.is_empty() {
                     return Err(format!(
                         "checked POD parameter {idx} of `{}` (`{adt_id}`) must be monomorphic",
-                        f.id.0
+                        f.id.symbol()
                     ));
                 }
                 let (lid, _) = pod_checked_value_record(pod, adt_id)?;
@@ -1778,20 +1778,20 @@ fn lower_core_fn_rich(
                     if inferred_lid != lid {
                         return Err(format!(
                             "checked POD parameter {idx} of `{}` inferred layout #{inferred_lid} disagrees with retained layout #{lid}",
-                            f.id.0
+                            f.id.symbol()
                         ));
                     }
                 }
                 let layout = pod.layouts.get(lid as usize).ok_or_else(|| {
                     format!(
                         "checked POD parameter {idx} of `{}` references unknown layout #{lid}",
-                        f.id.0
+                        f.id.symbol()
                     )
                 })?;
                 if layout.size != u64::from(size) || layout.align != u64::from(align) {
                     return Err(format!(
                         "checked POD parameter {idx} of `{}` layout #{lid} ({}, {}) disagrees with ABI class Val {{ size: {size}, align: {align} }}",
-                        f.id.0, layout.size, layout.align
+                        f.id.symbol(), layout.size, layout.align
                     ));
                 }
                 let mut typed_fields = Vec::new();
@@ -1799,7 +1799,7 @@ fn lower_core_fn_rich(
                 if typed_fields.is_empty() {
                     return Err(format!(
                         "unsupported empty checked POD layout #{lid} on `{}`",
-                        f.id.0
+                        f.id.symbol()
                     ));
                 }
                 let mut flat_fields = Vec::with_capacity(typed_fields.len());
@@ -1831,13 +1831,13 @@ fn lower_core_fn_rich(
                 let Some(lid) = layout_id else {
                     return Err(format!(
                         "non-scalar parameter class `Val {{ size: {size}, align: {align} }}` with unresolved layout on `{}`",
-                        f.id.0
+                        f.id.symbol()
                     ));
                 };
                 let Some((total_bytes, flat_fields)) = flatten_pod_layout_id(pod.layouts, lid) else {
                     return Err(format!(
                         "unsupported non-POD layout #{lid} on `{}`",
-                        f.id.0
+                        f.id.symbol()
                     ));
                 };
                 (lid, total_bytes, flat_fields, None)
@@ -1912,7 +1912,7 @@ fn lower_core_fn_rich(
         } else {
             return Err(format!(
                 "non-scalar parameter class `{cls:?}` on `{}`",
-                f.id.0
+                f.id.symbol()
             ));
         }
     }
@@ -1972,7 +1972,7 @@ fn lower_core_fn_rich(
     } else { Vec::new() };
     let root_frame = enter_physical_frame(&mut g, uf, &f.id, true_cond, &root_arguments)?;
     let mut visiting = HashSet::new();
-    visiting.insert(f.id.0.to_string());
+    visiting.insert(f.id.to_string());
     let source_entry_domain = core_proof_entry_domain(
         &mut g, &env, true_cond, &mut dma, prim_bodies, all_fns, llvm_sigs,
         inlinable_callees, pod, &mut visiting, word_bits, uf)?;
@@ -2044,7 +2044,7 @@ fn lower_core_fn_rich(
             let layout = pod
                 .layouts
                 .get(layout_id as usize)
-                .ok_or_else(|| format!("unknown return layout #{layout_id} on `{}`", f.id.0))?;
+                .ok_or_else(|| format!("unknown return layout #{layout_id} on `{}`", f.id.symbol()))?;
             let ret_meta: Vec<(u64, u16)> = fields.iter().map(|&(off, bits, _)| (off, bits)).collect();
             let tup_elems: Vec<SemVal> = fields
                 .into_iter()
@@ -2363,16 +2363,16 @@ fn lower_core_val_ext_impl(
                 let definition = constructor.definition();
                 return if definition.arity() == 0 {
                     lower_physical_constructor(g, uf, definition, &[], cond, dma, pod)
-                } else { Ok(CoreVal::Function(gid.0.to_string())) };
+                } else { Ok(CoreVal::Function(gid.to_string())) };
             }
-            if let Some(&tag) = pod.ctor_tags.get(gid.0.as_str()) {
+            if let Some(&tag) = pod.ctor_tags.get(gid.as_str()) {
                 Ok(CoreVal::Scalar(g.bv_const(64, tag as u128)))
             } else {
-                Err(format!("unsupported constructor `{}` in Core TV", gid.0))
+                Err(format!("unsupported constructor `{}` in Core TV", gid.symbol()))
             }
         }
         Core::Lam { fn_id, env: captures, .. } => {
-            let definition = *all_fns.get(fn_id.0.as_str())
+            let definition = *all_fns.get(fn_id.as_str())
                 .ok_or("actual lambda worker is absent from the borrowed Program")?;
             if pod.has_checked_program() && !std::ptr::eq(pod_checked_definition(pod, fn_id)?, definition) {
                 return Err("lambda worker is not its actual checked/counting definition".into());
@@ -2385,7 +2385,7 @@ fn lower_core_val_ext_impl(
             }
             let cond = active_core_reach(g, uf, cond);
             let block = register_physical_closure(g, uf, definition, &captured, cond, pod.production, dma)?;
-            Ok(CoreVal::BoundFunction { name: fn_id.0.to_string(), captured, block })
+            Ok(CoreVal::BoundFunction { name: fn_id.to_string(), captured, block })
         }
         Core::Dup(local, class, body) | Core::Drop(local, class, body) => {
             let value = env.get(local).ok_or("actual RC instruction has an unbound value")?;
@@ -2437,16 +2437,16 @@ fn lower_core_val_ext_impl(
             project_actual_core_field(g, uf, &value, field, reach, dma, pod)
         }
         Core::Global(gid, _) => {
-            let thunk = is_core_thunk(&gid.0, prim_bodies, all_fns, llvm_sigs);
+            let thunk = is_core_thunk(&gid.symbol(), prim_bodies, all_fns, llvm_sigs);
             if thunk {
                 let pod = pod_for_actual_call(pod, expr, all_fns, false)?;
-                lower_core_global_call(g, &gid.0, &[], cond, dma, prim_bodies, all_fns,
+                lower_core_global_call(g, &gid.symbol(), &[], cond, dma, prim_bodies, all_fns,
                     llvm_sigs, inlinable_callees, pod, visiting, word_bits, uf, allow_uf)
-            } else if all_fns.contains_key(gid.0.as_str()) || prim_bodies.contains_key(gid.0.as_str())
-                || llvm_sigs.contains_key(gid.0.as_str()) {
-                Ok(CoreVal::Function(gid.0.to_string()))
+            } else if all_fns.contains_key(gid.as_str()) || prim_bodies.contains_key(gid.as_str())
+                || llvm_sigs.contains_key(gid.as_str()) {
+                Ok(CoreVal::Function(gid.to_string()))
             } else {
-                Err(format!("unresolved global value `{}` in Core TV", gid.0))
+                Err(format!("unresolved global value `{}` in Core TV", gid.symbol()))
             }
         }
         Core::Join { id, params, body, rest } => {
@@ -2543,7 +2543,7 @@ fn lower_core_val_ext_impl(
         Core::InstDict(identity, arguments, _) => {
             let program = pod_actual_program(pod)?;
             let instance = program.instances.iter().find(|instance| instance.id == *identity)
-                .ok_or_else(|| format!("unknown checked dictionary `{}`", identity.0))?;
+                .ok_or_else(|| format!("unknown checked dictionary `{}`", identity.symbol()))?;
             if arguments.len() != instance.subdict_count || instance.method_count != instance.methods.len() {
                 return Err("checked dictionary runtime telescope differs from its declaration".into());
             }
@@ -2574,7 +2574,7 @@ fn lower_core_val_ext_impl(
             let instance = program.instances.iter().find(|declaration| declaration.id == instance)
                 .ok_or("method projection lost its actual checked dictionary")?;
             let method = instance.methods.get(*slot).ok_or("checked dictionary method slot is out of range")?;
-            Ok(CoreVal::BoundFunction { name: method.0.to_string(), captured: arguments, block: None })
+            Ok(CoreVal::BoundFunction { name: method.to_string(), captured: arguments, block: None })
         }
         Core::App(head, args) => {
             let dynamic_head = if !matches!(head.as_ref(),
@@ -2610,7 +2610,7 @@ fn lower_core_val_ext_impl(
                     let constructor = pod_checked_constructor(pod, identity)?
                         .ok_or("constructor observation requires actual checked declaration authority")?;
                     if constructor.definition().arity() != arg_vals.len() {
-                        return lower_core_closure_call(g, &CoreVal::Function(identity.0.to_string()), &arg_vals,
+                        return lower_core_closure_call(g, &CoreVal::Function(identity.to_string()), &arg_vals,
                             cond, dma, prim_bodies, all_fns, llvm_sigs, inlinable_callees, pod,
                             visiting, word_bits, uf, allow_uf);
                     }
@@ -2638,7 +2638,7 @@ fn lower_core_val_ext_impl(
                 }
                 Core::Global(gid, _) => lower_core_global_call(
                     g,
-                    &gid.0,
+                    &gid.symbol(),
                     &arg_vals,
                     cond,
                     dma,
@@ -2912,7 +2912,7 @@ fn lower_core_callable_call(
     let identity;
     let definition = if let Some(definition) = all_fns.get(gid_name) { Some(*definition) }
         else if uf.physical.enabled || closure.is_some() {
-            identity = crate::core::GlobalId(gid_name.to_owned().into());
+            identity = crate::core::GlobalId::from_interned(gid_name.to_owned().into());
             Some(pod_checked_definition(pod, &identity)?)
         } else { None };
     if let Some(definition) = definition {
@@ -3653,10 +3653,10 @@ pub fn build_core_transform_obligation_for_word_bits(
     let goal = g.bv_eq(va, vb_m);
     let sem_params: Vec<SemParam> = pa.params.into_iter().map(|(p, _)| p).collect();
     Ok(Obligation::new(
-        format!("{}::tv({stage})", before.id.0),
+        format!("{}::tv({stage})", before.id.symbol()),
         CORE_TV_SEMANTICS_ID,
         ObligationKind::TranslationVal {
-            fn_name: before.id.0.to_string(),
+            fn_name: before.id.to_string(),
             stage: stage.to_string(),
         },
         sem_params,
@@ -5184,7 +5184,7 @@ pub fn build_core_physical_assertion_obligation_with_production(
 ) -> Result<Obligation, String> {
     let word_bits = u16::try_from(view.profile().word_size)
         .map_err(|_| "physical production target word size exceeds u16".to_owned())?;
-    build_core_assertion_obligation_impl(view.program(), &identity.0, word_bits,
+    build_core_assertion_obligation_impl(view.program(), &identity.symbol(), word_bits,
         None, Some(view), true, &[], None, request, activation_contract)
 }
 
@@ -5212,7 +5212,7 @@ fn build_core_assertion_obligation_impl(
         }
     }
     let all_fns: HashMap<String, &FnDef> = program.fns.iter()
-        .filter(|f| f.ctor.is_none()).map(|f| (f.id.0.to_string(), f)).collect();
+        .filter(|f| f.ctor.is_none()).map(|f| (f.id.to_string(), f)).collect();
     let f = all_fns.get(function_name)
         .ok_or_else(|| format!("Core assertion function `{function_name}` is absent"))?;
     if f.prim.is_some() {
@@ -5231,7 +5231,7 @@ fn build_core_assertion_obligation_impl(
     }
     let prim_bodies = collect_program_prim_bodies(program);
     let ctor_tags: HashMap<String, u64> = program.fns.iter().filter_map(|f| match f.ctor {
-        Some((tag, 0)) => Some((f.id.0.to_string(), tag as u64)),
+        Some((tag, 0)) => Some((f.id.to_string(), tag as u64)),
         _ => None,
     }).collect();
     let pod = PodContext { layouts: &program.value_layouts, ctor_tags: &ctor_tags, source,
@@ -5548,7 +5548,7 @@ fn build_core_vs_llvm_obligation_with_sigs(
     pod: PodContext<'_>,
     word_bits: u16,
 ) -> Result<Obligation, String> {
-    if core_has_self_tail_call(&f.body, &f.id.0) {
+    if core_has_self_tail_call(&f.body, &f.id.symbol()) {
         return build_tail_loop_bisimulation_obligation(f, ir, prim_bodies, all_fns, word_bits);
     }
 
@@ -5565,13 +5565,13 @@ fn build_core_vs_llvm_obligation_with_sigs(
         false,
     )?;
     let (llvm_params, llvm_ret, llvm_frag) =
-        extract_emitted_llvm_fn_for_core(ir, &f.id.0, &core_res)?;
+        extract_emitted_llvm_fn_for_core(ir, &f.id.symbol(), &core_res)?;
     if llvm_params.len() != core_res.prog.params.len() {
         return Err(format!(
             "arity mismatch between Core ({}) and LLVM ({}) for `{}`",
             core_res.prog.params.len(),
             llvm_params.len(),
-            f.id.0
+            f.id.symbol()
         ));
     }
 
@@ -5609,7 +5609,7 @@ fn build_core_vs_llvm_obligation_with_sigs(
         };
         let mut hook: Option<UfCallHookReach<'_>> = Some(&mut cb);
         lower_llvm_fragment_with_uf_reach(&llvm_frag, &llvm_params, llvm_ret, &mut hook)
-            .map_err(|e| format!("lowering emitted LLVM for `{}`: {e}", f.id.0))?
+            .map_err(|e| format!("lowering emitted LLVM for `{}`: {e}", f.id.symbol()))?
     };
 
     let mut g = core_res.prog.graph.clone();
@@ -5659,7 +5659,7 @@ fn build_core_vs_llvm_obligation_with_sigs(
         _ => {
             return Err(format!(
                 "return shape mismatch between Core and LLVM for `{}`",
-                f.id.0
+                f.id.symbol()
             ));
         }
     };
@@ -5715,10 +5715,10 @@ fn build_core_vs_llvm_obligation_with_sigs(
     sem_params.extend(merged_uf.collect_sem_params(&g));
     sem_params.extend(memory_params);
     Ok(Obligation::new(
-        format!("{}::tv(core->llvm)", f.id.0),
+        format!("{}::tv(core->llvm)", f.id.symbol()),
         format!("{CORE_TV_SEMANTICS_ID}+{LLVM_SEMANTICS_ID}"),
         ObligationKind::TranslationVal {
-            fn_name: f.id.0.to_string(),
+            fn_name: f.id.to_string(),
             stage: "core->llvm".to_string(),
         },
         sem_params,
@@ -5827,7 +5827,7 @@ fn core_has_self_tail_call(expr: &Core, self_id: &str) -> bool {
         Core::If(_, th, el) => {
             core_has_self_tail_call(&th.body, self_id) || core_has_self_tail_call(&el.body, self_id)
         }
-        Core::App(head, _) => matches!(head.as_ref(), Core::Global(gid, _) if gid.0 == self_id),
+        Core::App(head, _) => matches!(head.as_ref(), Core::Global(gid, _) if gid.symbol() == self_id),
         _ => false,
     }
 }
@@ -5887,7 +5887,7 @@ fn lower_core_tail_step(
             Ok(CoreStep { done, ret_val, next_args })
         }
         Core::App(head, args)
-            if matches!(head.as_ref(), Core::Global(gid, _) if gid.0 == self_id) =>
+            if matches!(head.as_ref(), Core::Global(gid, _) if gid.symbol() == self_id) =>
         {
             if args.len() != param_tys.len() {
                 return Err(format!("self-tail-call arity mismatch on `{self_id}`"));
@@ -6170,7 +6170,7 @@ pub fn build_tail_loop_bisimulation_obligation(
     for (idx, pname) in f.params.iter().enumerate() {
         let cls = f.repr.params.get(idx).cloned().unwrap_or(Class::Raw);
         let ty = class_to_sem_ty(&cls)
-            .ok_or_else(|| format!("non-scalar parameter class `{cls:?}` on `{}`", f.id.0))?;
+            .ok_or_else(|| format!("non-scalar parameter class `{cls:?}` on `{}`", f.id.symbol()))?;
         let node = g.param(idx, pname.clone(), ty);
         params.push((
             SemParam { index: idx, name: pname.clone(), ty, signed: true },
@@ -6193,7 +6193,7 @@ pub fn build_tail_loop_bisimulation_obligation(
         &mut g,
         &f.body,
         &env,
-        &f.id.0,
+        &f.id.symbol(),
         ret_ty,
         &param_tys,
         prim_bodies,
@@ -6204,17 +6204,17 @@ pub fn build_tail_loop_bisimulation_obligation(
         &mut uf,
     )?;
 
-    let (llvm_params, llvm_ret, step_frag) = extract_llvm_tail_loop_step(ir, &f.id.0)?;
+    let (llvm_params, llvm_ret, step_frag) = extract_llvm_tail_loop_step(ir, &f.id.symbol())?;
     if llvm_params.len() != params.len() {
-        return Err(format!("tail-loop arity mismatch on `{}`", f.id.0));
+        return Err(format!("tail-loop arity mismatch on `{}`", f.id.symbol()));
     }
     let llvm_prog = lower_llvm_fragment(&step_frag, &llvm_params, llvm_ret)
-        .map_err(|e| format!("lowering tail-loop step LLVM for `{}`: {e}", f.id.0))?;
+        .map_err(|e| format!("lowering tail-loop step LLVM for `{}`: {e}", f.id.symbol()))?;
     let SemVal::Tuple(ref fields) = llvm_prog.result else {
-        return Err(format!("tail-loop step did not produce tuple on `{}`", f.id.0));
+        return Err(format!("tail-loop step did not produce tuple on `{}`", f.id.symbol()));
     };
     if fields.len() != 2 + params.len() {
-        return Err(format!("tail-loop step tuple arity mismatch on `{}`", f.id.0));
+        return Err(format!("tail-loop step tuple arity mismatch on `{}`", f.id.symbol()));
     }
 
     let mut pnodes: Vec<NodeId> = Vec::with_capacity(params.len());
@@ -6258,10 +6258,10 @@ pub fn build_tail_loop_bisimulation_obligation(
 
     let sem_params: Vec<SemParam> = params.into_iter().map(|(p, _)| p).collect();
     Ok(Obligation::new(
-        format!("{}::tv(core->llvm:loop-step)", f.id.0),
+        format!("{}::tv(core->llvm:loop-step)", f.id.symbol()),
         format!("{CORE_TV_SEMANTICS_ID}+{LLVM_SEMANTICS_ID}"),
         ObligationKind::TranslationVal {
-            fn_name: f.id.0.to_string(),
+            fn_name: f.id.to_string(),
             stage: "core->llvm(loop-step)".to_string(),
         },
         sem_params,
@@ -6822,13 +6822,13 @@ pub fn validate_program_codegen_for_word_bits(
         .fns
         .iter()
         .filter(|f| f.ctor.is_none())
-        .map(|f| (f.id.0.to_string(), f))
+        .map(|f| (f.id.to_string(), f))
         .collect();
     let ctor_tags: HashMap<String, u64> = program
         .fns
         .iter()
         .filter_map(|f| match f.ctor {
-            Some((tag, 0)) => Some((f.id.0.to_string(), tag as u64)),
+            Some((tag, 0)) => Some((f.id.to_string(), tag as u64)),
             _ => None,
         })
         .collect();
@@ -6846,10 +6846,10 @@ pub fn validate_program_codegen_for_word_bits(
     let mut engine = VerifierEngine::default_engine(Policy::jpl_strict());
     let mut reports = Vec::new();
     for f in &program.fns {
-        if !f.id.0.starts_with(user_module_prefix) || f.prim.is_some() || f.ctor.is_some() {
+        if !f.id.as_str().starts_with(user_module_prefix) || f.prim.is_some() || f.ctor.is_some() {
             continue;
         }
-        let stage_name = if core_has_self_tail_call(&f.body, &f.id.0) {
+        let stage_name = if core_has_self_tail_call(&f.body, &f.id.symbol()) {
             "core->llvm(loop-step)"
         } else {
             "core->llvm"
@@ -6872,7 +6872,7 @@ pub fn validate_program_codegen_for_word_bits(
                     }
                 };
                 reports.push(TvFunctionReport {
-                    fn_name: f.id.0.to_string(),
+                    fn_name: f.id.to_string(),
                     stage: stage_name.to_string(),
                     status,
                     details,
@@ -6880,7 +6880,7 @@ pub fn validate_program_codegen_for_word_bits(
             }
             Err(reason) => {
                 reports.push(TvFunctionReport {
-                    fn_name: f.id.0.to_string(),
+                    fn_name: f.id.to_string(),
                     stage: stage_name.to_string(),
                     status: "skipped".to_string(),
                     details: reason,
@@ -7114,8 +7114,8 @@ mod source_context_tests {
         // Execute the real checked caller body without introducing a new root
         // premise. The current actor state must discharge the callee contract.
         let definitions: HashMap<_, _> = context.program().fns.iter()
-            .map(|definition| (definition.id.0.to_string(), definition)).collect();
-        let caller = context.definition(&crate::core::GlobalId("Main.forward".into())).unwrap();
+            .map(|definition| (definition.id.to_string(), definition)).collect();
+        let caller = context.definition(&crate::core::GlobalId::new("Main.forward")).unwrap();
         let primitives = collect_program_prim_bodies(context.program());
         let tags = HashMap::new();
         let pod = PodContext { layouts: &context.program().value_layouts, ctor_tags: &tags,
@@ -7127,7 +7127,7 @@ mod source_context_tests {
         let copied_owner: FnDef = caller.clone();
         assert!(output.for_owner(&copied_owner).is_err(),
             "an equal-looking copied body is not this output activation");
-        let other_owner = context.definition(&crate::core::GlobalId("Main.one".into())).unwrap();
+        let other_owner = context.definition(&crate::core::GlobalId::new("Main.one")).unwrap();
         assert!(output.for_owner(other_owner).is_err());
         let transported = CoreOutputContext::checked(caller, output_type, caller,
             Some(&caller.body), Some(LocalId(0)), Some(output));
@@ -7276,7 +7276,7 @@ fn lower_core_case_value(
                     super::sem::SemOp::Not(node) => Some(g.op(*node)),
                     _ => None,
                 };
-                let owner_body = pod.proof_owner.and_then(|owner| all_fns.get(owner.0.as_str()))
+                let owner_body = pod.proof_owner.and_then(|owner| all_fns.get(owner.as_str()))
                     .map(|definition| &definition.body);
                 return Err(format!("unsupported case pattern `{other:?}` for actual scalar {:?} under reach {:?} (inner {:?}); actual scrutinee {scrutinee:?}; owner {:?}; frame {:?}; invocation {:?}; effect {:?}; actual owner body {owner_body:?} in Core TV",
                     g.op(value), g.op(remaining), reach_inner, pod.proof_owner,

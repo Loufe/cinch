@@ -451,7 +451,12 @@ fn m1_3b_sarif_codeflows_fixes_and_cinch_meta_graph_diff_cli() {
     assert!(parsed_sarif["runs"][0]["results"][0]["fixes"].is_array());
 
     // 3. Verify `cinch meta graph` and `cinch meta graph --dot`
-    let g_txt = cinch_cmd(&dir)
+    let stage3_meta = |d: &Path| {
+        let mut cmd = std::process::Command::new(common::stage3_cli::stage3_compiler());
+        cmd.current_dir(d);
+        cmd
+    };
+    let g_txt = stage3_meta(&dir)
         .args(["meta", "graph", "Main.cinch"])
         .output()
         .expect("cinch meta graph");
@@ -459,14 +464,14 @@ fn m1_3b_sarif_codeflows_fixes_and_cinch_meta_graph_diff_cli() {
     let g_txt_s = String::from_utf8_lossy(&g_txt.stdout);
     assert!(g_txt_s.contains("Module SCCs") && g_txt_s.contains("Main"), "{g_txt_s}");
 
-    let g_dot = cinch_cmd(&dir)
+    let g_dot = stage3_meta(&dir)
         .args(["meta", "graph", "--dot", "Main.cinch"])
         .output()
         .expect("cinch meta graph --dot");
     assert!(g_dot.status.success());
     assert!(String::from_utf8_lossy(&g_dot.stdout).contains("digraph MetaGraph"));
 
-    let g_json = cinch_cmd(&dir)
+    let g_json = stage3_meta(&dir)
         .args(["meta", "graph", "--json", "Main.cinch"])
         .output()
         .expect("cinch meta graph --json");
@@ -474,14 +479,14 @@ fn m1_3b_sarif_codeflows_fixes_and_cinch_meta_graph_diff_cli() {
     let g_json_v: serde_json::Value = serde_json::from_slice(&g_json.stdout).expect("valid meta graph JSON");
     assert!(g_json_v["sccs"].is_array() && g_json_v["tables"].is_object());
 
-    let g_strata = cinch_cmd(&dir)
+    let g_strata = stage3_meta(&dir)
         .args(["meta", "graph", "--strata", "Main.cinch"])
         .output()
         .expect("cinch meta graph --strata");
     assert!(g_strata.status.success());
     assert!(String::from_utf8_lossy(&g_strata.stdout).contains("Meta Strata"));
 
-    let g_bad = cinch_cmd(&dir)
+    let g_bad = stage3_meta(&dir)
         .args(["meta", "graph", "--mermaid", "Main.cinch"])
         .output()
         .expect("cinch meta graph --mermaid");
@@ -555,7 +560,7 @@ fn m1_3b_sarif_codeflows_fixes_and_cinch_meta_graph_diff_cli() {
         .status()
         .unwrap()
         .success());
-    let diff_out = cinch_cmd(&dir)
+    let diff_out = stage3_meta(&dir)
         .args(["meta", "diff", cpk1.to_str().unwrap(), cpk2.to_str().unwrap()])
         .output()
         .expect("cinch meta diff");

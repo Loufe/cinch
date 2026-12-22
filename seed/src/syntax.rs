@@ -501,6 +501,11 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
                         walk_pat(pat, visit)?;
                         walk_term(term, visit)?;
                     }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        walk_pat(pat, visit)?;
+                        walk_term(term, visit)?;
+                        if let Some(close) = close { walk_term(close, visit)?; }
+                    }
                     ast::DoStmt::Expr { term, .. } => walk_term(term, visit)?,
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
@@ -514,6 +519,16 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
         Term::Handle(body, handler, _) => {
             walk_term(body, visit)?;
             walk_term(handler, visit)?;
+        }
+        Term::TryCatch { body, arms, .. } => {
+            walk_term(body, visit)?;
+            for arm in arms {
+                walk_pat(&arm.pat, visit)?;
+                if let Some(guard) = &arm.guard {
+                    walk_term(guard, visit)?;
+                }
+                walk_term(&arm.body, visit)?;
+            }
         }
         Term::Handler(handler) => {
             if let Some((ret_pat, ret_body)) = &handler.ret_clause {
@@ -626,6 +641,11 @@ fn walk_decl(decl: &Decl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result
         Decl::Instance(instance) => {
             for eq in &instance.methods {
                 walk_equation(eq, visit)?;
+            }
+        }
+        Decl::Resolve(resolve) => {
+            for clause in &resolve.clauses {
+                for eq in &clause.methods { walk_equation(eq, visit)?; }
             }
         }
         Decl::Data(data) => {

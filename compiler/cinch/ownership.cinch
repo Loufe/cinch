@@ -17,16 +17,17 @@
 --   5. Static thread-locality (`program-uses-concurrency`) and nullary enum
 --      detection (`is-immortal-enum-data`).
 
+import cinch/nominal (GlobalSymbol)
 import category/foldable (foldr)
 import data/list hiding (foldr)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import text/scan (string-starts-with)
 import cinch/soa/table (any-flag)
 import cinch/core/arena (CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts)
-import cinch/core/syntax (CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPField, CPInt, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CorePattern, CoreTerm, UniformData, core-constructor-fields, core-data-constructors, core-data-layout, core-type, runtime-term-children)
+import cinch/core/syntax (any-runtime-child, CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEInstance, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPField, CPInt, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreConstructor, CoreData, CoreEvidence, CorePattern, CoreTerm, UniformData, core-constructor-fields, core-data-constructors, core-data-layout, core-type, runtime-term-children)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/grind/simplex (erased-pattern)
-import cinch/type/syntax (KType, UApp, UCon, UEnd, UError, UFun, UFunEff, UPi, URefine, URequire, URow, UType, UUsageArrow)
+import cinch/type/syntax (integer-carrier, KType, UApp, UCon, UEnd, UError, UFun, UFunEff, UPi, URefine, URequire, URow, UType, UUsageArrow)
 import cinch/type/subst (refinement-view)
 import cinch/parallel (chunk-list, flatten-lists)
 
@@ -36,7 +37,7 @@ export ImportedBorrows (..), empty-imported-borrows, lookup-imported-call-mask
 export compute-frame-borrows, compute-consumed-params, same-bool-maps, frame-let-mode
 export compute-arena-phases, same-arena-phases
 export program-uses-concurrency, is-immortal-enum-data, is-non-arena-leaf-type
-export compute-returns-unique, term-is-unique-alloc, type-is-non-nullary-unique-in
+export field-needs-storage, compute-returns-unique, term-is-unique-alloc, type-is-non-nullary-unique-in
 export CoreArena, core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts
 
 -- Cross-object `lent` borrow summaries indexed by `cinch/object`:
@@ -111,9 +112,9 @@ lookup-ev-mask key n-ev n-args table = case hash-map-lookup key table of
 -- Resolve a Core call head against imported cross-object `lent` masks.
 lookup-imported-call-mask: CoreTerm -> Nat -> ImportedBorrows -> Option (List Bool)
 lookup-imported-call-mask h n-args imported = case h of
-  CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
+  CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
     lookup-exact-mask name n-args (imported.imported-fns)
-  CQualifiedUse sp ty name role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
     (case hashmap-mono-borrow-key name n-args evidence of
       Some mono-key -> (case lookup-exact-mask mono-key n-args (imported.imported-fns) of
         Some m -> Some m
@@ -307,7 +308,7 @@ arm-has-reuse-alloc arity term =
     CDischarge sp ty ev _ body -> arm-has-reuse-alloc arity body
     CTuple sp ty fields -> tuple-arg-count fields == arity
     other -> case call-head term of
-      CUse sp ty name role actuals | role == "constructor" ->
+      CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" ->
         list-length (call-args term []) == arity
       other -> False
 
@@ -460,6 +461,8 @@ is-readonly-builtin-name name = case name of
   "cinch.runtime.bytesLoadLe32At" -> True
   "cinch.runtime.bytesLoadLe64" -> True
   "cinch.runtime.bytesLoadLe64At" -> True
+  "cinch.runtime.bytesLoadU128" -> True
+  "cinch.runtime.bytesLoadU128At" -> True
   "cinch.runtime.bytesCompare" -> True
   "cinch.runtime.bytesEq" -> True
   "cinch.runtime.bytesData" -> True
@@ -480,6 +483,7 @@ is-readonly-builtin-name name = case name of
   "cinch.runtime.intToI64" -> True
   "cinch.runtime.arrayLen" -> True
   "cinch.runtime.arrayGet" -> True
+  "cinch.runtime.keepAlive" -> True
   _ -> False
 
 filter-pid: Nat -> List (Nat, Nat) -> List (Nat, Nat)
@@ -574,7 +578,7 @@ frame-borrow-app pids fborrows in-case-scrut term unsafe =
       args = call-args term []
       n-args = list-length args
   in case h of
-    CUse sp ty name role actuals | not in-case-scrut && not (role == "foreign") && not (role == "constructor") ->
+    CUse sp ty (GlobalSymbol name) role actuals | not in-case-scrut && not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         frame-borrow-readonly-args pids fborrows args unsafe
       else (case hash-map-lookup name fborrows of
@@ -781,7 +785,7 @@ escape-app pids singles borrows consumed imported in-tail in-case-scrut term esc
       args = call-args term []
       n-args = list-length args
   in case h of
-    CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
+    CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
       if is-readonly-builtin-name name then
         escape-readonly-args pids singles borrows consumed imported args escaped
       else
@@ -795,9 +799,9 @@ escape-app pids singles borrows consumed imported in-tail in-case-scrut term esc
         (case (bmask, cmask) of
           (None, None) -> escape-list pids singles borrows consumed imported False args escaped
           other -> escape-call-args pids singles borrows consumed imported args bmask cmask escaped)
-    CUse sp ty name role actuals ->
+    CUse sp ty (GlobalSymbol name) role actuals ->
       escape-list pids singles borrows consumed imported False args escaped
-    CQualifiedUse sp ty name role actuals evidence ->
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence ->
       escape-list pids singles borrows consumed imported False args escaped
     CMethod sp ty name owner slot actuals evidence ->
       escape-list pids singles borrows consumed imported False args escaped
@@ -1045,7 +1049,7 @@ frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
       args = call-args term []
       n-args = list-length args
   in case h of
-    CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
+    CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
       -- Tail call cannot pass a stack frame pointer (D104: musttail/self-loop overwrites frame).
       if in-tail && terms-use-id needle args then 0
       else if is-readonly-builtin-name name then
@@ -1059,7 +1063,7 @@ frame-use-app needle borrows consumed imported in-tail in-case-scrut term =
               Some cm | list-length cm == n-args -> Some cm
               other -> imp-c) in
         frame-use-call-args needle borrows consumed imported args bmask cmask 0
-    CQualifiedUse sp ty name role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence | not (role == "foreign") && not (role == "constructor") ->
       if in-tail && terms-use-id needle args then 0
       else frame-use-call-args needle borrows consumed imported args None None 0
     CMethod sp ty name owner slot actuals evidence ->
@@ -1231,12 +1235,12 @@ term-non-escaping safe term = case term of
   CChar sp ty t -> True
   CSymbol sp ty t -> True
   CUnit sp ty -> True
-  CUse sp ty name role actuals ->
+  CUse sp ty (GlobalSymbol name) role actuals ->
     if role == "constructor" then True
     else if role == "foreign" then False
     else if is-pure-non-escaping-builtin name then True
     else (case hash-map-lookup name safe of Some True -> True; other -> False)
-  CQualifiedUse sp ty name role actuals ev ->
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals ev ->
     not (role == "foreign") && is-pure-closed-method ty ev
   CMethod sp ty name owner slot actuals ev ->
     is-pure-closed-method ty ev
@@ -1275,12 +1279,12 @@ app-non-escaping safe term =
   let h = call-head term
       args = call-args term []
   in (case h of
-    CUse sp ty name role actuals ->
+    CUse sp ty (GlobalSymbol name) role actuals ->
       if role == "constructor" then True
       else if role == "foreign" then False
       else if is-pure-non-escaping-builtin name then True
       else (case hash-map-lookup name safe of Some True -> True; other -> False)
-    CQualifiedUse sp ty name role actuals ev ->
+    CQualifiedUse sp ty (GlobalSymbol name) role actuals ev ->
       not (role == "foreign") && is-pure-closed-method ty ev
     CMethod sp ty name owner slot actuals ev ->
       is-pure-closed-method ty ev
@@ -1343,7 +1347,7 @@ non-escaping-fixpoint fuel defs safe =
 #[diverges]
 term-calls-alloc-loop: HashMap String Bool -> CoreTerm -> Bool
 term-calls-alloc-loop alloc-loops term = case term of
-  CUse sp ty name role actuals | not (role == "foreign") && not (role == "constructor") ->
+  CUse sp ty (GlobalSymbol name) role actuals | not (role == "foreign") && not (role == "constructor") ->
     (case hash-map-lookup name alloc-loops of Some True -> True; other -> False)
   other -> terms-call-alloc-loop alloc-loops (runtime-term-children term)
 
@@ -1363,7 +1367,7 @@ term-allocates-ctor: CoreTerm -> Bool
 term-allocates-ctor term = case term of
   CTuple sp ty fields -> True
   CApply sp ty f x -> (case call-head term of
-    CUse at cty name role actuals | role == "constructor" -> True
+    CUse at cty (GlobalSymbol name) role actuals | role == "constructor" -> True
     other -> term-allocates-ctor f || term-allocates-ctor x)
   other -> terms-allocate-ctor (runtime-term-children term)
 
@@ -1415,7 +1419,7 @@ has-function-param pats = any is-fn-param pats
 #[diverges]
 term-calls-self: String -> CoreTerm -> Bool
 term-calls-self self term = case term of
-  CUse sp ty name role actuals -> name == self
+  CUse sp ty (GlobalSymbol name) role actuals -> name == self
   other -> terms-call-self self (runtime-term-children term)
 
 #[diverges]
@@ -1498,15 +1502,12 @@ term-uses-concurrency: CoreTerm -> Bool
 term-uses-concurrency term = case term of
   CSpawn sp ty tok body -> True
   CJoin sp ty tok body -> True
-  CPrimitive sp ty op args -> is-concurrency-name op || terms-use-concurrency (runtime-term-children term)
-  CUse sp ty name role actuals -> is-concurrency-name name
-  CQualifiedUse sp ty name role actuals evidence -> is-concurrency-name name
+  CPrimitive sp ty op args -> is-concurrency-name op || term-uses-concurrency args
+  CUse sp ty (GlobalSymbol name) role actuals -> is-concurrency-name name
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> is-concurrency-name name
   CLambda sp ty pat body -> term-uses-concurrency body
-  other -> terms-use-concurrency (runtime-term-children term)
+  other -> any-runtime-child term-uses-concurrency term
 
-#[diverges]
-terms-use-concurrency: List CoreTerm -> Bool
-terms-use-concurrency terms = any term-uses-concurrency terms
 
 clauses-use-concurrency: List CoreClause -> Bool
 clauses-use-concurrency = any (\(CoreClause _ _ body) -> term-uses-concurrency body)
@@ -1549,6 +1550,29 @@ type-is-non-nullary-unique-in ret-uniq ty =
     Some name -> (case hash-map-lookup (string-concat "#uniq:" name) ret-uniq of Some True -> True; _ -> False)
     None -> False
 
+-- A nonempty tuple or constructor made entirely of static addresses
+-- can live in read-only storage. Unchecked reuse requires at least one
+-- field that forces the allocator down its dynamic path. Keep this
+-- proof independent of the particular values chosen by the emitter.
+field-needs-storage: UType -> Bool
+field-needs-storage ty =
+  let carrier = base-type ty in
+  integer-carrier carrier || (case carrier of
+    UCon name KType -> name == "Char" || name == "Bool" || name == "F32" || name == "F64"
+    _ -> False)
+
+tuple-needs-storage: CoreTerm -> Bool
+tuple-needs-storage args = case args of
+  CArgument _ field rest -> field-needs-storage (core-type field) || tuple-needs-storage rest
+  _ -> False
+
+constructor-needs-storage: CoreTerm -> Bool
+constructor-needs-storage term = case term of
+  CApply _ _ f x -> field-needs-storage (core-type x) || constructor-needs-storage f
+  CApplyEff _ _ _ f x -> field-needs-storage (core-type x) || constructor-needs-storage f
+  CErasedApply _ _ _ f _ -> constructor-needs-storage f
+  _ -> False
+
 -- | True when `term` always evaluates to a freshly-allocated, uniquely-owned
 -- heap block (`rc == 1`, never a static nullary block or shared alias).
 term-is-unique-alloc: HashMap String Bool -> List Nat -> CoreTerm -> Bool
@@ -1564,7 +1588,7 @@ term-is-unique-alloc ret-uniq uniq-locals term =
   CRefineProof sp ty w body -> term-is-unique-alloc ret-uniq uniq-locals body
   CDischarge sp ty ev _ body -> term-is-unique-alloc ret-uniq uniq-locals body
   CGuard sp ty cond body -> term-is-unique-alloc ret-uniq uniq-locals body
-  CTuple sp ty args -> (case args of CArgumentsEnd end -> False; other -> True)
+  CTuple sp ty args -> tuple-needs-storage args
   CIf sp ty cond yes no ->
     term-is-unique-alloc ret-uniq uniq-locals yes
     && term-is-unique-alloc ret-uniq uniq-locals no
@@ -1587,11 +1611,9 @@ alts-are-unique-alloc ret-uniq uniq-locals alts = case alts of
 
 app-is-unique-alloc: HashMap String Bool -> CoreTerm -> Bool
 app-is-unique-alloc ret-uniq term =
-  let args = call-args term [] in
   case call-head term of
-    CUse sp ty name role actuals ->
-      if role == "constructor" then
-        (case args of [] -> False; first : rest -> True)
+    CUse sp ty (GlobalSymbol name) role actuals ->
+      if role == "constructor" then constructor-needs-storage term
       else (case hash-map-lookup name ret-uniq of
         Some True -> True
         other -> False)

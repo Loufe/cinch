@@ -383,6 +383,53 @@ fn run_one(dir: &std::path::Path, exe: &std::path::Path, module: Option<(&str, &
 }
 
 #[test]
+fn parallel_module_token_ranges_preserve_layout_and_order() {
+    let (dir, exe) = built_program("parse-ranges");
+    // An odd number of modules exercises the uneven parallel split. Braces
+    // inside records and strings must not move or truncate a module boundary.
+    let ranges = common::cinch_corpus::source("bootstrap_parse", "module_token_ranges");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("RANGES", "ranges", ranges)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    let (mods, _) = parse_report(&report);
+    let parsed = &mods["RANGES"];
+    assert_eq!(parsed.unmodeled, 0, "{report}");
+    assert!(parsed.fixities.contains(&("infixl".into(), 5, "|+|".into())));
+    let names: Vec<_> = report.lines().filter_map(|s| s.strip_prefix("D RANGES ")).collect();
+    let positions = ["first", "second", "main"].map(|name| {
+        names.iter().position(|&n| n == name).unwrap_or_else(|| panic!("missing {name}: {report}"))
+    });
+    assert!(positions[0] < positions[1] && positions[1] < positions[2], "{report}");
+
+    let sections = common::cinch_corpus::source("bootstrap_parse", "source_section_order");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("SECTIONS", "sections", sections)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    let declarations: Vec<_> = report.lines()
+        .filter_map(|s| s.strip_prefix("D SECTIONS "))
+        .collect();
+    assert_eq!(declarations, ["start", "start", "outer", "outer", "nested", "nested", "finish", "finish"], "{report}");
+
+    let recovery = common::cinch_corpus::source("bootstrap_parse", "nested_recovery");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("REC", "recovery", recovery)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    assert_eq!(parse_report(&report).0["REC"].unmodeled, 2, "{report}");
+    assert!(report.lines().any(|s| s == "C REC kept"), "{report}");
+    assert!(report.lines().any(|s| s == "D REC following"), "{report}");
+
+    // Exercise both the export loop and the last declaration in a long
+    // implicit layout block. Exhausted fuel can silently yield an incomplete AST.
+    let names: Vec<_> = (0..1024).map(|i| format!("value{i}")).collect();
+    let mut source = format!("export {}\n", names.join(", "));
+    for name in &names {
+        source.push_str(&format!("{name}: Int\n{name} = 1\n"));
+    }
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("LONG", "long", &source)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    assert_eq!(parse_report(&report).0["LONG"].unmodeled, 0);
+    let declarations: BTreeSet<_> = report.lines().filter_map(|s| s.strip_prefix("D LONG ")).collect();
+    assert_eq!(declarations, names.iter().map(String::as_str).collect());
+}
+
+#[test]
 fn the_parser_reads_the_examples_and_agrees_on_the_corpus() {
     let corpus = corpus();
     let (dir, exe) = built_program("parse");

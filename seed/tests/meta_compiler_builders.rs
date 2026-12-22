@@ -501,7 +501,7 @@ fn a_module_header_carries_a_declared_meta_attr() {
     let (dir, ok, out) = check_files("module_attr", &[("Main.cinch", main)]);
     assert!(ok, "{out}");
     let inspect = |table: &str| {
-        let out = cinch_cmd(&dir).args(["meta", "inspect", table, "Main.cinch"]).output().unwrap();
+        let out = std::process::Command::new(common::stage3_cli::stage3_compiler()).current_dir(&dir).args(["meta", "inspect", table, "Main.cinch"]).output().unwrap();
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let safe = inspect("SafeModule");

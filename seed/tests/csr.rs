@@ -29,6 +29,17 @@ fn run_leak_checked(tag: &str, source: &str) -> String {
 }
 
 #[test]
+fn abort_releases_unboxed_payloads_even_without_a_field_binder() {
+    run_leak_checked(
+        "csr-abort",
+        common::cinch_corpus::source(
+            "csr",
+            "abort_releases_unboxed_payloads_even_without_a_field_binder",
+        ),
+    );
+}
+
+#[test]
 fn result_chains_with_counted_payloads_and_wildcards_are_leak_free() {
     run_leak_checked(
         "csr-result-chain",
@@ -79,4 +90,35 @@ fn csr_emits_register_pair_ir_for_option_and_result() {
         .expect("run csr-ir");
     assert_eq!(out.status.code(), Some(42));
     common::cleanup(&dir);
+}
+
+#[test]
+fn specialized_niche() {
+    // All three payloads erase to Raw. The full-width arm deliberately
+    // returns the same integer that represents a missing Unicode scalar.
+    let source = common::cinch_corpus::source("csr", "specialized_niche");
+    let dir = common::project("csr-specialized", &[("Main.cinch", source)]);
+    let path = dir.join("out.ll");
+    common::drive(cinch::driver::Mode::EmitIr, &dir, "Main.cinch", Some(path.clone()))
+        .expect("emit specialized results");
+    let ir = std::fs::read_to_string(path).unwrap().replace("$2d", "-");
+    for (name, sentinel) in [("choose-char", 1114112), ("choose-byte", 256)] {
+        let worker = ir.split("\ndefine ").find(|body| {
+            let header = body.lines().next().unwrap_or_default();
+            header.contains(&format!("{name}#cc\"")) || header.contains(&format!("{name}#csr\""))
+        }).unwrap_or_else(|| panic!("missing specialized {name} worker"));
+        assert!(worker.contains(&format!("ret i64 {sentinel}\n")), "{worker}");
+        assert!(!worker.contains("alloc.ctor"), "{worker}");
+    }
+    let reader = ir.split("\ndefine ").find(|body| {
+        body.lines().next().unwrap_or_default().contains("read-char\"")
+    }).expect("non-inlined consumer");
+    assert!(reader.contains("choose-char#cc\"") || reader.contains("choose-char#csr\""),
+        "an immediate let-bound match should consume the packed worker: {reader}");
+    assert!(ir.lines().any(|line| {
+        line.starts_with("define ") && line.contains("{ i8, i64 }")
+            && (line.contains("choose-word#cc\"") || line.contains("choose-word#csr\""))
+    }), "full-width payload lost its tag or was boxed");
+    common::cleanup(&dir);
+    run_leak_checked("csr-specialized-run", source);
 }

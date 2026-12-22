@@ -555,7 +555,7 @@ use cinch::core::{
 };
 
 fn test_gid(name: &str) -> GlobalId {
-    GlobalId(name.into())
+    GlobalId::from_interned(name.into())
 }
 
 fn test_unit(name: &str, params: Vec<cinch::repr::Class>, body: Core) -> FnDef {
@@ -779,7 +779,7 @@ fn a_frame_block_passed_to_a_borrowed_or_unconsuming_parameter_stays_on_the_heap
     // even with the widening on.
     let mut p = consumed_argument(bind(call_first()));
     for f in p.fns.iter_mut() {
-        if f.id.0 == "Main.first" {
+        if f.id.symbol() == "Main.first" {
             f.body = Core::Var(LocalId(0));
         }
     }
@@ -942,4 +942,21 @@ fn a_partial_escape_is_counted_as_one() {
     let mut p = returned_block();
     cinch::stack::allocate(&mut p, &cinch::core::TargetProfile::native(), &cinch::stack::Options::default());
     assert_eq!(p.stack.partial.count, 0, "{:?}", p.stack);
+}
+
+#[test]
+fn constant_fields_share_a_static_tail_without_freezing_the_dynamic_head() {
+    let source = common::cinch_corpus::source("stack_allocation", "constant_fields");
+    assert_eq!(common::source_frontend::run_source(source).unwrap(), 42);
+    // The Rust seed has a separate allocator. Inspect the self-hosted
+    // backend's constructor calls when exercising a bootstrapped compiler.
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let ir = common::source_frontend::emit_ir(source).unwrap();
+        let labels = ir.split("\ndefine ").find(|function| {
+            function.lines().next().is_some_and(|line| line.contains(".labels\"("))
+        }).expect("labels worker");
+        let body = labels.split("\n}").next().unwrap();
+        assert_eq!(body.matches("call ptr @cinch.typed.alloc.ctor.16(").count(), 1, "{body}");
+        assert!(body.contains("ptrtoint (ptr getelementptr"), "{body}");
+    }
 }

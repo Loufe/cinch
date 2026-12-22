@@ -12,7 +12,7 @@ use cinch::core::{
 use cinch::simplify::{simplify, InlineModel, SimplifyOptions};
 
 fn gid(name: &str) -> GlobalId {
-    GlobalId(name.into())
+    GlobalId::from_interned(name.into())
 }
 
 fn unit(name: &str, params: Vec<Class>, body: Core) -> FnDef {
@@ -290,6 +290,7 @@ fn direct_dict_call_needs_the_method_arity() {
         class: "Add".to_string(),
         tparams: 0,
         own: vec![0],
+        own_formers: Vec::new(),
     };
     let add = unit("Main.Add_Int.add", vec![Class::Raw, Class::Raw], Core::Var(LocalId(0)));
     let site = |args: Vec<Core>| {
@@ -310,7 +311,7 @@ fn direct_dict_call_needs_the_method_arity() {
     simplify(&mut p, &SimplifyOptions { inline: false, inline_small: 0, ..SimplifyOptions::default() }, &mut report);
     assert!(matches!(
         &p.fns[1].body,
-        Core::App(head, args) if matches!(&**head, Core::Global(id, _) if id.0 == "Main.Add_Int.add") && args.len() == 2
+        Core::App(head, args) if matches!(&**head, Core::Global(id, _) if id.symbol() == "Main.Add_Int.add") && args.len() == 2
     ));
     assert_eq!(report.dict_call, 1);
 
@@ -653,7 +654,7 @@ fn saturate_partial_merges_a_one_shot_partial_application() {
     simplify(&mut p, &options(), &mut report);
     assert_eq!(report.saturate, 1, "the rule fires once");
     let Core::App(head, args) = &p.fns[2].body else { panic!("{:?}", p.fns[2].body) };
-    assert!(matches!(&**head, Core::Global(id, _) if id.0 == "Main.g"), "{head:?}");
+    assert!(matches!(&**head, Core::Global(id, _) if id.symbol() == "Main.g"), "{head:?}");
     assert_eq!(args.len(), 3, "the call is saturated");
 }
 
@@ -675,13 +676,13 @@ fn saturate_partial_retains_computed_prefixes_in_original_order() {
     simplify(&mut p, &options(), &mut report);
     assert_eq!(report.saturate, 1, "fusion must still eliminate the partial closure");
     let Core::Let(first, Class::TObj, read_nat, rest) = &p.fns[1].body else { panic!("{:?}", p.fns[1].body) };
-    assert!(matches!(&**read_nat, Core::App(head, _) if matches!(&**head, Core::Global(id, _) if id.0 == "Main.readNat")));
+    assert!(matches!(&**read_nat, Core::App(head, _) if matches!(&**head, Core::Global(id, _) if id.symbol() == "Main.readNat")));
     let Core::Let(second, Class::Raw, read_word, rest) = &**rest else { panic!("{rest:?}") };
-    assert!(matches!(&**read_word, Core::App(head, _) if matches!(&**head, Core::Global(id, _) if id.0 == "Main.readWord")));
+    assert!(matches!(&**read_word, Core::App(head, _) if matches!(&**head, Core::Global(id, _) if id.symbol() == "Main.readWord")));
     let Core::Let(_, _, write, call) = &**rest else { panic!("{rest:?}") };
-    assert!(matches!(&**write, Core::App(head, _) if matches!(&**head, Core::Global(id, _) if id.0 == "Main.write")));
+    assert!(matches!(&**write, Core::App(head, _) if matches!(&**head, Core::Global(id, _) if id.symbol() == "Main.write")));
     let Core::App(head, args) = &**call else { panic!("{call:?}") };
-    assert!(matches!(&**head, Core::Global(id, _) if id.0 == "Main.g"));
+    assert!(matches!(&**head, Core::Global(id, _) if id.symbol() == "Main.g"));
     assert!(matches!(args.as_slice(), [Core::Var(a), Core::Var(b), Core::Var(LocalId(2))] if a == first && b == second));
 }
 
@@ -719,7 +720,7 @@ fn saturate_partial_retains_instantiation_and_substitutes_saved_class() {
     assert_eq!(report.saturate, 1);
     let Core::Let(_, Class::Raw, _, call) = &p.fns[1].body else { panic!("{:?}", p.fns[1].body) };
     let Core::App(head, _) = &**call else { panic!("{call:?}") };
-    assert!(matches!(&**head, Core::Global(id, classes) if id.0 == "Main.g" && classes == &[Class::Raw]));
+    assert!(matches!(&**head, Core::Global(id, classes) if id.symbol() == "Main.g" && classes == &[Class::Raw]));
 }
 
 /// A nullary unit reference executes work; it cannot move into a later
@@ -740,7 +741,7 @@ fn saturate_partial_keeps_nullary_saved_argument_before_intervening_call() {
     simplify(&mut p, &options(), &mut report);
     assert_eq!(report.saturate, 1);
     let Core::Let(_, Class::TObj, value, rest) = &p.fns[2].body else { panic!("{:?}", p.fns[2].body) };
-    assert!(matches!(&**value, Core::Global(id, _) if id.0 == "Main.read"));
+    assert!(matches!(&**value, Core::Global(id, _) if id.symbol() == "Main.read"));
     assert!(matches!(&**rest, Core::Let(_, _, _, _)));
 }
 
@@ -868,7 +869,7 @@ fn saturate_partial_stops_at_saturation_and_keeps_the_excess() {
     let Core::App(outer, excess) = &p.fns[2].body else { panic!("{:?}", p.fns[2].body) };
     assert_eq!(excess.len(), 1, "one argument stays applied to the result");
     let Core::App(inner, args) = &**outer else { panic!("{outer:?}" ) };
-    assert!(matches!(&**inner, Core::Global(id, _) if id.0 == "Main.g"), "{inner:?}");
+    assert!(matches!(&**inner, Core::Global(id, _) if id.symbol() == "Main.g"), "{inner:?}");
     assert_eq!(args.len(), 2, "the inner call is exactly saturated");
 }
 
@@ -1237,7 +1238,7 @@ fn computed_constructor_fold_rebinds_the_argument_where_it_stood() {
     let Core::Let(_, _, value, rest) = &p.fns[3].body else {
         panic!("expected a let, got {:?}", p.fns[3].body);
     };
-    assert!(matches!(&**value, Core::App(head, _) if matches!(&**head, Core::Global(g, _) if g.0 == "Main.g")));
+    assert!(matches!(&**value, Core::App(head, _) if matches!(&**head, Core::Global(g, _) if g.symbol() == "Main.g")));
     assert!(!format!("{:?}", rest).contains("Case"));
 }
 
@@ -1320,7 +1321,7 @@ fn computed_constructor_fold_reaches_a_decision_past_its_joins() {
     let Core::Let(_, _, value, rest) = &p.fns[2].body else {
         panic!("expected a let, got {:?}", p.fns[2].body);
     };
-    assert!(matches!(&**value, Core::App(head, _) if matches!(&**head, Core::Global(g, _) if g.0 == "Main.g")));
+    assert!(matches!(&**value, Core::App(head, _) if matches!(&**head, Core::Global(g, _) if g.symbol() == "Main.g")));
     let rest = format!("{:?}", rest);
     assert!(rest.contains("Join"), "the join stays: {rest}");
     assert!(!rest.contains("Case"), "the decision is gone: {rest}");
@@ -1501,10 +1502,10 @@ fn pe_specialises_static_bool_polyvariantly_and_folds_if() {
     let mut report = SimplifyReport::default();
     simplify(&mut p, &SimplifyOptions { inline: false, ..SimplifyOptions::default() }, &mut report);
     assert!(report.specialised >= 2, "expected 2 polyvariant Bool clones, got {}", report.specialised);
-    let sp_fns: Vec<&FnDef> = p.fns.iter().filter(|f| f.id.0.starts_with("Main.worker.sp")).collect();
+    let sp_fns: Vec<&FnDef> = p.fns.iter().filter(|f| f.id.as_str().starts_with("Main.worker.sp")).collect();
     assert_eq!(sp_fns.len(), 2, "expected 2 specialized clones for True and False");
     for f in sp_fns {
-        assert!(!matches!(f.body, Core::If(..)), "static If should have folded in {}: {:?}", f.id.0, f.body);
+        assert!(!matches!(f.body, Core::If(..)), "static If should have folded in {}: {:?}", f.id.symbol(), f.body);
     }
 }
 
@@ -1538,10 +1539,10 @@ fn pe_specialises_static_ctor_without_functions_and_folds_case() {
     ]);
     let mut report = SimplifyReport::default();
     simplify(&mut p, &SimplifyOptions { inline: false, ..SimplifyOptions::default() }, &mut report);
-    let sp_fns: Vec<&FnDef> = p.fns.iter().filter(|f| f.id.0.starts_with("Main.unwrap.sp")).collect();
+    let sp_fns: Vec<&FnDef> = p.fns.iter().filter(|f| f.id.as_str().starts_with("Main.unwrap.sp")).collect();
     assert_eq!(sp_fns.len(), 2, "expected 2 specialized clones for Some and None");
     for f in sp_fns {
-        assert!(!matches!(f.body, Core::Case { .. }), "static Case should have folded in {}: {:?}", f.id.0, f.body);
+        assert!(!matches!(f.body, Core::Case { .. }), "static Case should have folded in {}: {:?}", f.id.symbol(), f.body);
     }
 }
 
@@ -1571,7 +1572,7 @@ fn pe_anti_unroll_guard_stops_recursive_int_growth() {
     ]);
     let mut report = SimplifyReport::default();
     simplify(&mut p, &SimplifyOptions { inline: false, max_iterations: 4, ..SimplifyOptions::default() }, &mut report);
-    let sp_count = p.fns.iter().filter(|f| f.id.0.starts_with("Main.go.sp")).count();
+    let sp_count = p.fns.iter().filter(|f| f.id.as_str().starts_with("Main.go.sp")).count();
     assert_eq!(sp_count, 1, "anti-unrolling guard must allow the external call clone without unrolling go(n-1)");
 }
 
@@ -1623,6 +1624,6 @@ fn saturate_partial_unfolds_point_free_static_wrapper() {
     let Core::App(head, args) = &p.fns[2].body else {
         panic!("expected direct saturated call to add_pair, got {:?}", p.fns[2].body);
     };
-    assert!(matches!(&**head, Core::Global(g, _) if g.0 == "Main.add_pair"));
+    assert!(matches!(&**head, Core::Global(g, _) if g.symbol() == "Main.add_pair"));
     assert_eq!(args.len(), 2);
 }

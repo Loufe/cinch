@@ -271,3 +271,30 @@ fn tier4_polymorphic_csr_unboxed_products_and_auto_unpack() {
         "1000 Rays with auto-unpacked Vec3 fields should allocate ~1000 blocks (not 3000+), got {ray_blocks} blocks"
     );
 }
+
+#[test]
+fn recursive_reuse_preserves_immortal_tuples_and_constructors() {
+    let source = common::cinch_corpus::source("opt_elision_and_niche", "immortal_reuse");
+    let dir = common::project("immortal_reuse", &[("Main.cinch", source)]);
+    let exe = dir.join("prog");
+    let profile = cinch::core::TargetProfile {
+        reclaim: true,
+        rc_debug: true,
+        ..cinch::core::TargetProfile::native()
+    };
+    let code = common::drive_with_profile_opts(
+        cinch::driver::Mode::Build, cinch::check::StageMode::Refresh, &dir,
+        "Main.cinch", Some(exe.clone()), &profile,
+        &cinch::driver::DriverOptions { opt_level: Some(2), ..Default::default() },
+    ).unwrap();
+    assert_eq!(code, 0);
+    let out = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("leaked=0"), "{stderr}");
+    common::cleanup(&dir);
+}

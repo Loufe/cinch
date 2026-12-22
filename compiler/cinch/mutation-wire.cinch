@@ -2,11 +2,10 @@
 -- by the ordinary elaborator. This table grants no source import names.
 import cinch/ast
 import cinch/ast/codec (decode-law-kind, default-expression, default-local, default-type, portable-default-clauses, portable-law-syntax, qualify-default-clauses, source-clauses-document, source-identity-expr, source-identity-type, source-law-document)
-import cinch/builtin (primitive-type-names)
+import cinch/builtin/names (primitive-type-names)
 import cinch/document
 import cinch/nominal (interface-global, raw-interface-global, valid-raw-interface-global, resolved-entry-valid, global-data-core-nil, global-data-core-cons, global-algebra-arithmetic-nonzero)
-import data/bytes (bytes-get, bytes-len)
-import data/string (string-to-bytes)
+import data/string (string-byte-length, string-has-prefix)
 import text/lex/token (Span)
 import algebra/semigroup
 import data/list (sort-by, elem, foldr)
@@ -37,7 +36,7 @@ reference: String -> Option String
 reference name = if name == "data/core.Nil" then Some global-data-core-nil
   else if name == "data/core.Cons" then Some global-data-core-cons
   else if valid-raw-interface-global name then Some name
-  else if (let bs = string-to-bytes name in 1 < bytes-len bs && bytes-get bs 0 == 98 && bytes-get bs 1 == 46)
+  else if string-has-prefix "b." name
     || elem name primitive-type-names
     || elem name ["True", "False", "Type", "Effect", "Prop"] then Some name
   else None
@@ -76,6 +75,10 @@ native-syntax syntax = case syntax of
     native-type-application (native-syntax head) (native-syntax arguments)
   JArr (JStr tag) (JArr bindings (JArr body JArrEnd)) | tag == "ELet" ->
     array [JStr "ELocalGroup", native-let-bindings bindings, native-syntax body]
+  JArr (JStr tag) (JArr bindings (JArr body JArrEnd)) | tag == "ELocalGroup" || tag == "ELetRec" ->
+    array [JStr tag, native-let-bindings bindings, native-syntax body]
+  JArr (JStr tag) (JArr args JArrEnd) | tag == "EList" || tag == "ETuple" || tag == "ERange" || tag == "EMap" ->
+    array [JStr tag, native-arguments args]
   JArr first rest -> JArr (native-syntax first) (native-syntax rest)
   other -> syntax
 native-decision-argument: Json -> Json
@@ -102,9 +105,22 @@ native-type-append first rest = case first of
   JArr (JStr tag) (JArr value (JArr tail JArrEnd)) | tag == "TArg" ->
     array [JStr tag, value, native-type-append tail rest]
   other -> JNull
+-- Keep the wire depth independent of the number of items. Constructors
+-- use the separate application normalisation above.
+native-arguments: Json -> Json
+native-arguments syntax = case syntax of
+  JArr (JStr "EArgsEnd") JArrEnd -> JArrEnd
+  JArr (JStr "EArg") (JArr value (JArr rest JArrEnd)) ->
+    JArr (native-syntax value) (native-arguments rest)
+  other -> native-syntax other
 native-let-bindings: Json -> Json
 native-let-bindings syntax = case syntax of
   JArrEnd -> JArrEnd
+  JArr (JStr "ELocalEnd") JArrEnd -> JArrEnd
+  JArr (JStr tag) (JArr binder (JArr value (JArr rest JArrEnd))) | tag == "ELocalStrict" || tag == "ELocalMemo" || tag == "ELocalSignature" ->
+    JArr (array [JStr tag, native-syntax binder, native-syntax value]) (native-let-bindings rest)
+  JArr (JArr (JStr tag) (JArr binder (JArr value JArrEnd))) rest | tag == "ELocalStrict" || tag == "ELocalMemo" || tag == "ELocalSignature" ->
+    JArr (array [JStr tag, native-syntax binder, native-syntax value]) (native-let-bindings rest)
   JArr (JStr tag) JArrEnd | tag == "EBindingsEnd" -> JArrEnd
   JArr (JStr tag) (JArr (JStr name) (JArr value (JArr rest JArrEnd))) | tag == "EBinding" ->
     JArr (array [JStr "ELocalStrict", if name == "_" then array [JStr "PWild"] else array [JStr "PVar", JStr name],
@@ -324,28 +340,24 @@ native-source-dependencies: Json -> List String
 native-source-dependencies doc = dependency-names (field "imports" doc)
 dependency-names: Json -> List String
 dependency-names rows = case rows of JArr row rest -> text (field "module" row) : dependency-names rest; other -> []
+-- Strict tables are decoded during validation. Keep that exact syntax for
+-- the caller, with the caller's span, instead of decoding every body twice.
+-- Tagged tables intentionally permit unsupported rows and decode on demand.
+data CheckedNativeTable
+  | StrictNative: List Decl -> CheckedNativeTable
+  | TaggedNative: Json -> CheckedNativeTable
+
 native-source-closure: Span -> Json -> Result String (List Decl)
 native-source-closure sp doc = case field "native_module" (field "exports" doc) of
   JNull -> Ok []
-  table -> if not (native-module-valid doc) then Err "invalid portable native module table" else
-    if json-eq (field "schema" table) (JNum 2) && present "unsupported_headers" table then
-      Ok (decode-schema2-declarations sp reference (field "declarations" table))
-    else
-      case decode-declarations sp reference (field "declarations" table) of
-        Some declarations -> Ok declarations
-        None -> Err "unsupported portable native declaration"
+  table -> case check-native-table sp doc table of
+    None -> Err "invalid portable native module table"
+    Some (StrictNative declarations) -> Ok declarations
+    Some (TaggedNative rows) -> Ok (decode-schema2-declarations sp reference rows)
 
-#[decreases(bytes-len prefix - i)]
-bytes-prefix-eq: Bytes -> Bytes -> Nat -> Bool
-bytes-prefix-eq prefix full i =
-  if i < bytes-len prefix && i < bytes-len full then
-    bytes-get prefix i == bytes-get full i && bytes-prefix-eq prefix full (i + 1)
-  else i >= bytes-len prefix
 owned: String -> String -> Bool
 owned home identity =
-  let hb = string-to-bytes home
-      ib = string-to-bytes identity
-  in bytes-len ib > bytes-len hb + 1 && bytes-get ib (bytes-len hb) == 46 && bytes-prefix-eq hb ib 0
+  string-byte-length identity > string-byte-length home + 1 && string-has-prefix (home <> ".") identity
 native-defining-identity: String -> String -> Bool
 native-defining-identity home identity = owned home identity
 declaration-owned: String -> Decl -> Bool
@@ -477,26 +489,36 @@ native-tagged-declarations-p rows = case rows of
 native-module-valid: Json -> Bool
 native-module-valid doc = case field "native_module" (field "exports" doc) of
   JNull -> not (present "native_module" (field "exports" doc))
-  table -> let home = text (field "module" doc) in
-    native-module-keys-valid table
-    && json-eq (field "module" table) (field "module" doc) && json-eq (field "source_hash" table) (field "source_hash" doc) && (if json-eq (field "schema" table) (JNum 2) && present "unsupported_headers" table then
-      native-tagged-declarations-p (field "declarations" table)
-      && (case bindings-valid-map home (field "bindings" table) hash-map-empty of
-        None -> False
-        Some binding-map -> unsupported-valid-map home (field "unsupported" table) binding-map hash-map-empty)
-    else
-      json-eq (field "schema" table) (JNum 1) && (case bindings-valid-map home (field "bindings" table) hash-map-empty of
-        None -> False
-        Some binding-map ->
-          unsupported-valid-map home (field "unsupported" table) binding-map hash-map-empty
-          && (case (decode-declarations (Span 0 0 1 1) reference (field "declarations" table), public-rows-map (field "values" (field "exports" doc)) hash-map-empty) of
-            (Some declarations, Some public-map) ->
-              let (funs, markers) = declaration-indexes declarations (hash-map-empty, hash-map-empty) in
-              declarations-owned home declarations
+  table -> case check-native-table (Span 0 0 1 1) doc table of
+    Some _ -> True
+    None -> False
+
+check-native-table: Span -> Json -> Json -> Option CheckedNativeTable
+check-native-table sp doc table =
+  let home = text (field "module" doc)
+      schema = field "schema" table
+      tagged = json-eq schema (JNum 2) && present "unsupported_headers" table
+      rows = field "declarations" table
+      bindings = field "bindings" table
+  in if not (native-module-keys-valid table
+      && json-eq (field "module" table) (field "module" doc)
+      && json-eq (field "source_hash" table) (field "source_hash" doc)
+      && (if tagged then native-tagged-declarations-p rows else json-eq schema (JNum 1)))
+    then None
+    else case bindings-valid-map home bindings hash-map-empty of
+      None -> None
+      Some binding-map ->
+        if not (unsupported-valid-map home (field "unsupported" table) binding-map hash-map-empty) then None
+        else if tagged then Some (TaggedNative rows)
+        else case (decode-declarations sp reference rows, public-rows-map (field "values" (field "exports" doc)) hash-map-empty) of
+          (Some declarations, Some public-map) ->
+            let (funs, markers) = declaration-indexes declarations (hash-map-empty, hash-map-empty) in
+            if declarations-owned home declarations
               && functions-bound-map declarations binding-map hash-map-empty
-              && bindings-match-map (field "bindings" table) funs markers public-map
+              && bindings-match-map bindings funs markers public-map
               && markers-bound-map declarations funs
-            other -> False)))
+            then Some (StrictNative declarations) else None
+          other -> None
 -- Kernel predicate operators are type syntax, not unqualified value names.
 portable-type-reference: (String -> Option String) -> String -> Option String
 portable-type-reference globals name = if elem name ["==", "/=", "<", "<=", ">", ">=", "&&", "||", "+", "-", "*", "/", "%", "^"] then Some name else globals name

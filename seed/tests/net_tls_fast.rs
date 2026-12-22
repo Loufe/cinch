@@ -65,7 +65,12 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
         out.status.code()
     );
     assert!(
-        stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+        // The runtime caches each boxed `Nat`/`Int` literal in an immortal
+        // block on first use, so `live` equals `immortal` here, not zero;
+        // `leaked` is the live blocks that are not immortal.
+        stderr
+            .lines()
+            .any(|l| l.starts_with("cinch-leak:") && l.split_whitespace().any(|w| w == "leaked=0")),
         "{tag}: expected clean leak check (`leaked=0`), got stderr:\n{stderr}"
     );
     (stdout, stderr)
@@ -79,10 +84,10 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn net_tls_fast_modules_registered_in_stdlib_package_manifest() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
-        ("Net.Tls.Fast", "Net/Tls/Fast.cinch"),
-        ("Net.Tls.Ktls", "Net/Tls/Ktls.cinch"),
-        ("Net.Tls.QuicBridge", "Net/Tls/QuicBridge.cinch"),
-        ("Net.Tls.Fast.Spec", "Net/Tls/Fast/Spec.cinch"),
+        ("net/tls/fast", "net/tls/fast.cinch"),
+        ("net/tls/ktls", "net/tls/ktls.cinch"),
+        ("net/tls/quic-bridge", "net/tls/quic-bridge.cinch"),
+        ("net/tls/fast/spec", "net/tls/fast/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -103,7 +108,7 @@ fn formal_model_m6_tls13_machine_verifies_uncapped_zero_violations() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let spec_path = manifest_dir.join("../packages/stdlib/net/tls/fast/spec.cinch");
     let spec_str = spec_path.to_string_lossy().into_owned();
-    let cinch_bin = env!("CARGO_BIN_EXE_cinch");
+    let cinch_bin = common::stage3_cli::stage3_compiler();
 
     // 1. Check via `common::drive_with_profile_opts` with `model_fail_on_capped = true`
     let dir = fresh_dir("m6-spec-check");
@@ -344,7 +349,12 @@ fn multi_tier_cpu_features_bit_exact_parity_zero_sigill() {
             out.status.code()
         );
         assert!(
-            stderr.contains("cinch-leak: live=0 immortal=0 leaked=0"),
+            // The runtime caches each boxed `Nat`/`Int` literal in an immortal
+        // block on first use, so `live` equals `immortal` here, not zero;
+        // `leaked` is the live blocks that are not immortal.
+        stderr
+            .lines()
+            .any(|l| l.starts_with("cinch-leak:") && l.split_whitespace().any(|w| w == "leaked=0")),
             "tier {label} leaked:\n{stderr}"
         );
         assert!(!stdout.is_empty(), "tier {label} emitted empty hash");

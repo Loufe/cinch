@@ -132,19 +132,13 @@ fn compare_defaults_source(data: &serde_json::Value) -> String {
 /// Public and private declarations must have canonical Cinch documentation.
 #[test]
 fn comparison_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        include_str!("../../packages/stdlib/data/compare.cinch"),
-        Some("Data.Compare"),
-        "Data.Compare",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(include_str!("../../packages/stdlib/data/compare.cinch"), Some("Data.Compare"), "Data.Compare")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

@@ -60,7 +60,10 @@ impl Encoder<'_> {
             Type::Con(path, _) => {
                 let (kind, tag) = match self.global(RefKind::Type, path) {
                     Ok(_) => (RefKind::Type, "T"),
-                    Err(_) => (RefKind::Value, "V"),
+                    Err(_) => match self.global(RefKind::Value, path) {
+                        Ok(_) => (RefKind::Value, "V"),
+                        Err(_) => (RefKind::Effect, "E"),
+                    },
                 };
                 node("TCon", [tag.into(), self.reference(kind, path)?])
             }
@@ -112,6 +115,19 @@ impl Encoder<'_> {
                 node("TProj", [inner, local(&field.text)?.into()])
             }
             Type::Splice(term, _) => node("TSplice", [self.splice_expression(term)?]),
+            // Checked quotation splices retain the expected nominal type.
+            // Reuse its resolved identity so importing aliases cannot change
+            // the annotation. Only a closed, unapplied type fits one TCon.
+            Type::Elaborated(s, span) if self.world_locals.is_some() => {
+                let crate::types::Ty::Adt(id, args) = &s.ty else {
+                    return Err(err("unsupported generated annotation"));
+                };
+                if !args.is_empty() || !id.contains('.') || **s != crate::types::Scheme::mono(s.ty.clone()) {
+                    return Err(err("unsupported polymorphic generated annotation"));
+                }
+                self.at(*span);
+                node("TCon", ["T".into(), crate::interface::interface_global(id).into()])
+            }
             Type::Named(..) | Type::Elaborated(..) | Type::IndexOperand(..) | Type::IndexAnnotated(..)
             | Type::SpliceConstraint(..) => {
                 return Err(err("unsupported native source type"))
@@ -135,12 +151,15 @@ impl Encoder<'_> {
             };
             labels.push(J::Arr(vec![reference, J::Arr(names), argument]));
         }
-        let tail = match &row.tail {
-            Some(n) => {
-                self.at(n.span);
-                J::from(local(&n.text)?)
-            }
-            None => J::Null,
+        let mut names = Vec::new();
+        for n in &row.tails {
+            self.at(n.span);
+            names.push(J::from(local(&n.text)?));
+        }
+        let tail = match names.len() {
+            0 => J::Null,
+            1 => names.pop().unwrap(),
+            _ => J::Arr(names),
         };
         let typed = row.label_tys.len() == row.labels.len();
         if !typed && !row.label_tys.is_empty() {
@@ -200,7 +219,7 @@ pub(super) fn type_syntax(value: &J) -> R<()> {
     match parts(value)? {
         ("TVar", [name]) => { local(text(name)?)?; }
         ("TCon", [kind, reference]) => {
-            if !matches!(text(kind)?, "T" | "V") { return Err(err("invalid reference kind")); }
+            if !matches!(text(kind)?, "T" | "V" | "E") { return Err(err("invalid reference kind")); }
             reference_syntax(reference)?;
         }
         ("TUnit", []) => {}
@@ -258,7 +277,11 @@ pub(super) fn row_syntax(value: &J) -> R<()> {
             type_syntax(argument)?;
         }
     }
-    if !matches!(tail, J::Null) { local(text(tail)?)?; }
+    match tail {
+        J::Null => (),
+        J::Arr(names) if names.len() >= 2 => for n in names { local(text(n)?)?; },
+        n => { local(text(n)?)?; }
+    }
     Ok(())
 }
 
@@ -330,7 +353,12 @@ impl<'a> Decoder<'a> {
         Ok(match parts(value)? {
             ("TVar", [name]) => Type::Var(self.name(name)?, span),
             ("TCon", [kind, reference]) => {
-                let kind = if text(kind)? == "T" { RefKind::Type } else { RefKind::Value };
+                let kind = match text(kind)? {
+                    "T" => RefKind::Type,
+                    "V" => RefKind::Value,
+                    "E" => RefKind::Effect,
+                    _ => return Err(err("invalid reference kind")),
+                };
                 Type::Con(self.reference(kind, reference)?, span)
             }
             ("TUnit", []) => Type::Unit(span),
@@ -411,9 +439,13 @@ impl<'a> Decoder<'a> {
             out_labels.push((path, names));
             label_tys.push(argument);
         }
-        let tail = match tail { J::Null => None, name => Some(self.name(name)?) };
+        let tails = match tail {
+            J::Null => vec![],
+            J::Arr(names) => names.iter().map(|n| self.name(n)).collect::<R<_>>()?,
+            name => vec![self.name(name)?],
+        };
         if !typed { label_tys.clear(); }
-        Ok(ast::EffectRow { labels: out_labels, label_tys, tail, span })
+        Ok(ast::EffectRow { labels: out_labels, label_tys, tails, span })
     }
 
     #[crate::grows_stack]

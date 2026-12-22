@@ -1,13 +1,13 @@
--- Evidence passing does not prevent a back edge if every expression
--- evaluated on the way to it is independent of the handler stack.
--- Keep effectful exits intact. The ordinary emitter owns their guards,
--- continuations and cleanup, including any resumption inside a case.
+-- A direct return from a yielding let can enter a saturated self call
+-- with plain operands. The evidence emitter owns both abnormal exits.
+-- A case can expose these edges only after a plain scrutinee.
+import cinch/nominal (GlobalSymbol)
 import cinch/core/ops (CoreClause)
-import cinch/core/syntax (CApplyEff, CCase, CIf, CLet, CUse, CoreTerm)
+import cinch/core/syntax (CAlternative, CAlternativesEnd, CApplyEff, CCase, CIf, CLet, CUse, CoreTerm)
 import cinch/runtime-ir/plan (arguments, head, term-uses-ev, term-can-yield)
 import data/list (all, list-length)
 
-export effect-loop-safe, plain, split-lets
+export loop-path, effect-loop-safe, plain, split-lets
 
 plain: CoreTerm -> Bool
 plain term = not (term-uses-ev term || term-can-yield term)
@@ -43,21 +43,33 @@ path self arity term = case term of
       (Some a, Some b) -> Some (a || b)
       _ -> None
   CLet _ _ _ _ _ rhs body ->
-    if plain rhs || can-split rhs then path self arity body else None
-  -- self-loop-result delegates a whole case to worker-result. In
-  -- particular it never jumps across a potentially resumable scrutinee.
-  CCase _ _ _ _ -> Some False
+    if plain rhs || can-split rhs then path self arity body
+    else if term-can-yield rhs then (case body of
+      CApplyEff _ _ _ _ _ -> path self arity body
+      _ -> None)
+    else None
+  CCase _ _ value arms -> if not (plain value) then Some False else
+    (case path self arity arms of
+      Some True -> Some True
+      _ -> Some False)
+  CAlternativesEnd _ -> Some False
+  CAlternative _ _ body rest -> case (path self arity body, path self arity rest) of
+    (Some a, Some b) -> Some (a || b)
+    _ -> None
   _ -> case head term of
-    CUse _ _ name role _ | name == self ->
+    CUse _ _ (GlobalSymbol name) role _ | name == self ->
       let args = arguments term [] in
       if role == "value" && list-length args == arity && all plain args then Some True else None
     _ -> case term of
       CApplyEff _ _ _ _ _ -> Some False
       _ -> if plain term then Some False else None
 
+loop-path: String -> Nat -> CoreTerm -> Bool
+loop-path self arity term = case path self arity term of
+  Some True -> True
+  _ -> False
+
 effect-loop-safe: String -> Nat -> List CoreClause -> Bool
 effect-loop-safe self arity clauses = case clauses of
-  [CoreClause _ _ body] -> case path self arity body of
-    Some True -> True
-    _ -> False
+  [CoreClause _ _ body] -> loop-path self arity body
   _ -> False

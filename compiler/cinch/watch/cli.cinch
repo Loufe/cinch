@@ -1,0 +1,248 @@
+-- | cinch/watch/cli: self-hosted `cinch watch check|build|run|serve|query` CLI.
+
+import algebra/semigroup ((<>))
+import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
+import cinch/parallel (parse-nat-word)
+import cinch/soa/index (nat-to-u64-clamped)
+import cinch/watch/engine (WatchDelta, WatchFilter, default-watch-filter, diff-snapshots, snapshot-tree)
+import data/bool (not)
+import data/hash-map (HashMap, hash-map-keys)
+import data/list (List, map, reverse)
+import data/machine (wrapping-add-u64, wrapping-mul-u64, le-u64)
+import data/nat (nat-to-int)
+import data/option (Option, None, Some)
+import data/path (path-dirname, path-from-string)
+import data/string (string-from-bytes, string-from-u64, string-length, string-to-bytes)
+import effect/clock (clock-monotonic-ns)
+import text/scan (string-drop, string-join, string-starts-with)
+import text/show (int-to-string, nat-to-string)
+
+export run-watch-cli
+
+watch-usage: String
+watch-usage =
+  "cinch watch: Watchman-class file watching & reload-on-save\n\n"
+  <> "usage:\n"
+  <> "  cinch watch check <file.cinch> [options]\n"
+  <> "  cinch watch build <file.cinch> [-o <out>] [options]\n"
+  <> "  cinch watch run <file.cinch> [options] [-- <args>...]\n"
+  <> "  cinch watch serve <file.cinch> --stage <stage-dir> [-o <out.ll>] [options]\n"
+  <> "  cinch watch query <root> [--since <clock>] [--suffix <ext>] [--json]\n"
+  <> "options:\n"
+  <> "  --root <dir>       root directory to watch\n"
+  <> "  --settle-ms <N>    debounce window in ms (default: 30)\n"
+  <> "  --suffix <ext>     watch suffix (repeatable; default: cinch,toml)\n"
+  <> "  --ignore <pat>     extra ignore pattern (repeatable)\n"
+  <> "  --json             emit JSONL events\n"
+  <> "  --max-cycles <N>   stop after N cycles\n"
+
+data WatchOpts = {
+  wo-sub: String,
+  wo-target: Option String,
+  wo-root: Option String,
+  wo-suffixes: List String,
+  wo-globs: List String,
+  wo-ignores: List String,
+  wo-settle-ms: Nat,
+  wo-timeout-ms: Option Nat,
+  wo-json: Bool,
+  wo-max-cycles: Option Nat,
+}
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (string-to-bytes s) of _ -> ()
+
+json-str: Json -> String
+json-str doc = case string-from-bytes (ordered-json-bytes doc) of
+  Some s -> s
+  None -> "{}"
+
+rel-to-root: String -> String -> String
+rel-to-root root full =
+  let prefix = if root == "" || root == "." then "" else root <> "/" in
+  if prefix /= "" && string-starts-with prefix full then
+    string-drop (nat-to-u64-clamped (string-length prefix)) full
+  else full
+
+parse-watch-args: List String -> WatchOpts -> Result String WatchOpts
+parse-watch-args args acc = case args of
+  [] -> Ok acc
+  "--root" : r : rest -> parse-watch-args rest (WatchOpts { ..acc, wo-root = Some r })
+  "--dir" : r : rest -> parse-watch-args rest (WatchOpts { ..acc, wo-root = Some r })
+  "--suffix" : s : rest -> parse-watch-args rest (WatchOpts { ..acc, wo-suffixes = s : acc.wo-suffixes })
+  "--glob" : g : rest -> parse-watch-args rest (WatchOpts { ..acc, wo-globs = g : acc.wo-globs })
+  "--ignore" : p : rest -> parse-watch-args rest (WatchOpts { ..acc, wo-ignores = p : acc.wo-ignores })
+  "--settle-ms" : n : rest -> case parse-nat-word n of
+    Some ms -> parse-watch-args rest (WatchOpts { ..acc, wo-settle-ms = ms })
+    None -> Err "cinch watch: --settle-ms expects a number"
+  "--timeout-ms" : n : rest -> case parse-nat-word n of
+    Some ms -> parse-watch-args rest (WatchOpts { ..acc, wo-timeout-ms = Some ms })
+    None -> Err "cinch watch: --timeout-ms expects a number"
+  "--max-cycles" : n : rest -> case parse-nat-word n of
+    Some mc -> parse-watch-args rest (WatchOpts { ..acc, wo-max-cycles = Some mc })
+    None -> Err "cinch watch: --max-cycles expects a number"
+  "--json" : rest -> parse-watch-args rest (WatchOpts { ..acc, wo-json = True })
+  "--no-default-ignores" : rest -> parse-watch-args rest acc
+  "--no-content-dedup" : rest -> parse-watch-args rest acc
+  "--clear" : rest -> parse-watch-args rest acc
+  "--shared" : rest -> parse-watch-args rest acc
+  "--wait" : rest -> parse-watch-args rest acc
+  "--since" : _ : rest -> parse-watch-args rest acc
+  "--sync-ms" : _ : rest -> parse-watch-args rest acc
+  "--out" : _ : rest -> parse-watch-args rest acc
+  "-o" : _ : rest -> parse-watch-args rest acc
+  "--stage" : _ : rest -> parse-watch-args rest acc
+  "--interfaces" : _ : rest -> parse-watch-args rest acc
+  "--objects" : _ : rest -> parse-watch-args rest acc
+  "--opt-level" : _ : rest -> parse-watch-args rest acc
+  "--native-object" : _ : rest -> parse-watch-args rest acc
+  "--" : _ -> Ok acc
+  w : rest ->
+    if string-starts-with "-" w then Err ("cinch watch: unknown option `" <> w <> "`")
+    else parse-watch-args rest (WatchOpts { ..acc, wo-target = Some w })
+
+filter-of: WatchOpts -> WatchFilter
+filter-of opts =
+  let sufs = case opts.wo-suffixes of [] -> default-watch-filter.wf-suffixes; xs -> xs
+  in WatchFilter sufs opts.wo-globs opts.wo-ignores True
+
+jarr-strs: List String -> Json
+jarr-strs xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr (JStr x) (jarr-strs rest)
+
+jarr-events: String -> List String -> Json
+jarr-events root xs = case xs of
+  [] -> JArrEnd
+  x : rest ->
+    let rel = rel-to-root root x
+        ev = JObj "path" (JStr rel) (JObj "kind" (JStr "file") JObjEnd)
+    in JArr ev (jarr-events root rest)
+
+emit-ready-event: Bool -> String -> [IO] Unit
+emit-ready-event as-json root =
+  if as-json then
+    write-str (json-str (JObj "event" (JStr "ready") (JObj "root" (JStr root) JObjEnd)) <> "\n")
+  else ()
+
+emit-reload-event: Bool -> String -> Nat -> Int -> List String -> [IO] Unit
+emit-reload-event as-json root cycle code changed =
+  let status-str = if code == 0 then "ok" else "error" in
+  if as-json then
+    let doc = JObj "event" (JStr "reload")
+                (JObj "cycle" (JNum (nat-to-int cycle))
+                  (JObj "status" (JStr status-str)
+                    (JObj "files" (jarr-strs (map (rel-to-root root) changed)) JObjEnd)))
+    in write-str (json-str doc <> "\n")
+  else
+    write-str ("watch cycle " <> nat-to-string cycle <> ": status=" <> status-str <> " (" <> int-to-string code <> ")\n")
+
+#[diverges]
+spin-wait-ms: U64 -> [IO] Unit
+spin-wait-ms target-ns = do
+  now <- clock-monotonic-ns
+  if le-u64 target-ns now then () else spin-wait-ms target-ns
+
+sleep-ms: Nat -> [IO] Unit
+sleep-ms ms = do
+  start <- clock-monotonic-ns
+  spin-wait-ms (wrapping-add-u64 start (wrapping-mul-u64 (nat-to-u64-clamped ms) 1000000))
+
+#[diverges]
+watch-loop: (String -> [IO] Int) -> WatchOpts -> WatchFilter -> String -> String -> Nat -> [IO] Int
+watch-loop action opts flt root target cycles = case opts.wo-max-cycles of
+  Some limit | cycles >= limit -> 0
+  _ -> do
+    start <- clock-monotonic-ns
+    let deadline = case opts.wo-timeout-ms of
+          Some ms -> Some (wrapping-add-u64 start (wrapping-mul-u64 (nat-to-u64-clamped ms) 1000000))
+          None -> None
+    _ <- emit-ready-event opts.wo-json root
+    snap0 <- snapshot-tree flt root
+    code <- action target
+    _ <- emit-reload-event opts.wo-json root (cycles + 1) code [target]
+    case opts.wo-max-cycles of
+      Some limit | cycles + 1 >= limit -> 0
+      _ -> wait-next-change action opts flt root target (cycles + 1) snap0 deadline
+
+#[diverges]
+wait-next-change: (String -> [IO] Int) -> WatchOpts -> WatchFilter -> String -> String -> Nat -> HashMap String String -> Option U64 -> [IO] Int
+wait-next-change action opts flt root target cycles prev deadline = do
+  now <- clock-monotonic-ns
+  let expired = case deadline of Some d -> le-u64 d now; None -> False
+  case expired of
+    True -> 0
+    False -> do
+      _ <- sleep-ms (if opts.wo-settle-ms == 0 then 30 else opts.wo-settle-ms)
+      curr <- snapshot-tree flt root
+      handle-watch-delta action opts flt root target cycles prev curr deadline (diff-snapshots prev curr)
+
+#[diverges]
+handle-watch-delta: (String -> [IO] Int) -> WatchOpts -> WatchFilter -> String -> String -> Nat -> HashMap String String -> HashMap String String -> Option U64 -> WatchDelta -> [IO] Int
+handle-watch-delta action opts flt root target cycles prev curr deadline delta = case (delta.wd-changed, delta.wd-removed) of
+  ([], []) -> wait-next-change action opts flt root target cycles prev deadline
+  _ -> do
+    code <- action target
+    _ <- emit-reload-event opts.wo-json root (cycles + 1) code (delta.wd-changed <> delta.wd-removed)
+    case opts.wo-max-cycles of
+      Some limit | cycles + 1 >= limit -> 0
+      _ -> wait-next-change action opts flt root target (cycles + 1) curr deadline
+
+emit-query-result: Bool -> String -> String -> List String -> [IO] Int
+emit-query-result as-json root clock files =
+  if as-json then
+    let doc = JObj "is_fresh_instance" (JBool True)
+                (JObj "clock" (JStr clock)
+                  (JObj "events" (jarr-events root files)
+                    (JObj "files" (jarr-strs (map (rel-to-root root) files)) JObjEnd)))
+    in write-line-ok (json-str doc)
+  else write-line-ok (string-join "\n" (map (rel-to-root root) files))
+
+write-line-ok: String -> [IO] Int
+write-line-ok line = do
+  _ <- write-str (line <> "\n")
+  0
+
+run-query-cmd: WatchOpts -> WatchFilter -> String -> [IO] Int
+run-query-cmd opts flt root = do
+  now <- clock-monotonic-ns
+  snap <- snapshot-tree flt root
+  emit-query-result opts.wo-json root ("c:" <> string-from-u64 now) (hash-map-keys snap)
+
+-- | Entry point for `cinch watch <check|build|run|serve|query> ...`.
+run-watch-cli: (String -> String -> [IO] Int) -> List String -> [IO] Int
+run-watch-cli run-action args = case args of
+  [] -> do
+    _ <- write-str watch-usage
+    0
+  "-h" : _ -> do
+    _ <- write-str watch-usage
+    0
+  "--help" : _ -> do
+    _ <- write-str watch-usage
+    0
+  "help" : _ -> do
+    _ <- write-str watch-usage
+    0
+  sub : rest -> case parse-watch-args rest (WatchOpts sub None None [] [] [] 30 None False None) of
+    Err msg -> do
+      _ <- write-str (msg <> "\n")
+      2
+    Ok opts -> case opts.wo-target of
+      None -> do
+        _ <- write-str ("cinch watch " <> sub <> ": missing target path\n")
+        2
+      Some target ->
+        let flt = filter-of opts
+            root = case opts.wo-root of
+              Some r -> r
+              None -> if sub == "query" then target else path-dirname (path-from-string target)
+        in case sub of
+          "query" -> run-query-cmd opts flt root
+          "check" -> watch-loop (run-action "check") opts flt root target 0
+          "build" -> watch-loop (run-action "build") opts flt root target 0
+          "run" -> watch-loop (run-action "run") opts flt root target 0
+          "serve" -> watch-loop (run-action "serve") opts flt root target 0
+          other -> do
+            _ <- write-str ("cinch watch: unknown subcommand `" <> other <> "`\n" <> watch-usage)
+            2

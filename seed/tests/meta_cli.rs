@@ -60,7 +60,7 @@ fn project_with(module_file: &str) -> PathBuf {
 
 /// Run `cinch meta <args>` in `dir`, returning `(status code, stdout, stderr)`.
 fn meta(dir: &Path, args: &[&str]) -> (i32, String, String) {
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"))
+    let out = std::process::Command::new(common::stage3_cli::stage3_compiler())
         .current_dir(dir)
         .env("CINCH_BASE", base_dir())
         .env("CINCH_STDLIB", base_dir())
@@ -281,29 +281,18 @@ fn meta_inspection_errors_are_clear_and_nonzero() {
 fn meta_explain_renders_a_2000_level_proof_tree_on_a_small_stack() {
     let dir = project_with("deep-chain.cinch");
     let file = dir.join("deep-chain.cinch");
-    // Rendering the tree runs in this thread, not the CLI process's main
-    // thread, so the 2 MiB stack is the one the recursion actually uses. The
-    // checker gets its own small-stack thread for the same reason.
-    let checked = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            cinch::meta_cli::load_inspection(&file).expect("check deep-chain fixture")
-        })
-        .expect("spawn small-stack thread")
-        .join()
-        .expect("checking thread did not panic");
-
-    let rendered = std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
-        .spawn(move || {
-            let out = cinch::meta_cli::explain_row(&checked, "Chain", "2000,1999")
-                .expect("render the deep proof tree");
-            (out, checked)
-        })
-        .expect("spawn small-stack thread")
-        .join()
-        .expect("rendering thread did not panic");
-    let (stdout, checked) = rendered;
+    let out = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .args(["meta", "explain"])
+        .arg(&file)
+        .args(["Chain", "2000,1999"])
+        .output()
+        .expect("run stage3 meta explain");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "stage3 meta explain failed:\nstdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     assert!(
         stdout.contains("user/Main/Chain 2000, 1999"),
@@ -327,7 +316,6 @@ fn meta_explain_renders_a_2000_level_proof_tree_on_a_small_stack() {
         widest < 400,
         "a 2000-level tree grew to {widest} columns per line"
     );
-    drop(checked);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

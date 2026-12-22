@@ -130,8 +130,8 @@ fn build_and_run_leak_checked(
 fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
-        ("Stream.Log.Partition", "Stream/Log/Partition.cinch"),
-        ("Stream.Log.Broker", "Stream/Log/Broker.cinch"),
+        ("stream/log/partition", "stream/log/partition.cinch"),
+        ("stream/log/broker", "stream/log/broker.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -141,8 +141,8 @@ fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
         assert_eq!(entry.path, rel_path);
     }
 
-    common::assert_documented("Stream.Log.Partition", STREAM_LOG_PARTITION);
-    common::assert_documented("Stream.Log.Broker", STREAM_LOG_BROKER);
+    common::assert_documented("stream/log/partition", STREAM_LOG_PARTITION);
+    common::assert_documented("stream/log/broker", STREAM_LOG_BROKER);
 
     let dir = common::project(
         "stream-log-abi-no-alloc",
@@ -190,8 +190,8 @@ fn stream_log_manifest_abi_layout_docs_and_no_alloc() {
         );
     };
 
-    let part_i = iface_of("Stream.Log.Partition");
-    let broker_i = iface_of("Stream.Log.Broker");
+    let part_i = iface_of("stream/log/partition");
+    let broker_i = iface_of("stream/log/broker");
     let main_i = iface_of("Main");
 
     // Exact POD ABI sizes:

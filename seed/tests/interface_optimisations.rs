@@ -47,7 +47,7 @@ fn calls_to(program: &Program, prefixes: &[&str]) -> usize {
     fn walk(e: &Core, prefixes: &[&str], out: &mut usize) {
         if let Core::App(head, _) = e {
             if let Core::Global(g, _) = &**head {
-                if prefixes.iter().any(|p| g.0.starts_with(p)) {
+                if prefixes.iter().any(|p| g.as_str().starts_with(p)) {
                     *out += 1;
                 }
             }
@@ -153,7 +153,7 @@ fn a_foreign_body_replaces_the_same_call_a_local_body_does() {
     // Separate compilation: the consumer module (`iface-opt`) has only its own
     // units plus the `.cpk` optimisation artifact (`--package-object` at
     // `LoweringScope::Whole`), not the external module's source definitions.
-    program.fns.retain(|f: &FnDef| f.id.0.starts_with("iface-opt."));
+    program.fns.retain(|f: &FnDef| f.id.as_str().starts_with("iface-opt."));
     let before = calls_to(&program, &["data/bool."]);
     assert!(before > 0, "the fixture must call into data/bool");
 
@@ -265,7 +265,7 @@ fn cross_object_census_and_unfolding() {
         fn walk(e: &Core, unit: &str, out: &mut usize) {
             if let Core::App(head, _) = e {
                 if let Core::Global(g, _) = &**head {
-                    if g.0 == unit {
+                    if g.symbol() == unit {
                         *out += 1;
                     }
                 }
@@ -325,8 +325,8 @@ fn cross_object_census_and_unfolding() {
     println!("nodes before: {}", count_nodes(&program));
 
     let mut separate = program.clone();
-    separate.fns.retain(|f: &FnDef| !prefix_refs.iter().any(|p| f.id.0.starts_with(p)));
-    separate.instances.retain(|i| !prefix_refs.iter().any(|p| i.id.0.starts_with(p)));
+    separate.fns.retain(|f: &FnDef| !prefix_refs.iter().any(|p| f.id.as_str().starts_with(p)));
+    separate.instances.retain(|i| !prefix_refs.iter().any(|p| i.id.as_str().starts_with(p)));
 
     let mut without = separate.clone();
     let mut report = SimplifyReport::default();

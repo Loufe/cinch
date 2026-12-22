@@ -1,8 +1,9 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/ast/codec (portable-law-syntax)
 import cinch/kinds (add-kind-declaration)
-import cinch/type/syntax (BufferLength, IntrinsicOrigin, KFun, KProp, KRow, KType, KValue, Kind, QCons, QEnd, Quant, Quants, Store, TypeFamilyRuleSet, UApp, UArg, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexByteLength, UIndexConstructor, UIndexForget, UIndexMath, UIndexMeasure, UIndexStringLength, UMeta, UPi, UProofFun, UPropAnd, UPropNot, UPropOr, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, add-error, index-of-type, integer-carrier, map-uquals, number-literal-valid, type-free-bound, value-kind, wide-carrier)
+import cinch/type/syntax (BufferLength, IntrinsicOrigin, KFun, KProp, KRow, KType, KValue, Kind, QCons, QEnd, Quant, Quants, Store, TypeFamilyRuleSet, UApp, UArg, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexByteLength, UIndexConstructor, UIndexForget, UIndexMath, UIndexMeasure, UIndexStringLength, UMeta, UPi, UProofFun, UPropAnd, UPropNot, UPropOr, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, add-error, index-of-type, integer-carrier, map-uquals, number-decimal-valid, type-free-bound, value-kind, wide-carrier)
 import cinch/type/pretty (apply-app-spine, fresh-id)
 import cinch/type/subst (float-carrier, free-metas, fresh-meta, include-effects, index-runtime-admissible, kind-equal, normalize, refinement-view, same-shape, store-errors, type-kind, unify, unify-kind, valid-type)
 import cinch/type (MkScheme, Requirement, Scheme, arrow-shape, borrow-region-conflict, borrow-regions, deferral-parts, erased-value-arrow, lazy-type, make-sing-type, map-kind-types, mono, number-literal-error, open-pi, open-scheme, pattern-constructor-type, pending-number, pi-dependent, scheme-arity, scheme-body, scheme-params, scheme-requirements, shared-pattern-carrier, store-intrinsic-origins, substitute-bound, types-apart)
@@ -12,22 +13,21 @@ import cinch/total
 import cinch/body-contract
 import cinch/guarded
 import cinch/proof (Proposition)
-import text/show (int-to-string, nat-to-string)
+import text/show (nat-to-string)
 import data/bytes (bytes-len, bytes-get)
 import data/string (string-byte-length, string-utf8-first)
 import cinch/core/syntax (CApply, CArgument, CArgumentsEnd, CCast, CChar, CDischarge, CError, CForget, CIf, CInt, CLet, CLocal, CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPrimitive, CProved, CRecursiveValues, CRefine, CRefineProof, CUnit, CUse, CoreData, CoreEffect, CoreGiven, CoreOperation, CorePattern, CoreTerm, core-effects, core-type, memo-residual)
 import cinch/core/ops (ProofScope, core-mutable-writes, normalize-term-types, recursive-value-writes, scoped-branch-writes, string-length-function)
-import cinch/core/total (mutable-fact-write, mutable-predicate-write)
-import cinch/core/grind/poly (constructor-app-parts, exact-float-index-text, nullary-constructor-index, numeric-method-for-types)
+import cinch/core/obligations (mutable-fact-write, mutable-predicate-write)
+import cinch/core/contract-ops (constructor-app-parts, exact-float-index-text, nullary-constructor-index, numeric-method-for-types)
 import cinch/core/grind/simplex (pattern-value)
 import cinch/core/reduce (checked-length-index, normalize-core-type, scoped-core-branch, scoped-guarded-call-index, scoped-list-index, scoped-structural-call-index)
 import cinch/core/bytes (refresh-certificates, scoped-borrow-read-index, scoped-prove-subtraction, scoped-total-call-index)
 import cinch/instance
-import cinch/global
 import cinch/contracts (sequencing-providers, ImportedClasses, imported-class-row)
 import cinch/export-type (export-global, diagnostic-member-name)
 import cinch/typing/context (actual-types)
-import cinch/dictionary (InstanceInventory)
+import cinch/dictionary (InstanceInventory, empty-inventory, add-factory, add-conditional, add-capability)
 import cinch/parse/type (parse-scheme)
 import cinch/nominal (interface-global, resolved-text, global-data-core-cons, global-data-core-nil)
 import cinch/document
@@ -178,7 +178,7 @@ implicit-method: ConditionalOrigin -> Bool
 implicit-method origin = case origin of ImportedMethod -> True; SourceMethod flag -> flag
 
 merge-mutation-state: MutationState -> MutationState -> MutationState
-merge-mutation-state a b = MutationState (a.laws <> b.laws) (a.origins <> b.origins) (a.quotes <> b.quotes) (a.copy-contexts <> b.copy-contexts)
+merge-mutation-state a b = MutationState (a.laws <> b.laws) (a.origins <> b.origins) (a.quotes <> b.quotes) (a.copy-checks <> b.copy-checks)
 normalized-intrinsic-origins: Store -> List IntrinsicOrigin
 normalized-intrinsic-origins st = map (\origin -> IntrinsicOrigin ((origin: IntrinsicOrigin).owner) (origin.s) (origin.runtime-symbol) (origin.defining-symbol) (normalize st (origin.ty)) (origin.quoted-source)) (store-intrinsic-origins st)
 
@@ -214,12 +214,12 @@ payload-certified name kind entries = any (\entry -> case entry of PayloadCertif
 checked-literal: Span -> UType -> String -> Store -> (CoreTerm, Store)
 checked-literal sp carrier text st = case index-number text of
   Some value ->
-    let signed-zero = value == 0 && (let bs = string-to-bytes text in 0 < bytes-len bs && bytes-get bs 0 == 45) in
-    let digits = if signed-zero then "-0" else int-to-string value in
+    -- TInt already carries canonical decimal digits, including signed zero.
+    let digits = text in
     (case normalize st carrier of
-      UMeta id KType -> (CInt sp carrier digits, pending-number sp carrier value st)
-      known -> if number-literal-valid known value then (CInt sp carrier digits, st)
-        else term-error sp (number-literal-error known value "literal is outside its integer carrier") st)
+      UMeta id KType -> (CInt sp carrier digits, pending-number sp carrier value digits st)
+      known -> if number-decimal-valid known value digits then (CInt sp carrier digits, st)
+        else term-error sp (number-literal-error known digits "literal is outside its integer carrier") st)
   None -> term-error sp "invalid or machine-suffixed mathematical literal" st
 value-locals: List CheckedBinding -> List (String, UType) -> List (String, UType)
 value-locals env locals = case env of
@@ -306,7 +306,7 @@ reify-ordinary-argument sp env term st = case term of
       other -> (case checked-length-index (proof-context env st) (proof-facts env) (normalize st ty) (normalize-term-types st value) of
         Some index -> checked-typed-source-index sp index st
         None -> bad sp "length needs a checked pure container operand" st))
-  CApply source ty (CUse at function symbol role []) input ->
+  CApply source ty (CUse at function (GlobalSymbol symbol) role []) input ->
     if (symbol == "cinch.runtime.bytesLen" && role == "intrinsic" && (case normalize st function of
       UFun domain result -> same-type domain (primitive-type "Bytes") && same-type result (normalize st ty) && same-type (predicate-base-carrier result) (primitive-type "Nat")
       UPi id binder domain (URow UEnd) result -> same-type domain (primitive-type "Bytes") && same-type (predicate-base-carrier result) (primitive-type "Nat") && same-type (predicate-base-carrier (normalize st ty)) (primitive-type "Nat")
@@ -334,7 +334,7 @@ reify-ordinary-argument sp env term st = case term of
     URefine id name domain predicate -> if not (comparison-refinement (normalize st (core-type body)) || float-carrier domain) then bad sp "refinement projection needs checked mathematical semantics" st
       else case body of
         CRefine at ty evidence actual -> reify-argument sp env actual (unify sp carrier domain st)
-        CApply at result (CUse source function symbol role []) input ->
+        CApply at result (CUse source function (GlobalSymbol symbol) role []) input ->
           if (symbol == "cinch.runtime.bytesLen" && role == "intrinsic") || symbol == "cinch.runtime.bytesLenI64" || symbol == interface-global "data/bytes.bytes-len-i64" then reify-argument sp env body (unify sp carrier domain st)
           else (case reify-argument sp env body st of
             (value, checked) -> checked-typed-source-index sp (UIndexForget value) (unify sp carrier domain checked))
@@ -1337,14 +1337,12 @@ introduce-facts: List Proposition -> List CheckedBinding -> List CheckedBinding
 introduce-facts facts env = foldr (\p acc -> (MkProofBinding zero None p) : acc) env facts
 env-inventory: List CheckedBinding -> InstanceInventory
 env-inventory env = case env of
-  [] -> InstanceInventory [] [] []
-  (MkCheckedBinding name sc role) : rest -> if role == "implicit-instance" then
-    (case env-inventory rest of InstanceInventory factories guarded caps -> InstanceInventory ((name, sc) : factories) guarded caps)
-    else env-inventory rest
-  (MkConditionalBinding origin method owner slot dictionary head sc body) : rest -> (case env-inventory rest of
-    InstanceInventory factories guarded caps -> InstanceInventory factories (if implicit-method origin then (dictionary, head) : guarded else guarded) caps)
-  (MkCapabilityBinding name) : rest -> (case env-inventory rest of
-    InstanceInventory factories guarded caps -> InstanceInventory factories guarded (name : caps))
+  [] -> empty-inventory
+  (MkCheckedBinding name sc role) : rest | role == "implicit-instance" ->
+    add-factory name sc (env-inventory rest)
+  (MkConditionalBinding origin method owner slot dictionary head sc body) : rest | implicit-method origin ->
+    add-conditional dictionary head (env-inventory rest)
+  (MkCapabilityBinding name) : rest -> add-capability name (env-inventory rest)
   (MkBodyContext context names index cache) : rest -> cache.instances
   other : rest -> env-inventory rest
 numeric-operands: List CheckedBinding -> CoreTerm -> CoreTerm -> CoreTerm -> Store -> Option String

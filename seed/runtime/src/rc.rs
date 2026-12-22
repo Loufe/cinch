@@ -861,8 +861,8 @@ pub(crate) unsafe fn take_field(word: i64, slot: usize) -> i64 {
 #[inline]
 unsafe fn release(root: *mut u8, h: u64, debug: bool) {
     let local = crate::small::local();
-    if unsafe { is_leaf_block(root, h) } {
-        unsafe { dispose(root, h, debug, local) };
+    if block::kind(h) == block::KIND_FINALIZED || unsafe { is_leaf_block(root, h) } {
+        unsafe { dispose_fast(root, h, debug, local) };
         return;
     }
     unsafe { release_graph(root, h, debug, local) };
@@ -935,15 +935,15 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if unsafe { is_leaf_block(c, ch) } {
-                        unsafe { dispose(c, ch, debug, local) };
+                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
+                        unsafe { dispose_fast(c, ch, debug, local) };
                         continue;
                     }
                     if !live_kind(block::kind(ch)) {
                         corrupt();
                     }
                     if !debug && !recording_disposal_order() && mask == 0 {
-                        unsafe { dispose(cur, h, debug, local) };
+                        unsafe { dispose_fast(cur, h, debug, local) };
                         cur = c;
                         h = ch;
                         continue 'outer;
@@ -1007,7 +1007,7 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if unsafe { is_leaf_block(c, ch) } {
+                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
                         // Leaf child: dispose directly without parking `cur`.
                         unsafe { dispose(c, ch, debug, local) };
                         continue;
@@ -1048,7 +1048,7 @@ unsafe fn release_graph(
             h = ch;
             continue;
         }
-        unsafe { dispose(cur, h, debug, local) };
+        unsafe { dispose_fast(cur, h, debug, local) };
         if parent.is_null() {
             return;
         }
@@ -1062,6 +1062,9 @@ unsafe fn release_graph(
     }
 }
 
+/// Keep allocator and destructor dispatch out of the scan loop. Inlining
+/// duplicates both at every leaf and tail-descent site.
+///
 /// Free the dead block `p` (header `h`, its kind intact) after releasing
 /// what its runtime box owns outside the block.
 ///
@@ -1069,7 +1072,21 @@ unsafe fn release_graph(
 ///
 /// `p` is a dead heap block whose children have been released; `debug`
 /// and `local` are as [`block::free_in`] takes them.
-#[inline]
+#[inline(always)]
+unsafe fn dispose_fast(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
+    let k = block::kind(h);
+    if !debug
+        && !recording_disposal_order()
+        && block::kind_has_shape(k)
+        && !block::shape_escaped(block::layout(h))
+        && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES)) }
+    {
+        return;
+    }
+    unsafe { dispose(p, h, debug, local) };
+}
+
+#[inline(never)]
 unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
     #[cfg(test)]
     FREE_LOG.with(|log| {
@@ -1077,6 +1094,9 @@ unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::
             v.push(p as usize);
         }
     });
+    if block::kind(h) == block::KIND_FINALIZED {
+        unsafe { crate::finalized::finalize_block(p, h) };
+    }
     unsafe {
         crate::abi::drop_box_payload(p, block::kind(h));
         block::free_in(p, h, debug, local);
@@ -1199,6 +1219,24 @@ mod tests {
         assert_eq!(rc_of(shared), 1);
         let second = freed_by(|| unsafe { cinch_drop(b) });
         assert_eq!(second, vec![shared as usize, b as usize]);
+    }
+
+    #[test]
+    fn releasing_a_constructor_runs_the_destructor_of_a_shared_array_element_once() {
+        cinch_reclaim_enable();
+        let value = unsafe { crate::abi::cinch_bytes_new(4) };
+        let format = block::SCAN_OBJ as i64;
+        let cell = unsafe { crate::mvar::cinch_mvar_new(value, format, 1) };
+        let array = unsafe { crate::arrays::cinch_array_replicate(2, cell, format) };
+        unsafe { cinch_drop(cell) };
+        let parent = ctor(PAIR_RO, &[0, array]);
+
+        // Only the MVar destructor can release the byte buffer it owns.
+        let mut freed = freed_by(|| unsafe { cinch_drop(parent) });
+        let mut expected = [parent, array, cell, value].map(|w| w as usize);
+        freed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(freed, expected);
     }
 
     #[test]

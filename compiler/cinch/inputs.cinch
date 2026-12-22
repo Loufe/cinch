@@ -1,7 +1,7 @@
 -- Read a closed interface set before lexing the source's operator chains.
 
 import cinch/load (LoadedInterface, ValidatedInterfaces, load-validated-interfaces, load-validated-package-contracts)
-import cinch/package (PackageSnapshot, read-package-documents, read-package-snapshot)
+import cinch/package (PackageSnapshot, read-package-snapshot, read-ir-snapshot)
 import cinch/document
 import data/list (elem, map)
 import data/path (path-from-string)
@@ -11,9 +11,9 @@ import text/scan (string-ends-with)
 import text/parse (ParseOutcome, Parsed, Failed)
 
 export read-interfaces, embedded-library-home
-export InterfaceInputs, read-interface-inputs, interface-input-files, load-interface-inputs
+export InterfaceInputs, read-interface-inputs, interface-input-files
 export load-client-interface-inputs, interface-package-file
-export read-validated-interfaces
+export read-client-interfaces, read-validated-interfaces
 
 data InterfaceInputs
   | InterfaceFiles: List (String, String, String) -> InterfaceInputs
@@ -54,7 +54,7 @@ rows items = case items of
   JArrEnd -> Ok []
   other -> Err "malformed interface manifest rows"
 
-read-files: forall r. (seq: ResultSequencing String) => List (String, String, String) -> [IO r] Result String (List (String, String, Bytes))
+read-files: (seq: ResultSequencing String) => List (String, String, String) -> [IO] Result String (List (String, String, Bytes))
 read-files inputs = case inputs of
   [] -> Ok []
   (name, hash, path) : rest -> case fs-read (path-from-string path) of
@@ -63,7 +63,7 @@ read-files inputs = case inputs of
       others <- read-files rest
       Ok ((name, hash, src) : others)
 
-read-interface-references: forall r. String -> [IO r] Result String (List (String, String, String))
+read-interface-references: String -> [IO] Result String (List (String, String, String))
 read-interface-references path = case fs-read (path-from-string path) of
   Err _ -> Err (string-concat "cannot read interface manifest: " path)
   Ok src -> case parse-json path src of
@@ -74,12 +74,12 @@ read-interface-references path = case fs-read (path-from-string path) of
       other -> Err "missing interface manifest schema"
     other -> Err "interface manifest is not valid JSON"
 
-load-interface-references: forall r. (seq: ResultSequencing String) => List (String, String, String) -> [IO r] Result String ValidatedInterfaces
+load-interface-references: (seq: ResultSequencing String) => List (String, String, String) -> [IO] Result String ValidatedInterfaces
 load-interface-references inputs = do
   files <- read-files inputs
   load-validated-interfaces files
 
-read-interface-inputs: forall r. (seq: ResultSequencing String) => String -> [IO r] Result String InterfaceInputs
+read-interface-inputs: (seq: ResultSequencing String) => String -> [IO] Result String InterfaceInputs
 read-interface-inputs path =
   if string-ends-with ".cpk" path then Ok (InterfacePackage path)
   else do
@@ -97,31 +97,31 @@ interface-package-file inputs = case inputs of
   other -> None
 
 
-load-interface-inputs: forall r. (seq: ResultSequencing String) => InterfaceInputs -> [IO r] Result String ValidatedInterfaces
-load-interface-inputs inputs = case inputs of
-  InterfaceFiles rows -> load-interface-references rows
+load-client-interface-inputs: (seq: ResultSequencing String) => Bool -> InterfaceInputs -> Option String -> [IO] Result String (ValidatedInterfaces, Option PackageSnapshot)
+load-client-interface-inputs ir-only inputs metadata = case inputs of
   InterfacePackage path -> do
-    documents <- read-package-documents path
-    load-validated-package-contracts documents
-
-load-client-interface-inputs: forall r. (seq: ResultSequencing String) => InterfaceInputs -> Option String -> [IO r] Result String (ValidatedInterfaces, Option PackageSnapshot)
-load-client-interface-inputs inputs metadata = case (inputs, metadata) of
-  (InterfacePackage path, Some file) | (path == file) -> do
-    pair <- read-package-snapshot path
+    pair <- if ir-only then read-ir-snapshot path else read-package-snapshot path
     case pair of
       (documents, package-snapshot) -> do
         checked <- load-validated-package-contracts documents
-        Ok (checked, Some package-snapshot)
-  other -> do
-    checked <- load-interface-inputs inputs
+        case metadata of
+          Some file | path == file -> Ok (checked, Some package-snapshot)
+          _ -> Ok (checked, None)
+  InterfaceFiles rows -> do
+    checked <- load-interface-references rows
     Ok (checked, None)
 
-read-validated-interfaces: forall r. (seq: ResultSequencing String) => String -> [IO r] Result String ValidatedInterfaces
-read-validated-interfaces path = do
-  inputs <- read-interface-inputs path
-  load-interface-inputs inputs
+read-validated-interfaces: (seq: ResultSequencing String) => String -> [IO] Result String ValidatedInterfaces
+read-validated-interfaces path = read-client-interfaces False path
 
-read-interfaces: forall r. (seq: ResultSequencing String) => String -> [IO r] Result String (List LoadedInterface)
+read-client-interfaces: (seq: ResultSequencing String) => Bool -> String -> [IO] Result String ValidatedInterfaces
+read-client-interfaces ir-only path = do
+  inputs <- read-interface-inputs path
+  pair <- load-client-interface-inputs ir-only inputs None
+  case pair of
+    (checked, _) -> Ok checked
+
+read-interfaces: (seq: ResultSequencing String) => String -> [IO] Result String (List LoadedInterface)
 read-interfaces path = do
   checked <- read-validated-interfaces path
   Ok checked.interfaces-members

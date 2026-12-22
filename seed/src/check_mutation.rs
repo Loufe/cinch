@@ -25,14 +25,14 @@ struct MutationArena {
 }
 
 fn mutation_ctor(name: &str, fields: Vec<ECore>) -> ECore {
-    app_spine(ECore::Ctor(GlobalId(format!("effect/test/mutate.{name}").into()), Vec::new()), fields)
+    app_spine(ECore::Ctor(GlobalId::new(format!("effect/test/mutate.{name}")), Vec::new()), fields)
 }
 fn mutation_nat(n: usize) -> ECore {
     ECore::ConstBig { nat: true, digits: n.to_string() }
 }
 fn mutation_list(items: Vec<ECore>) -> ECore {
-    items.into_iter().rev().fold(ECore::Ctor(GlobalId("data/core.Nil".into()), Vec::new()), |tail, head|
-        app_spine(ECore::Ctor(GlobalId("data/core.Cons".into()), Vec::new()), vec![head, tail]))
+    items.into_iter().rev().fold(ECore::Ctor(GlobalId::new("data/core.Nil"), Vec::new()), |tail, head|
+        app_spine(ECore::Ctor(GlobalId::new("data/core.Cons"), Vec::new()), vec![head, tail]))
 }
 fn mutation_fields<'a>(value: &'a Value, name: &str, count: usize) -> Result<&'a [Value]> {
     match value {
@@ -261,7 +261,7 @@ impl Checker {
     }
 
     fn mutation_global_source(&self, id: &GlobalId, span: ast::Span) -> Result<ast::Term> {
-        let (module, name) = id.0.rsplit_once('.').ok_or_else(|| Error::at(span, "checked mutation global has no defining module"))?;
+        let (module, name) = id.parts().ok_or_else(|| Error::at(span, "checked mutation global has no defining module"))?;
         let value = self.qualified.get(&(module.into(), name.into())).ok_or_else(|| Error::at(span, "mutation global has no source-level binding"))?;
         let name = ast::Name::new(&value.name, span);
         name.record_binding(ast::RefKind::Value, &value.module, &value.name);
@@ -281,7 +281,7 @@ impl Checker {
         { return self.mutation_opaque(site, arena); }
         if let Some(id) = site.global.clone().or_else(|| self.mutation_selected_global(&site.core)) {
             arena.globals.push((id.clone(), site.ty.clone(), site.source.clone()));
-            return Ok(mutation_ctor("CGlobal", vec![ty, mutation_ctor("MkCoreSymbol", vec![self.string_const(&id.0)])]));
+            return Ok(mutation_ctor("CGlobal", vec![ty, mutation_ctor("MkCoreSymbol", vec![self.string_const(&id.symbol())])]));
         }
         // Checked call provenance names the result with an identity let.
         // Read its actual value without changing the retained checked tree.
@@ -432,7 +432,7 @@ impl Checker {
         let originals = arena.globals.clone();
         for (operator, ty, _) in originals {
             let mut replacement = None;
-            if let Some((module, name)) = operator.0.rsplit_once('.') {
+            if let Some((module, name)) = operator.parts() {
                 if let Some(ValueInfo { kind: ValueKind::Prim(op), .. }) = self.qualified.get(&(module.into(), name.into())) {
                     let opposite = match *op {
                         PrimOp::EqBool => Some(PrimOp::NeBool), PrimOp::NeBool => Some(PrimOp::EqBool),
@@ -475,8 +475,8 @@ impl Checker {
                 arena.globals.push((replacement.clone(), ty, source));
                 let pair = self.tuple_ctor(2, ast::Span::new(0, 0))?;
                 alternatives.push(app_spine(ECore::Ctor(pair, Vec::new()), vec![
-                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&operator.0)]),
-                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&replacement.0)]),
+                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&operator.symbol())]),
+                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&replacement.symbol())]),
                 ]));
             }
         }
@@ -529,11 +529,11 @@ impl Checker {
         }
         if let Ok(fields) = mutation_fields(value, "CGlobal", 2) {
             let ty = self.mutation_decode_type(&fields[0], arena)?;
-            let id = GlobalId(mutation_symbol(&fields[1])?.into());
+            let id = GlobalId::from_interned(mutation_symbol(&fields[1])?.into());
             if let Some((_, _, source)) = arena.globals.iter().find(|(known, actual, _)| known == &id && *actual == ty) {
                 return Ok((source.clone(), ty));
             }
-            let (module, name) = id.0.rsplit_once('.').ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
+            let (module, name) = id.parts().ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
             let value = self.qualified.get(&(module.into(), name.into())).ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
             if self.uni.zonk(&value.scheme.ty) != ty || !value.scheme.ctx.is_empty() || !value.scheme.params.is_empty() {
                 return Err(Error::at(span, "plugin global has a different checked telescope"));
@@ -649,17 +649,17 @@ impl Checker {
             let valid = resolved.scheme.ctx.is_empty() && resolved.scheme.params.is_empty() && self.uni.unify(&resolved.scheme.ty, &expected).is_ok();
             self.uni.rollback_to(trial);
             if !valid { return Err(Error::at(span, format!("`{selector}` must have pure type MutateCtx -> CoreExpr -> List Mutant"))); }
-            let callable = self.global_value(&mut cx, &plugin.0)?;
+            let callable = self.global_value(&mut cx, &plugin.symbol())?;
             for site in &sites {
                 let own = HashSet::new();
-                if !seen.insert((plugin.0.clone(), site.source.span().line(), site.source.span().col(), std::mem::discriminant(&site.source))) { continue; }
+                if !seen.insert((plugin.symbol().clone(), site.source.span().line(), site.source.span().col(), std::mem::discriminant(&site.source))) { continue; }
                 let mut arena = MutationArena::default();
                 let expression = self.mutation_lift(site, &sites, &mut arena, 0)?;
                 let mut evidence = Vec::new();
                 for law in &self.mutation_laws {
                     let law_id = mutation_ctor("MkLawId", vec![mutation_ctor("MkCoreSymbol", vec![self.string_const(&law.identity)])]);
                     let carrier = self.mutation_type(&law.carrier, &mut arena);
-                    let operator = mutation_ctor("MkCoreSymbol", vec![self.string_const(&law.operator.0)]);
+                    let operator = mutation_ctor("MkCoreSymbol", vec![self.string_const(&law.operator.symbol())]);
                     evidence.push(mutation_ctor("MkVerifiedLaw", vec![law_id, carrier, operator]));
                 }
                 let home = mutation_ctor("MkCoreSymbol", vec![self.string_const(module)]);
@@ -756,6 +756,10 @@ fn mutation_project(term: &mut ast::Term, original: &ast::Term, replacement: &as
         ast::Term::Do { stmts, .. } => for statement in stmts {
             match statement {
                 ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => visit(term),
+                ast::DoStmt::Using { term, close, .. } => {
+                    visit(term);
+                    if let Some(close) = close { visit(close); }
+                }
                 ast::DoStmt::Splice { body, .. } => visit(body),
                 ast::DoStmt::Let { decls, .. } => for local in decls {
                     match local { ast::LocalDecl::Eq { body, .. } | ast::LocalDecl::Bind { body, .. } | ast::LocalDecl::Lazy { body, .. } => visit(body), _ => {} }

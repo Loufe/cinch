@@ -167,6 +167,28 @@ fn escaping_continuations_coroutines_and_early_drop_are_leak_free() {
 }
 
 #[test]
+fn escaped_loop() {
+    let source = common::cinch_corpus::source("cross_call_effects", "escaped_loop");
+    let dir = common::project("escaped-loop", &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "escaped").unwrap();
+    let out = Command::new(&exe)
+        .env("CINCH_STACK_SIZE", "256K")
+        .env("CINCH_ALLOC_STATS", "1")
+        .env_remove("CINCH_RC_DEBUG")
+        .output()
+        .unwrap();
+    let stats = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{stats}");
+    let count = |prefix: &str| stats.split_whitespace()
+        .find_map(|s| s.strip_prefix(prefix)).unwrap().parse::<u64>().unwrap();
+    assert_eq!(count("live="), 0, "{stats}");
+    // Only the language-level objects remain. A driver allocating
+    // either vector or the outer evidence entry per resume exceeds this.
+    assert!(count("blocks=") <= count("header-blocks=") + 128, "{stats}");
+    common::cleanup(&dir);
+}
+
+#[test]
 fn pure_functions_keep_zero_overhead_llvm_ir() {
     let dir = common::project(
         "pure-zero-overhead-ir",
@@ -202,4 +224,206 @@ fn pure_functions_keep_zero_overhead_llvm_ir() {
         .expect("run pure-ir-exe");
     assert_eq!(out.status.code(), Some(42));
     common::cleanup(&dir);
+}
+
+// Inspect the IR that was linked for this test. Both backends can put
+// a thin wrapper in front of the actual loop.
+fn check_handler_loops(ir: &str, expected: &[(&str, usize)]) {
+    for &(name, count) in expected {
+        let marker = format!(".{name}$handled");
+        let mut loops = 0;
+        for body in ir.split("\ndefine ").skip(1).filter_map(|s| s.split_once("\n}").map(|p| p.0)) {
+            let header = body.lines().next().unwrap();
+            if !header.contains(&marker) || header.contains(".app") || header.contains(".tapp") {
+                continue;
+            }
+            let saves_payload = matches!(name, "ordered" | "saved" | "limited" | "proved") && !header.contains("$replay");
+            if saves_payload {
+                // A fresh stack node takes ownership of the old stack.
+                // A retain here adds work on every edge without changing
+                // either allocation counter.
+                assert!(!body.contains("@cinch.typed.rc.dup.obj("), "{header} copies the stack");
+            } else {
+                for alloc in ["@cinch_alloc", "@cinch.typed.alloc."] {
+                    assert!(!body.contains(alloc), "{alloc} in {header}");
+                }
+            }
+            for bad in ["@cinch_ev_", "@__apply", "call i64 %"] {
+                assert!(!body.contains(bad), "{bad} in {header}");
+            }
+            let mut labels = std::collections::BTreeSet::new();
+            if body.lines().any(|line| {
+                let line = line.trim();
+                if let Some(label) = line.strip_suffix(':') {
+                    labels.insert(label);
+                }
+                line.strip_prefix("br label %").is_some_and(|target| labels.contains(target))
+            }) {
+                if matches!(name, "ordered" | "proved") && header.contains("cinch.typed.")
+                    && header.contains("$replay") {
+                    assert!(body.contains("icmp ult i64") && body.contains("sub i64"),
+                        "missing inline comparison or subtraction in {header}");
+                }
+                loops += 1;
+            }
+        }
+        assert_eq!(loops, count, "{name} must lower to {count} local loops");
+    }
+}
+
+#[test]
+fn continuation_machine() {
+    let source = common::cinch_corpus::source("cross_call_effects", "continuation_machine");
+    let dir = common::project("continuation-machine", &[("Main.cinch", source)]);
+    let exe = common::build_executable(&dir, "Main.cinch", "continuations").unwrap();
+    check_handler_loops(
+        &std::fs::read_to_string(exe.with_extension("ll")).unwrap(),
+        &[("direct", 1), ("pending", 2), ("deferred", 2), ("ordered", 2)],
+    );
+    let out = Command::new(&exe)
+        .env("CINCH_STACK_SIZE", "256K")
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("leaked=0"), "{out:?}");
+    // A tenfold increase in requests must not grow the repeated-frame
+    // stack. RC debug quarantines freed allocations, so measure without it.
+    let allocations = |args: &[&str]| {
+        let run = Command::new(&exe)
+            .args(args)
+            .env("CINCH_STACK_SIZE", "256K")
+            .env("CINCH_ALLOC_STATS", "1")
+            .env_remove("CINCH_RC_DEBUG")
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let stats = String::from_utf8_lossy(&run.stderr);
+        let counter = |prefix: &str| {
+            stats.split_whitespace()
+                .find_map(|s| s.strip_prefix(prefix))
+                .unwrap_or_else(|| panic!("missing {prefix} in {stats}"))
+                .parse::<usize>()
+                .unwrap()
+        };
+        (counter("blocks="), counter("peak="))
+    };
+    for mode in ["direct", "pending", "ordered"] {
+        let (small, small_peak) = allocations(&[mode]);
+        let (large, large_peak) = allocations(&[mode, "large"]);
+        // Only ordered saves a distinct caller payload on every request.
+        // Allow a little slack for process arguments.
+        let extra = if mode == "ordered" { 900_000 } else { 0 };
+        assert!(large <= small + extra + 64, "{mode}: {small} -> {large} blocks");
+        if mode == "ordered" {
+            let (blocks, peak) = allocations(&["manual", "large"]);
+            assert!(large <= blocks + 64 && large_peak <= peak + 4096,
+                "saved payloads {large}/{large_peak}, manual {blocks}/{peak}");
+        } else {
+            assert!(large_peak <= small_peak + 4096, "{mode}: peak {small_peak} -> {large_peak}");
+        }
+    }
+    if std::env::var_os("CINCH_BENCH_RESUMPTIONS").is_some() {
+        benchmark_resumptions(&exe);
+    }
+    common::cleanup(&dir);
+}
+
+fn benchmark_resumptions(exe: &std::path::Path) {
+    let run = |mode: &str, stats: bool| {
+        let mut cmd = Command::new(exe);
+        cmd.args([mode, "large"]).env("CINCH_STACK_SIZE", "256K");
+        for key in ["CINCH_ALLOC_STATS", "CINCH_LEAK_CHECK", "CINCH_RC_DEBUG"] {
+            cmd.env_remove(key);
+        }
+        if stats {
+            cmd.env("CINCH_ALLOC_STATS", "1");
+        }
+        let start = std::time::Instant::now();
+        let out = cmd.output().unwrap();
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        assert!(out.status.success(), "{mode}: {out:?}");
+        if stats {
+            eprintln!("{mode} {}", String::from_utf8_lossy(&out.stderr));
+        }
+        ms
+    };
+    let median = |mut xs: Vec<f64>| {
+        xs.sort_by(f64::total_cmp);
+        (xs[9] + xs[10]) / 2.0
+    };
+    for (mode, reference) in [
+        ("direct", "accumulate"),
+        ("pending", "accumulate"),
+        ("pending", "saved"),
+        ("ordered", "manual"),
+    ] {
+        run(mode, true);
+        run(reference, true);
+        let mut pairs = Vec::new();
+        for i in 0..20 {
+            let pair = if i % 2 == 0 {
+                (run(mode, false), run(reference, false))
+            } else {
+                let b = run(reference, false);
+                (run(mode, false), b)
+            };
+            pairs.push(pair);
+        }
+        eprintln!(
+            "{mode}/{reference} {:.3}ms / {:.3}ms, median paired ratio {:.2}",
+            median(pairs.iter().map(|p| p.0).collect()),
+            median(pairs.iter().map(|p| p.1).collect()),
+            median(pairs.iter().map(|p| p.0 / p.1).collect()),
+        );
+    }
+}
+
+#[test]
+fn continuation_replay_laws() {
+    let source = common::cinch_corpus::source("cross_call_effects", "continuation_laws");
+    let dir = common::project("replay-laws", &[("Main.cinch", source)]);
+    common::check(&dir, "Main.cinch").unwrap();
+    common::cleanup(&dir);
+    for invalid in [
+        source.replace("OtherOwners -> Edge before", "OtherOwners -> before"),
+        source.replace("LastOwner -> before", "LastOwner -> Edge before"),
+        source.replace("Invoke f (Invoke p x)", "Invoke p (Invoke f x)"),
+        source.replace("Invoke b (Invoke a x)", "Invoke a (Invoke b x)"),
+        source.replace("select-trace First (replay l x)", "select-trace Second (replay l x)"),
+        source.replace("drain m f (Invoke f x)", "drain m f x"),
+        // An unknown stack might have more frames. Never pick the base case.
+        source.replace("(replay rest (Invoke f (Invoke p x)))", "(Invoke f (Invoke p x))"),
+    ] {
+        assert_ne!(source, invalid);
+        refused_any("invalid-replay-law", &invalid, &["grind"]);
+    }
+}
+
+#[test]
+fn handler_loop_requires_the_subtraction_proof() {
+    let source = common::cinch_corpus::source("cross_call_effects", "continuation_machine");
+    let invalid = source.replace("in if a < r then r - a", "in if r < a then r - a");
+    assert_ne!(source, invalid);
+    refused_any("handler-obligation", &invalid, &["<=", "obligation", "precondition"]);
+}
+
+#[test]
+fn handler_identity() {
+    let source = common::cinch_corpus::source("cross_call_effects", "handler_identity");
+    let mut files = common::cinch_corpus::project_files("cross_call_effects", source);
+    // Keep every signature and the client fixed. Change just the reply.
+    let provider = files[1].1;
+    let changed = provider.replacen("a + 1", "a + 3", 1);
+    assert_ne!(changed, provider);
+    for (body, expected) in [(provider, 0), (changed.as_str(), 3)] {
+        files[1].1 = body;
+        let (exit, output, ir) = common::source_frontend::run_project_ir_at_scope(&files, true).unwrap();
+        assert_eq!(exit, expected, "{output}");
+        check_handler_loops(&ir, &[
+            ("across", 1), ("via", 1), ("local", 1), ("saved", 2),
+            ("limited", 2), ("proved", 2), ("choice", 3),
+        ]);
+    }
 }

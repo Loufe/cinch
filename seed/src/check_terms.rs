@@ -125,6 +125,30 @@ enum CtorMatch {
     Unknown(String),
 }
 
+// Like GHC's fuzzyLookup, count adjacent transposition as one edit.
+// A radius of one only needs the first mismatch and an exact suffix test.
+// https://downloads.haskell.org/~ghc/9.2.1-alpha1/docs/html/libraries/ghc-9.2.0.20210331/src/GHC-Utils-Misc.html
+fn one_field_edit(mut left: &[char], mut right: &[char]) -> bool {
+    while let ([a, rest_left @ ..], [b, rest_right @ ..]) = (left, right) {
+        if a != b {
+            break;
+        }
+        left = rest_left;
+        right = rest_right;
+    }
+    match (left, right) {
+        ([], [_]) | ([_], []) => true,
+        ([a, xs @ ..], [b, ys @ ..]) => {
+            xs == ys
+                || xs == right
+                || left == ys
+                || matches!((xs, ys), ([x, tail_x @ ..], [y, tail_y @ ..])
+                    if a == y && b == x && tail_x == tail_y)
+        }
+        _ => false,
+    }
+}
+
 /// Is this type argument fully ground: a numeral after normalization?
 #[crate::grows_stack]
 fn idx_ground(t: &Ty) -> bool {
@@ -1749,14 +1773,8 @@ impl Checker {
             }
             let (op_ty, ctx, _, _) = self.instantiate_at_with(&v.scheme, &explicit_slots);
             if matches!(self.uni.zonk(&op_ty), Ty::Thunk { .. }) && call_arity == 0 {
-                if !ctx.is_empty() {
-                    return Err(Error::at(
-                        full_span,
-                        format!(
-                            "effect operation {} takes no class constraints in the bootstrap slice",
-                            v.name
-                        ),
-                    ));
+                for constraint in &ctx {
+                    self.new_context_want(constraint, full_span, env);
                 }
                 return self
                     .infer_operation_args(env, &v, op_ty, &[], full_span)
@@ -1767,7 +1785,7 @@ impl Checker {
             }
             return self.operation_function_value(env, p, &v, p.span()).map(|(core, ty)| (core, ty, Vec::new(), None));
         }
-        let callee_id = fn_id(&v.module, &v.name).0;
+        let callee_id = fn_id(&v.module, &v.name).symbol();
         let is_self_or_scc = callee_id.as_str() == self.cur_def_name
             || self.cur_scc_peers.contains(callee_id.as_str());
         if self.is_opaque_diverging_id(callee_id.as_str()) {
@@ -2101,6 +2119,31 @@ impl Checker {
         ))
     }
 
+    // A forced computation can abort just like an effectful application.
+    // Check it before binding its result or installing a new using guard.
+    fn force_computation(
+        &mut self, env: &Env, thunk: ECore, row: &EffRow, result: &Ty, span: ast::Span,
+    ) -> Result<ECore> {
+        let row = self.uni.zonk_row(row);
+        self.check_performed_blocking(&row, span)?;
+        self.perform(&row)?;
+        if !self.deferred_runs_clean(&thunk) {
+            self.note_deferred_run_of_core(&thunk, span);
+        }
+        let call = app_spine(ECore::Prim(PrimOp::Force), vec![thunk]);
+        if !row_can_yield(&row) {
+            return Ok(call);
+        }
+        if row.labels.iter().any(|label| self.label_is_multishot(label)) {
+            self.check_multishot_safety(env, span)?;
+        } else if row.labels.iter().any(|label| self.label_may_abort(label)) {
+            self.check_no_live_linear_across_abort(env, span)?;
+        }
+        let ty = self.uni.zonk(result);
+        let checked = ECore::EffCheck(Box::new(call), ty.clone());
+        Ok(self.with_abort_cleanups(ECore::At(span, Box::new(checked)), ty))
+    }
+
     #[crate::grows_stack]
     fn infer(&mut self, env: &mut Env, term: &ast::Term) -> Result<(ECore, Ty)> {
         let (core, ty) = self.infer_raw(env, term)?;
@@ -2122,10 +2165,7 @@ impl Checker {
             self.record_elab_info(env, term.span(), None, &ty_z, None, None);
         }
         if let Ty::Thunk { eff, inner } = ty_z {
-            self.check_performed_blocking(&eff, term.span())?;
-            self.perform(&eff)?;
-            if !self.deferred_runs_clean(&core) { self.note_deferred_run_of_core(&core, term.span()); }
-            return Ok((app_spine(ECore::Prim(PrimOp::Force), vec![core]), *inner));
+            return Ok((self.force_computation(env, core, &eff, &inner, term.span())?, *inner));
         }
         Ok((core, ty))
     }
@@ -2190,6 +2230,10 @@ impl Checker {
         self.recent_call_head = None;
         self.recent_field_call_heads.clear();
         match term {
+            ast::Term::TryCatch { body, arms, span } => {
+                let desugared = self.desugar_try_catch(env, body, arms, *span)?;
+                self.infer_inner(env, &desugared)
+            }
             // Haskell-style polymorphic numeric literals: in inference
             // position, allocate a fresh type metavariable and defer the
             // constant through `literal_pends` so surrounding calls, lists,
@@ -2333,6 +2377,11 @@ impl Checker {
                 *span,
                 "typed holes are not supported in the bootstrap slice",
             )),
+            ast::Term::Var(p) if p.name.text == "$take-trace" => {
+                let ty = self.prelude_value("effect/throw", "empty-trace")?.scheme.ty.clone();
+                let op = PrimOp::Ev { op: crate::core::EvOp::TakeTrace, class: Class::Obj };
+                Ok((ECore::App(Box::new(ECore::Prim(op)), vec![ECore::Int(0)]), ty))
+            }
             ast::Term::Var(p) => self.infer_variable(env, p, 0).map(|(core, ty, _, _)| (core, ty)),
             ast::Term::Con(p) => {
                 // A capitalized module parameter (`Seq :: OptionSequencing
@@ -2354,6 +2403,24 @@ impl Checker {
                 Ok(value)
             }
             ast::Term::App(f, args, span) => {
+                if let ast::Term::Var(p) = &**f {
+                    if matches!(p.name.text.as_str(), "$trace-prompt" | "$with-cause") {
+                        return self.trace_scope(env, &p.name.text, args, None, *span);
+                    }
+                }
+                if matches!(&**f, ast::Term::Var(p) if p.name.text == "$forward-trace") {
+                    let [trace, error] = args.as_slice() else {
+                        return Err(Error::at(*span, "malformed partial catch dispatch"));
+                    };
+                    let trace_type = self.prelude_value("effect/throw", "empty-trace")?;
+                    let trace = self.check(env, trace, &trace_type.scheme.ty)?;
+                    let (error, error_ty) = self.infer(env, error)?;
+                    let op = PrimOp::Ev { op: crate::core::EvOp::RestoreTrace, class: Class::Raw };
+                    let restore = ECore::App(Box::new(ECore::Prim(op)), vec![trace]);
+                    let id = self.fresh_local();
+                    self.note_local_ty(id, &Ty::Unit);
+                    return Ok((ECore::Let(id, Box::new(restore), Box::new(error)), error_ty));
+                }
                 if let Some(site) = self.infer_meta_site(env, f, args, *span) {
                     return site;
                 }
@@ -2409,14 +2476,8 @@ impl Checker {
                                     ));
                                 }
                                 let (op_ty, ctx, _, _) = self.instantiate_at_with(&v.scheme, &explicit_slots);
-                                if !ctx.is_empty() {
-                                    return Err(Error::at(
-                                        *span,
-                                        format!(
-                                            "effect operation {} takes no class constraints in the bootstrap slice",
-                                            v.name
-                                        ),
-                                    ));
+                                for constraint in &ctx {
+                                    self.new_context_want(constraint, *span, env);
                                 }
                                 return self.infer_operation_args(env, &v, op_ty, args, *span);
                             }
@@ -2515,7 +2576,7 @@ impl Checker {
                 let mut call_arg_events: Vec<Vec<LoanNode>> = Vec::with_capacity(args.len());
                 let mut call_direct_accesses: Vec<CallArgAccess> = Vec::new();
                 let mut call_keep_alive_locals: Vec<LocalId> = Vec::new();
-                let mut call_borrowed_regions: Vec<String> = Vec::new();
+                let mut call_borrowed_regions: Vec<(String, bool)> = Vec::new();
                 let cancel_checkpoint_arity = match &core {
                     ECore::Prim(PrimOp::Conc(
                         op @ (ConcOp::PollCancel
@@ -2606,6 +2667,24 @@ impl Checker {
                 for (position, a) in args.iter().enumerate() {
                     let arg_loan_start = self.current_loans_len();
                     ty = self.uni.zonk_arrow_head(ty);
+                    let fresh_region_scope = {
+                        let mut probe = ty.clone();
+                        loop {
+                            let z = self.uni.zonk(&probe);
+                            match &z {
+                                Ty::Forall(scheme) => {
+                                    if !scheme.region_params.is_empty() {
+                                        break true;
+                                    }
+                                    probe = scheme.ty.clone();
+                                }
+                                Ty::Qual(_, inner) => {
+                                    probe = (**inner).clone();
+                                }
+                                _ => break false,
+                            }
+                        }
+                    };
                     if matches!(ty, Ty::Forall(_) | Ty::Qual(_, _)) {
                         let (c, t) = self.poly_elim_all(env, core, ty, a.span());
                         core = c;
@@ -2669,7 +2748,10 @@ impl Checker {
                                             let mut rem_regs = HashSet::new();
                                             self.resolved_regions_in_ty(&rem, &mut rem_regs);
                                             rem_regs.contains(self.uni.resolve_region(r.as_str()).as_str())
-                                                || self.ty_may_retain_borrow_closure(&rem)
+                                                || self.ty_may_retain_borrow_closure_with(
+                                                    &rem,
+                                                    !fresh_region_scope,
+                                                )
                                         }
                                         _ => false,
                                     }
@@ -2681,7 +2763,7 @@ impl Checker {
                                         call_keep_alive_locals.push(kl);
                                     }
                                     if let Ty::Ref(r, _) | Ty::Mut(r, _) = self.uni.zonk(&dom) {
-                                        call_borrowed_regions.push(r.to_string());
+                                        call_borrowed_regions.push((r.to_string(), fresh_region_scope));
                                     }
                                     call_direct_accesses.push(access);
                                     (auto_c, self.idx_of_term(a, env).ok())
@@ -2758,7 +2840,10 @@ impl Checker {
                                             let mut rem_regs = HashSet::new();
                                             self.resolved_regions_in_ty(&rem, &mut rem_regs);
                                             rem_regs.contains(self.uni.resolve_region(r.as_str()).as_str())
-                                                || self.ty_may_retain_borrow_closure(&rem)
+                                                || self.ty_may_retain_borrow_closure_with(
+                                                    &rem,
+                                                    !fresh_region_scope,
+                                                )
                                         }
                                         _ => false,
                                     }
@@ -2770,7 +2855,7 @@ impl Checker {
                                         call_keep_alive_locals.push(kl);
                                     }
                                     if let Ty::Ref(r, _) | Ty::Mut(r, _) = self.uni.zonk(&dom) {
-                                        call_borrowed_regions.push(r.to_string());
+                                        call_borrowed_regions.push((r.to_string(), fresh_region_scope));
                                     }
                                     call_direct_accesses.push(access);
                                     (auto_c, self.idx_of_term(a, env).ok())
@@ -2977,7 +3062,9 @@ impl Checker {
                         } else if resolved_eff.labels.iter().any(|l| self.label_may_abort(l)) {
                             self.check_no_live_linear_across_abort(env, *span)?;
                         }
-                        core = ECore::EffCheck(Box::new(core), self.uni.zonk(&ty));
+                        let ret_ty = self.uni.zonk(&ty);
+                        let checked = ECore::EffCheck(Box::new(core), ret_ty.clone());
+                        core = self.with_abort_cleanups(ECore::At(*span, Box::new(checked)), ret_ty);
                     }
                     // An effectful arrow completes before the next argument is evaluated.
                     // Retain that application as a strict binding: flattening it into an
@@ -3167,8 +3254,11 @@ impl Checker {
                     let final_ty = self.uni.zonk(&ty);
                     let mut retained_set = HashSet::new();
                     self.resolved_regions_in_ty(&final_ty, &mut retained_set);
-                    if self.ty_may_retain_borrow_closure(&final_ty) {
-                        for r in &call_borrowed_regions {
+                    let final_may_retain = self.ty_may_retain_borrow_closure(&final_ty);
+                    let final_may_retain_fresh = final_may_retain
+                        && self.ty_may_retain_borrow_closure_with(&final_ty, false);
+                    for (r, fresh) in &call_borrowed_regions {
+                        if final_may_retain && (!fresh || final_may_retain_fresh) {
                             retained_set.insert(self.uni.resolve_region(r).to_string());
                         }
                     }
@@ -3798,10 +3888,32 @@ impl Checker {
                 }
                 for (n, _) in &simple_fields {
                     if !names.iter().any(|f| f == &n.text) {
-                        return Err(Error::at(
-                            n.span,
-                            format!("unknown record field {} on {}", n.text, names.join(", ")),
-                        ));
+                        let mut message =
+                            format!("unknown record field {} on {}", n.text, names.join(", "));
+                        let written: Vec<_> = n.text.chars().collect();
+                        if written.len() >= 2 {
+                            let nearby: Vec<_> = names
+                                .iter()
+                                .filter(|name| {
+                                    if assigned.contains_key(name.as_str()) {
+                                        return false;
+                                    }
+                                    let candidate: Vec<_> = name.chars().collect();
+                                    candidate.len() >= 2 && one_field_edit(&written, &candidate)
+                                })
+                                .take(3)
+                                .map(|name| format!("`{name}`"))
+                                .collect();
+                            match nearby.as_slice() {
+                                [] => {}
+                                [name] => message.push_str(&format!(" (did you mean {name}?)")),
+                                _ => message.push_str(&format!(
+                                    " (did you mean one of {}?)",
+                                    nearby.join(", ")
+                                )),
+                            }
+                        }
+                        return Err(Error::at(n.span, message));
                     }
                 }
                 let mut missing = names
@@ -3968,7 +4080,10 @@ impl Checker {
                 let core = self.elab_do_with_mode(env, &mode, stmts, &shape, None, *span)?;
                 Ok((core, shape))
             }
-            ast::Term::Handle(e, h, _) => self.handle_expr(env, e, h, None),
+            ast::Term::Handle(e, h, span) => match Self::handler_choice(e, h, *span) {
+                Some(choice) => self.infer(env, &choice),
+                None => self.handle_expr(env, e, h, None),
+            },
             ast::Term::Handler(h) => self.handler_value(env, h),
             ast::Term::With { name, value, body, span } => {
                 let (vc, vty) = self.infer(env, value)?;
@@ -4275,10 +4390,21 @@ impl Checker {
     #[crate::grows_stack]
     fn check(&mut self, env: &mut Env, term: &ast::Term, expected: &Ty) -> Result<ECore> {
         let (prev_span, scope) = self.check_enter(term);
+        let deferred_from = self.literal_pends.len();
         let res = self.check_inner(env, term, expected);
         self.uni.set_family_eq_span(prev_span);
-        self.check_exit(env, term, res?, expected, scope)
+        let core = self.check_exit(env, term, res?, expected, scope)?;
+        // A handful of numerals deferred under this term may now have a
+        // dependent refinement for a type; this scope is where its
+        // predicate can be proved. A long run of numerals is a table, not
+        // a contract, and is left to the closed decision.
+        if (1..=Self::SCOPED_LITERALS).contains(&(self.literal_pends.len() - deferred_from)) {
+            self.settle_scoped_literals(env, deferred_from);
+        }
+        Ok(core)
     }
+
+    const SCOPED_LITERALS: usize = 32;
 
     /// The part of [`Self::check`] that runs before a term is elaborated.
     fn check_enter(&mut self, term: &ast::Term) -> (Option<ast::Span>, Option<Scheme>) {
@@ -4556,6 +4682,13 @@ impl Checker {
             let lam = self.capture_ev_closure(lam, env, uses_start, unit_param);
             return Ok(app_spine(ECore::Prim(PrimOp::Delay), vec![lam]));
         }
+        if let ast::Term::App(f, args, span) = term {
+            if let ast::Term::Var(p) = &**f {
+                if matches!(p.name.text.as_str(), "$trace-prompt" | "$with-cause") {
+                    return self.trace_scope(env, &p.name.text, args, Some(expected), *span).map(|p| p.0);
+                }
+            }
+        }
         // Bidirectional checking against zero-cost `Sing carrier val` (`sing`,
         // literals, constructors, lists, tuples).
         if let Ty::Adt(ref name, ref sargs) = self.uni.zonk(expected) {
@@ -4619,6 +4752,10 @@ impl Checker {
                     Error::at(*span, "internal error: continuation wrapper outside a continuation")
                 })?;
                 self.cps(env, body, &cont)
+            }
+            ast::Term::TryCatch { body, arms, span } => {
+                let desugared = self.desugar_try_catch(env, body, arms, *span)?;
+                self.check_inner(env, &desugared, expected)
             }
             ast::Term::Do { provider, stmts, span } => {
                 let mode = self.resolve_do_mode(env, provider.as_ref(), *span)?;
@@ -4940,6 +5077,30 @@ impl Checker {
                     let gid = self.tuple_ctor(2, *span)?;
                     return Ok(app_spine(ECore::Ctor(gid, vec![(*dom).clone(), cod]), vec![c0, c1]));
                 }
+                // A component expected at a refinement is checked against
+                // it where it stands, with the facts in scope there: `(c, w)`
+                // at `(Char, { w: Nat | i + w <= bytes-len b })` asks that
+                // of `w`. Inferring the pair first would give `w` its plain
+                // type, and a pair has no refinement of its own to subsume.
+                if let Ty::Tuple(wanted) = self.uni.zonk(expected) {
+                    if wanted.len() == items.len()
+                        && wanted.iter().any(|t| matches!(self.refine_view(t), Some(RefineView { base: Some(_), .. })))
+                    {
+                        let gid = self.tuple_ctor(items.len(), *span)?;
+                        let mut cores = Vec::with_capacity(items.len());
+                        let mut field_heads = Vec::new();
+                        for (i, (it, want)) in items.iter().zip(wanted.iter()).enumerate() {
+                            let c = self.check(env, it, want)?;
+                            if let Some(h) = self.recent_call_head.take().or_else(|| self.resolve_core_call_head(&c)) {
+                                field_heads.push((i, h));
+                            }
+                            cores.push(c);
+                        }
+                        self.recent_call_head = None;
+                        self.recent_field_call_heads = field_heads;
+                        return Ok(app_spine(ECore::Ctor(gid, wanted), cores));
+                    }
+                }
                 let (core, ty) = self.infer(env, term)?;
                 self.unify_arg(&ty, expected)
                     .map_err(|m| Error::at(term.span(), m))?;
@@ -4955,10 +5116,7 @@ impl Checker {
                 let exp_z = self.uni.zonk(expected);
                 if !matches!(exp_z, Ty::Thunk { .. } | Ty::Meta(_)) {
                     if let Ty::Thunk { eff, inner } = self.uni.zonk(&ty) {
-                        self.check_performed_blocking(&eff, term.span())?;
-                        self.perform(&eff)?;
-                        if !self.deferred_runs_clean(&core) { self.note_deferred_run_of_core(&core, term.span()); }
-                        core = app_spine(ECore::Prim(PrimOp::Force), vec![core]);
+                        core = self.force_computation(env, core, &eff, &inner, term.span())?;
                         ty = *inner;
                     }
                 }
@@ -5421,13 +5579,72 @@ impl Checker {
                         )),
                         ObligStatus::Unsupported | ObligStatus::Unresolved => {
                             let ev = self.evidence_in(env);
-                            self.discharge_oblig(&ev, &inst, term.span())
+                            self.discharge_conjuncts(&ev, &inst, term.span())
                         }
                     };
                 }
             }
         }
         self.unify_arg(&inf, &exp).map_err(|m| Error::at(term.span(), m))
+    }
+
+    /// A numeral inside an application (`Some (c, 1)`) is checked before
+    /// the expected type reaches it, so it is deferred with
+    /// an open type and decided when the definition is complete, where
+    /// nothing is in scope any more. When the expected type then makes it
+    /// a dependent refinement (`{ w: Nat | i + w <= bytes-len b }`), its
+    /// predicate is a fact about this scope and can only be proved here.
+    /// A numeral this application deferred whose predicate the facts in
+    /// scope prove enters the refinement now: it is its container's
+    /// constant, so it stays deferred at the container. One that is not
+    /// proved is left as it was and gets the closed decision later.
+    fn settle_scoped_literals(&mut self, env: &Env, deferred_from: usize) {
+        for index in deferred_from..self.literal_pends.len() {
+            if self.literal_pends[index].kind != LitKind::Int {
+                continue;
+            }
+            let ty = self.uni.zonk(&self.literal_pends[index].ty);
+            let Some(RefineView { base: Some(base), pred, binder }) = self.refine_view(&ty) else { continue };
+            let base = self.uni.zonk(&base);
+            if !matches!(base, Ty::Nat | Ty::Int | Ty::Prim(_)) {
+                continue;
+            }
+            let (digits, span) = (self.literal_pends[index].value.clone(), self.literal_pends[index].span);
+            if self.literal_const(&base, &digits, span).is_err() {
+                continue;
+            }
+            let stated = pred.subst(&binder, &ITerm::Num(digits.into()));
+            if matches!(self.static_obligation(&stated), Ok(ObligStatus::Checked | ObligStatus::Disproved)) {
+                continue;
+            }
+            let evidence = self.evidence_in(env);
+            if self.discharge_conjuncts(&evidence, &stated, span).is_ok() {
+                self.literal_pends[index].ty = base;
+            }
+        }
+    }
+
+    /// Prove a refinement predicate one conjunct at a time. `1 <= w && i +
+    /// w <= bytes-len b` at the literal `1` is a closed fact and a fact
+    /// about the scope; neither decision procedure settles the pair as one
+    /// goal (the closed half has no evidence to cite, the scoped half does
+    /// not evaluate), and each settles its own half.
+    #[crate::grows_stack]
+    fn discharge_conjuncts(&mut self, evidence: &Evidence, goal: &PTerm, span: ast::Span) -> Result<()> {
+        if let PTerm::And(left, right) = goal {
+            self.discharge_conjuncts(evidence, left, span)?;
+            return self.discharge_conjuncts(evidence, right, span);
+        }
+        match self.static_obligation(goal)? {
+            ObligStatus::Checked => Ok(()),
+            ObligStatus::Disproved => Err(Error::at(
+                span,
+                format!(
+                    "obligation disproved: `{goal}` is false, so this value cannot enter the refinement (a failed check must not produce evidence)"
+                ),
+            )),
+            _ => self.discharge_oblig(evidence, goal, span),
+        }
     }
 
     /// `delay (\() -> e)` against `Later a`: the guarded observation of
@@ -5898,7 +6115,7 @@ impl Checker {
                 .with_declarations(g.declarations.clone().unwrap_or_default())));
         }
         let ty = rest;
-        let id = GlobalId(format!("{}.{}", v.module, v.name).into());
+        let id = GlobalId::from_interned(format!("{}.{}", v.module, v.name).into());
         // A macro is monomorphic (rejected above otherwise).
         Ok((app_spine(ECore::Global(id, Vec::new()), arg_cores), ty))
     }
@@ -6202,10 +6419,7 @@ impl Checker {
                     .map_err(|m| {
                         Error::at(args[0].span(), format!("{m} (force expects a [E] T computation or Later)"))
                     })?;
-                self.check_performed_blocking(&eff, span)?;
-                self.perform(&eff)?;
-                if !self.deferred_runs_clean(&arg) { self.note_deferred_run_of_core(&arg, span); }
-                Ok((app_spine(ECore::Prim(PrimOp::Force), vec![arg]), inner))
+                Ok((self.force_computation(env, arg, &eff, &inner, span)?, inner))
             }
             "demand" => {
                 // `demand` yields a borrow of the cached value, so the
@@ -6807,8 +7021,9 @@ impl Checker {
                     .labels
                     .into_iter()
                     .filter(|l| {
-                        !(l.head.as_str() == "State"
-                            && l.arg.as_ref().is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res))
+                        !l.arg
+                            .as_ref()
+                            .is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res)
                     })
                     .collect();
                 if outer_labels.iter().any(|l| self.label_is_multishot(l)) {
@@ -6869,8 +7084,9 @@ impl Checker {
                     .labels
                     .into_iter()
                     .filter(|l| {
-                        !(l.head.as_str() == "State"
-                            && l.arg.as_ref().is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res))
+                        !l.arg
+                            .as_ref()
+                            .is_some_and(|a| self.uni.resolve_region(a.as_str()) == r_res)
                     })
                     .collect();
                 if outer_labels.iter().any(|l| self.label_is_multishot(l)) {
@@ -7335,11 +7551,11 @@ impl Checker {
         }
         fn comp_of(c: ECore) -> Comp {
             match c {
-                ECore::Ctor(g, _) if g.0 == "<builtin>.Yes" => Comp::Yes,
-                ECore::Ctor(g, _) if g.0 == "<builtin>.No" => Comp::No,
+                ECore::Ctor(g, _) if g.symbol() == "<builtin>.Yes" => Comp::Yes,
+                ECore::Ctor(g, _) if g.symbol() == "<builtin>.No" => Comp::No,
                 ECore::If(test, y, n)
-                    if matches!(&*y.body, ECore::Ctor(g, _) if g.0 == "<builtin>.Yes")
-                        && matches!(&*n.body, ECore::Ctor(g, _) if g.0 == "<builtin>.No") =>
+                    if matches!(&*y.body, ECore::Ctor(g, _) if g.symbol() == "<builtin>.Yes")
+                        && matches!(&*n.body, ECore::Ctor(g, _) if g.symbol() == "<builtin>.No") =>
                 {
                     Comp::Test(test)
                 }
@@ -7979,7 +8195,7 @@ impl Checker {
         let ECore::Global(gid, _) = &mut **head else {
             return;
         };
-        let (target, need_nonzero) = match gid.0.as_str() {
+        let (target, need_nonzero) = match gid.as_str() {
             "data/machine.add-f64" => ("add-finite-f64", false),
             "data/machine.sub-f64" => ("sub-finite-f64", false),
             "data/machine.mul-f64" => ("mul-finite-f64", false),
@@ -7999,7 +8215,7 @@ impl Checker {
             && self.term_proves_float_pred(env, &ev, &args[1], PredFn::Finite, is_f32, span)
             && (!need_nonzero || self.term_proves_float_pred(env, &ev, &args[1], PredFn::NonZero, is_f32, span))
         {
-            gid.0 = format!("data/machine.{target}").into();
+            *gid = crate::core::GlobalId::new(format!("data/machine.{target}"));
         }
     }
 
@@ -8028,9 +8244,9 @@ impl Checker {
         let ECore::Global(gid, _) = &**head else {
             return None;
         };
-        let is_f32 = gid.0.ends_with("-f32");
+        let is_f32 = gid.as_str().ends_with("-f32");
         let z = ITerm::Var(name.to_string().into());
-        let prop = match gid.0.as_str() {
+        let prop = match gid.as_str() {
             "data/machine.add-finite-f64"
             | "data/machine.sub-finite-f64"
             | "data/machine.mul-finite-f64"
@@ -8126,8 +8342,8 @@ impl Checker {
             _ => return Ok(None),
         };
         let test = match core {
-            ECore::Ctor(g, _) if g.0 == "<builtin>.Yes" => ECore::Bool(true),
-            ECore::Ctor(g, _) if g.0 == "<builtin>.No" => ECore::Bool(false),
+            ECore::Ctor(g, _) if g.symbol() == "<builtin>.Yes" => ECore::Bool(true),
+            ECore::Ctor(g, _) if g.symbol() == "<builtin>.No" => ECore::Bool(false),
             ECore::If(test, _, _) => *test,
             _ => return Ok(None),
         };
@@ -8369,7 +8585,7 @@ impl Checker {
         let [k, x, y] = args.as_slice() else { return None };
         let ECore::App(helper, arguments) = core else { return None };
         let ECore::Global(id, _) = &**helper else { return None };
-        if id.0 != crate::known::COMPARING { return None; }
+        if id.symbol() != crate::known::COMPARING { return None; }
         let [ECore::Hole(want), key, _, _] = arguments.as_slice() else { return None };
         let want = self.wants.iter().find(|entry| entry.id == *want)?;
         if want.class.class != crate::known::ORD { return None; }
@@ -9112,7 +9328,7 @@ impl Checker {
     /// module arguments).
     fn idx_ref(&self, v: &ValueInfo, span: ast::Span) -> Result<ITerm> {
         let id = fn_id(&v.module, &v.name);
-        if self.is_opaque_diverging_id(id.0.as_str()) {
+        if self.is_opaque_diverging_id(id.as_str()) {
             return Err(Error::at(
                 span,
                 format!(
@@ -9719,7 +9935,7 @@ impl Checker {
             head = identity_let_value(function);
         }
         match head {
-            ECore::Global(id, _) => match self.lookup_qualified_by_fn_id(&id.0) {
+            ECore::Global(id, _) => match self.lookup_qualified_by_fn_id(&id.symbol()) {
                 Some(value) if matches!(value.kind, ValueKind::TopFn) => concurrent_positions(&value.scheme),
                 _ => Vec::new(),
             },
@@ -9829,7 +10045,7 @@ impl Checker {
             head = identity_let_value(function);
         }
         let ECore::Global(id, _) = head else { return false };
-        let Some(value) = self.lookup_qualified_by_fn_id(&id.0).cloned() else { return false };
+        let Some(value) = self.lookup_qualified_by_fn_id(&id.symbol()).cloned() else { return false };
         match value.kind {
             ValueKind::Prim(PrimOp::Conc(
                 ConcOp::Spawn
@@ -9895,7 +10111,7 @@ impl Checker {
     /// (its definition checked the result's captures), `None` otherwise (the
     /// result is whatever the body made).
     fn global_application_reach(&self, id: &GlobalId, arguments: usize) -> Option<bool> {
-        let value = self.lookup_qualified_by_fn_id(&id.0)?;
+        let value = self.lookup_qualified_by_fn_id(&id.symbol())?;
         if !matches!(value.kind, ValueKind::TopFn) {
             return None;
         }
@@ -9906,7 +10122,7 @@ impl Checker {
         // placeholder without patterns) once its bodies are done, so the
         // arity is the one recorded at registration. A native unit
         // without source equations falls back to its runtime arity.
-        let arity = match self.top_visible_arity.get(id.0.as_str()) {
+        let arity = match self.top_visible_arity.get(id.as_str()) {
             Some(&arity) => arity,
             None => self.native_unit_arity(id).and_then(|runtime| self.native_visible_arity(id, runtime))?,
         };
@@ -11259,7 +11475,7 @@ impl Checker {
                 matches!(v.kind, ValueKind::BoolLit(found) if found == value))
                 .ok_or_else(|| Error::at(span, "missing checked Bool constructor"))?;
             self.refine_proof_rows(rows, column,
-                ITerm::Fn(fn_id(&constructor.module, &constructor.name).0.into()), &[]);
+                ITerm::Fn(fn_id(&constructor.module, &constructor.name).symbol().into()), &[]);
         }
         Ok(())
     }
@@ -14512,7 +14728,7 @@ impl Checker {
                     args.iter().map(|a| self.reduce_idx_fuel(a, fuel - 1)).collect();
                 if let ITerm::Fn(k) = &*f {
                     if let Some(reduced) = self.reduce_checked_index_application(
-                        &GlobalId(k.to_string().into()), &[], &args, fuel - 1,
+                        &GlobalId::from_interned(k.to_string().into()), &[], &args, fuel - 1,
                     ) {
                         return reduced;
                     }
@@ -14531,11 +14747,11 @@ impl Checker {
                             }
                         }
                         applied.extend(args.iter().cloned());
-                        if let Some(projected) = self.reduce_checked_index_projection(&GlobalId(id.clone().into()), &applied, fuel - 1) {
+                        if let Some(projected) = self.reduce_checked_index_projection(&GlobalId::from_interned(id.clone().into()), &applied, fuel - 1) {
                             return projected;
                         }
                         if let Some(reduced) = self.reduce_checked_index_application(
-                            &GlobalId(id.clone().into()), &instantiation.types, &applied, fuel - 1,
+                            &GlobalId::from_interned(id.clone().into()), &instantiation.types, &applied, fuel - 1,
                         ) {
                             return reduced;
                         }
@@ -14631,7 +14847,7 @@ impl Checker {
                 _ => true,
             }
         }
-        let Some((_, body)) = self.erasure_bodies.get(&GlobalId(gid.to_string().into())) else {
+        let Some((_, body)) = self.erasure_bodies.get(&GlobalId::from_interned(gid.to_string().into())) else {
             return false;
         };
         walk(body)
@@ -14654,7 +14870,7 @@ impl Checker {
         let by_symbol = self.top_eqs_by_symbol.get_or_init(|| {
             let mut index: HashMap<_, Vec<_>> = HashMap::new();
             for (position, (module, name, _)) in self.top_eqs.iter().enumerate() {
-                index.entry(fn_id(module, name).0.to_string()).or_default().push(position);
+                index.entry(fn_id(module, name).to_string()).or_default().push(position);
             }
             index
         });
@@ -14714,7 +14930,7 @@ impl Checker {
         let by_symbol = self.top_eqs_by_symbol.get_or_init(|| {
             let mut index: HashMap<_, Vec<_>> = HashMap::new();
             for (position, (module, name, _)) in self.top_eqs.iter().enumerate() {
-                index.entry(fn_id(module, name).0.to_string()).or_default().push(position);
+                index.entry(fn_id(module, name).to_string()).or_default().push(position);
             }
             index
         });
@@ -14773,7 +14989,7 @@ impl Checker {
                                 (b && t.as_str() == crate::promote::PROMOTED_TRUE)
                                     || (!b && t.as_str() == crate::promote::PROMOTED_FALSE)
                             }
-                            ITerm::Fn(id) => id.as_str() == fn_id(&v.module, &v.name).0,
+                            ITerm::Fn(id) => id.as_str() == fn_id(&v.module, &v.name).symbol(),
                             _ => false,
                         };
                         if !ok {
@@ -14781,7 +14997,7 @@ impl Checker {
                         }
                         continue;
                     }
-                    let gid = fn_id(&v.module, &v.name).0;
+                    let gid = fn_id(&v.module, &v.name).symbol();
                     let (head, cargs) = match self.idx_ctor(a) {
                         Some(x) => x,
                         None => return false,
@@ -14872,7 +15088,7 @@ impl Checker {
         }
         let span = self.top_eqs.iter().find(|(module, name, _)|
             fn_id(module, name) == *id)?.2.span;
-        self.check_termination(id, parameters, body, span, &id.0).ok()?;
+        self.check_termination(id, parameters, body, span, &id.symbol()).ok()?;
         self.erased_computation(body, &HashMap::new(), &mut vec![id.clone()], span).ok()?;
         let locals = parameters.iter().copied().zip(arguments.iter().cloned()).collect();
         let types = type_params.iter().cloned().zip(types.iter().cloned()).collect();
@@ -14881,7 +15097,7 @@ impl Checker {
 
     fn checked_index_core_head(&self, id: &GlobalId, types: &[Ty],
         substitution: &HashMap<String, Ty>) -> Option<ITerm> {
-        let value = self.lookup_qualified_by_fn_id(&id.0)?;
+        let value = self.lookup_qualified_by_fn_id(&id.symbol())?;
         let scheme = &value.scheme;
         // ECore does not retain these erased namespaces. Refuse rather than
         // manufacture an incompletely instantiated index head.
@@ -14892,9 +15108,9 @@ impl Checker {
             || !scheme.ctx.is_empty() || !scheme.obligs.is_empty() {
             return None;
         }
-        if types.is_empty() { return Some(ITerm::Fn(id.0.clone().into())); }
+        if types.is_empty() { return Some(ITerm::Fn(id.symbol().clone().into())); }
         Some(ITerm::Inst(Box::new(IndexInstantiation {
-            head: IndexHead::Function(id.0.to_string()),
+            head: IndexHead::Function(id.to_string()),
             types: types.iter().map(|ty| Self::subst_full(&self.uni.zonk(ty), substitution, &HashMap::new(), &HashMap::new())).collect(),
             dictionaries: Vec::new(), arguments: Vec::new(),
         })))
@@ -14926,13 +15142,13 @@ impl Checker {
                     if let IndexHead::Function(id) = &call.head {
                         if call.dictionaries.is_empty() && call.arguments.is_empty() {
                             if let Some(reduced) = self.reduce_checked_index_application(
-                                &GlobalId(id.clone().into()), &call.types, &arguments, fuel - 1,
+                                &GlobalId::from_interned(id.clone().into()), &call.types, &arguments, fuel - 1,
                             ) { return Some(reduced); }
                         }
                     }
                 } else if let ITerm::Fn(id) = &head {
                     if let Some(reduced) = self.reduce_checked_index_application(
-                        &GlobalId(id.to_string().into()), &[], &arguments, fuel - 1,
+                        &GlobalId::from_interned(id.to_string().into()), &[], &arguments, fuel - 1,
                     ) { return Some(reduced); }
                 }
                 Some(ITerm::App(Box::new(head), arguments))
@@ -15010,7 +15226,7 @@ impl Checker {
                     (true, Some(it)) => it.clone(),
                     _ => {
                         if let Ok(v) = self.resolve_var(p, p.span()) {
-                            let gid = fn_id(&v.module, &v.name).0;
+                            let gid = fn_id(&v.module, &v.name).symbol();
                             if let Some((self_gid, orig_head)) = self_head {
                                 if gid == self_gid {
                                     return Some(orig_head.clone());
@@ -15025,7 +15241,7 @@ impl Checker {
             }
             ast::Term::Con(p) => {
                 let v = self.resolve_con(p, p.span()).ok()?;
-                ITerm::Fn(fn_id(&v.module, &v.name).0.into())
+                ITerm::Fn(fn_id(&v.module, &v.name).symbol().into())
             }
             ast::Term::Proj(base, field, _) => {
                 let b = self.reduce_eq_body_ctx(base, bind, self_head, allow_exact_arith, fuel - 1)?;
@@ -16333,7 +16549,7 @@ impl Checker {
     }
 
     fn make_mutable_cell(&mut self, value: ECore, payload: Ty, span: ast::Span) -> Result<ECore> {
-        let id = self.word_block_ctor(GlobalId(crate::core::MUTABLE_CELL.into()), 1, span)?;
+        let id = self.word_block_ctor(GlobalId::from_interned(crate::core::MUTABLE_CELL.into()), 1, span)?;
         Ok(app_spine(ECore::Ctor(id, vec![payload]), vec![value]))
     }
 
@@ -16804,8 +17020,8 @@ impl Checker {
         &mut self, env: &mut Env, path: &ast::VarPath, value: &ValueInfo, span: ast::Span,
     ) -> Result<(ECore, Ty)> {
         let (ty, context, _, _) = self.instantiate_at(&value.scheme);
-        if !context.is_empty() {
-            return Err(Error::at(span, "effect operation values cannot carry class constraints"));
+        for constraint in &context {
+            self.new_context_want(constraint, span, env);
         }
         let mut result = &ty;
         let mut patterns = Vec::new();
@@ -20833,7 +21049,7 @@ impl Checker {
                 if self.poly_niche_plan(&info).is_some() {
                     let wrapped = ECore::App(
                         Box::new(ECore::Global(
-                            GlobalId(format!("$poly_niche_scrut${}", info.identity).into()),
+                            GlobalId::from_interned(format!("$poly_niche_scrut${}", info.identity).into()),
                             ty_args.clone(),
                         )),
                         vec![observed],
@@ -22668,6 +22884,15 @@ impl Checker {
                         }
                     }
                 }
+                ast::Term::TryCatch { body, arms, .. } => {
+                    walk(chk, body, found);
+                    for arm in arms {
+                        if let Some(guard) = &arm.guard {
+                            walk(chk, guard, found);
+                        }
+                        walk(chk, &arm.body, found);
+                    }
+                }
                 ast::Term::App(f, args, _) => {
                     walk(chk, f, found);
                     for a in args {
@@ -22760,6 +22985,10 @@ impl Checker {
                             ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
                                 walk(chk, term, found)
                             }
+                            ast::DoStmt::Using { term, close, .. } => {
+                                walk(chk, term, found);
+                                if let Some(close) = close { walk(chk, close, found); }
+                            }
                             ast::DoStmt::Splice { body, .. } => walk(chk, body, found),
                             ast::DoStmt::Let { decls, .. } => {
                                 for decl in decls {
@@ -22833,6 +23062,10 @@ impl Checker {
         // continuation, and this elaboration checks the continuation first.
         self.note_deferred_run(term.span());
         match term {
+            ast::Term::TryCatch { body, arms, span } => {
+                let desugared = self.desugar_try_catch(env, body, arms, *span)?;
+                self.cps(env, &desugared, kv)
+            }
             ast::Term::App(f, args, span) => self.cps_app(env, f, args, kv, *span),
             ast::Term::Neg(e, span) => {
                 let negate = ast::Term::Var(ast::VarPath {
@@ -22917,7 +23150,10 @@ impl Checker {
                 };
                 self.elab_do_with_mode(env, &mode, stmts, &shape, Some(kv), *span)
             }
-            ast::Term::Handle(e, h, _) => {
+            ast::Term::Handle(e, h, span) => {
+                if let Some(choice) = Self::handler_choice(e, h, *span) {
+                    return self.cps(env, &choice, kv);
+                }
                 let (core, _) = self.handle_expr(env, e, h, Some(kv))?;
                 Ok(core)
             }
@@ -23330,11 +23566,8 @@ impl Checker {
         span: ast::Span,
     ) -> Result<ECore> {
         let (op_ty, ctx, _) = self.instantiate(&v.scheme);
-        if !ctx.is_empty() {
-            return Err(Error::at(
-                span,
-                format!("effect operation {} takes no class constraints in the bootstrap slice", v.name),
-            ));
+        for constraint in &ctx {
+            self.new_context_want(constraint, span, env);
         }
         self.cps_op_args(env, v, op_ty, args, kv, span, Vec::new())
     }
@@ -23371,6 +23604,45 @@ impl Checker {
         }
     }
 
+    /// Split an effect operation's declared final row into its own effect
+    /// label and the residual closed effects the operation may perform.
+    fn operation_row_parts(
+        &self,
+        v: &ValueInfo,
+        resolved: &EffRow,
+        span: ast::Span,
+    ) -> Result<(EffLabel, EffRow)> {
+        let head = match &v.kind {
+            ValueKind::EffectOp { head, .. } => head.as_str(),
+            _ => unreachable!("operation_row_parts is called for effect operations"),
+        };
+        if resolved.tail != RowTail::Closed {
+            return Err(Error::at(
+                span,
+                format!("effect operation {} must perform a closed effect row", v.name),
+            ));
+        }
+        let mut own = None;
+        let mut residual = Vec::new();
+        for label in &resolved.labels {
+            if label.head.as_str() == head && own.is_none() {
+                own = Some(label.clone());
+            } else {
+                residual.push(label.clone());
+            }
+        }
+        let Some(label) = own else {
+            return Err(Error::at(
+                span,
+                format!(
+                    "effect operation {} must perform its effect's label",
+                    v.name
+                ),
+            ));
+        };
+        Ok((label, EffRow { labels: residual, tail: RowTail::Closed }))
+    }
+
     #[crate::grows_stack]
     fn cps_op_dispatch(
         &mut self,
@@ -23385,19 +23657,24 @@ impl Checker {
         // the arguments' domains, the result type, and the performed label.
         let mut ty = op_ty;
         let n = done.len();
+        let op_is_multishot = match &v.kind {
+            ValueKind::EffectOp { multishot, .. } => *multishot,
+            _ => unreachable!("cps_op_dispatch is called for effect operations"),
+        };
         if n == 0 {
             let ty_z = self.uni.zonk(&ty);
             if let Ty::Thunk { eff, inner } = ty_z {
                 let resolved = self.uni.resolve_row(&eff);
-                let label = match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => label.clone(),
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!("effect operation {} must perform exactly its effect's label", v.name),
-                        ))
-                    }
-                };
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                let full = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || full.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
+                }
+                self.perform(&full)?;
                 return self.dispatch_op(env, v, label, &done, *inner, kv, span);
             }
         }
@@ -23437,15 +23714,19 @@ impl Checker {
                     ));
                 }
                 let resolved = self.uni.resolve_row(&eff);
-                let label = match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => label.clone(),
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!("effect operation {} must perform exactly its effect's label", v.name),
-                        ))
-                    }
-                };
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                for (_, aty) in &done {
+                    self.check_throw_argument_value(v, aty, span)?;
+                }
+                let full = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || full.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
+                }
+                self.perform(&full)?;
                 return self.dispatch_op(env, v, label, &done, ty, kv, span);
             }
         }
@@ -23453,6 +23734,18 @@ impl Checker {
             span,
             format!("effect operation {} is not applied to enough arguments", v.name),
         ))
+    }
+
+    fn check_throw_argument_value(&self, v: &ValueInfo, ty: &Ty, span: ast::Span) -> Result<()> {
+        let is_throw = matches!(&v.kind, ValueKind::EffectOp { head, .. }
+            if v.name == "throw" && (head == "Throw" || head.ends_with(".Throw")));
+        if is_throw && self.type_mult(ty) != Mult::Many {
+            return Err(Error::at(
+                span,
+                "throw requires a %many value type; throwing a linear or affine value would smuggle an open resource through an error",
+            ));
+        }
+        Ok(())
     }
 
     /// An effect operation call outside any handler's dispatch reach: the
@@ -23467,14 +23760,8 @@ impl Checker {
         span: ast::Span,
     ) -> Result<(ECore, Ty)> {
         let (op_ty, ctx, _) = self.instantiate(&v.scheme);
-        if !ctx.is_empty() {
-            return Err(Error::at(
-                span,
-                format!(
-                    "effect operation {} takes no class constraints in the bootstrap slice",
-                    v.name
-                ),
-            ));
+        for constraint in &ctx {
+            self.new_context_want(constraint, span, env);
         }
         self.infer_operation_args(env, v, op_ty, args, span)
     }
@@ -23497,46 +23784,34 @@ impl Checker {
             let ty_z = self.uni.zonk(&ty);
             if let Ty::Thunk { eff, inner } = ty_z {
                 let resolved = self.uni.resolve_row(&eff);
-                match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => {
-                        if op_is_multishot {
-                            self.check_multishot_safety(env, span)?;
-                        } else if Self::is_uninhabited_op_scheme(&v.scheme) || self.label_may_abort(label) {
-                            self.check_no_live_linear_across_abort(env, span)?;
-                        }
-                        if label.head.as_str() == "Cancel" {
-                            self.branch_has_cancel_checkpoint = true;
-                            self.cur_def_saw_cancel_checkpoint = true;
-                        }
-                        let row = EffRow {
-                            labels: vec![label.clone()],
-                            tail: RowTail::Closed,
-                        };
-                        self.check_performed_blocking(&row, span)?;
-                        self.perform(&row)?;
-                        let ret_ty = self.uni.zonk(&inner);
-                        let perform = ECore::Perform {
-                            label: label.clone(),
-                            slot,
-                            args: Vec::new(),
-                            arg_tys: Vec::new(),
-                            tuple_ctor: None,
-                            ret_ty: ret_ty.clone(),
-                        };
-                        if !self.perform_runs_clean(label) { self.note_deferred_run(span); }
-                        if self.perform_clause_writes_region(label) { self.note_ev_write_opaque(span); }
-                        return Ok((perform, *inner));
-                    }
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!(
-                                "effect operation {} must perform exactly its effect's label",
-                                v.name
-                            ),
-                        ))
-                    }
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                let row = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || row.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
                 }
+                if label.head.as_str() == "Cancel" {
+                    self.branch_has_cancel_checkpoint = true;
+                    self.cur_def_saw_cancel_checkpoint = true;
+                }
+                self.check_performed_blocking(&row, span)?;
+                self.perform(&row)?;
+                let ret_ty = self.uni.zonk(&inner);
+                let perform = ECore::Perform {
+                    label: label.clone(),
+                    slot,
+                    args: Vec::new(),
+                    arg_tys: Vec::new(),
+                    tuple_ctor: None,
+                    ret_ty: ret_ty.clone(),
+                };
+                let perform = self.with_abort_cleanups(ECore::At(span, Box::new(perform)), ret_ty);
+                if !self.perform_runs_clean(&label) { self.note_deferred_run(span); }
+                if self.perform_clause_writes_region(&label) { self.note_ev_write_opaque(span); }
+                return Ok((perform, *inner));
             }
         }
         let mut binds: Vec<(LocalId, ECore)> = Vec::new();
@@ -23581,46 +23856,39 @@ impl Checker {
                     ));
                 }
                 let resolved = self.uni.resolve_row(&eff);
-                match resolved.labels.as_slice() {
-                    [label] if resolved.tail == RowTail::Closed => {
-                        if op_is_multishot {
-                            self.check_multishot_safety(env, span)?;
-                        } else if Self::is_uninhabited_op_scheme(&v.scheme) || self.label_may_abort(label) {
-                            self.check_no_live_linear_across_abort(env, span)?;
-                        }
-                        self.perform(&EffRow {
-                            labels: vec![label.clone()],
-                            tail: RowTail::Closed,
-                        })?;
-                        let tuple_ctor = if binds.len() > 1 {
-                            Some(self.tuple_ctor(binds.len(), span)?)
-                        } else {
-                            None
-                        };
-                        let arg_vars: Vec<ECore> = binds.iter().map(|(l, _)| ECore::Var(*l)).collect();
-                        let zonked_arg_tys: Vec<Ty> = arg_tys.iter().map(|t| self.uni.zonk(t)).collect();
-                        let perform = ECore::Perform {
-                            label: label.clone(),
-                            slot,
-                            args: arg_vars,
-                            arg_tys: zonked_arg_tys,
-                            tuple_ctor,
-                            ret_ty: self.uni.zonk(&ty),
-                        };
-                        if !self.perform_runs_clean(label) { self.note_deferred_run(span); }
-                        if self.perform_clause_writes_region(label) { self.note_ev_write_opaque(span); }
-                        return Ok((wrap_lets(binds, perform), ty));
-                    }
-                    _ => {
-                        return Err(Error::at(
-                            span,
-                            format!(
-                                "effect operation {} must perform exactly its effect's label",
-                                v.name
-                            ),
-                        ))
-                    }
+                let (label, _residual) = self.operation_row_parts(v, &resolved, span)?;
+                for aty in &arg_tys {
+                    self.check_throw_argument_value(v, aty, span)?;
                 }
+                let row = EffRow { labels: resolved.labels, tail: RowTail::Closed };
+                if op_is_multishot {
+                    self.check_multishot_safety(env, span)?;
+                } else if Self::is_uninhabited_op_scheme(&v.scheme)
+                    || row.labels.iter().any(|l| self.label_may_abort(l))
+                {
+                    self.check_no_live_linear_across_abort(env, span)?;
+                }
+                self.perform(&row)?;
+                let tuple_ctor = if binds.len() > 1 {
+                    Some(self.tuple_ctor(binds.len(), span)?)
+                } else {
+                    None
+                };
+                let arg_vars: Vec<ECore> = binds.iter().map(|(l, _)| ECore::Var(*l)).collect();
+                let zonked_arg_tys: Vec<Ty> = arg_tys.iter().map(|t| self.uni.zonk(t)).collect();
+                let perform_ty = self.uni.zonk(&ty);
+                let perform = ECore::Perform {
+                    label: label.clone(),
+                    slot,
+                    args: arg_vars,
+                    arg_tys: zonked_arg_tys,
+                    tuple_ctor,
+                    ret_ty: perform_ty.clone(),
+                };
+                let perform = self.with_abort_cleanups(wrap_lets(binds, ECore::At(span, Box::new(perform))), perform_ty);
+                if !self.perform_runs_clean(&label) { self.note_deferred_run(span); }
+                if self.perform_clause_writes_region(&label) { self.note_ev_write_opaque(span); }
+                return Ok((perform, ty));
             }
         }
         Err(Error::at(
@@ -23696,20 +23964,21 @@ impl Checker {
             } else if Self::is_uninhabited_op_scheme(&v.scheme) || self.label_may_abort(&label) {
                 self.check_no_live_linear_across_abort(env, span)?;
             }
-            self.perform(&EffRow { labels: vec![label.clone()], tail: RowTail::Closed })?;
             let tuple_ctor = if done.len() > 1 {
                 Some(self.tuple_ctor(done.len(), span)?)
             } else {
                 None
             };
+            let perform_ty = self.uni.zonk(&result);
             let perform = ECore::Perform {
                 label,
                 slot,
                 args: done.iter().map(|(l, _)| ECore::Var(*l)).collect(),
                 arg_tys: done.iter().map(|(_, t)| self.uni.zonk(t)).collect(),
                 tuple_ctor,
-                ret_ty: self.uni.zonk(&result),
+                ret_ty: perform_ty.clone(),
             };
+            let perform = self.with_abort_cleanups(ECore::At(span, Box::new(perform)), perform_ty);
             let rv = self.fresh_local();
             self.note_local_ty(rv, &result);
             return Ok(ECore::Let(
@@ -24109,6 +24378,158 @@ impl Checker {
         ast::ConPath { segments: vec![name] }
     }
 
+    #[crate::grows_stack]
+    fn elab_do_using(
+        &mut self,
+        env: &mut Env,
+        mode: &DoMode,
+        pat: &ast::Pat,
+        term: &ast::Term,
+        close: Option<&ast::Term>,
+        rest: &[ast::DoStmt],
+        shape: &Ty,
+        kv: Option<&Cont>,
+        sspan: ast::Span,
+        outer_span: ast::Span,
+    ) -> Result<ECore> {
+        let (stmt_core, payload) = self.infer(env, term)?;
+        let l = self.fresh_local();
+        let retained_regs = self.last_loan_retained_regions();
+        if !retained_regs.is_empty() {
+            self.push_loan_node(LoanNode::BindRetained { local: l, regions: retained_regs });
+        }
+        self.note_local_ty(l, &payload);
+        let mut env2 = env.clone();
+        match pat {
+            ast::Pat::Var(name, pat_span) => {
+                self.bind_syntax_local(
+                    &mut env2,
+                    name,
+                    l,
+                    Scheme::mono(payload.clone()),
+                    Some(Mult::One),
+                    *pat_span,
+                )?;
+            }
+            ast::Pat::Wild(_) => {
+                self.register_obligation(l, "_", Some(Mult::One), payload.clone(), sspan);
+            }
+            other => {
+                return Err(Error::at(
+                    other.span(),
+                    "a `using` binding pattern must be a variable or `_`",
+                ))
+            }
+        }
+        self.using_resources.insert(l);
+        let cleanup_wants = self.wants.len();
+        let (close_core, close_ty) = if let Some(close_term) = close {
+            let mut close_env = env.clone();
+            self.infer(&mut close_env, close_term)?
+        } else {
+            let pname = ast::Name::new("__using_res", sspan);
+            let dispose = ast::Term::Var(ast::VarPath {
+                quals: Vec::new(),
+                name: ast::Name::new("dispose", sspan),
+            });
+            let param = ast::Term::Ann(
+                Box::new(ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: pname.clone(),
+                })),
+                Box::new(ast::Type::Elaborated(
+                    Box::new(Scheme::mono(payload.clone())),
+                    sspan,
+                )),
+                sspan,
+            );
+            let lambda = ast::Term::Lam(
+                vec![ast::Pat::Var(pname, sspan)],
+                Box::new(ast::Term::App(Box::new(dispose), vec![param], sspan)),
+                sspan,
+            );
+            let mut close_env = env.clone();
+            self.infer(&mut close_env, &lambda)?
+        };
+        // A cleanup is called by generated Core, so it must satisfy the
+        // same argument, result and effect checks as an explicit call.
+        let (domain, effects, result) = match self.uni.zonk(&close_ty) {
+            Ty::Fun(domain, _, effects, result)
+            | Ty::Pi { dom: domain, eff: effects, cod: result, .. } => (domain, effects, result),
+            _ => return Err(Error::at(sspan, "using cleanup must be a function returning Unit")),
+        };
+        self.uni.unify(&domain, &payload)
+            .map_err(|m| Error::at(sspan, format!("using cleanup argument: {m}")))?;
+        self.uni.unify(&result, &Ty::Unit)
+            .map_err(|m| Error::at(sspan, format!("using cleanup must return Unit: {m}")))?;
+        // A handler can close its residual row before the final dictionary
+        // pass. Determine the default disposer’s row first, while it can
+        // still unify with the instance head (e.g. Dispose File [FileEffect]).
+        if close.is_none() {
+            for i in cleanup_wants..self.wants.len() {
+                let want = &self.wants[i];
+                if want.solved.is_some() || !want.method {
+                    continue;
+                }
+                let (class, scope, span) = (want.class.clone(), want.scope.clone(), want.span);
+                if let Solved(dictionary) = self.solve(&class, &scope, 0, span)? {
+                    if let Some(index) = &self.wants[i].evidence_index {
+                        let actual = dictionary.index_with(&self.uni.borrow(), &|local| {
+                            IndexDictionaryBinding::from(*local).0
+                        });
+                        self.uni.unify_idx(index, &actual).map_err(|m| Error::at(span, m))?;
+                    }
+                    self.wants[i].solved = Some(dictionary);
+                }
+            }
+        }
+        let effects = self.uni.zonk_row(&effects);
+        if matches!(effects.tail, RowTail::Meta(_)) {
+            // The Dispose instance may still determine its cleanup row.
+            let known = EffRow { labels: effects.labels.clone(), tail: RowTail::Closed };
+            self.direct_row_structural(&Ty::Row(known), &env.dicts)
+                .map_err(|m| Error::at(sspan, format!("using cleanup must be Direct: {m}")))?;
+            self.new_want(
+                ClassApp { class: "Direct".into(), args: vec![Ty::Row(effects.clone())] },
+                sspan,
+                env,
+            );
+        } else {
+            self.direct_row_structural(&Ty::Row(effects.clone()), &env.dicts)
+                .map_err(|m| Error::at(sspan, format!("using cleanup must be Direct: {m}")))?;
+        }
+        self.perform(&effects)?;
+        let close_l = self.fresh_local();
+        self.note_local_ty(close_l, &close_ty);
+        self.using_guards.push(UsingGuard {
+            span: sspan,
+            resource: l,
+            close: close_l,
+            lam: self.lam_depth,
+        });
+        let rest_result = self.elab_do_with_mode(&mut env2, mode, rest, shape, kv, outer_span);
+        self.using_guards.pop();
+        let rest_code = rest_result?;
+        let counts = self
+            .uses
+            .get(&l)
+            .map(|node| node.consumptions())
+            .unwrap_or(Count::ZERO);
+        let body_code = if counts.max == 0 {
+            let res_l = self.fresh_local();
+            self.note_local_ty(res_l, shape);
+            let unit_l = self.fresh_local();
+            self.note_local_ty(unit_l, &Ty::Unit);
+            let close_call = ECore::App(Box::new(ECore::Var(close_l)), vec![ECore::Var(l)]);
+            let after_close = ECore::Let(unit_l, Box::new(close_call), Box::new(ECore::Var(res_l)));
+            ECore::Let(res_l, Box::new(rest_code), Box::new(after_close))
+        } else {
+            rest_code
+        };
+        let close_bind = ECore::Let(close_l, Box::new(close_core), Box::new(body_code));
+        Ok(ECore::Let(l, Box::new(stmt_core), Box::new(close_bind)))
+    }
+
     /// `decide`'s structural measure.
     fn elab_do_with_mode(
         &mut self,
@@ -24141,6 +24562,7 @@ impl Checker {
         let last_term = match last {
             ast::DoStmt::Expr { term, .. } => term,
             ast::DoStmt::Bind { span: s, .. }
+            | ast::DoStmt::Using { span: s, .. }
             | ast::DoStmt::Let { span: s, .. }
             | ast::DoStmt::Splice { span: s, .. } => {
                 return Err(Error::at(
@@ -24158,11 +24580,37 @@ impl Checker {
         let rest = &stmts[1..];
         let (pat, fallible, stmt, sspan) = match &init[0] {
             ast::DoStmt::Bind { pat, term, fallible, span } => (Some(pat), *fallible, term, *span),
+            ast::DoStmt::Using { pat, term, close, span: uspan } => {
+                return self.elab_do_using(
+                    env,
+                    mode,
+                    pat,
+                    term,
+                    close.as_ref(),
+                    rest,
+                    shape,
+                    kv,
+                    *uspan,
+                    span,
+                );
+            }
             ast::DoStmt::Splice { span, .. } => {
                 return Err(Error::at(
                     *span,
                     "`$(#stmts ...)` splice is only valid inside a quotation",
                 ));
+            }
+            ast::DoStmt::Expr { term: ast::Term::App(head, args, at), .. }
+                if matches!(&**head, ast::Term::Var(path) if path.name.text == "$meta") => {
+                let segment = self.trace_metadata(env, &args[0], *at)?;
+                let body = self.elab_do_with_mode(env, mode, rest, shape, kv, span)?;
+                if !ecore_has_ev(&body) { return Ok(body); }
+                let marker = self.fresh_local();
+                self.note_local_ty(marker, &Ty::Unit);
+                let attach = ECore::App(Box::new(ECore::Prim(PrimOp::Ev {
+                    op: crate::core::EvOp::Attach, class: Class::Raw,
+                })), vec![segment]);
+                return Ok(ECore::Let(marker, Box::new(attach), Box::new(body)));
             }
             ast::DoStmt::Expr { term, span } => (None, false, term, *span),
             ast::DoStmt::Let { decls, span: lspan } => {
@@ -24749,6 +25197,352 @@ impl Checker {
     /// vtable, its type, the `resume k` binders per operation slot, and
     /// whether those binders may still be promoted to `%1`.
     #[crate::grows_stack]
+    fn resolved_prelude_value(&self, module: &str, name: &str, span: ast::Span) -> Result<ast::VarPath> {
+        let v = self
+            .prelude_value(module, name)
+            .map_err(|e| Error::at(span, e.message))?;
+        let resolved = ast::Name::new(name, span);
+        resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
+        Ok(ast::VarPath { quals: Vec::new(), name: resolved })
+    }
+
+    fn resolved_prelude_con(&self, module: &str, name: &str, span: ast::Span) -> Result<ast::ConPath> {
+        let v = self
+            .prelude_value(module, name)
+            .map_err(|e| Error::at(span, e.message))?;
+        let resolved = ast::Name::new(name, span);
+        resolved.record_binding(ast::RefKind::Value, &v.module, &v.name);
+        Ok(ast::ConPath { segments: vec![resolved] })
+    }
+
+    /// The attachment is checked at its lexical site but evaluated only
+    /// when the remaining statements leave through an abort edge.
+    fn trace_metadata(&mut self, env: &mut Env, value: &ast::Term, span: ast::Span) -> Result<ECore> {
+        let saved = self.enter_perf();
+        let writes = self.ev_writes.len();
+        let inferred = self.infer(env, value);
+        let performed = self.exit_perf(saved);
+        let (payload, ty) = inferred?;
+        self.uni.unify_rows(&performed, &EffRow::pure())
+            .map_err(|_| Error::at(span, "a meta expression must be pure"))?;
+        if self.ev_writes[writes..].iter().any(|w| w.loc.as_deref().is_some_and(|loc| loc != BYTE_CONTENT_EPOCH)) {
+            return Err(Error::at(span, "a meta expression cannot mutate a borrow"));
+        }
+        if self.type_mult(&self.uni.zonk(&ty)) != Mult::Many {
+            return Err(Error::at(span, "meta requires a %many value type"));
+        }
+        let mut free = Vec::new();
+        free_locals(&payload, &mut Vec::new(), &mut free);
+        let mut borrows = Vec::new();
+        borrow_regions(&self.uni.zonk(&ty), &mut borrows);
+        for id in free {
+            if matches!(self.effective_mult(id), Some(Mult::One | Mult::Aff)) {
+                return Err(Error::at(span, "meta cannot capture a linear or affine binding"));
+            }
+            if let Some(binding) = self.obligations.get(&id) {
+                borrow_regions(&self.uni.zonk(&binding.ty), &mut borrows);
+            }
+        }
+        if !borrows.is_empty() {
+            return Err(Error::at(span, "meta cannot capture a borrow"));
+        }
+        let local = self.fresh_local();
+        self.note_local_ty(local, &ty);
+        let name = ast::Name::new("$meta-value", span);
+        let mut inner = env.clone();
+        self.bind_syntax_local(&mut inner, &name, local, Scheme::mono(ty), None, span)?;
+        let pack = self.resolved_prelude_value("effect/throw", "metadata-segment", span)?;
+        let call = ast::Term::App(Box::new(ast::Term::Var(pack)), vec![ast::Term::Var(ast::VarPath {
+            quals: Vec::new(), name,
+        })], span);
+        let (segment, _) = self.infer(&mut inner, &call)?;
+        Ok(ECore::Let(local, Box::new(payload), Box::new(segment)))
+    }
+
+    fn trace_scope(&mut self, env: &mut Env, name: &str, args: &[ast::Term], expected: Option<&Ty>, span: ast::Span) -> Result<(ECore, Ty)> {
+        use crate::core::EvOp;
+        let ev = |op, arg| ECore::App(Box::new(ECore::Prim(PrimOp::Ev { op, class: Class::Raw })), vec![arg]);
+        let body = args.last().expect("internal trace scope needs a body");
+        let (body, ty) = match expected {
+            Some(ty) => (self.check(env, body, ty)?, ty.clone()),
+            None => self.infer(env, body)?,
+        };
+        if !ecore_has_ev(&body) {
+            return Ok((body, ty));
+        }
+        let marker = self.fresh_local();
+        self.note_local_ty(marker, &Ty::Unit);
+        if name == "$trace-prompt" {
+            return Ok((ECore::Let(marker, Box::new(ev(EvOp::TracePrompt, ECore::Int(0))), Box::new(body)), ty));
+        }
+        let cause = self.resolved_prelude_value("effect/throw", "caught-cause", span)?;
+        let term = ast::Term::App(Box::new(ast::Term::Var(cause)), args[..2].to_vec(), span);
+        let (segment, _) = self.infer(env, &term)?;
+        let result = self.fresh_local();
+        self.note_local_ty(result, &ty);
+        let leave = self.fresh_local();
+        self.note_local_ty(leave, &Ty::Unit);
+        let done = ECore::Let(leave, Box::new(ev(EvOp::LeaveCause, ECore::Int(0))), Box::new(ECore::Var(result)));
+        let run = ECore::Let(result, Box::new(body), Box::new(done));
+        Ok((ECore::Let(marker, Box::new(ev(EvOp::EnterCause, segment)), Box::new(run)), ty))
+    }
+
+    fn catch_arm_error_ty(&mut self, env: &mut Env, arm: &ast::CatchArm) -> Result<Ty> {
+        if let Some(error_ty) = &arm.error_ty {
+            return self.annotation_type(env, error_ty);
+        }
+        match Self::strip_pattern_wrappers(&arm.pat) {
+            ast::Pat::Con(path, _, span) => {
+                let ctor = self.resolve_con(path, *span)?;
+                let (mut ty, _, _, _) = self.instantiate_at(&ctor.scheme);
+                let ty = loop {
+                    match self.uni.zonk(&ty) {
+                        Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => ty = *cod,
+                        other => break other,
+                    }
+                };
+                Ok(ty)
+            }
+            ast::Pat::Int(..) => Ok(Ty::Int),
+            ast::Pat::Str(..) => Ok(Ty::Adt(crate::known::STRING.into(), Vec::new())),
+            ast::Pat::Unit(_) => Ok(Ty::Unit),
+            ast::Pat::Var(name, span) => Err(Error::at(
+                *span,
+                format!(
+                    "catch arm binder `{}` needs an error type annotation (`{}: ErrorType -> ...`)",
+                    name.text, name.text
+                ),
+            )),
+            ast::Pat::Wild(span) => Err(Error::at(
+                *span,
+                "a catch-all catch arm needs an error type annotation (`_: ErrorType -> ...`)",
+            )),
+            other => Err(Error::at(
+                other.span(),
+                "cannot infer this catch arm's error type; annotate its pattern with `pat: ErrorType`",
+            )),
+        }
+    }
+
+    fn catch_group_exhaustive(&mut self, arms: &[ast::CatchArm], ty: &Ty, span: ast::Span) -> Result<bool> {
+        let mut prior: Vec<Vec<ast::Pat>> = Vec::new();
+        for arm in arms {
+            if arm.guard.is_none() {
+                prior.push(vec![self.expand_pat(&arm.pat)?]);
+            }
+        }
+        let wild = ast::Pat::Wild(span);
+        let ty = self.uni.zonk(ty);
+        Ok(!self.is_pattern_useful(&prior, &[wild], &[ty]))
+    }
+
+    fn desugar_try_catch(
+        &mut self,
+        env: &mut Env,
+        body: &ast::Term,
+        arms: &[ast::CatchArm],
+        span: ast::Span,
+    ) -> Result<ast::Term> {
+        let mut groups: Vec<(Ty, Vec<ast::CatchArm>)> = Vec::new();
+        for arm in arms {
+            let ty = self.catch_arm_error_ty(env, arm)?;
+            let mut matched = false;
+            for (group_ty, group_arms) in groups.iter_mut() {
+                let trial = self.uni.snapshot();
+                if self.uni.unify(group_ty, &ty).is_ok() {
+                    group_arms.push(arm.clone());
+                    matched = true;
+                    break;
+                }
+                self.uni.rollback_to(trial);
+            }
+            if !matched {
+                groups.push((ty, vec![arm.clone()]));
+            }
+        }
+        if groups.is_empty() {
+            return Err(Error::at(span, "a try expression needs a catch arm"));
+        }
+        let try_result = self.resolved_prelude_value("effect/throw", "try-result", span)?;
+        let throw_path = self.resolved_prelude_value("effect/throw", "throw", span)?;
+        let ok_path = self.resolved_prelude_con("data/core", "Ok", span)?;
+        let err_path = self.resolved_prelude_con("data/core", "Err", span)?;
+        let take_trace = ast::VarPath { quals: Vec::new(), name: ast::Name::new("$take-trace", span) };
+        let mut nested: Option<ast::Term> = None;
+        for (group_ty, _) in groups.iter().rev() {
+            let arg = nested.take().unwrap_or_else(|| body.clone());
+            let typed = ast::Term::TypeApp(
+                Box::new(ast::Term::Var(try_result.clone())),
+                ast::TypeArg::Ty(ast::Type::Elaborated(
+                    Box::new(Scheme::mono(group_ty.clone())),
+                    span,
+                )),
+                span,
+            );
+            let marked = ast::Term::App(Box::new(ast::Term::Var(ast::VarPath {
+                quals: Vec::new(), name: ast::Name::new("$trace-prompt", span),
+            })), vec![arg], span);
+            nested = Some(ast::Term::App(Box::new(typed), vec![marked], span));
+        }
+        let nested = nested.expect("try/catch has at least one error group");
+        fn build_error_match(
+            group: &(Ty, Vec<ast::CatchArm>),
+            err_name: &ast::Name,
+            throw_path: &ast::VarPath,
+            take_trace: &ast::VarPath,
+            exhaustive: bool,
+            span: ast::Span,
+        ) -> ast::Term {
+            let captured = ast::Name::new("$caught-trace", span);
+            let captured_var = ast::Term::Var(ast::VarPath { quals: Vec::new(), name: captured.clone() });
+            let mut alts: Vec<ast::Alt> = group
+                .1
+                .iter()
+                .map(|arm| {
+                    let scoped = ast::Term::App(Box::new(ast::Term::Var(ast::VarPath {
+                        quals: Vec::new(), name: ast::Name::new("$with-cause", arm.span),
+                    })), vec![
+                        ast::Term::Var(ast::VarPath { quals: Vec::new(), name: err_name.clone() }),
+                        captured_var.clone(), arm.body.clone(),
+                    ], arm.span);
+                    ast::Alt::Arm(ast::AltArm {
+                        attrs: Vec::new(),
+                        pat: arm.pat.clone(),
+                        guard: arm.guard.clone(),
+                        guard_attrs: Vec::new(),
+                        body: match &arm.trace {
+                            Some(trace_name) => ast::Term::Case(
+                                Box::new(captured_var.clone()),
+                                vec![ast::Alt::Arm(ast::AltArm {
+                                    attrs: Vec::new(),
+                                    pat: ast::Pat::Var(trace_name.clone(), arm.span),
+                                    guard: None,
+                                    guard_attrs: Vec::new(),
+                                    body: scoped,
+                                    span: arm.span,
+                                })],
+                                arm.span,
+                            ),
+                            None => scoped,
+                        },
+                        span: arm.span,
+                    })
+                })
+                .collect();
+            if !exhaustive {
+                let err_var = ast::Term::Var(ast::VarPath {
+                    quals: Vec::new(),
+                    name: err_name.clone(),
+                });
+                alts.push(ast::Alt::Arm(ast::AltArm {
+                    attrs: Vec::new(),
+                    pat: ast::Pat::Wild(span),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: ast::Term::App(
+                        Box::new(ast::Term::Var(throw_path.clone())),
+                        vec![ast::Term::App(
+                            Box::new(ast::Term::Var(ast::VarPath {
+                                quals: Vec::new(), name: ast::Name::new("$forward-trace", span),
+                            })),
+                            vec![captured_var, err_var],
+                            span,
+                        )],
+                        span,
+                    ),
+                    span,
+                }));
+            }
+            let dispatch = ast::Term::Case(
+                Box::new(ast::Term::Var(ast::VarPath { quals: Vec::new(), name: err_name.clone() })),
+                alts,
+                span,
+            );
+            // Snapshot before evaluating guards: a guard can catch a different error.
+            ast::Term::Case(
+                Box::new(ast::Term::Var(take_trace.clone())),
+                vec![ast::Alt::Arm(ast::AltArm {
+                    attrs: Vec::new(),
+                    pat: ast::Pat::Var(captured, span),
+                    guard: None,
+                    guard_attrs: Vec::new(),
+                    body: dispatch,
+                    span,
+                })],
+                span,
+            )
+        }
+        fn dispatch_result(
+            expr: ast::Term,
+            groups: &[(Ty, Vec<ast::CatchArm>)],
+            exhaustive: &[bool],
+            ok_path: &ast::ConPath,
+            err_path: &ast::ConPath,
+            throw_path: &ast::VarPath,
+            take_trace: &ast::VarPath,
+            span: ast::Span,
+            level: usize,
+        ) -> ast::Term {
+            let Some((group, rest)) = groups.split_first() else {
+                return expr;
+            };
+            let ex = exhaustive.first().copied().unwrap_or(false);
+            let ex_rest = if exhaustive.is_empty() { &[][..] } else { &exhaustive[1..] };
+            let ok_name = ast::Name::new(format!("$try-ok-{level}"), span);
+            let err_name = ast::Name::new(format!("$try-err-{level}"), span);
+            let ok_var = ast::Term::Var(ast::VarPath { quals: Vec::new(), name: ok_name.clone() });
+            let ok_body = dispatch_result(
+                ok_var,
+                rest,
+                ex_rest,
+                ok_path,
+                err_path,
+                throw_path,
+                take_trace,
+                span,
+                level + 1,
+            );
+            let err_body = build_error_match(group, &err_name, throw_path, take_trace, ex, span);
+            ast::Term::Case(
+                Box::new(expr),
+                vec![
+                    ast::Alt::Arm(ast::AltArm {
+                        attrs: Vec::new(),
+                        pat: ast::Pat::Con(ok_path.clone(), vec![ast::Pat::Var(ok_name, span)], span),
+                        guard: None,
+                        guard_attrs: Vec::new(),
+                        body: ok_body,
+                        span,
+                    }),
+                    ast::Alt::Arm(ast::AltArm {
+                        attrs: Vec::new(),
+                        pat: ast::Pat::Con(err_path.clone(), vec![ast::Pat::Var(err_name, span)], span),
+                        guard: None,
+                        guard_attrs: Vec::new(),
+                        body: err_body,
+                        span,
+                    }),
+                ],
+                span,
+            )
+        }
+        let mut exhaustive = Vec::with_capacity(groups.len());
+        for (ty, group_arms) in &groups {
+            exhaustive.push(self.catch_group_exhaustive(group_arms, ty, span)?);
+        }
+        Ok(dispatch_result(
+            nested,
+            &groups,
+            &exhaustive,
+            &ok_path,
+            &err_path,
+            &throw_path,
+            &take_trace,
+            span,
+            0,
+        ))
+    }
+
     fn handler_value_full(
         &mut self,
         env: &mut Env,
@@ -24903,6 +25697,7 @@ impl Checker {
         let mut all_evidence = true;
         let mut abort_mask: u64 = 0;
         let mut capture_mask: u64 = 0;
+        let mut driver_ready = true;
         let mut dispatch_slots: Vec<(usize, Vec<Ty>, Option<GlobalId>)> = Vec::new();
         let mut all_exact_once = true;
         let mut any_multishot = false;
@@ -24941,12 +25736,7 @@ impl Checker {
                     .map_err(|message| Error::at(slot_clause.span, message))?;
                 clause_rigids.insert(rigid, Ty::Unit);
             }
-            if !op_ctx.is_empty() {
-                return Err(Error::at(
-                    slot_clause.span,
-                    format!("effect operation {op_name} takes no class constraints"),
-                ));
-            }
+            let _ = &op_ctx;
             let mut ty = op_ty;
             let mut params: Vec<LocalId> = Vec::new();
             let mut param_tys: Vec<Ty> = Vec::new();
@@ -25112,7 +25902,7 @@ impl Checker {
                     Some(kl) if ecore_is_tail_resumptive(&body, kl) => {
                         strip_tail_resumption(&body, kl)
                     }
-                    Some(_) => {
+                    Some(kl) => {
                         capture_mask |= 1u64 << slot;
                         let tup = if op_arg_tys.len() > 1 {
                             Some(self.tuple_ctor(op_arg_tys.len(), slot_clause.span)?)
@@ -25124,7 +25914,13 @@ impl Checker {
                             op_arg_tys.iter().map(|t| self.uni.zonk(t)).collect(),
                             tup,
                         ));
-                        body.clone()
+                        let mut marked = body.clone();
+                        if !escapes && mark_resume_transfers(&mut marked, kl, &output) {
+                            marked
+                        } else {
+                            driver_ready = false;
+                            body.clone()
+                        }
                     }
                 }
             };
@@ -25156,7 +25952,9 @@ impl Checker {
             Some(EvHandlerInfo {
                 ev_core,
                 abort_mask,
-                capture_mask,
+                // Operation slots begin at one. Bit zero opts into the
+                // runtime driver only when all capturing slots cooperate.
+                capture_mask: capture_mask | u64::from(driver_ready && capture_mask != 0),
                 dispatch_slots,
                 all_exact_once,
                 any_multishot,
@@ -25200,6 +25998,40 @@ impl Checker {
                 &EffRow { labels: rem_only, tail: rem_r.tail },
             )
             .map_err(|m| Error::at(span, m))
+    }
+
+    // Keep the choice outside the prompt and check both branches
+    // through ordinary conditional elaboration. A spine of atoms cannot
+    // contain another handle, bounding the amount of syntax duplicated.
+    fn handler_choice(body: &ast::Term, handler: &ast::Term, site: ast::Span) -> Option<ast::Term> {
+        use ast::Term;
+        let Term::If { cond, then, els, cond_attrs, then_attrs, else_attrs, span } = handler else {
+            return None;
+        };
+        let (Term::Handler(a), Term::Handler(b)) = (then.as_ref(), els.as_ref()) else {
+            return None;
+        };
+        if a.effect.parts() != b.effect.parts() || a.region.is_some() || b.region.is_some()
+            || a.type_arg.is_some() || b.type_arg.is_some() {
+            return None;
+        }
+        let mut head = body;
+        while let Term::App(f, args, _) = head {
+            if !args.iter().all(|arg| matches!(arg, Term::Var(_) | Term::Int(..))) {
+                return None;
+            }
+            head = f;
+        }
+        if !matches!(head, Term::Var(_)) { return None; }
+        Some(Term::If {
+            cond: cond.clone(),
+            then: Box::new(Term::Handle(Box::new(body.clone()), then.clone(), site)),
+            els: Box::new(Term::Handle(Box::new(body.clone()), els.clone(), site)),
+            cond_attrs: cond_attrs.clone(),
+            then_attrs: then_attrs.clone(),
+            else_attrs: else_attrs.clone(),
+            span: *span,
+        })
     }
 
     /// `handle e with h`: tail-resumptive and/or abortive inline handlers lower
@@ -25665,6 +26497,13 @@ impl Checker {
             }
             let ob_name = ob.name.clone();
             if self.effective_mult(l) == Some(Mult::One) && !self.is_local_consumed_so_far(l) {
+                if self
+                    .using_guards
+                    .iter()
+                    .any(|guard| guard.resource == l && guard.lam == self.lam_depth)
+                {
+                    continue;
+                }
                 return Err(Error::at(
                     span,
                     format!(
@@ -25674,6 +26513,33 @@ impl Checker {
             }
         }
         Ok(())
+    }
+
+    fn active_abort_cleanups(&self) -> Vec<(LocalId, LocalId, ast::Span)> {
+        let mut cleanups = Vec::new();
+        for guard in self.using_guards.iter().rev() {
+            if guard.lam != self.lam_depth {
+                continue;
+            }
+            if self.is_local_consumed_so_far(guard.resource) {
+                continue;
+            }
+            cleanups.push((guard.resource, guard.close, guard.span));
+        }
+        cleanups
+    }
+
+    fn with_abort_cleanups(&self, body: ECore, ret_ty: Ty) -> ECore {
+        let cleanups = self.active_abort_cleanups();
+        if cleanups.is_empty() {
+            body
+        } else {
+            ECore::AbortCleanup {
+                cleanups,
+                body: Box::new(body),
+                ret_ty,
+            }
+        }
     }
 
     fn check_multishot_safety(&mut self, env: &Env, span: ast::Span) -> Result<()> {
@@ -26283,7 +27149,7 @@ impl Checker {
                         let r = ast::EffectRow {
                             labels: Vec::new(),
                             label_tys: Vec::new(),
-                            tail: Some(n.clone()),
+                            tails: vec![n.clone()],
                             span: *vs,
                         };
                         Ok(Some(ExplicitQuantArg::Row(self.conv_explicit_row_expr(&r, span)?)))
@@ -27836,6 +28702,7 @@ impl<'a> KnotFlow<'a> {
         Ok(match node {
             ECore::Var(local) => self.locals.get(local).copied(),
             ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => self.value(body)?,
+            ECore::AbortCleanup { body, .. } => self.value(body)?,
             ECore::Let(local, value, body) => {
                 let captured = self.value(value)?;
                 self.bind(*local, captured);
@@ -27942,7 +28809,7 @@ impl<'a> KnotFlow<'a> {
                 let callee = self.value(head)?;
                 let arguments = self.values(args)?;
                 match &**head {
-                    ECore::Ctor(id, ..) if id.0 != crate::core::MUTABLE_CELL => arguments,
+                    ECore::Ctor(id, ..) if id.symbol() != crate::core::MUTABLE_CELL => arguments,
                     ECore::Prim(PrimOp::Delay) => arguments,
                     ECore::Prim(PrimOp::Force) => self.force_result(arguments, args)?,
                     ECore::Prim(op) if op.is_pure_arith() => None,
@@ -28266,6 +29133,13 @@ fn rec_walk(
             }
         }
         ECore::EffCheck(inner, _) => rec_walk(inner, guard, owner, by_local, edges),
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close, _) in cleanups {
+                record(resource, None);
+                record(close, None);
+            }
+            rec_walk(body, guard, owner, by_local, edges);
+        }
     }
 }
 
@@ -28274,6 +29148,13 @@ fn rec_walk(
 fn rec_collect_refs(e: &ECore, by_local: &HashMap<LocalId, usize>, out: &mut Vec<usize>) {
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => rec_collect_refs(body, by_local, out),
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close, _) in cleanups {
+                if let Some(&r) = by_local.get(resource) { out.push(r); }
+                if let Some(&r) = by_local.get(close) { out.push(r); }
+            }
+            rec_collect_refs(body, by_local, out);
+        }
         ECore::Var(l) => {
             if let Some(&r) = by_local.get(l) {
                 out.push(r);
@@ -28554,6 +29435,7 @@ fn member_shapes(members: &[(GlobalId, ECore)]) -> Vec<(GlobalId, Vec<LocalId>, 
 fn top_rec_walk(e: &ECore, guard: i32, owner: usize, edges: &mut Vec<(usize, GlobalId, bool)>) {
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => top_rec_walk(body, guard, owner, edges),
+        ECore::AbortCleanup { body, .. } => top_rec_walk(body, guard, owner, edges),
         ECore::Global(g, _) => edges.push((owner, g.clone(), guard >= 1)),
         ECore::Var(_)
         | ECore::Int(_) | ECore::Wide(_)
@@ -28662,6 +29544,7 @@ fn subst_rec_refs(e: &mut ECore, subs: &HashMap<LocalId, RecSub>) {
     }
     match e {
         ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => subst_rec_refs(body, subs),
+        ECore::AbortCleanup { body, .. } => subst_rec_refs(body, subs),
         ECore::Var(l) => match subs.get(l) {
             Some(RecSub::Fun(id, cap)) => {
                 let (id, cap) = (id.clone(), cap.clone());
@@ -28823,6 +29706,10 @@ fn ecore_mentions_local(e: &ECore, target: LocalId) -> bool {
         ECore::HandleEvidence { handler, body, .. } => {
             ecore_mentions_local(handler, target) || ecore_mentions_local(body, target)
         }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            cleanups.iter().any(|(resource, close, _)| *resource == target || *close == target)
+                || ecore_mentions_local(body, target)
+        }
         ECore::Int(_)
         | ECore::Wide(_)
         | ECore::ConstBig { .. }
@@ -28845,6 +29732,30 @@ fn ecore_mentions_local(e: &ECore, target: LocalId) -> bool {
         | ECore::SyntaxLit(..)
         | ECore::StrLit(_) => false,
     }
+}
+
+/// Keep the surface type unchanged. A direct resumption application can
+/// transfer to the runtime driver even when the visible row is empty.
+/// Reject bare occurrences, hidden calls and unsupported control contexts.
+fn mark_resume_transfers(body: &mut ECore, k: LocalId, output: &Ty) -> bool {
+    let mut pending = vec![body];
+    while let Some(node) = pending.pop() {
+        match node {
+            ECore::App(head, args) if matches!(head.as_ref(), ECore::Var(id) if *id == k) => {
+                if args.len() != 1 || ecore_mentions_local(&args[0], k) {
+                    return false;
+                }
+                let call = std::mem::replace(node, ECore::Unit);
+                *node = ECore::EffCheck(Box::new(call), output.clone());
+            }
+            ECore::App(..) | ECore::At(..) | ECore::Let(..) | ECore::Case { .. }
+            | ECore::If(..) | ECore::LitFold { .. } | ECore::WithRepr { .. }
+            | ECore::EffCheck(..) => push_ecore_children(node, &mut pending),
+            _ if ecore_mentions_local(node, k) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Returns `true` iff `k` appears in `e` in any position other than as the
@@ -28887,6 +29798,10 @@ fn ecore_local_escapes(e: &ECore, k: LocalId) -> bool {
         }
         ECore::HandleEvidence { handler, body, .. } => {
             ecore_local_escapes(handler, k) || ecore_local_escapes(body, k)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            cleanups.iter().any(|(resource, close, _)| *resource == k || *close == k)
+                || ecore_local_escapes(body, k)
         }
         ECore::Perform { args, .. } => args.iter().any(|a| ecore_local_escapes(a, k)),
         ECore::InstDict(_, args, _, _)
@@ -28932,6 +29847,15 @@ fn ecore_local_escapes(e: &ECore, k: LocalId) -> bool {
     }
 }
 
+// A strict identity let adds no work after its right-hand side. Resolve by
+// binder identity, looking through source positions only.
+fn returns_binding(mut e: &ECore, binding: LocalId) -> bool {
+    while let ECore::At(_, inner) = e {
+        e = inner;
+    }
+    matches!(e, ECore::Var(id) if *id == binding)
+}
+
 /// Returns `true` iff every control-flow exit of `e` is a direct tail call
 /// `k expr` and `k` is not referenced anywhere else in `e`.
 fn ecore_is_tail_resumptive(e: &ECore, k: LocalId) -> bool {
@@ -28941,6 +29865,9 @@ fn ecore_is_tail_resumptive(e: &ECore, k: LocalId) -> bool {
             ECore::App(f, args) => {
                 matches!(&**f, ECore::Var(l) if *l == k)
                     && args.len() == 1 && !ecore_mentions_local(&args[0], k)
+            }
+            ECore::Let(l, value, body) if *l != k && returns_binding(body, *l) => {
+                walk(value, k, joins)
             }
             ECore::Let(l, value, body) => {
                 !ecore_mentions_local(value, k) && *l != k && walk(body, k, joins)
@@ -28963,10 +29890,11 @@ fn ecore_is_tail_resumptive(e: &ECore, k: LocalId) -> bool {
                 joins.iter().rev().find(|(target, _)| target == id).is_some_and(|(_, tail)| *tail)
                     && args.iter().all(|argument| !ecore_mentions_local(argument, k))
             }
-            ECore::LitFold { body, .. }
-            | ECore::WithRepr { body, .. }
-            | ECore::At(_, body)
-            | ECore::EffCheck(body, _) => walk(body, k, joins),
+        ECore::LitFold { body, .. }
+        | ECore::WithRepr { body, .. }
+        | ECore::At(_, body)
+        | ECore::EffCheck(body, _)
+        | ECore::AbortCleanup { body, .. } => walk(body, k, joins),
             ECore::Fault => true,
             _ => false,
         }
@@ -28982,6 +29910,9 @@ fn strip_tail_resumption(e: &ECore, k: LocalId) -> ECore {
     match e {
         ECore::App(f, args) if matches!(&**f, ECore::Var(l) if *l == k) && args.len() == 1 => {
             args[0].clone()
+        }
+        ECore::Let(l, v, body) if *l != k && returns_binding(body, *l) => {
+            strip_tail_resumption(v, k)
         }
         ECore::Let(l, v, body) => {
             ECore::Let(*l, v.clone(), Box::new(strip_tail_resumption(body, k)))

@@ -678,6 +678,12 @@ impl<'a> CanonState<'a> {
         }
         out.push('|');
         match &rz.tail {
+            RowTail::Join(parts) => {
+                out.push('+');
+                for tail in parts {
+                    self.write_row(&EffRow { labels: vec![], tail: tail.clone() }, out);
+                }
+            }
             RowTail::Closed => out.push('.'),
             RowTail::Rigid(name) => {
                 out.push('R');
@@ -1171,6 +1177,14 @@ impl<'a, B> DictionaryResolver<'a, B> {
     }
 }
 
+// Coherent direct instances, then an explicitly supplied policy, then
+// the implicit policy. Use the same order for choice and prefix apartness.
+fn resolution_priority(inst: &InstanceInfo) -> (u8, usize) {
+    if inst.resolve_ladder.is_none() { (0, 0) }
+    else if inst.name.trim_start_matches("__fallback").starts_with("__selected__resolve_") { (1, inst.resolve_rank) }
+    else { (2, inst.resolve_rank) }
+}
+
 impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
     fn literal_metas(&self) -> Vec<EitherMeta> {
         let mut result = Vec::new();
@@ -1249,6 +1263,33 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         let res = self.solve_inner(wanted, scope, depth, span);
         self.uni.set_defer_stuck_families(saved_defer);
         res
+    }
+
+    fn ladder_context_possible(
+        &self,
+        scope: &[(B, ClassApp)],
+        inst: &InstanceInfo,
+        sub: &HashMap<String, Ty>,
+        fresh_r: &HashMap<String, RowTail>,
+        fresh_regs: &HashMap<String, String>,
+    ) -> bool {
+        for item in &inst.ctx {
+            let InstCtx::Dict(_, class) = item else { continue };
+            let goal = self.uni.zonk_class(&Checker::subst_full_class(class, sub, fresh_r, fresh_regs));
+            if scope.iter().any(|(_, given)| given.class == goal.class
+                && !self.uni.with_ref(|u| u.class_apart(&u.zonk_class(given), &[], &goal))) {
+                continue;
+            }
+            let possible = self.checker.resolution_class_indices(&goal.class).is_some_and(|indices| {
+                indices.iter().any(|&i| {
+                    let other = &self.checker.resolution_instances()[i];
+                    other.implicit && (!other.base || other.module == self.checker.current_module)
+                        && !self.uni.with_ref(|u| u.class_apart(&other.target, &other.params, &goal))
+                })
+            });
+            if !possible { return false; }
+        }
+        true
     }
 
     /// `HasField "f" r a` (surface syntax v2 section 4.6): undetermined
@@ -1649,7 +1690,7 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                 if let Ty::Row(row) = r {
                     let rz = self.uni.zonk_row(row);
                     // Wait on unresolved meta tails unless already satisfied lexically in scope.
-                    if matches!(rz.tail, RowTail::Meta(_)) {
+                    if rz.tail.parts().iter().any(|t| matches!(t, RowTail::Meta(_))) {
                         return Ok(Ambiguous);
                     }
                     // Also wait on type metas inside label type arguments (`State ?a`).
@@ -1767,6 +1808,8 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
         let wanted_app = Ty::Adt(class.clone().into(), wanted_z.args.clone());
         let mut matches: Vec<MatchCand> = Vec::new();
         let mut open_rule = false;
+        let mut blocked_prefix = None;
+        let mut rigid_goal = None;
         // Candidate trials run inside `outer`. Every trial is rolled back
         // after its candidate is measured, so between trials the store only
         // gains the candidates' fresh instance parameters. The counters
@@ -1805,6 +1848,11 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     continue;
                 }
                 let inst = &self.checker.resolution_instances()[i];
+                // Only an explicit lexical supply can enable the named ladder.
+                if inst.resolve_ladder.is_some() && inst.name.trim_start_matches("__fallback").starts_with("__selected__resolve_") {
+                    let Some(InstCtx::Dict(_, marker)) = inst.ctx.first() else { continue };
+                    if !scope.iter().any(|(_, given)| given == marker) { continue; }
+                }
                 // One-way match: the instance's parameters become fresh
                 // metavariables and the target is unified with the wanted
                 // class application in a trial scope, so a candidate that
@@ -1863,6 +1911,15 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                         .with_mut(|u| self.checker.lattice_match(&target.args, &wanted_z.args, u));
                 if !matched {
                     self.uni.rollback_to(trial);
+                    // A rigid `a` does not unify with Int, but an eventual
+                    // caller can instantiate it to Int. Direct overrides
+                    // precede every ladder clause.
+                    if *rigid_goal.get_or_insert_with(|| wanted_app.mentions_rigid_parameter())
+                        && !self.uni.with_ref(|u| u.class_apart(&inst.target, &inst.params, &wanted_z))
+                    {
+                        let priority = resolution_priority(inst);
+                        blocked_prefix = Some(priority.min(blocked_prefix.unwrap_or(priority)));
+                    }
                     continue;
                 }
                 // A candidate whose target leaves an instance parameter
@@ -1899,6 +1956,12 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                     // a competing nullary head before the join runs.
                     open_rule |= !inst.ctx.is_empty()
                         && inst.ctx.iter().all(|c| matches!(c, InstCtx::Dict(..)));
+                    self.uni.rollback_to(trial);
+                    continue;
+                }
+                let plausible = inst.resolve_ladder.is_none()
+                    || self.ladder_context_possible(scope, inst, &sub, &fresh_r, &fresh_regs);
+                if !plausible {
                     self.uni.rollback_to(trial);
                     continue;
                 }
@@ -2084,80 +2147,99 @@ impl<'a, B: Clone + From<LocalId> + ScopeBinderKey> DictionaryResolver<'a, B> {
                 ),
             )));
         }
-        // Most-specific lattice resolution (refinement types design,
-        // "instance heads at refinements"): among the candidates whose
-        // heads the want matches, the strongest head condition wins (the
-        // implication lattice); a predicate-parameterized head (the
-        // generic transfer) loses a tie to a stated head. Incomparable
-        // strongest candidates have no winner: the coherence error.
-        let stronger = |a: &Option<PTerm>, b: &Option<PTerm>| {
-            Checker::cond_implies(a, b) && !Checker::cond_implies(b, a)
-        };
-        let maximal: Vec<usize> = (0..matches.len())
-            .filter(|&c| {
-                !(0..matches.len()).any(|o| o != c && stronger(&matches[o].cond, &matches[c].cond))
-            })
-            .collect();
-        // The maximal candidates group into strength-equivalence classes
-        // (mutually implying head conditions); classes are pairwise
-        // incomparable.
-        let mut classes: Vec<Vec<usize>> = Vec::new();
-        for &c in &maximal {
-            match classes
-                .iter_mut()
-                .find(|cl| Checker::cond_implies(&matches[c].cond, &matches[cl[0]].cond))
-            {
-                Some(cl) => cl.push(c),
-                None => classes.push(vec![c]),
+        // `resolve instance` ladders: explicit coherent instances win at
+        // priority 0; otherwise the ladder clauses are tried in declaration
+        // order. Regular instances keep the lattice coherence selection.
+        let any_regular = matches
+            .iter()
+            .any(|m| self.checker.resolution_instances()[m.idx].resolve_ladder.is_none());
+        let ladder_mode = !any_regular;
+        if any_regular {
+            matches.retain(|m| self.checker.resolution_instances()[m.idx].resolve_ladder.is_none());
+        } else {
+            matches.sort_by_key(|m| resolution_priority(&self.checker.resolution_instances()[m.idx]));
+            let winner = resolution_priority(&self.checker.resolution_instances()[matches[0].idx]);
+            if blocked_prefix.is_some_and(|priority| priority < winner) {
+                self.uni.rollback_to(outer);
+                return Err(InternalSolveErr::plain(Error::at(span, crate::diagnostic!(
+                    "resolve instance prefix is not apart for {}; require the dictionary as a constraint", wanted_z
+                ))));
             }
         }
-        let ground = self.uni.free_metas(&wanted_app).is_empty();
-        let ambiguous = if classes.len() > 1 {
-            if !ground {
-                // A plain instance is the weakest head: it joins a plain
-                // class or loses, so the outcome stays ambiguous.
-                self.uni.commit(outer);
-                return Ok(Ambiguous);
-            }
-            // Incomparable strongest heads at a common refinement: no
-            // winner (the coherence rule, D119 extended).
-            let a = &self.checker.resolution_instances()[matches[classes[0][0]].idx];
-            let b = &self.checker.resolution_instances()[matches[classes[1][0]].idx];
-            let refinement = wanted_z
-                .args
-                .iter()
-                .find_map(|t| self.checker.refine_view(t))
-                .map(|v| v.pred);
-            let point: &dyn crate::spelling::Spell = match &refinement {
-                Some(pred) => pred,
-                None => &wanted_z,
-            };
-            self.uni.commit(outer);
-            return Err(InternalSolveErr::plain(Error::at(
-                span,
-                crate::diagnostic!(
-                    "coherence: instances `{}` (head {}) and `{}` (head {}) are incomparable constrained instances, and both match this refinement ({}) (the coherence rule: a use at a common refinement needs one most-specific instance; state one head with a predicate implying the other)",
-                    a.name, a.target, b.name, b.target, point
-                ),
-            )));
+        let pick = if ladder_mode {
+            Some(0)
         } else {
-            // One strongest class: a stated head beats the generic
-            // transfer (most-specific, like typeclass instance selection);
-            // unresolved ties defer to the fixpoint like any
-            // underdetermined want.
-            let class = &classes[0];
-            let stated: Vec<usize> = class
-                .iter()
-                .copied()
-                .filter(|&c| !matches[c].generic_head)
+            // Most-specific lattice resolution (refinement types design,
+            // "instance heads at refinements"): among the candidates whose
+            // heads the want matches, the strongest head condition wins (the
+            // implication lattice); a predicate-parameterized head (the
+            // generic transfer) loses a tie to a stated head. Incomparable
+            // strongest candidates have no winner: the coherence error.
+            let stronger = |a: &Option<PTerm>, b: &Option<PTerm>| {
+                Checker::cond_implies(a, b) && !Checker::cond_implies(b, a)
+            };
+            let maximal: Vec<usize> = (0..matches.len())
+                .filter(|&c| {
+                    !(0..matches.len()).any(|o| o != c && stronger(&matches[o].cond, &matches[c].cond))
+                })
                 .collect();
-            match stated.as_slice() {
-                [only] => Some(*only),
-                [] if class.len() == 1 => Some(class[0]),
-                _ => None,
+            let mut classes: Vec<Vec<usize>> = Vec::new();
+            for &c in &maximal {
+                match classes
+                    .iter_mut()
+                    .find(|cl| Checker::cond_implies(&matches[c].cond, &matches[cl[0]].cond))
+                {
+                    Some(cl) => cl.push(c),
+                    None => classes.push(vec![c]),
+                }
+            }
+            let ground = self.uni.free_metas(&wanted_app).is_empty();
+            let ambiguous = if classes.len() > 1 {
+                if !ground {
+                    self.uni.commit(outer);
+                    return Ok(Ambiguous);
+                }
+                let a = &self.checker.resolution_instances()[matches[classes[0][0]].idx];
+                let b = &self.checker.resolution_instances()[matches[classes[1][0]].idx];
+                let refinement = wanted_z
+                    .args
+                    .iter()
+                    .find_map(|t| self.checker.refine_view(t))
+                    .map(|v| v.pred);
+                let point: &dyn crate::spelling::Spell = match &refinement {
+                    Some(pred) => pred,
+                    None => &wanted_z,
+                };
+                self.uni.commit(outer);
+                return Err(InternalSolveErr::plain(Error::at(
+                    span,
+                    crate::diagnostic!(
+                        "coherence: instances `{}` (head {}) and `{}` (head {}) are incomparable constrained instances, and both match this refinement ({}) (the coherence rule: a use at a common refinement needs one most-specific instance; state one head with a predicate implying the other)",
+                        a.name, a.target, b.name, b.target, point
+                    ),
+                )));
+            } else {
+                let class = &classes[0];
+                let stated: Vec<usize> = class
+                    .iter()
+                    .copied()
+                    .filter(|&c| !matches[c].generic_head)
+                    .collect();
+                match stated.as_slice() {
+                    [only] => Some(*only),
+                    [] if class.len() == 1 => Some(class[0]),
+                    _ => None,
+                }
+            };
+            match ambiguous {
+                Some(p) => Some(p),
+                None => {
+                    self.uni.commit(outer);
+                    return Ok(Ambiguous);
+                }
             }
         };
-        let pick = match ambiguous {
+        let pick = match pick {
             Some(p) => p,
             None => {
                 self.uni.commit(outer);
@@ -2411,9 +2493,11 @@ mod tabled_dict_tests {
         InstanceInfo {
             module: module.to_string(),
             name: name.to_string(),
-            base_id: GlobalId(format!("{module}.{name}").into()),
+            base_id: GlobalId::from_parts(module, name),
             base: false,
             implicit: true,
+            resolve_ladder: None,
+            resolve_rank: 0,
             params: params.into_iter().map(String::from).collect(),
             val_params: Vec::new(),
             prop_params: Vec::new(),
@@ -2708,7 +2792,7 @@ mod tabled_dict_tests {
         let Solved(DictExpr::Instance(_, args, _)) = result else { panic!("root did not resume") };
         assert_eq!(r.uni.zonk(&slot), Ty::Int);
         let ids: Vec<_> = args.iter().map(|arg| match arg {
-            DictExpr::Instance(id, _, _) => id.0.as_str(),
+            DictExpr::Instance(id, _, _) => id.as_str(),
             _ => panic!("missing evidence"),
         }).collect();
         assert_eq!(ids, ["M.ChooseInt", "M.ChooseInt", "M.DecideInt"]);

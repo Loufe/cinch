@@ -134,11 +134,11 @@ impl Checker {
         while let Some(id) = pending.pop() {
             if seen.contains(&id) { continue; }
             let actual = id.as_ref();
-            if assumed.contains(actual.0.as_str()) { return Ok(false); }
+            if assumed.contains(actual.as_str()) { return Ok(false); }
             // These are actual successful checker edges, including witnesses
             // erased from constructor runtime arguments before body retention.
             let mut owners = self.logical_refs.iter().filter(|((module, name), _)| {
-                actual.0.strip_prefix(module.as_str()).and_then(|tail| tail.strip_prefix('.')) == Some(name.as_str())
+                actual.as_str().strip_prefix(module.as_str()).and_then(|tail| tail.strip_prefix('.')) == Some(name.as_str())
             });
             if let Some((_, references)) = owners.next() {
                 pending.extend(references.iter().map(|(module, name)| Cow::Owned(fn_id(module, name))));
@@ -151,7 +151,7 @@ impl Checker {
             } else if let Some(instance) = self.instance_defs.iter().find(|instance| instance.id == *actual) {
                 pending.extend(instance.methods.iter().map(Cow::Borrowed));
             } else if !self.fns.iter().any(|definition| definition.id == *actual && (definition.prim.is_some() || definition.ctor.is_some())) {
-                return Err(Error::plain(format!("mutation law proof dependency requires an admitted checked pre-erasure body: {}", actual.0)));
+                return Err(Error::plain(format!("mutation law proof dependency requires an admitted checked pre-erasure body: {}", actual.symbol())));
             }
             seen.insert(id);
         }
@@ -200,7 +200,8 @@ impl Checker {
             ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) | ECore::Lam { body, .. } | ECore::PolyIntro { body, .. }
             | ECore::DictProj(body, ..) | ECore::Proj(body, ..) | ECore::Demand(body, _)
             | ECore::LazyInit(_, body) | ECore::BoxInit(_, body, _) | ECore::BoxGet(body, _)
-            | ECore::BoxClear(body, _) | ECore::RefSet(_, body, _) | ECore::EffCheck(body, _) => {
+            | ECore::BoxClear(body, _) | ECore::RefSet(_, body, _) | ECore::EffCheck(body, _)
+            | ECore::AbortCleanup { body, .. } => {
                 self.mutation_law_proof_dependencies(body, pending)?;
             }
             ECore::Hole(_) | ECore::QuoteHole(_) | ECore::IdxPending(_) => {
@@ -349,12 +350,12 @@ impl Checker {
         lower_cx.orig = numbering.into_iter().map(|(old, new)| (new, old)).collect();
         let body = lower(&body, &lower_cx);
         let stem = format!("<law-predicate>.{}.", self.current_module);
-        let identity = GlobalId(format!("{stem}{}", self.next_name_index(&stem)).into());
+        let identity = GlobalId::from_interned(format!("{stem}{}", self.next_name_index(&stem)).into());
         let arity = arguments.len() + 1;
-        cx.fns.insert(identity.0.to_string(), FnDef { id: identity.clone(), params: (0..arity).map(|index| format!("p{index}")).collect(), body, prim: None, ctor: None, hints: Default::default(), meta: Default::default(), repr: Default::default() });
+        cx.fns.insert(identity.to_string(), FnDef { id: identity.clone(), params: (0..arity).map(|index| format!("p{index}")).collect(), body, prim: None, ctor: None, hints: Default::default(), meta: Default::default(), repr: Default::default() });
         let predicate = Value::Clos { fn_id: identity, env: Vec::new(), args: arguments, arity };
         let result = crate::property_laws::check_generated_law(&generators, predicate, |name, args|
-            self.eval_fn(&mut cx, &GlobalId(name.into()), args).map_err(|error| error.to_string()))
+            self.eval_fn(&mut cx, &GlobalId::from_interned(name.into()), args).map_err(|error| error.to_string()))
             .map_err(|error| Error::at(ob.span, format!("native generated law check failed: {error}")))?;
         match result {
             Value::Adt { ctor, fields, .. } if ctor == "data/core.Ok" && fields.len() == 1 => Ok(Some(format!("checked (native Sample generator, {} trials; sampled, not universal)", law_value_render(&fields[0])))),

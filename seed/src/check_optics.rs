@@ -495,10 +495,12 @@ impl Checker {
         fields: &[String],
         erased_vec: &[bool],
     ) -> Vec<Ty> {
-        let mut map: HashMap<String, Ty> = HashMap::new();
-        for (p, arg) in v.scheme.params.iter().zip(ty_args.iter()) {
-            map.insert(p.clone(), arg.clone());
-        }
+        // ADT arguments follow declaration order, including regions and
+        // indices. Scheme.params contains only the ordinary type slots.
+        let ValueKind::Ctor { ty_params, .. } = &v.kind else {
+            unreachable!("record fields require a constructor")
+        };
+        let map = ty_params.iter().cloned().zip(ty_args.iter().cloned()).collect();
         let mut tys = Vec::with_capacity(fields.len());
         let mut cur = v.scheme.ty.clone();
         for i in 0..fields.len() {
@@ -2994,10 +2996,10 @@ impl Checker {
             span,
         });
         let placeholder = if captured_args.is_empty() {
-            ECore::Global(GlobalId(synth_name.into()), Vec::new())
+            ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())
         } else {
             ECore::App(
-                Box::new(ECore::Global(GlobalId(synth_name.into()), Vec::new())),
+                Box::new(ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())),
                 captured_args,
             )
         };
@@ -3067,10 +3069,10 @@ impl Checker {
                 span,
             });
             let placeholder = if captured_args.is_empty() {
-                ECore::Global(GlobalId(synth_name.into()), Vec::new())
+                ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())
             } else {
                 ECore::App(
-                    Box::new(ECore::Global(GlobalId(synth_name.into()), Vec::new())),
+                    Box::new(ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())),
                     captured_args,
                 )
             };
@@ -3130,10 +3132,10 @@ impl Checker {
             span,
         });
         let placeholder = if captured_args.is_empty() {
-            ECore::Global(GlobalId(synth_name.into()), Vec::new())
+            ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())
         } else {
             ECore::App(
-                Box::new(ECore::Global(GlobalId(synth_name.into()), Vec::new())),
+                Box::new(ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())),
                 captured_args,
             )
         };
@@ -3147,7 +3149,7 @@ impl Checker {
     ) {
         match node {
             ECore::Global(gid, _) => {
-                if let Some((kls, repl)) = replacements.get(gid.0.as_str()) {
+                if let Some((kls, repl)) = replacements.get(gid.as_str()) {
                     if kls.is_empty() {
                         let mut replaced = repl.clone();
                         Self::subst_pending_core(&mut replaced, replacements);
@@ -3161,7 +3163,7 @@ impl Checker {
                     Self::subst_pending_core(a, replacements);
                 }
                 if let ECore::Global(gid, _) = head.as_ref() {
-                    if let Some((kls, repl)) = replacements.get(gid.0.as_str()) {
+                    if let Some((kls, repl)) = replacements.get(gid.as_str()) {
                         if !kls.is_empty() {
                             let k = kls.len().min(args.len());
                             let mut binds = Vec::with_capacity(k);
@@ -3195,7 +3197,8 @@ impl Checker {
             | ECore::BoxGet(body, _)
             | ECore::BoxClear(body, _)
             | ECore::RefSet(_, body, _)
-            | ECore::EffCheck(body, _) => Self::subst_pending_core(body, replacements),
+            | ECore::EffCheck(body, _)
+            | ECore::AbortCleanup { body, .. } => Self::subst_pending_core(body, replacements),
             ECore::HandleEvidence { handler, body, .. } => {
                 Self::subst_pending_core(handler, replacements);
                 Self::subst_pending_core(body, replacements);
@@ -3597,7 +3600,7 @@ impl Checker {
                 mapped_b: Some(b_ty),
                 span,
             });
-            return Ok((ECore::Global(GlobalId(synth_name.into()), Vec::new()), mapped_ty));
+            return Ok((ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new()), mapped_ty));
         }
         // Emit `Is`/`Compose` wants cleanly and eta-expand combinator over concrete params.
         let mut dict_args = Vec::new();
@@ -3643,7 +3646,7 @@ impl Checker {
             mapped_b: None,
             span,
         });
-        let placeholder = ECore::Global(GlobalId(synth_name.into()), Vec::new());
+        let placeholder = ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new());
         let core = if param_locals.is_empty() {
             placeholder
         } else {
@@ -5104,7 +5107,7 @@ impl Checker {
                 mapped_b: None,
                 span,
             });
-            ECore::Global(GlobalId(synth_name.into()), Vec::new())
+            ECore::Global(GlobalId::from_interned(synth_name.into()), Vec::new())
         };
         let wrapped = if rem_params.is_empty() {
             body

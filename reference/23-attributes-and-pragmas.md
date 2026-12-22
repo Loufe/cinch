@@ -56,7 +56,7 @@ Every compiler-owned attribute accepted today is grouped below by role. Variant 
 | `#[checked-params]` | Function declaration | Verifies every parameter is validated before first use | Yes |
 | `#[no-macros]` | Function declaration | Rejects generated-AST (`ExpSite`) provenance in body | Yes |
 | `#[no-raw-ptr]` | Function declaration | Verifies no raw pointers/opaque types in signature or body | Yes |
-| `#[diverges]` | Function or `foreign` declaration | Marks non-viral possible non-termination (requires `Nonempty` return type) | Yes |
+| `#[diverges]` | Function or `foreign` declaration | Marks possible non-termination; non-viral unless `deny(undeclared-diverges)` is in force (requires `Nonempty` return type) | Yes |
 | `#[decreases(expr)]` | Recursive function declaration | Specifies an explicit termination measure | Yes |
 | `#![deny-warnings]`, `#[deny-warnings]` | Inner module, or function declaration | Promotes in-scope warnings to compile errors | Yes |
 | `#![profile("jpl")]` | Inner module | Enforces the module-wide JPL safety profile | Yes |

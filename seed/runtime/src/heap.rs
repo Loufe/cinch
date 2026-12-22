@@ -756,15 +756,40 @@ pub(crate) unsafe fn free_raw_system(ptr: *mut u8, layout: Layout) {
 /// `base` is the start of a live block [`alloc_block`] returned, not
 /// used again.
 #[inline(always)]
+pub(crate) unsafe fn try_free_small_fast(local: Option<&Heap>, base: *mut u8) -> bool {
+    if fast_free_enabled() && small::owns(base) {
+        count_freed(local);
+        discharge(local, unsafe { small::block_size(base) });
+        unsafe { small::free(base, local) };
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
 pub(crate) unsafe fn free_block(local: Option<&Heap>, base: *mut u8, layout: impl FnOnce() -> Layout) {
     count_freed(local);
-    if fast_free_enabled() {
-        if small::owns(base) {
-            discharge(local, unsafe { small::block_size(base) });
-            unsafe { small::free(base, local) };
-        } else {
-            unsafe { free_system(local, base, layout()) };
-        }
+    let fast = fast_free_enabled();
+    if fast && small::owns(base) {
+        discharge(local, unsafe { small::block_size(base) });
+        unsafe { small::free(base, local) };
+    } else {
+        unsafe { free_block_fallback(local, base, fast, layout) };
+    }
+}
+
+// Keep allocator dispatch and layout reconstruction off the small-block
+// release path. Use the same hook snapshot that selected this path.
+#[inline(never)]
+unsafe fn free_block_fallback(
+    local: Option<&Heap>,
+    base: *mut u8,
+    fast: bool,
+    layout: impl FnOnce() -> Layout,
+) {
+    if fast {
+        unsafe { free_system(local, base, layout()) };
         return;
     }
     if let Some(freed) = unsafe { crate::allocator::try_free_custom(base) } {

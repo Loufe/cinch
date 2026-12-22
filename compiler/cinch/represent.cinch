@@ -21,6 +21,7 @@
 --      Tier 3 (O(1) lazy 1-step ViewProxy at opaque/Rank-2 boundaries),
 --      recording fired fast paths for `specialization.sites`.
 
+import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDischarge, CErasedApply, CForget, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs, CPChar, CPConstructor, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRefine, CRefineProof, CRequire, CTuple, CUse, CWith, CorePattern, CoreTerm, core-type, map-evidences, map-givens)
 import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
@@ -38,8 +39,7 @@ import text/scan (string-starts-with, string-ends-with, string-drop, string-take
 import text/show (nat-to-string)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
 import data/list (map, reverse, find, any, elem)
-import data/machine (max-bound-u64, wrapping-i64-to-u64, wrapping-add-u64)
-import data/nat (checked-nat-to-i64)
+import data/machine (wrapping-add-u64)
 import data/string (string-to-bytes, string-length)
 import algebra/semigroup
 
@@ -113,11 +113,6 @@ field: String -> Json -> Json
 field name doc = case doc of
   JObj k v rest -> if k == name then v else field name rest
   other -> JNull
-
-repr-nat-to-u64: Nat -> U64
-repr-nat-to-u64 n = case checked-nat-to-i64 n of
-  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
-  None -> max-bound-u64
 
 short-of: String -> String
 short-of s = short-of-loop s
@@ -1282,7 +1277,7 @@ patch-repr-runtime-def lrs d = case find-from-carrier-lr (d.name) lrs of
     let c-pat = CPVar sp (lr.lr-carrier-ty) 0 "c" in
     let body = CPrimitive sp (lr.lr-target-ty) op
           (CArgument sp (CLocal sp (lr.lr-carrier-ty) 0 "c" [])
-            (CArgument sp (CUse sp step-ty (lr.lr-spec.repr-proxy-step-id) "value" [])
+            (CArgument sp (CUse sp step-ty (GlobalSymbol (lr.lr-spec.repr-proxy-step-id)) "value" [])
               (CArgumentsEnd sp))) in
     CoreDefinition sp (d.name) (d.scheme) (d.openings) (d.givens) (d.private-types) [CoreClause sp [c-pat] body]
   None -> case find-inject-lr (d.name) lrs of
@@ -1295,7 +1290,7 @@ patch-repr-runtime-def lrs d = case find-from-carrier-lr (d.name) lrs of
           let x-ref = CLocal sp pty pid pname [] in
           let is-vp = CPrimitive sp (UCon "Bool" KType) "view-proxy-is"
                 (CArgument sp x-ref
-                  (CArgument sp (CUse sp step-ty (lr.lr-spec.repr-proxy-step-id) "value" [])
+                  (CArgument sp (CUse sp step-ty (GlobalSymbol (lr.lr-spec.repr-proxy-step-id)) "value" [])
                     (CArgumentsEnd sp))) in
           let unwrap = CPrimitive sp (lr.lr-carrier-ty) carrier-op
                 (CArgument sp x-ref (CArgumentsEnd sp)) in
@@ -1545,13 +1540,13 @@ lower-term unit scope term ls =
         None -> lower-term unit scope inner ls
 
     -- Nullary constructor (e.g. `Nil`)
-    CUse sp ty name role actuals | role == "constructor" ->
+    CUse sp ty (GlobalSymbol name) role actuals | role == "constructor" ->
       case active-lr-for lrs scope ty of
         Some lr -> case find-ctor-by-orig name (lr.lr-spec.repr-ctors) of
           Some c -> case carrier-helper scope lr (c.ctor-builder-id) ls of
-            (builder, out, next) -> (CUse sp out builder "value" [], next)
-          None -> (CUse sp (rewrite-utype lrs scope ty) name role (map (rewrite-utype lrs scope) actuals), ls)
-        None -> (CUse sp (rewrite-utype lrs scope ty) name role (map (rewrite-utype lrs scope) actuals), ls)
+            (builder, out, next) -> (CUse sp out (GlobalSymbol builder) "value" [], next)
+          None -> (CUse sp (rewrite-utype lrs scope ty) (GlobalSymbol name) role (map (rewrite-utype lrs scope) actuals), ls)
+        None -> (CUse sp (rewrite-utype lrs scope ty) (GlobalSymbol name) role (map (rewrite-utype lrs scope) actuals), ls)
 
     -- Application spine: Tier 1 constructors, Tier 1 `specialize`,
     -- Tier 2 polymorphic specialization, Tier 3 Rank-2 / external proxy boundary!
@@ -1567,7 +1562,7 @@ lower-term unit scope term ls =
           case carrier-helper scope lr (lr.lr-spec.repr-view-fn-id) ls1 of
             (view-id, input, next) ->
               let view-call = CApply sp (lr.lr-view-adt-ty)
-                    (CUse sp (UFun input (lr.lr-view-adt-ty)) view-id "value" []) scrut1
+                    (CUse sp (UFun input (lr.lr-view-adt-ty)) (GlobalSymbol view-id) "value" []) scrut1
                   (alts1, ls2) = lower-view-alts unit scope lr alts next in
               (CCase sp ret-ty1 view-call alts1, ls2)
         other ->
@@ -1577,10 +1572,10 @@ lower-term unit scope term ls =
     -- Recursive structural traversal for all other CoreTerm forms:
     CLocal sp ty id n actuals ->
       (CLocal sp (rewrite-utype lrs scope ty) id n (map (rewrite-utype lrs scope) actuals), ls)
-    CUse sp ty n role actuals ->
-      (CUse sp (rewrite-utype lrs scope ty) n role (map (rewrite-utype lrs scope) actuals), ls)
-    CQualifiedUse sp ty n role actuals evs ->
-      (CQualifiedUse sp (rewrite-utype lrs scope ty) n role (map (rewrite-utype lrs scope) actuals) (map-evidences (rewrite-utype lrs scope) evs), ls)
+    CUse sp ty (GlobalSymbol n) role actuals ->
+      (CUse sp (rewrite-utype lrs scope ty) (GlobalSymbol n) role (map (rewrite-utype lrs scope) actuals), ls)
+    CQualifiedUse sp ty (GlobalSymbol n) role actuals evs ->
+      (CQualifiedUse sp (rewrite-utype lrs scope ty) (GlobalSymbol n) role (map (rewrite-utype lrs scope) actuals) (map-evidences (rewrite-utype lrs scope) evs), ls)
     CMethod sp ty cls m slot actuals evs ->
       (CMethod sp (rewrite-utype lrs scope ty) cls m slot (map (rewrite-utype lrs scope) actuals) (map-evidences (rewrite-utype lrs scope) evs), ls)
     CApplyEff sp ty row f a ->
@@ -1737,27 +1732,27 @@ lower-app-spine unit scope term ls =
   let (lowered-args, ls1) = lower-app-args unit scope raw-args ls [] in
   case head of
     -- Tier 1: Saturated constructor application (e.g. `Cons b bs`)
-    CUse sp hty cname "constructor" actuals ->
+    CUse sp hty (GlobalSymbol cname) "constructor" actuals ->
       case active-lr-for lrs scope final-ret-ty of
         Some lr -> case find-ctor-by-orig cname (lr.lr-spec.repr-ctors) of
           Some c | list-length lowered-args == list-length (c.ctor-carrier-fields) ->
             case carrier-helper scope lr (c.ctor-builder-id) ls1 of
               (builder, out, next) ->
                 let bty = build-core-fun-type (map (\e -> case e of (_, _, a) -> core-type a) lowered-args) out in
-                (build-typed-apps sp (CUse sp bty builder "value" []) lowered-args out, next)
+                (build-typed-apps sp (CUse sp bty (GlobalSymbol builder) "value" []) lowered-args out, next)
           other ->
-            (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) cname "constructor" (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
+            (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) (GlobalSymbol cname) "constructor" (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
         None ->
-          (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) cname "constructor" (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
+          (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) (GlobalSymbol cname) "constructor" (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
 
     -- Tier 1 `specialize` / Tier 2 polymorphic specialization / Tier 3 external polymorphic boundary!
-    CUse sp hty fname role actuals | role /= "constructor" ->
+    CUse sp hty (GlobalSymbol fname) role actuals | role /= "constructor" ->
       -- Check Tier 1 `specialize` first!
       case find-specialize-entry lrs scope fname raw-arg-tys final-ret-ty of
         Some (lr, sspec) ->
           let ls2 = record-spec-site unit (lr.lr-spec.repr-id) fname ls1 in
           let fty = build-core-fun-type (map (\e -> case e of (_, _, a) -> core-type a) lowered-args) (rewrite-utype lrs scope final-ret-ty) in
-          (build-typed-apps sp (CUse sp fty (sspec.spec-fast-id) "value" []) lowered-args (rewrite-utype lrs scope final-ret-ty), ls2)
+          (build-typed-apps sp (CUse sp fty (GlobalSymbol (sspec.spec-fast-id)) "value" []) lowered-args (rewrite-utype lrs scope final-ret-ty), ls2)
         None ->
           -- Check if this is a polymorphic call (`actuals` non-empty) touching an active `Represent` type!
           if list-length actuals > 0 && any-ty-represented lrs scope (final-ret-ty : raw-arg-tys) then
@@ -1766,12 +1761,12 @@ lower-app-spine unit scope term ls =
               Some poly-def | list-length (scheme-params (poly-def.scheme)) == list-length actuals ->
                 let (spec-name, ls2) = ensure-poly-spec scope poly-def actuals ls1 in
                 let fty = build-core-fun-type (map (\e -> case e of (_, _, a) -> core-type a) lowered-args) (rewrite-utype lrs scope final-ret-ty) in
-                (build-typed-apps sp (CUse sp fty spec-name "value" []) lowered-args (rewrite-utype lrs scope final-ret-ty), ls2)
+                (build-typed-apps sp (CUse sp fty (GlobalSymbol spec-name) "value" []) lowered-args (rewrite-utype lrs scope final-ret-ty), ls2)
               -- Tier 3 (external precompiled library): materialize across precompiled boundary
               other ->
                 (lower-tier3-boundary lrs scope sp head hty raw-arg-tys final-ret-ty lowered-args, ls1)
           else
-            (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) fname role (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
+            (rebuild-rewritten-apps lrs scope (CUse sp (rewrite-utype lrs scope hty) (GlobalSymbol fname) role (map (rewrite-utype lrs scope) actuals)) lowered-args, ls1)
 
     -- Tier 3: Rank-2 polymorphic elimination (`CPolyElim sp inst-ty poly-fn actuals`, e.g. `f xs`)!
     CPolyElim sp inst-ty poly-fn actuals ->
@@ -1840,7 +1835,7 @@ inject-path: Span -> List LowerRepr -> CoreTerm -> CoreTerm
 inject-path sp path value = case path of
   [] -> value
   lr : rest ->
-    let f = CUse sp (UFun (lr.lr-target-ty) (lr.lr-carrier-ty)) (lr.lr-spec.repr-inject-id) "value" [] in
+    let f = CUse sp (UFun (lr.lr-target-ty) (lr.lr-carrier-ty)) (GlobalSymbol (lr.lr-spec.repr-inject-id)) "value" [] in
     inject-path sp rest (CApply sp (lr.lr-carrier-ty) f value)
 
 materialize-path: Bool -> Span -> List LowerRepr -> CoreTerm -> CoreTerm
@@ -1848,7 +1843,7 @@ materialize-path lazy-proxy sp path value = case path of
   [] -> value
   lr : rest ->
     let fn-id = if lazy-proxy then lr.lr-spec.repr-from-carrier-id else lr.lr-spec.repr-materialize-id
-        f = CUse sp (UFun (lr.lr-carrier-ty) (lr.lr-target-ty)) fn-id "value" [] in
+        f = CUse sp (UFun (lr.lr-carrier-ty) (lr.lr-target-ty)) (GlobalSymbol fn-id) "value" [] in
     CApply sp (lr.lr-target-ty) f (materialize-path lazy-proxy sp rest value)
 
 wrap-boundary-args: Bool -> List LowerRepr -> List (String, LowerRepr) -> List UType -> List (Span, UType, CoreTerm) -> List (Span, UType, CoreTerm)

@@ -353,11 +353,11 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
                 };
                 if !same_result_parameter && !actual_core_returns_local(production, callee, local) {
                     return Err(format!("generic native result binder lacks its exact output projection: {} local {} has {declared:?}, return {returned:?}",
-                        caller.0, local.0));
+                        caller.symbol(), local.0));
                 }
                 let output = pod.output.ok_or_else(|| format!(
                     "generic native result {} local {} has no checked activation output; actual caller/site {:?}",
-                    caller.0, local.0, pod.invocation.map(|call|
+                    caller.symbol(), local.0, pod.invocation.map(|call|
                         (&call.caller.id, call.site))))?
                     .for_owner(callee)?;
                 let actual = unifier.zonk(output.ty);
@@ -373,7 +373,7 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
             };
             if !checked_physical_native_parameter(registry, value, &actual, production)? {
                 return Err(format!("native task result differs from its actual checked output binder: {} local {} expects {actual:?}",
-                    caller.0, local.0));
+                    caller.symbol(), local.0));
             }
             let record = &mut registry.physical.native_aggregates[origin.0];
             // Keep the genuine producer/custody and defer source stamping until
@@ -394,7 +394,7 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
                     .zonk(production.local_type(&previous.caller, previous.local)?);
                 if previous_ty != ty {
                     return Err(format!("actual task alias changes its checked type at {} local {}",
-                        actual.id.0, local.0));
+                        actual.id.symbol(), local.0));
                 }
             } else {
                 registry.physical.tasks[*index].source =
@@ -505,7 +505,7 @@ fn physical_callback_type(registry: &UfRegistry, closure: &CoreVal,
             }
         }
         CoreVal::Function(name) => {
-            let worker = crate::core::GlobalId(name.clone().into());
+            let worker = crate::core::GlobalId::from_interned(name.clone().into());
             let original = production.original_unit(&worker)?;
             match production.source_header().checked_closure_type(original) {
                 Ok(ty) => ty,
@@ -596,11 +596,11 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
         CoreVal::BoundFunction { name, captured, .. } => (name, captured.as_slice()),
         _ => return Err("native runtime callback is not an actual resolved closure".into()),
     };
-    let worker = production.definition(&crate::core::GlobalId(name.clone().into()))?;
+    let worker = production.definition(&crate::core::GlobalId::from_interned(name.clone().into()))?;
     let constructor = worker.ctor.is_some()
         || matches!(worker.prim.as_ref(), Some(PrimOp::Value(ValOp::Construct { .. })));
     if !constructor && (worker.prim.is_some() || worker.meta.prim_body) {
-        return Err(format!("runtime callback {} needs its actual primitive apply-body projection", worker.id.0));
+        return Err(format!("runtime callback {} needs its actual primitive apply-body projection", worker.id.symbol()));
     }
     let mut expanded = Vec::with_capacity(captures.len() + 1);
     expanded.extend_from_slice(captures);
@@ -610,8 +610,8 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
         .ok_or("runtime callback lost its actual producing callsite")?;
     record_physical_protocol_invocation(g, registry, production, caller, expression,
         worker, &expanded, reach, true, dma)?;
-    if visiting.contains(worker.id.0.as_str()) {
-        return Err(format!("actual runtime callback {} needs its recursive invocation-domain proof", worker.id.0));
+    if visiting.contains(worker.id.as_str()) {
+        return Err(format!("actual runtime callback {} needs its recursive invocation-domain proof", worker.id.symbol()));
     }
     if !constructor {
         require_normal_source_activation(g, registry, reach)?;
@@ -619,7 +619,7 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
     let ownership = begin_physical_closure_call(g, registry, closure, worker, &expanded,
         reach, production, dma)?;
     let frame = enter_physical_callback(g, registry, &worker.id, reach, &expanded)?;
-    visiting.insert(worker.id.0.to_string());
+    visiting.insert(worker.id.to_string());
     let environment = expanded.iter().enumerate()
         .map(|(slot, value)| (LocalId(slot), value.clone())).collect();
     let callback_pod = PodContext { proof_owner: Some(&worker.id), proof_site: None,
@@ -634,7 +634,7 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
             primitives, definitions, signatures, inlinable, callback_pod, visiting, word_bits,
             registry, false)
     };
-    visiting.remove(worker.id.0.as_str());
+    visiting.remove(worker.id.as_str());
     match result {
         Ok(result) => {
             if let Err(error) = finish_physical_closure_call(g, registry, ownership,
@@ -672,7 +672,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
     let memory_cursor = (dma.writes.len(), dma.objects.len(), dma.raw_epoch);
     if physical_task_has_bytes(&task.closure) {
         return Err(format!("actual task callback {} site {} has captured Bytes without a concurrent immutable/owned-loan domain",
-            task.site.caller.0, task.site.address));
+            task.site.caller.symbol(), task.site.address));
     }
     let previous_actor = registry.physical.active_task.replace(index);
     // The scheduler installs this fiber's own saved state, never the parent's.
@@ -691,7 +691,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
         physical_result_value(registry, &result, returned_ty, production)?;
         if memory_cursor != (dma.writes.len(), dma.objects.len(), dma.raw_epoch) {
             return Err(format!("actual task callback {} site {} changes the shared byte/metadata journal; needs real framed concurrent writer closure",
-                task.site.caller.0, task.site.address));
+                task.site.caller.symbol(), task.site.address));
         }
         // This is a genuine commuting-effect case, not a sequential schedule
         // presented as universal concurrency. Any shared/raw observation needs
@@ -702,7 +702,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
                 | PhysicalEffect::ReleaseBlock { .. } | PhysicalEffect::ApplyTransfer { .. }
                 | PhysicalEffect::MarkShared { .. } | PhysicalEffect::TaskRuntime { .. }) {
                 return Err(format!("actual task callback {} site {} has a noncommuting event {:?}; missing all-entry/shared-memory domain closure",
-                    task.site.caller.0, task.site.address, event.effect));
+                    task.site.caller.symbol(), task.site.address, event.effect));
             }
         }
         Ok(result)

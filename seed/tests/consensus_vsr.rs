@@ -35,7 +35,7 @@ mod common;
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::{DriverOptions, Mode, Package};
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -95,9 +95,9 @@ fn build_and_run_leak_checked(tag: &str, src: &str, expected_code: i32) -> (Stri
 fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
     let pkg = Package::parse(STDLIB_PKG).expect("parse packages/stdlib/package.toml");
     for (name, rel_path) in [
-        ("Consensus.Vsr.Protocol", "Consensus/Vsr/Protocol.cinch"),
-        ("Consensus.Vsr.Replica", "Consensus/Vsr/Replica.cinch"),
-        ("Consensus.Vsr.Spec", "Consensus/Vsr/Spec.cinch"),
+        ("consensus/vsr/protocol", "consensus/vsr/protocol.cinch"),
+        ("consensus/vsr/replica", "consensus/vsr/replica.cinch"),
+        ("consensus/vsr/spec", "consensus/vsr/spec.cinch"),
     ] {
         let entry = pkg
             .modules
@@ -107,9 +107,9 @@ fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
         assert_eq!(entry.path, rel_path);
     }
 
-    common::assert_documented("Consensus.Vsr.Protocol", VSR_PROTOCOL);
-    common::assert_documented("Consensus.Vsr.Replica", VSR_REPLICA);
-    common::assert_documented("Consensus.Vsr.Spec", VSR_SPEC);
+    common::assert_documented("consensus/vsr/protocol", VSR_PROTOCOL);
+    common::assert_documented("consensus/vsr/replica", VSR_REPLICA);
+    common::assert_documented("consensus/vsr/spec", VSR_SPEC);
 
     // 1. Check exact 64B VsrHeader ABI layout & #[no-alloc] facts via interfaces.
     let dir = common::project(
@@ -158,8 +158,8 @@ fn consensus_vsr_manifest_abi_no_alloc_and_jpl_cleanliness() {
         );
     };
 
-    let proto = iface_of("Consensus.Vsr.Protocol");
-    let repl = iface_of("Consensus.Vsr.Replica");
+    let proto = iface_of("consensus/vsr/protocol");
+    let repl = iface_of("consensus/vsr/replica");
     let main_i = iface_of("Main");
 
     // Exact 64-byte VsrHeader ABI layout
@@ -285,12 +285,12 @@ fn vsr_machine_m12_formal_model_verifies_uncapped_with_zero_violations() {
     );
 
     // 2. CLI `cinch model inspect --json` under `CINCH_MODEL_FAIL_ON_CAPPED=1` (< 5s).
-    let bin = env!("CARGO_BIN_EXE_cinch");
+    let bin = common::stage3_cli::stage3_compiler();
     let spec_path = dir.join("consensus/vsr/spec.cinch");
     let spec_str = spec_path.to_string_lossy().to_string();
 
     let t0 = Instant::now();
-    let inspect_out = Command::new(bin)
+    let inspect_out = Command::new(&bin)
         .args([
             "model",
             "inspect",
@@ -339,11 +339,29 @@ fn vsr_machine_m12_formal_model_verifies_uncapped_with_zero_violations() {
         "M12 VsrMachine verified in {:.3}s: state_count={state_count}, edge_count={edge_count}, diameter={diameter}, capped=false",
         elapsed.as_secs_f64()
     );
+    // The budget is for the model. Every invocation also checks the base
+    // library from source, which alone outruns the budget on a debug seed, so
+    // that cost is measured on an empty program and taken off.
+    let baseline_path = dir.join("Baseline.cinch");
+    std::fs::write(&baseline_path, "main: Int\nmain = 0\n").expect("write Baseline.cinch");
+    let t1 = Instant::now();
+    let baseline_out = Command::new(bin)
+        .args(["check", &baseline_path.to_string_lossy()])
+        .output()
+        .expect("run cinch check Baseline.cinch");
+    let baseline = t1.elapsed();
+    assert!(
+        baseline_out.status.success(),
+        "cinch check Baseline.cinch failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&baseline_out.stderr)
+    );
+    let model_secs = elapsed.saturating_sub(baseline).as_secs_f64();
     let budget_secs = if cfg!(debug_assertions) { 10.0 } else { 5.0 };
     assert!(
-        elapsed.as_secs_f64() < budget_secs,
-        "M12 VsrMachine verification exceeded {budget_secs}s budget: {:.3}s",
-        elapsed.as_secs_f64()
+        model_secs < budget_secs,
+        "M12 VsrMachine verification exceeded {budget_secs}s budget: {model_secs:.3}s (total {:.3}s, base library {:.3}s)",
+        elapsed.as_secs_f64(),
+        baseline.as_secs_f64()
     );
     assert!(
         state_count >= 50 && state_count < 65536,

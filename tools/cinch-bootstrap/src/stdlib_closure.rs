@@ -76,6 +76,7 @@ pub fn resolve_stdlib_closure(
 ) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let base = base_package_modules(root)?;
     let prelude = root.join("packages/stdlib");
+    let terminal_ui = root.join("packages/terminal-ui/src");
     let mut result = files.clone();
     let mut queue: VecDeque<Vec<u8>> = result.values().cloned().collect();
     let mut seen: BTreeSet<String> = result
@@ -88,7 +89,11 @@ pub fn resolve_stdlib_closure(
                 continue;
             }
             let rel = format!("{module}.cinch");
-            let candidate = prelude.join(&rel);
+            let candidate = if prelude.join(&rel).is_file() {
+                prelude.join(&rel)
+            } else {
+                terminal_ui.join(&rel)
+            };
             if candidate.is_file() {
                 seen.insert(module.clone());
                 let data = fs::read(&candidate)

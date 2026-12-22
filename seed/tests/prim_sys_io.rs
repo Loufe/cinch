@@ -100,14 +100,20 @@ fn mem_contract_v2_audit_and_tcb_allowlist_pass_with_zero_violations() {
     assert_eq!(darwin_rep.unsafe_bodies_audited, 1);
     assert_eq!(darwin_rep.memory_ops_checked, 1);
 
-    // Run the full `cinch verify-prims --audit-unsafe` CLI pipeline directly.
-    let cli_args = vec![
-        "--audit-unsafe".to_string(),
-        linux_path.to_string_lossy().into_owned(),
-        darwin_path.to_string_lossy().into_owned(),
-    ];
-    let rc = cinch::prim_verify::cli(&cli_args);
-    assert_eq!(rc, 0, "cinch verify-prims --audit-unsafe must exit 0");
+    // Run the full `cinch verify-prims --audit-unsafe` CLI pipeline via Stage 3.
+    let out = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .arg("verify-prims")
+        .arg("--audit-unsafe")
+        .arg(&linux_path)
+        .arg(&darwin_path)
+        .output()
+        .expect("run stage3 verify-prims");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "cinch verify-prims --audit-unsafe must exit 0: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 
     // Verify every unsafe prim in Prim.Sys.Io.{Linux,Darwin} is admitted by tcb_allowlist.json.
     let tmp = std::env::temp_dir().join(format!("cinch_prim_sys_io_tcb_{}", std::process::id()));

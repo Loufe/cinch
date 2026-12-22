@@ -22,7 +22,7 @@ fn verify_native_source_proofs(
         for dependency in &proof.dependencies { visit(*dependency, checked, proofs, states, engine)?; }
         let context = checked.context();
         let obligation = crate::prim_verify::translate_val::build_core_proof_obligation_at_local_with_context(
-            &context, &proof.request).map_err(|error| format!("{}: source byte proof could not be attached: {error} (owner={})", proof.span, proof.request.owner.0))?;
+            &context, &proof.request).map_err(|error| format!("{}: source byte proof could not be attached: {error} (owner={})", proof.span, proof.request.owner.symbol()))?;
         match engine.verify(&obligation).status {
             VerificationStatus::Verified { receipt, .. } if receipt.tier != TrustTier::Assumed => {}
             status => {

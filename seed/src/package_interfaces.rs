@@ -222,7 +222,7 @@ impl<'a> Package<'a> {
             let input = span(self.documents, doc_at, doc_len)?;
             let value = Document::decode(self.contract_strings, input, Some(&definitions))?;
             let iface = Iface::from_document_with_legacy(&value, self.is_pk4)?;
-            if iface.module != name || (!self.is_pk4 && iface.iface_hash() != hash) {
+            if iface.module != name || iface.package_hash(value) != hash {
                 return Err(invalid("package interface identity mismatch"));
             }
             visit(hash.into(), iface)?;

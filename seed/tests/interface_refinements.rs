@@ -113,7 +113,7 @@ fn portable_proof_arrows_keep_kinds_effects_erasure_and_type_owners() {
         }
         // Both interface producers count source arrows and dictionaries.
         // Native Core separately checks the erased runtime slots.
-        let runtime = program.fns.iter().find(|f| f.id.0 == value.symbol).unwrap();
+        let runtime = program.fns.iter().find(|f| f.id.symbol() == value.symbol).unwrap();
         let dictionaries = if name == "effectful" { 1 } else { 0 };
         assert_eq!(value.arity, 1 + dictionaries);
         assert_eq!(runtime.params.len(), dictionaries as usize,

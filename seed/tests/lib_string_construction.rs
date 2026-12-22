@@ -69,17 +69,19 @@ fn checks(group: &str, rows: &[Value]) -> Vec<String> {
 fn run(checks: &[String], opt_level: u8, override_source: bool) {
     let directory = tempfile::tempdir().unwrap();
     for (name, module) in [
-        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
-            "Data.Bytes.Word",
+            "data/bytes/word",
             include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
-        std::fs::write(directory.path().join(format!("{name}.cinch")), module).unwrap();
+        let module_path = directory.path().join(format!("{name}.cinch"));
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, module).unwrap();
     }
-    let mut source = HELPERS.replace(
-        "",
-        common::cinch_corpus::source("lib_string_construction", "run"),
+    let mut source = format!(
+        "{}\n{HELPERS}",
+        common::cinch_corpus::source("lib_string_construction", "run")
     );
     let mut names = Vec::new();
     // Poison quarantine retains freed allocations until process exit. Keep
@@ -107,7 +109,9 @@ fn run(checks: &[String], opt_level: u8, override_source: bool) {
     let selected_source = if override_source {
         // A comment discriminator prevents an identical fresh embedded copy from satisfying the override receipt accidentally.
         let selected = format!("-- Explicit constructor source-override receipt v1.\n{STRING}");
-        std::fs::write(directory.path().join("data/string.cinch"), &selected).unwrap();
+        let module_path = directory.path().join("data/string.cinch");
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, &selected).unwrap();
         selected
     } else {
         STRING.to_owned()
@@ -141,8 +145,8 @@ fn run(checks: &[String], opt_level: u8, override_source: bool) {
         .unwrap()
         .unwrap();
     let interface = cinch::interface::read_package(&directory.path().join("build/Main.cpk")).unwrap()
-        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "Data.String").unwrap();
-    assert_eq!(interface.module, "Data.String");
+        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "data/string").unwrap();
+    assert_eq!(interface.module, "data/string");
     assert_eq!(
         interface.source_hash,
         cinch::interface::content_hash(&selected_source)
@@ -240,10 +244,10 @@ fn rust_string_construction_fresh_embedded_epoch_passes_o0_deep_cases() {
 #[test]
 fn rust_string_construction_changed_declarations_have_canonical_docs() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("Data.String"), "Data.String", None, false)
+        common::stage3_cli::doc_extract(STRING, Some("data/string"), "data/string")
             .unwrap();
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in [
         "string-concat-all",
         "concat-size",

@@ -230,7 +230,7 @@ impl Checker {
                         for (ft, av) in runtime_fields.iter().zip(args.iter()) {
                             cores.push(self.synthesize_sing(env, ft, av, span)?);
                         }
-                        let gid = GlobalId(format!("{}.{}", val_info.module, val_info.name).into());
+                        let gid = GlobalId::from_interned(format!("{}.{}", val_info.module, val_info.name).into());
                         let inst: Vec<Ty> = if let ValueKind::Ctor { ty_params, .. } = &val_info.kind {
                             ty_args.into_iter().take(ty_params.len()).collect()
                         } else {
@@ -888,8 +888,8 @@ impl Checker {
                 if let Err(m) = self.uni.unify(&list_val, &zval) {
                     return Some(Err(Error::at(*lspan, m)));
                 }
-                let nil_gid = GlobalId(format!("{}.Nil", "data/core").into());
-                let cons_gid = GlobalId(format!("{}.Cons", "data/core").into());
+                let nil_gid = GlobalId::from_interned(format!("{}.Nil", "data/core").into());
+                let cons_gid = GlobalId::from_interned(format!("{}.Cons", "data/core").into());
                 let mut acc = ECore::Ctor(nil_gid, vec![elem_carrier.clone()]);
                 for ic in item_cores.into_iter().rev() {
                     acc = app_spine(
@@ -968,7 +968,7 @@ impl Checker {
                     self.uni
                         .unify(&ctor_val, &zval)
                         .map_err(|m| Error::at(*aspan, m))?;
-                    let gid = GlobalId(format!("{}.{}", val_info.module, val_info.name).into());
+                    let gid = GlobalId::from_interned(format!("{}.{}", val_info.module, val_info.name).into());
                     let inst: Vec<Ty> = if let ValueKind::Ctor { ty_params, .. } = &val_info.kind {
                         ty_args.into_iter().take(ty_params.len()).collect()
                     } else {
@@ -1240,13 +1240,13 @@ impl Checker {
 
                     let same_ty = Ty::Adt("Same".into(), vec![self.uni.zonk(&v1), self.uni.zonk(&v2)]);
                     let opt_ty = Ty::Adt(crate::known::OPTION.into(), vec![same_ty.clone()]);
-                    let refl_core = ECore::Ctor(GlobalId("<builtin>.Refl".into()), vec![self.uni.zonk(&v1)]);
+                    let refl_core = ECore::Ctor(GlobalId::new("<builtin>.Refl"), vec![self.uni.zonk(&v1)]);
                     let some_core = app_spine(
-                        ECore::Ctor(GlobalId(format!("{}.Some", "data/core").into()), vec![same_ty.clone()]),
+                        ECore::Ctor(GlobalId::from_interned(format!("{}.Some", "data/core").into()), vec![same_ty.clone()]),
                         vec![refl_core],
                     );
                     let none_core = ECore::Ctor(
-                        GlobalId(format!("{}.None", "data/core").into()),
+                        GlobalId::from_interned(format!("{}.None", "data/core").into()),
                         vec![same_ty],
                     );
                     let branch = ECore::If(
@@ -1430,7 +1430,7 @@ impl Checker {
                     }
                     let res_carrier = self.uni.zonk(&Self::subst_ty(parent_ty, &param_map));
                     let inst: Vec<Ty> = fresh_params.into_iter().map(|t| self.uni.zonk(&t)).collect();
-                    let gid = GlobalId(format!("{}.{}", val_info.module, val_info.name).into());
+                    let gid = GlobalId::from_interned(format!("{}.{}", val_info.module, val_info.name).into());
                     let core = app_spine(ECore::Ctor(gid, inst), arg_cores);
                     let res_val = Ty::Adt(ci.identity.clone().into(), arg_vals);
                     Ok((core, Ty::Adt("Sing".into(), vec![res_carrier, res_val])))

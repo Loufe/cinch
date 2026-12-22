@@ -1,4 +1,5 @@
 
+import cinch/nominal (GlobalSymbol)
 import cinch/lambda-set/analysis (LssCtx, LssDefInfo, LssDictSet, LssLam, LssLamKnown, LssState, LssVal, lss-bind-all-top, lss-bind-pat, lss-bind-pat-list, lss-env-set, lss-fun-chain)
 import cinch/lambda-set/analysis (lss-is-trivial-arg, lss-top)
 import cinch/lambda-set/rewrite (lss-clauses-size, lss-eval-ro, lss-freshen-clauses, lss-index-defs, lss-is-escaped-lam, lss-rebuild-app-fallback, lss-val-sig)
@@ -15,7 +16,7 @@ import cinch/partial-eval/env (PeEnv, PeTables, pe-build-tables, pe-empty-env, p
 import cinch/partial-eval/online (pe-term, pe-wrap-lets)
 import cinch/partial-eval/spec (pe-in-string-set, pe-index-def-names, pe-is-word-type)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
-import data/list (delete-at, elem, list-length, lookup, nth, reverse)
+import data/list (filter, elem, list-length, lookup, nth, reverse)
 import text/show (nat-to-string)
 import text/scan (string-starts-with, string-contains)
 import text/lex/token (Span)
@@ -47,7 +48,7 @@ lss-fac-collect-refs-recs ms acc = case ms of
 
 lss-fac-collect-refs-term: CoreTerm -> List String -> List String
 lss-fac-collect-refs-term term acc = case term of
-  CUse _ _ gname "value" [] ->
+  CUse _ _ (GlobalSymbol gname) "value" [] ->
     if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then acc
     else lss-add-uniq-str gname acc
   CApply _ _ f x -> lss-fac-collect-refs-term x (lss-fac-collect-refs-term f acc)
@@ -121,7 +122,7 @@ lss-fac-arg-sigs ctx st env gdicts args = case args of
   a : rest ->
     let (sig, c-opt, useful) = case a of
           CInt _ _ txt -> (string-concat "I:" txt, Some a, True)
-          CUse _ ty cname "constructor" [] ->
+          CUse _ ty (GlobalSymbol cname) "constructor" [] ->
             if pe-named ty "Bool" then (string-concat "B:" cname, Some a, True)
             else case hash-map-lookup cname (ctx.ctors) of
               Some 0 -> (string-concat "K:" cname, Some a, True)
@@ -161,7 +162,7 @@ lss-fac-collect-sites-term ctx st caller env gdicts elig term acc = case term of
     (head, args) ->
       let acc1 = lss-fac-collect-sites-list ctx st caller env gdicts elig args (lss-fac-collect-sites-term ctx st caller env gdicts elig head acc) in
       case head of
-        CUse _ _ callee "value" [] | callee /= caller && pe-in-string-set callee elig ->
+        CUse _ _ (GlobalSymbol callee) "value" [] | callee /= caller && pe-in-string-set callee elig ->
           (case hash-map-lookup callee (ctx.defs-info) of
             Some info | list-length args == info.arity ->
               (case lss-fac-arg-sigs ctx st env gdicts args of
@@ -173,7 +174,7 @@ lss-fac-collect-sites-term ctx st caller env gdicts elig term acc = case term of
     (head, args) ->
       let acc1 = lss-fac-collect-sites-list ctx st caller env gdicts elig args (lss-fac-collect-sites-term ctx st caller env gdicts elig head acc) in
       case head of
-        CUse _ _ callee "value" [] | callee /= caller && pe-in-string-set callee elig ->
+        CUse _ _ (GlobalSymbol callee) "value" [] | callee /= caller && pe-in-string-set callee elig ->
           (case hash-map-lookup callee (ctx.defs-info) of
             Some info | list-length args == info.arity ->
               (case lss-fac-arg-sigs ctx st env gdicts args of
@@ -273,7 +274,7 @@ lss-fac-private-lams ctx opaque-set inst-method-set owner refs rev = case refs o
 
 lss-rw-uses-term: HashMap String String -> CoreTerm -> CoreTerm
 lss-rw-uses-term renames term = case term of
-  CUse sp ty gname "value" [] -> (case hash-map-lookup gname renames of Some dst -> CUse sp ty dst "value" []; None -> term)
+  CUse sp ty (GlobalSymbol gname) "value" [] -> (case hash-map-lookup gname renames of Some dst -> CUse sp ty (GlobalSymbol dst) "value" []; None -> term)
   CApply sp ty f x -> CApply sp ty (lss-rw-uses-term renames f) (lss-rw-uses-term renames x)
   CApplyEff sp ty row f x -> CApplyEff sp ty row (lss-rw-uses-term renames f) (lss-rw-uses-term renames x)
   CLet sp ty id name sc r b -> CLet sp ty id name sc (lss-rw-uses-term renames r) (lss-rw-uses-term renames b)
@@ -395,13 +396,13 @@ lss-fac-rw-app ctx opaque-set inst-method-set st caller env gdicts fst term = ca
     case lss-fac-rw-terms ctx opaque-set inst-method-set st caller env gdicts fst args of
       (args1, fst1, rw1) ->
         case head of
-          CUse gsp gty gname "value" [] | gname /= caller && pe-in-string-set gname (fst1.fac-elig) ->
+          CUse gsp gty (GlobalSymbol gname) "value" [] | gname /= caller && pe-in-string-set gname (fst1.fac-elig) ->
             (case hash-map-lookup gname (ctx.defs-info) of
               Some info | list-length args == info.arity ->
                 (case lss-fac-arg-sigs ctx st env gdicts args of
                   (sigs, consts, True) ->
                     (case lss-fac-get-or-make ctx opaque-set inst-method-set gname sigs consts fst1 of
-                      (Some cname, fst2) -> (lss-rebuild-app-fallback term (CUse gsp gty cname "value" []) args1, fst2, True)
+                      (Some cname, fst2) -> (lss-rebuild-app-fallback term (CUse gsp gty (GlobalSymbol cname) "value" []) args1, fst2, True)
                       (None, fst2) -> (if rw1 then lss-rebuild-app-fallback term head args1 else term, fst2, rw1))
                   other -> (if rw1 then lss-rebuild-app-fallback term head args1 else term, fst1, rw1))
               other -> (if rw1 then lss-rebuild-app-fallback term head args1 else term, fst1, rw1))
@@ -518,14 +519,14 @@ lss-collect-nonsat-recs defs-info ms acc = case ms of
 #[diverges]
 lss-collect-nonsat-term: HashMap String LssDefInfo -> CoreTerm -> HashMap String Bool -> HashMap String Bool
 lss-collect-nonsat-term defs-info term acc = case term of
-  CUse _ _ gname "value" _ ->
+  CUse _ _ (GlobalSymbol gname) "value" _ ->
     (case hash-map-lookup gname defs-info of
       Some info | info.arity > 0 -> hash-map-insert gname True acc
       other -> acc)
   CApply _ _ _ _ -> (case pe-spine term [] of
     (head, args) ->
       let acc1 = case head of
-            CUse _ _ gname "value" [] ->
+            CUse _ _ (GlobalSymbol gname) "value" [] ->
               (case hash-map-lookup gname defs-info of
                 Some info | list-length args == info.arity -> acc
                 other -> hash-map-insert gname True acc)
@@ -534,7 +535,7 @@ lss-collect-nonsat-term defs-info term acc = case term of
   CApplyEff _ _ _ _ _ -> (case pe-spine term [] of
     (head, args) ->
       let acc1 = case head of
-            CUse _ _ gname "value" [] ->
+            CUse _ _ (GlobalSymbol gname) "value" [] ->
               (case hash-map-lookup gname defs-info of
                 Some info | list-length args == info.arity -> acc
                 other -> hash-map-insert gname True acc)
@@ -573,8 +574,25 @@ lss-collect-nonsat-defs defs-info defs acc = case defs of
           other -> acc in
     lss-collect-nonsat-defs defs-info rest next
 
-lss-drop-nth-term: Nat -> List CoreTerm -> (Option CoreTerm, List CoreTerm)
-lss-drop-nth-term idx xs = (nth idx xs, delete-at idx xs)
+-- Check saturation and the continuation binder as we remove its argument.
+-- The suffix after that argument can be shared unchanged.
+lss-cont-args: Nat -> Nat -> Nat -> List CoreTerm -> Option (List CoreTerm)
+lss-cont-args pid idx arity args = case args of
+  [] -> None
+  first : rest -> if arity == 0 then None else
+    if idx == 0 then (case first of
+      CLocal _ _ id _ [] | id == pid && list-length rest == arity - 1 -> Some rest
+      other -> None)
+    else case lss-cont-args pid (idx - 1) (arity - 1) rest of
+      None -> None
+      Some more -> Some (first : more)
+
+-- Build the residual arrow directly instead of copying the parameter list.
+lss-cont-type: Nat -> List UType -> UType -> UType
+lss-cont-type idx params result = case params of
+  [] -> result
+  first : rest -> if idx == 0 then lss-fun-chain rest result
+    else UFun first (lss-cont-type (idx - 1) rest result)
 
 lss-cont-common-arg-ty: LssCtx -> HashMap String Bool -> List LssLam -> Option UType -> Option UType
 lss-cont-common-arg-ty ctx non-words targets acc = case targets of
@@ -676,7 +694,7 @@ lss-check-cont-tail-mutual elig-arities pid in-tail term acc = case acc of
       else (case pe-spine term [] of
         (CLocal _ _ hid _ [], [arg]) | hid == pid ->
           if term-uses-id pid arg then None else Some (True, edges)
-        (CUse _ _ gname "value" [], args) ->
+        (CUse _ _ (GlobalSymbol gname) "value" [], args) ->
           (case hash-map-lookup gname elig-arities of
             Some ar | list-length args == ar ->
               (case lss-cont-match-edge-args pid 0 args None of
@@ -689,7 +707,7 @@ lss-check-cont-tail-mutual elig-arities pid in-tail term acc = case acc of
       else (case pe-spine term [] of
         (CLocal _ _ hid _ [], [arg]) | hid == pid ->
           if term-uses-id pid arg then None else Some (True, edges)
-        (CUse _ _ gname "value" [], args) ->
+        (CUse _ _ (GlobalSymbol gname) "value" [], args) ->
           (case hash-map-lookup gname elig-arities of
             Some ar | list-length args == ar ->
               (case lss-cont-match-edge-args pid 0 args None of
@@ -723,32 +741,21 @@ lss-rw-cont-tail specs pid arg-ty term = case term of
   CRequire sp _ b -> CRequire sp arg-ty (lss-rw-cont-tail specs pid arg-ty b)
   CDischarge sp _ ev fl b -> CDischarge sp arg-ty ev fl (lss-rw-cont-tail specs pid arg-ty b)
   CGuard sp _ g b -> CGuard sp arg-ty g (lss-rw-cont-tail specs pid arg-ty b)
-  CApply sp _ _ _ -> (case pe-spine term [] of
-    (CLocal _ _ hid _ [], [arg]) | hid == pid -> arg
-    (CUse _ _ gname "value" [], args) ->
-      (case hash-map-lookup gname specs of
-        Some gspec | list-length args == gspec.cs-orig-arity ->
-          (case lss-drop-nth-term (gspec.cs-k-idx) args of
-            (Some (CLocal _ _ hid _ []), rem) | hid == pid ->
-              (case pe-rebuild-spine sp (CUse sp (gspec.cs-cont-ty) (gspec.cs-cont-name) "value" []) rem of
-                Some call -> call
-                None -> term)
-            other2 -> term)
-        other2 -> term)
-    other -> term)
-  CApplyEff sp _ _ _ _ -> (case pe-spine term [] of
-    (CLocal _ _ hid _ [], [arg]) | hid == pid -> arg
-    (CUse _ _ gname "value" [], args) ->
-      (case hash-map-lookup gname specs of
-        Some gspec | list-length args == gspec.cs-orig-arity ->
-          (case lss-drop-nth-term (gspec.cs-k-idx) args of
-            (Some (CLocal _ _ hid _ []), rem) | hid == pid ->
-              (case pe-rebuild-spine sp (CUse sp (gspec.cs-cont-ty) (gspec.cs-cont-name) "value" []) rem of
-                Some call -> call
-                None -> term)
-            other2 -> term)
-        other2 -> term)
-    other -> term)
+  CApply sp _ _ _ -> lss-cont-call specs pid sp term
+  CApplyEff sp _ _ _ _ -> lss-cont-call specs pid sp term
+  other -> term
+
+lss-cont-call: HashMap String LssContSpec -> Nat -> Span -> CoreTerm -> CoreTerm
+lss-cont-call specs pid sp term = case pe-spine term [] of
+  (CLocal _ _ hid _ [], [arg]) | hid == pid -> arg
+  (CUse _ _ (GlobalSymbol gname) "value" [], args) ->
+    (case hash-map-lookup gname specs of
+      Some gspec -> (case lss-cont-args pid (gspec.cs-k-idx) (gspec.cs-orig-arity) args of
+        Some rem -> (case pe-rebuild-spine sp (CUse sp (gspec.cs-cont-ty) (GlobalSymbol (gspec.cs-cont-name)) "value" []) rem of
+          Some call -> call
+          None -> term)
+        None -> term)
+      None -> term)
   other -> term
 
 data LssContSpec = {
@@ -904,8 +911,7 @@ lss-cont-assign-specs names cands taken specs = case names of
         (cont-name, _) ->
           let taken1 = hash-map-insert cont-name True taken
               info = cand.cc-info
-              rem-tys = delete-at (cand.cc-k-idx) (info.param-tys)
-              cont-ty = lss-fun-chain rem-tys (cand.cc-arg-ty)
+              cont-ty = lss-cont-type (cand.cc-k-idx) (info.param-tys) (cand.cc-arg-ty)
               cspec = LssContSpec cont-name cont-ty (cand.cc-k-idx) (info.arity) (cand.cc-arg-ty)
           in lss-cont-assign-specs rest cands taken1 (hash-map-insert n cspec specs)
 
@@ -917,7 +923,7 @@ lss-cont-build-defs names cands specs nid acc = case names of
       let d = cand.cc-def in
       (case d.clauses of
         [CoreClause csp pats body] ->
-          let rem-pats = delete-at (cand.cc-k-idx) pats
+          let rem-pats = filter (\pat -> case pat of CPVar _ _ id _ -> id /= cand.cc-pid; other -> True) pats
               rw-body = lss-rw-cont-tail specs (cand.cc-pid) (cand.cc-arg-ty) body
           in (case lss-freshen-clauses nid [CoreClause csp rem-pats rw-body] of
             (cls1, nid1) ->
@@ -964,12 +970,12 @@ lss-cont-rw-caller-app specs nid term = case pe-spine term [] of
     case lss-cont-rw-caller-list specs nid args of
       (args1, nid1, rw1) ->
         case head of
-          CUse sp ty fname "value" [] ->
+          CUse sp ty (GlobalSymbol fname) "value" [] ->
             (case hash-map-lookup fname specs of
               Some cspec | list-length args1 == cspec.cs-orig-arity ->
                 (case lss-cont-bind-site-args sp nid1 (cspec.cs-k-idx) 0 args1 of
                   (abinds, k-expr, rem-vars, nid2) ->
-                    (case (pe-rebuild-spine sp (CUse sp (cspec.cs-cont-ty) (cspec.cs-cont-name) "value" []) rem-vars, pe-rebuild-spine sp k-expr [CLocal sp (cspec.cs-arg-ty) nid2 "#lss-kres" []]) of
+                    (case (pe-rebuild-spine sp (CUse sp (cspec.cs-cont-ty) (GlobalSymbol (cspec.cs-cont-name)) "value" []) rem-vars, pe-rebuild-spine sp k-expr [CLocal sp (cspec.cs-arg-ty) nid2 "#lss-kres" []]) of
                       (Some direct-call, Some k-call) ->
                         let wrapped = pe-wrap-lets sp (abinds <> [(nid2, "#lss-kres", cspec.cs-arg-ty, direct-call)]) k-call in
                         (wrapped, nid2 + 1, True)

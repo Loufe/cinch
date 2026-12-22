@@ -1,9 +1,10 @@
 
+import cinch/core/scheme (scheme-equivalent)
 import cinch/ast
-import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KType, KValue, Kind, Quant, Store, TypeFamilyRule, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff, UIndex, UIndexMath, URigid, URow, USigma, UTuple, UType, add-error, kind-free-bound, promoted-ctor-name, promoted-str-name, store-error-count, value-carrier)
-import cinch/type/pretty (display-type-text, empty-store, enter-level, fresh-id, restore-level)
-import cinch/type/subst (include-effects, kind-equal, normalize, read-carrier-tree, read-kind-tree, unify)
-import cinch/type (Requirement, Scheme, finish-numbers, map-requirements, mono, open-qualified, qualified, scheme-body, scheme-params, scheme-requirements, substitute-bound)
+import cinch/type/syntax (KEffect, KFun, KProp, KRegion, KType, KValue, Kind, Quant, Store, TypeFamilyRule, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UFun, UFunEff, UIndex, UIndexMath, URigid, USigma, UTuple, UType, add-error, kind-free-bound, promoted-ctor-name, promoted-str-name, store-error-count, value-carrier, KRow)
+import cinch/type/pretty (display-type-text, empty-store, fresh-id)
+import cinch/type/subst (kind-equal, read-carrier-tree, read-kind-tree, unify)
+import cinch/type (Requirement, Scheme, qualified, scheme-body, scheme-params, scheme-requirements)
 import cinch/promote
 import cinch/index
 import cinch/total
@@ -12,16 +13,12 @@ import cinch/guarded
 import cinch/proof-goals (ProofGoalSnapshot)
 import data/nat (nat-from-int)
 import text/show (nat-to-string)
-import text/scan (string-starts-with, string-split-on, string-drop)
 import data/bytes (bytes-len, bytes-get)
-import cinch/core/syntax (CArgument, CArgumentsEnd, CPVar, CRefine, CRefineProof, CTuple, CoreGiven, CorePattern, CoreTerm, core-effects, core-type)
-import cinch/core/ops (CoreClause, CoreDefinition, normalize-pattern-types, normalize-term-types)
+import cinch/core/syntax (CRefine, CRefineProof, CoreGiven, CorePattern, CoreTerm)
+import cinch/core/ops (normalize-pattern-types)
 import cinch/instance
-import cinch/global
-import cinch/contracts (ImportedClasses)
-import cinch/load (nominal-owner)
+import cinch/load (nominal-owner, json-rows)
 import cinch/builtin (array-plan, ad-plan, mvar-plan, cell-effect-name)
-import cinch/dictionary (resolve-inventory-term)
 import cinch/parse/type (parse-scheme)
 import cinch/nominal (kernel-type-name, interface-global, resolved-text, qualify-resolved, qualify-refinement-predicate, global-data-string-string)
 import cinch/document
@@ -30,103 +27,29 @@ import text/parse (Parsed)
 import algebra/semigroup
 import data/array
 import data/hash-map (HashMap, hash-map-insert, hash-map-lookup)
-import cinch/mutation-core (CheckedMutationLaw, defining-identity, concrete-law-givens)
 import cinch/native-mutation (native-materialized-type-contracts)
-import cinch/elaboration (CheckedBinding, ConstructorFamilies, DataFamilyInfo, Elaboration)
+import cinch/elaboration (CheckedBinding, DataFamilyInfo, Elaboration)
 import cinch/elaboration (MkGivenBinding)
 import cinch/elaboration (MkIntrinsicBinding)
 import cinch/elaboration (PDKArg, PDKData, PDKEnd, PDKList, PDKNat, PDKString)
 import cinch/elaboration (PDKTuple, PDKType, PromotedCtorInfo, PromotedDataKind)
 import cinch/elaboration (family-ctors)
-import data/list (any, concat-map, elem, filter-map)
-import data/option (is-some)
+import data/list (any, concat-map, elem, filter-map, foldr, map, zip)
+import data/option (from-option, is-some)
+import function/combinators (snd)
 
 import cinch/elaboration (lookup-binding)
 import cinch/elaboration (predicate-syntax, same-type)
 import cinch/elaboration (starts-with-b-dot, starts-with-i-dot)
 import cinch/elaboration (starts-with-m-dot, zero)
-import cinch/infer/context (ArrayObservation, ByteObservation, IdentityObservation, MVarObservation, StringLengthObservation, TypeContext, canonical-identity, constructor-arity-in, context-byte-observation, context-identity-observation, context-kind, context-type-families, expect-type, field, find-refinement, index-observer-name, inferred-data-parameters, inferred-owner-parameters, is-nat-kind, is-promoted-cons-name, kind-result, latent-regions, local-value-names, lookup-promoted-ctor, max-arity, nominal-region-names, parameter-names-for-check, parse-promoted-data-kind, quant-locals, region-names, region-parameters, root-name, row-parameter-names, source-type-application, starts-with-dollar-under, string-length-binding, unshadowed-region-names)
+import cinch/infer/context (ArrayObservation, ByteObservation, IdentityObservation, MVarObservation, StringLengthObservation, TypeContext, canonical-identity, constructor-arity-in, context-byte-observation, context-identity-observation, context-kind, context-type-families, expect-type, field, find-refinement, index-observer-name, inferred-data-parameters, inferred-owner-parameters, is-nat-kind, is-promoted-cons-name, kind-result, latent-regions, local-value-names, lookup-promoted-ctor, max-arity, nominal-region-names, parameter-names-for-check, parse-promoted-data-kind, quant-locals, region-names, region-parameters, row-parameter-names, source-type-application, starts-with-dollar-under, string-length-binding, unshadowed-region-names)
 import cinch/infer/type-conv (atomic-kind, context-data-param-kinds, desugar-elided-borrows-sig, kind-form, lookup-data-param-kinds, primitive)
 import cinch/infer/promoted (carrier-kind, convert, convert-args-pdk, instantiate-refinement, kind-of, make-scheme, parameters)
-import cinch/infer/imports (bind-arrow-pattern, context-add-alias, context-add-bv-sig, context-add-data-param-kinds, context-add-kind, context-add-promoted-ctor, context-add-promoted-fn, context-data-families, context-set-data-families, context-set-type-families, duplicate-names-with, env-inventory, law-input-type, mutation-law-member, mutation-law-syntax, opened-locals, record-labels, reify-argument)
+import cinch/infer/imports (context-add-alias, context-add-bv-sig, context-add-data-param-kinds, context-add-kind, context-add-promoted-ctor, context-add-promoted-fn, context-data-families, context-set-data-families, context-set-type-families, duplicate-names-with, record-labels, reify-argument)
 import cinch/infer/record (is-byte-length-symbol)
-import cinch/infer/expr (check-required, infer)
 
-export array-import-binding, array-or-ad-canonical, array-quantifiers-match, bind-family-pat-vars, bind-requirements, check-mvar-kernel-scheme, class-signature-types, closed-imported-kind, collect-kinds-with, collect-pat-var-names-list, constructor-result-arguments, context-add-byte-observation, context-add-identity, context-mvar-observation, elaboration-all-bindings, elaboration-proof-goals, find-data-param-kinds, foreign-defining-owner, has-any-pdk, identity-scheme, imported-carrier-kinds, imported-kinds, imported-observation-scheme, imported-refinement, infer-nat-vars-in-arg, infer-nat-vars-in-pats, infer-pat-var-kinds, kernel-canonical-type, kind-arrow, kind-domains, law-class-arguments, law-local-quantifiers, law-operands, law-type-locals, needs-inference, normalize-patterns, param-data-kinds-of, pattern-vars-to-quants, phantom-signature-groups, refine-phantom-data-kinds, register-imported-array, register-imported-mvar, register-nominal-kind, retain-mutation-laws, rewrite-wildcards-list, source-effect-kind, structural-type-names, type-names, unsupported-decl, unsupported-import, upsert-data-family, upsert-type-family, validate-refinements
+export array-import-binding, array-or-ad-canonical, array-quantifiers-match, bind-family-pat-vars, bind-requirements, check-mvar-kernel-scheme, class-signature-types, closed-imported-kind, collect-kinds-with, collect-pat-var-names-list, constructor-result-arguments, context-add-byte-observation, context-add-identity, context-mvar-observation, elaboration-all-bindings, elaboration-proof-goals, find-data-param-kinds, foreign-defining-owner, has-any-pdk, identity-scheme, imported-carrier-kinds, imported-kinds, imported-observation-scheme, imported-refinement, infer-nat-vars-in-arg, infer-nat-vars-in-pats, infer-pat-var-kinds, kernel-canonical-type, kind-arrow, kind-domains, law-class-arguments, law-local-quantifiers, law-type-locals, needs-inference, normalize-patterns, param-data-kinds-of, pattern-vars-to-quants, phantom-signature-groups, refine-phantom-data-kinds, register-imported-array, register-imported-mvar, register-nominal-kind, rewrite-wildcards-list, source-effect-kind, structural-type-names, type-names, unsupported-decl, unsupported-import, upsert-data-family, upsert-type-family, validate-refinements
 
-retain-mutation-laws: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> ImportedClasses -> List Decl -> List CoreClass -> List CoreInstance -> Store -> (List CheckedMutationLaw, Store)
-retain-mutation-laws classes kinds families env rows declarations descriptions instances st =
-  retain-mutation-laws-with-proof-status (mutation-proof-todo-owners declarations) classes kinds families env rows declarations descriptions instances st
-retain-mutation-laws-with-proof-status: Result String (List String) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> ImportedClasses -> List Decl -> List CoreClass -> List CoreInstance -> Store -> (List CheckedMutationLaw, Store)
-retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions instances st = case instances of
-  [] -> ([], st)
-  dictionary : rest -> case (scheme-params (dictionary.scheme), scheme-requirements (dictionary.scheme), root-name (scheme-body (dictionary.scheme))) of
-    ([], [], Some owner) -> case find-class owner descriptions of
-      Some description -> case mutation-law-member (defining-identity owner) of
-        Some member -> (case mutation-law-syntax description member declarations rows of
-          Some syntax -> case retain-one-mutation-law proof-status classes kinds families env description dictionary (defining-identity owner <> "." <> member) syntax st of
-            (mine, checked) -> case retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest checked of
-              (more, done) -> (mine <> more, done)
-          None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st)
-        None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
-      None -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
-    other -> retain-mutation-laws-with-proof-status proof-status classes kinds families env rows declarations descriptions rest st
--- These are the official declared assumptions of the admitted interfaces,
--- not proof-reference display names. An empty set supplies no body authority.
-mutation-proof-todo-owners: List Decl -> Result String (List String)
-mutation-proof-todo-owners declarations = case declarations of
-  [] -> Ok []
-  (DInterface sp home hash metadata) : rest -> case mutation-proof-todo-rows (field "declared" (field "assumptions" metadata)) of
-    Err message -> Err ("mutation proof provenance for " <> home <> ": " <> message)
-    Ok mine -> case mutation-proof-todo-owners rest of Err message -> Err message; Ok more -> Ok (mine <> more)
-  other : rest -> mutation-proof-todo-owners rest
-mutation-proof-todo-rows: Json -> Result String (List String)
-mutation-proof-todo-rows rows = case rows of
-  JArrEnd -> Ok []
-  JNull -> Ok []
-  JArr (JStr entry) rest -> case mutation-proof-todo-rows rest of
-    Err message -> Err message
-    Ok more -> if string-starts-with "proof-todo " entry then
-      (case string-split-on ": " (string-drop 11 entry) of
-        owner : predicate : tail -> if owner /= "" && predicate /= "" && canonical-identity owner == owner then Ok (owner : more) else Err "malformed canonical proof-todo assumption"
-        other -> Err "malformed official proof-todo assumption")
-      else Ok more
-  other -> Err "declared proof assumptions are not a string array"
-retain-one-mutation-law: Result String (List String) -> List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> CoreClass -> CoreInstance -> String -> LawSyntax -> Store -> (List CheckedMutationLaw, Store)
-retain-one-mutation-law proof-status classes kinds families env description dictionary identity syntax st =
-  let level = st.level in
-  let (subject, requirements, actuals, factory-store) = open-qualified True (dictionary.scheme) (enter-level st) in
-  let parameters = description.params in
-  let types = constructor-result-arguments subject [] in
-  let (header, declared) = make-scheme False classes kinds parameters (law-input-type (dictionary.s) syntax) factory-store in
-  let law-parameters = law-local-quantifiers parameters (scheme-params header) in
-  let substitutions = law-class-arguments parameters types in
-  let specialized = qualified law-parameters (map-requirements (substitute-bound substitutions) (scheme-requirements header)) (substitute-bound substitutions (scheme-body header)) in
-  let (inputs, law-requirements, law-actuals, opened) = open-qualified True specialized declared in
-  let locals = opened-locals law-parameters law-actuals <> law-type-locals parameters types in
-  case bind-requirements (dictionary.s) [Requirement "#self" subject] env opened of
-    (self-env, givens, self-ready) -> case bind-requirements (dictionary.s) law-requirements self-env self-ready of
-      (bound, law-givens, ready) -> case law-operands classes kinds families bound locals inputs syntax ready of
-        (patterns, Some (first, second), checked) ->
-          case resolve-inventory-term False classes (env-inventory env) givens (concrete-law-givens givens first) checked of
-            (left, checked-left) -> case resolve-inventory-term False classes (env-inventory env) givens (concrete-law-givens givens second) checked-left of
-              (right, checked-right) ->
-                let final = finish-numbers checked-right in
-                let done = restore-level level final in
-                let typed = normalize-term-types final in
-                let a = typed left in let b = typed right in
-                let pair = UTuple (UArg (core-type a) (UArg (core-type b) UEnd)) in
-                let ps = normalize-patterns final patterns in
-                let body = CTuple (dictionary.s) pair (CArgument (dictionary.s) a (CArgument (dictionary.s) b (CArgumentsEnd (dictionary.s)))) in
-                let equation = CoreDefinition (dictionary.s) ("#mutation-law." <> dictionary.name <> "." <> identity)
-                      (mono (mutation-law-arrow ps pair)) [] givens [] [CoreClause (dictionary.s) ps body] in
-                if store-error-count done == store-error-count st then ([CheckedMutationLaw identity dictionary equation proof-status], done) else ([], done)
-        (patterns, None, checked) -> ([], restore-level level checked)
-mutation-law-arrow: List CorePattern -> UType -> UType
-mutation-law-arrow patterns result = case patterns of
-  [] -> result
-  (CPVar sp ty id name) : rest -> UFun ty (mutation-law-arrow rest result)
-  other -> UError
 elaboration-all-bindings: Elaboration -> List CheckedBinding
 elaboration-all-bindings e = e.source-bindings
 elaboration-proof-goals: Elaboration -> List ProofGoalSnapshot
@@ -182,6 +105,7 @@ needs-decls ds = case ds of
     DTypeInstance s name args rhs -> True
     DDataFamily s name params -> True
     DDataInstance s name args ctors -> True
+    DExtend s name ctors -> True
     DEffect s name params ops -> True
     DInstance s flag name params head-type members -> True
     DExternal s name category None metadata -> category == "overload" || (category == "builtin-constructor" || category == "builtin-syntax") || (category == "type" && (case field "kind" metadata of JStr variety -> variety == "refinement"; other -> False))
@@ -919,13 +843,60 @@ import-promoted-fns-list: List PromotedFn -> TypeContext -> TypeContext
 import-promoted-fns-list fns kinds = case fns of
   [] -> kinds
   f : rest -> import-promoted-fns-list rest (context-add-promoted-fn f kinds)
+row-string: String -> Json -> Option String
+row-string key row = case field key row of
+  JStr value -> Some value
+  other -> None
+alias-string-list: Json -> List String
+alias-string-list doc =
+  filter-map (\item -> case item of JStr name -> Some name; other -> None) (json-rows doc)
+alias-param-kind: String -> Kind
+alias-param-kind name =
+  from-option (if name == "Nat" then KValue (UCon "Nat" KType) else KType) (atomic-kind name)
+alias-zip-params: List String -> List Kind -> Option (List (String, Kind))
+alias-zip-params names kinds =
+  if list-length names == list-length kinds then Some (zip names kinds) else None
+alias-kind-string: Json -> Kind
+alias-kind-string doc = case doc of
+  JStr name -> from-option KType (atomic-kind name)
+  other -> KType
+alias-family-defined: String -> TypeFamilyRuleSet -> Bool
+alias-family-defined name family = family.identity == name
+import-one-type-alias: Json -> TypeContext -> TypeContext
+import-one-type-alias row kinds = case (row-string "identity" row, row-string "rhs" row) of
+  (Some identity, Some rhs) ->
+    let name = interface-global identity
+        names = alias-string-list (field "params" row)
+        pks = map alias-param-kind (alias-string-list (field "param_kinds" row))
+    in if any (alias-family-defined name) (context-type-families kinds) then kinds else
+      case alias-zip-params names pks of
+        None -> kinds
+        Some var-kinds ->
+          case parse-scheme ("imported type alias " <> name) (string-to-bytes rhs) of
+            Parsed rhs-expr [] ->
+              let (pvars, locals, _) = bind-family-pat-vars names [] var-kinds 0
+                  (rhs-ty, _) = convert False kinds locals rhs-expr (empty-store "imported type alias")
+              in case rhs-ty of
+                UError -> kinds
+                other ->
+                  let rule = TypeFamilyRule pvars (foldr UArg UEnd (map snd locals)) other
+                      fs = TypeFamilyRuleSet name (list-length names) True False [rule]
+                      full-kind = foldr KFun (alias-kind-string (field "kind" row)) pks
+                      with-k = case context-kind name kinds of Some _ -> kinds; None -> context-add-kind name full-kind kinds
+                  in context-set-type-families (upsert-type-family fs (context-type-families with-k)) with-k
+            other -> kinds
+  other -> kinds
+import-type-aliases-json: Json -> TypeContext -> TypeContext
+import-type-aliases-json rows kinds =
+  foldr import-one-type-alias kinds (json-rows rows)
 import-interface-families: Json -> TypeContext -> TypeContext
 import-interface-families exports kinds =
   let k1 = import-type-families-json (field "type_families" exports) kinds
       k2 = import-data-families-json (field "data_families" exports) k1
       k3 = import-promoted-ctors-json (field "promoted_ctors" exports) k2
       k4 = import-data-param-kinds-json (field "data_param_kinds" exports) k3
-  in import-promoted-fns-list (read-promoted-fns-json (field "promoted_fns" exports)) k4
+      k5 = import-type-aliases-json (field "type_aliases" exports) k4
+  in import-promoted-fns-list (read-promoted-fns-json (field "promoted_fns" exports)) k5
 collect-kinds: List Decl -> TypeContext -> Store -> (TypeContext, Store)
 collect-kinds ds kinds st = collect-kinds-with ds ds kinds st
 collect-kinds-with: List Decl -> List Decl -> TypeContext -> Store -> (TypeContext, Store)
@@ -1008,6 +979,8 @@ collect-kinds-in contracts ds kinds st = case ds of
           (qs, sq) -> case context-kind name kinds of
             Some old -> collect-kinds-in contracts rest kinds sq
             None -> collect-kinds-in contracts rest (context-add-kind name (kind-arrow qs) kinds) sq
+      else if category == "type" && is-some (row-string "rhs" metadata) then
+        collect-kinds-in contracts rest (import-one-type-alias metadata kinds) st
       else if category == "type" then
         case field "kind" metadata of
           JStr variety ->
@@ -1279,7 +1252,7 @@ kernel-canonical-arguments args = case args of TArg sp ty rest -> TArg sp (kerne
 array-quantifiers-match: List Quant -> List Quant -> Bool
 array-quantifiers-match actual expected = case (actual, expected) of
   ([], []) -> True
-  (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion) && array-quantifiers-match rest more
+  (a : rest, b : more) -> a.id == b.id && kind-equal (a.kind) (b.kind) && (kind-equal (a.kind) KType || kind-equal (a.kind) KRegion || kind-equal (a.kind) KRow) && array-quantifiers-match rest more
   other -> False
 data-names: List Decl -> List String
 data-names ds = filter-map (\d -> case d of
@@ -1332,24 +1305,6 @@ bind-requirements sp requirements env st = case requirements of
       let ty = requirement.ty in
       case bind-requirements sp rest ((MkGivenBinding (requirement.name) ty symbol) : env) fresh of
         (bound, more, done) -> (bound, (CoreGiven sp symbol ty) : more, done)
-#[diverges]
-law-operands: List (String, Kind) -> TypeContext -> ConstructorFamilies -> List CheckedBinding -> List (String, UType) -> UType -> LawSyntax -> Store -> (List CorePattern, Option (CoreTerm, CoreTerm), Store)
-law-operands classes kinds families env locals inputs syntax st = case syntax of
-  LawForall parameters body -> law-operands classes kinds families env locals inputs body st
-  -- Requirements were opened and their actual named dictionaries bound
-  -- by the caller before the value telescope is elaborated.
-  LawUsing bounds body -> law-operands classes kinds families env locals inputs body st
-  LawArrow domain body ->
-    let pattern = case domain of TBound sp name ty tail -> PVar sp name; other -> PWild (type-expr-span domain) in
-    (case bind-arrow-pattern classes kinds families env locals pattern inputs st of
-      (bound, checked, effects, result, ready) -> case law-operands classes kinds families bound locals result body ready of
-        (patterns, operands, final) -> (checked : patterns, operands, final))
-  LawEquation left right -> case infer classes kinds families env locals left st of
-    (first, checked) -> case check-required classes kinds families env locals right (normalize checked (core-type first)) checked of
-      (second, done) -> ([], Some (first, second), include-effects (expr-span right) (core-effects second) (URow UEnd)
-        (include-effects (expr-span left) (core-effects first) (URow UEnd) done))
-  LawProposition ty -> ([], None, add-error (type-expr-span ty) "class law proposition form needs checked elaboration" st)
-
 -- A law justifies this unit only when its checked equation starts with the
 -- unit applied to every named binder, in order. The ordinary law pass checks
 -- both operands and their effects in the complete declaration environment.

@@ -278,17 +278,11 @@ fn split_private_progress_preserves_width_sentinel_and_guard_invariants() {
 /// Every declaration, including private cursor and state operations, has owned canonical documentation.
 #[test]
 fn split_declarations_have_canonical_owned_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        SPLIT,
-        Some("Data.Bytes.Split"),
-        "Data.Bytes.Split",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(SPLIT, Some("Data.Bytes.Split"), "Data.Bytes.Split")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     assert!(declarations.len() >= 40);
     for declaration in declarations {
         let doc = declaration

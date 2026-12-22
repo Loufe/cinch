@@ -394,7 +394,7 @@ mod tests {
     }
 
     fn app(name: &str, args: Vec<Core>) -> Core {
-        Core::App(Box::new(Core::Global(GlobalId(name.into()), Vec::new())), args)
+        Core::App(Box::new(Core::Global(GlobalId::from_interned(name.into()), Vec::new())), args)
     }
 
     /// The order of a run's count operations, as `(dup|drop, local)`.

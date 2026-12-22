@@ -882,7 +882,7 @@ impl CheckedSourceProgram {
                 Projection::Equation(map) if map.runtime_arity() != definition.arity() =>
                     return Err("source parameter mapping no longer matches the native ABI".into()),
                 Projection::Primitive(parameters) => {
-                    let plan = program.prims.iter().find(|plan| plan.unit == identity.0)
+                    let plan = program.prims.iter().find(|plan| plan.unit == identity.symbol())
                         .ok_or("captured primitive has no selected payload")?;
                     if !definition.meta.prim_body || parameters.len() != definition.arity()
                         || plan.arity != parameters.len() || plan.args.len() != parameters.len() {
@@ -1020,7 +1020,7 @@ impl<'a> CheckedCoreAssertionContext<'a> {
     }
 
     fn missing_source_definition(&self, identity: &GlobalId) -> String {
-        let declaration = identity.0.rsplit_once('.').and_then(|(module, name)|
+        let declaration = identity.parts().and_then(|(module, name)|
             self.source.declarations.declarations()
                 .find(|value| value.module() == module && value.name() == name));
         let category = declaration.map(|value| {
@@ -1030,7 +1030,7 @@ impl<'a> CheckedCoreAssertionContext<'a> {
             else if value.is_constructor() { "Ctor" }
             else { "other actual checked value" }
         }).unwrap_or("no actual checked value declaration");
-        format!("definition has no captured checked source (definition identity={}; declaration={category})", identity.0)
+        format!("definition has no captured checked source (definition identity={}; declaration={category})", identity.symbol())
     }
 
     /// The original type of this exact lowered local. Lowering's own inverse
@@ -1185,7 +1185,7 @@ impl<'a> CheckedCoreAssertionContext<'a> {
     /// Consumers may resolve a metavariable through the same borrowed unifier.
     /// Unmapped dictionary prefixes and later closure stages fail closed.
     pub fn parameter_type(&self, identity: &GlobalId, slot: usize) -> Result<&'a Ty, String> {
-        let source = self.source.functions.get(identity).ok_or_else(|| format!("definition `{}` has no captured checked source", identity.0))?;
+        let source = self.source.functions.get(identity).ok_or_else(|| format!("definition `{}` has no captured checked source", identity.symbol()))?;
         match &source.projection {
             Projection::Equation(map) => {
                 let (_, parameter) = map.runtime(slot).ok_or("ABI slot has no source value parameter")?;
@@ -1208,7 +1208,7 @@ mod tests {
 
     fn definition(arity: usize) -> FnDef {
         FnDef {
-            id: GlobalId("Main.f".into()), params: vec!["Bytes".into(); arity],
+            id: GlobalId::new("Main.f"), params: vec!["Bytes".into(); arity],
             body: Core::Int(0), prim: None, ctor: None,
             hints: FnHints::default(), meta: FnMeta::default(),
             repr: UnitRepr { params: vec![Class::Obj; arity], ..Default::default() },
@@ -1282,7 +1282,7 @@ mod tests {
     fn actual_checked_source_retains_exact_carriers_without_rechecking() {
         let checked = checked_source(crate::cinch_corpus::source("src_source_carriers", "actual_checked_source_retains_exact_carriers_without_rechecking"));
         let context = checked.context();
-        let identity = GlobalId("Main.pick".into());
+        let identity = GlobalId::new("Main.pick");
         assert_eq!(context.unifier().zonk(context.parameter_type(&identity,0).unwrap()),
             Ty::Prim(crate::types::Scalar::I64));
         assert_eq!(context.unifier().zonk(context.parameter_type(&identity,1).unwrap()),
@@ -1302,7 +1302,7 @@ mod tests {
     fn actual_boxed_nominal_input_is_not_authenticated_as_bytes() {
         let checked = checked_source(crate::cinch_corpus::source("src_source_carriers", "actual_boxed_nominal_input_is_not_authenticated_as_bytes"));
         let context = checked.context();
-        let identity = GlobalId("Main.keep".into());
+        let identity = GlobalId::new("Main.keep");
         assert_ne!(context.unifier().zonk(context.parameter_type(&identity,0).unwrap()),Ty::Bytes);
         assert_eq!(context.definition(&identity).unwrap().repr.params[0],Class::Obj);
         assert_ne!(context.unifier().zonk(context.return_type(&identity).unwrap()),Ty::Bytes);
@@ -1312,7 +1312,7 @@ mod tests {
     fn actual_erased_stage_returns_the_source_closure_not_last_result() {
         let checked = checked_source(crate::cinch_corpus::source("src_source_carriers", "actual_erased_stage_returns_the_source_closure_not_last_result"));
         let context = checked.context();
-        let identity = GlobalId("Main.mixed".into());
+        let identity = GlobalId::new("Main.mixed");
         assert!(matches!(context.return_type(&identity).unwrap(),Ty::Fun(..) | Ty::Pi { .. }));
         assert_eq!(context.definition(&identity).unwrap().arity(),1);
         assert_eq!(context.definition(&identity).unwrap().repr.result,Some(Class::Obj));
@@ -1326,13 +1326,13 @@ mod tests {
         let datatype = context.datatype("Main.ActualPair").unwrap();
         assert_eq!(datatype.identity(), "Main.ActualPair");
         assert_eq!(datatype.record_fields().unwrap(), &["first", "second"]);
-        let constructor = context.constructor(&GlobalId("Main.ActualPair".into())).unwrap();
+        let constructor = context.constructor(&GlobalId::new("Main.ActualPair")).unwrap();
         assert_eq!(constructor.runtime_field_type(0).unwrap(), &Ty::Prim(crate::types::Scalar::U32));
         assert_eq!(constructor.runtime_field_type(1).unwrap(), &Ty::Prim(crate::types::Scalar::U8));
         assert!(constructor.runtime_field_type(2).is_err());
-        assert!(context.constructor(&GlobalId("Main.keep".into())).is_err());
+        assert!(context.constructor(&GlobalId::new("Main.keep")).is_err());
         assert!(context.datatype("Main.keep").is_err());
-        let actual = checked.program().fns.iter().find(|f| f.id == GlobalId("Main.ActualPair".into())).unwrap();
+        let actual = checked.program().fns.iter().find(|f| f.id == GlobalId::new("Main.ActualPair")).unwrap();
         assert!(std::ptr::eq(actual, constructor.definition()));
     }
 
@@ -1342,7 +1342,7 @@ mod tests {
         let renumbered = [(parameters[0], LocalId(0)), (parameters[1], LocalId(1))]
             .into_iter().collect();
         let owner = SourceCapture::equation(("Main".into(), "f".into()), Vec::new(), Vec::new(), 0);
-        let capture = owner.lifted(&GlobalId("Main.f".into()), &parameters, 1);
+        let capture = owner.lifted(&GlobalId::new("Main.f"), &parameters, 1);
         capture.lower(&definition(2), &parameters, &renumbered,
             [(LocalId(0), parameters[0]), (LocalId(1), parameters[1])].into_iter().collect(),
             &["a".into()]).unwrap();
@@ -1368,7 +1368,7 @@ mod tests {
     fn actual_lifted_callback_borrows_bool_u8_captures_and_shadowed_binders() {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_lifted_callback_borrows_bool_u8_captures_and_shadowed_binders"));
-        let owner = GlobalId("Main.pick".into());
+        let owner = GlobalId::new("Main.pick");
         let (lifted, originals, expected) = {
             let context = checked.context();
             let unit = context.program().fns.iter().find(|unit|
@@ -1418,9 +1418,9 @@ mod tests {
     fn actual_effect_specialization_moves_one_scoped_type_map_per_instantiation() {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_effect_specialization_moves_one_scoped_type_map_per_instantiation"));
-        let owner = GlobalId("Main.generic".into());
+        let owner = GlobalId::new("Main.generic");
         let context = checked.context();
-        let later_original = context.source_parameter(&GlobalId("Main.as-byte".into()), 0)
+        let later_original = context.source_parameter(&GlobalId::new("Main.as-byte"), 0)
             .unwrap().unwrap().0;
         assert!(checked.locals.contains_key(&later_original));
         let mut roots = Vec::new();
@@ -1452,8 +1452,8 @@ mod tests {
             }
         }
         assert_eq!(roots.len(), 2, "actual Main source captures: {:?}",
-            checked.functions.iter().filter(|(identity, _)| identity.0.starts_with("Main."))
-                .map(|(identity, source)| (&identity.0, &source.owner, source.capture_prefix,
+            checked.functions.iter().filter(|(identity, _)| identity.as_str().starts_with("Main."))
+                .map(|(identity, source)| (identity, &source.owner, source.capture_prefix,
                     matches!(source.scoped_locals, SourceLocalTypes::Instantiated(_))))
                 .collect::<Vec<_>>());
         assert_eq!(callbacks.len(), 2);
@@ -1483,7 +1483,7 @@ mod tests {
             let mut spawn_count = 0;
             let mut join_count = 0;
             for definition in context.program().fns.iter().filter(|definition|
-                context.declaration_owner(&definition.id).ok() == Some(&GlobalId("Main.work".into()))) {
+                context.declaration_owner(&definition.id).ok() == Some(&GlobalId::new("Main.work"))) {
                 if let Ok(ty) = context.checked_closure_type(&definition.id) {
                     let original = checked.functions[&definition.id].closure_original.unwrap();
                     assert!(std::ptr::eq(ty, &checked.locals[&original]));
@@ -1527,7 +1527,7 @@ mod tests {
             }
             assert_eq!((scope_count, spawn_count, join_count), (1, 2, 1));
             assert_eq!(closures.len(), 3);
-            assert!(context.checked_closure_type(&GlobalId("Main.work".into())).is_err());
+            assert!(context.checked_closure_type(&GlobalId::new("Main.work")).is_err());
         }
         let (_actual, header) = checked.into_production_parts();
         for (unit, result, parameters, return_ty) in calls {
@@ -1556,7 +1556,7 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_generic_copy_requires_complete_builtin_parameter_edges"));
         let context = checked.context();
-        let owner = GlobalId("Main.work".into());
+        let owner = GlobalId::new("Main.work");
         let original_flag = context.source_parameter(&owner, 0).unwrap().unwrap().0;
         let mut unchanged_free_captures = 0;
         let mut argument_origins = std::collections::HashSet::new();
@@ -1607,14 +1607,14 @@ mod tests {
         let mut checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_calls_keep_distinct_same_representation_instantiations"));
         let context = checked.context();
-        let unit = GlobalId("Main.run".into());
+        let unit = GlobalId::new("Main.run");
         let mut results = Vec::new();
         let mut site = None;
         for lowered in context.local_origins(&unit).unwrap().keys() {
             let Ok(call) = context.checked_ordinary_call(&unit, *lowered) else { continue };
-            assert!(matches!(call.target(), OrdinaryCallTarget::Global(id) if id.0 == "Main.keep"));
-            call.require_callee(&GlobalId("Main.keep".into())).unwrap();
-            assert!(call.require_callee(&GlobalId("Main.other".into())).is_err());
+            assert!(matches!(call.target(), OrdinaryCallTarget::Global(id) if id.symbol() == "Main.keep"));
+            call.require_callee(&GlobalId::new("Main.keep")).unwrap();
+            assert!(call.require_callee(&GlobalId::new("Main.other")).is_err());
             site = Some((*lowered, call.original_callee()));
             assert_eq!(call.runtime_arity(), 1);
             assert_eq!(call.implicit_prefix(), 0);
@@ -1634,7 +1634,7 @@ mod tests {
         assert!(results.contains(&Ty::Nat));
         assert!(results.contains(&Ty::Int));
         assert_eq!(context.definition(&unit).unwrap().repr.params, [Class::TObj, Class::TObj]);
-        assert!(context.checked_ordinary_call(&GlobalId("Main.other".into()), LocalId(0)).is_err());
+        assert!(context.checked_ordinary_call(&GlobalId::new("Main.other"), LocalId(0)).is_err());
         assert!(context.checked_ordinary_call(&unit, LocalId(usize::MAX)).is_err());
         let original = SourcePrimitiveCall::ordinary(LocalId(10),
             OrdinaryCallTarget::SelectedMethod { dictionary: LocalId(11), slot: 1 },
@@ -1660,7 +1660,7 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_selected_methods_retain_dictionary_and_slot"));
         let context = checked.context();
-        let unit = GlobalId("Main.run".into());
+        let unit = GlobalId::new("Main.run");
         let calls: Vec<_> = context.local_origins(&unit).unwrap().keys().filter_map(|lowered|
             context.checked_ordinary_call(&unit, *lowered).ok()).collect();
         assert_eq!(calls.len(), 1);
@@ -1669,7 +1669,7 @@ mod tests {
         let selected = call.selected_method().expect("real selected dictionary method");
         assert!(call.selected_dictionary().is_some());
         call.require_callee(selected).unwrap();
-        assert!(call.require_callee(&GlobalId("Main.run".into())).is_err());
+        assert!(call.require_callee(&GlobalId::new("Main.run")).is_err());
         assert_eq!(context.unifier().zonk(call.parameter_type(0).unwrap()), Ty::Nat);
         assert_eq!(context.unifier().zonk(call.return_type().unwrap()), Ty::Nat);
         assert!(context.checked_primitive_call(&unit,
@@ -1682,13 +1682,13 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_generic_copies_retain_their_own_instantiated_gamma"));
         let context = checked.context();
-        let owner = GlobalId("Main.run".into());
+        let owner = GlobalId::new("Main.run");
         let mut actuals = Vec::new();
         for definition in context.program().fns.iter().filter(|definition|
             context.declaration_owner(&definition.id).ok() == Some(&owner)) {
             for result in context.local_origins(&definition.id).unwrap().keys() {
                 let Ok(call) = context.checked_ordinary_call(&definition.id, *result) else { continue };
-                if call.require_callee(&GlobalId("Main.keep".into())).is_err() { continue; }
+                if call.require_callee(&GlobalId::new("Main.keep")).is_err() { continue; }
                 let parameter = context.unifier().zonk(call.parameter_type(0).unwrap());
                 assert_eq!(parameter, context.unifier().zonk(call.return_type().unwrap()));
                 actuals.push((call.original_callee(), parameter));
@@ -1705,7 +1705,7 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_do_bind_transports_the_successfully_checked_task_type"));
         let context = checked.context();
-        let owner = GlobalId("Main.work".into());
+        let owner = GlobalId::new("Main.work");
         let mut transports = 0;
         let mut header_sites = Vec::new();
         for definition in context.program().fns.iter().filter(|definition|
@@ -1750,7 +1750,7 @@ mod tests {
             assert_eq!(header.functions[&continuation].closure_original, Some(creator));
             assert!(header.unifier().conv_eq(call.parameter_type(1).unwrap(),
                 header.checked_closure_type(&continuation).unwrap()));
-            assert!(call.require_callee(&GlobalId("Main.work".into())).is_err());
+            assert!(call.require_callee(&GlobalId::new("Main.work")).is_err());
         }
     }
 
@@ -1759,12 +1759,12 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_using_arguments_keep_the_real_runtime_prefix_and_gamma"));
         let context = checked.context();
-        let unit = GlobalId("Main.run".into());
+        let unit = GlobalId::new("Main.run");
         let calls: Vec<_> = context.local_origins(&unit).unwrap().keys().filter_map(|result|
             context.checked_ordinary_call(&unit, *result).ok()).collect();
         assert_eq!(calls.len(), 1);
         let call = &calls[0];
-        call.require_callee(&GlobalId("Main.keep".into())).unwrap();
+        call.require_callee(&GlobalId::new("Main.keep")).unwrap();
         assert_eq!(call.runtime_arity(), 2);
         assert_eq!(call.implicit_prefix(), 1);
         assert!(matches!(&context.unifier().zonk(call.parameter_type(0).unwrap()),
@@ -1779,7 +1779,7 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_io_and_cancel_calls_retain_registered_builtin_occurrences"));
         let context = checked.context();
-        let owner = GlobalId("Main.work".into());
+        let owner = GlobalId::new("Main.work");
         let mut counts = [0; 2];
         let mut sites = Vec::new();
         for definition in context.program().fns.iter().filter(|definition|
@@ -1820,12 +1820,12 @@ mod tests {
         let checked = checked_source(
             crate::cinch_corpus::source("src_source_carriers", "actual_ordinary_partial_arguments_preserve_real_var_aliases_and_typed_gamma"));
         let context = checked.context();
-        let unit = GlobalId("Main.claim".into());
+        let unit = GlobalId::new("Main.claim");
         let first = context.source_parameter(&unit, 0).unwrap().unwrap().0;
         let other = context.source_parameter(&unit, 1).unwrap().unwrap().0;
         let (result, argument) = context.local_origins(&unit).unwrap().keys().find_map(|result| {
             let call = context.checked_ordinary_call(&unit, *result).ok()?;
-            call.require_callee(&GlobalId("Main.choose".into())).ok()?;
+            call.require_callee(&GlobalId::new("Main.choose")).ok()?;
             assert_ne!(call.original_arguments()[0], first);
             assert_eq!(call.canonical_argument_origin(0).unwrap(), first);
             assert_ne!(call.canonical_argument_origin(0).unwrap(), other);

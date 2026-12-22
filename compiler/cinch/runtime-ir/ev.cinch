@@ -1,3 +1,5 @@
+import cinch/nominal (GlobalSymbol)
+import cinch/runtime-ir/resume (prepare-resumptions)
 import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CDecision, CDischarge, CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerEnd, CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith, CoreEvidence, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type, handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-parts, map-recursive-functions)
@@ -5,10 +7,10 @@ import cinch/core/ops (CoreClause, CoreDefinition, handler-strip-evidence)
 import cinch/core/grind/simplex (erased-pattern)
 import cinch/foreign
 import cinch/source-emission
-import cinch/runtime-abi (runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc)
+import cinch/runtime-artifact (runtime-header-format, runtime-header-frame-rc, runtime-header-frame-released-rc)
 import cinch/index
 import cinch/instance
-import cinch/type/syntax (KEffect, KFun, KType, UApp, UCon, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow)
+import cinch/type/syntax (KEffect, KFun, KType, UApp, UCon, UError, UFun, UFunEff, UPi, UProofFun, UType, UUsageArrow)
 import cinch/type (Scheme, scheme-body, scheme-params, scheme-requirements)
 import cinch/report
 import algebra/semigroup
@@ -20,19 +22,19 @@ import cinch/borrow (any-borrowed)
 import cinch/ownership (term-uses-id, frame-let-mode, term-is-unique-alloc)
 import cinch/document
 import data/hash-map (hash-map-lookup)
-import cinch/runtime-ir/plan (RuntimeContext, Writer, arguments, arity, call, cat, constructor, data-declaration, definition-parameters, definition-uses-ev, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, worker-definition, worker-linkage, worker-open, writer-program)
+import cinch/runtime-ir/plan (RuntimeContext, Writer, arguments, arity, call, cat, constructor, data-declaration, definition-parameters, entry, ev-in-ev-function, fresh, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-null, named, program-borrow-modes, program-returns-unique, proof-stage-arities, row-can-yield, runtime-parameters, source-scheme-classes, specialized-name, symbol, term-can-yield, term-uses-ev, value-llvm, value-llvms, wide-type, with-representations, word-class, WorkerBinding, worker-binding, worker-definition, worker-linkage, worker-open, writer-program)
 import cinch/runtime-ir/llvm (all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context, constructor-tag, count-op, data-descriptor, description-escaped, description-field, final-result, load-word, payload-words, request-data, request-shape-for, runtime-source-closure, shape-description, store-fields, store-typed, typed-words, unsupported, val-code, wide-code)
 import cinch/runtime-ir/ownership (alloc-last-type, alloc-unbox-handle, apply-one, arena-err-helper, arena-helper-symbol, arena-ok-helper, bool-at-slot, case-scrutinee-only, count-line, deferred-value, emit-bubble-walk, emit-yield-guard, ev-label-hash, field-words, in-loop-locals, program-imported-borrows, reader-run-action, reader-unbox, request-layout, runtime-source-let, single-direct-move-slot, term-fields, term-has-val-auto-mut, term-types, typed-arguments, typed-call, typed-values, unwrap-let-var)
-import cinch/runtime-ir/array (capture-pairs, capture-types, capture-values, definition-has-poly-ev, ev-apply-words, ev-unpack-args, pattern-types, program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info)
+import cinch/runtime-ir/array (capture-pairs, capture-types, capture-values, ev-apply-words, ev-unpack-args, pattern-types, program-consumed-params, rec-needs-closure, take-types, value-param-llvms, value-sret-info)
 import cinch/runtime-ir/foreign (drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape, lambda-parameters, program-frame-borrows, subst-given-ev, subst-given-evs)
-import cinch/runtime-ir/alloc (ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand, store-typed-slots)
+import cinch/runtime-ir/alloc (ExprHooks, allocate-typed, captures-from-patterns, closure, closure-with, concrete-ctor-descriptor, demand-worker, fresh-scoped, materialize-value-ptr, request-demand, store-typed-slots, trace-site)
 
-export arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
+export ev-let-yielding, arena-helper-worker, emit-let, ev-catch-dispatch-worker, ev-dispatch-worker, ev-external-allocator, ev-external-arena-abort, ev-external-arena-run, ev-external-catch, ev-external-reader, ev-external-run-mut, ev-external-try-throw, ev-handle, ev-perform, eval-let-body, handler-fields, subst-given-term, try-sink-partial-escape
 
 #[diverges]
 subst-given-term: String -> CoreEvidence -> CoreTerm -> CoreTerm -> CoreTerm
 subst-given-term sym replacement fallback term = case term of
-  CUse sp ty name role actuals -> if role == "dictionary" && name == sym then fallback else term
+  CUse sp ty (GlobalSymbol name) role actuals -> if role == "dictionary" && name == sym then fallback else term
   CQualifiedUse sp ty name role actuals evs -> CQualifiedUse sp ty name role actuals (subst-given-evs sym replacement evs)
   CMethod sp ty name owner slot actuals evs -> CMethod sp ty name owner slot actuals (subst-given-evs sym replacement evs)
   CApply sp ty f x -> CApply sp ty (subst-given-term sym replacement fallback f) (subst-given-term sym replacement fallback x)
@@ -115,11 +117,11 @@ try-frame-partial-closure: ExprHooks -> List CoreDefinition -> List Local -> Wri
 try-frame-partial-closure hooks definitions locals w sp id ty rhs body mode =
   let inner = unwrap-rhs-casts rhs in
   case head inner of
-    CUse _ _ name "value" actuals ->
-      (case worker-definition name w of
-        Some d ->
+    CUse _ _ (GlobalSymbol name) "value" actuals ->
+      (case worker-binding name w of
+        Some (WorkerBinding d uses-ev _) ->
           let has-givens = (case scheme-requirements (d.scheme) of [] -> False; other -> True) in
-          if has-givens || definition-has-poly-ev d || definition-uses-ev d || wide-type (w.context) (final-result (scheme-body (d.scheme))) then None
+          if has-givens || uses-ev || wide-type (w.context) (final-result (scheme-body (d.scheme))) then None
           else
             let params = definition-parameters d
                 count = list-length params
@@ -147,13 +149,21 @@ try-frame-partial-closure hooks definitions locals w sp id ty rhs body mode =
                 other -> None
         None -> None)
     other -> None
+-- Both partial applications and literal lambdas must keep the allocating
+-- activation alive through release. hook-expr returns here for cleanup
+-- (never the tail-jump emitter), hence False for the initial tail flag.
+-- A continuation can return here *before* its last use of the binding.
+activation-mode: Writer -> Nat -> CoreTerm -> Nat
+activation-mode w id body =
+  let info = writer-program w in
+  if not (info.reclaim) || term-uses-ev body || term-can-yield body then 0
+  else frame-let-mode id body (program-frame-borrows info) (program-consumed-params info) (program-imported-borrows info) False
+
 try-frame-let: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> Option (Writer, String)
 try-frame-let hooks definitions locals w sp id ty rhs body =
-  if not ((writer-program w).reclaim) || term-uses-ev body then None
-  else case word-class (w.context) ty of
+  case word-class (w.context) ty of
     Some 1 ->
-      let info = writer-program w
-          mode = frame-let-mode id body (program-frame-borrows info) (program-consumed-params info) (program-imported-borrows info) False
+      let mode = activation-mode w id body
       in if mode == 0 then None
       else (case frame-rhs-shape w rhs of
         None -> (try-frame-partial-closure hooks) definitions locals w sp id ty rhs body mode
@@ -207,7 +217,7 @@ try-move-into-alloc hooks definitions locals w id ty value body =
           None -> None)
       None -> None)
     other -> case head body of
-      CUse at cty cname role actuals | (role == "constructor") ->
+      CUse at cty (GlobalSymbol cname) role actuals | (role == "constructor") ->
         let args = arguments body [] in
         (case single-direct-move-slot id args 0 of
           None -> None
@@ -248,7 +258,7 @@ try-move-into-call: ExprHooks -> List CoreDefinition -> List Local -> Writer -> 
 try-move-into-call hooks definitions locals w id ty value body =
   if not (value-llvm (w.context) ty == "i64") then None
   else case head body of
-    CUse at cty cname role actuals | role /= "constructor" ->
+    CUse at cty (GlobalSymbol cname) role actuals | role /= "constructor" ->
       let args = arguments body [] in
       (case single-direct-move-slot id args 0 of
         None -> None
@@ -294,6 +304,12 @@ eval-let-body-live-inner hooks definitions locals w id ty value is-uniq body =
 try-sink-partial-escape: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> String -> Scheme -> CoreTerm -> CoreTerm -> Option (Writer, String)
 try-sink-partial-escape hooks definitions locals w sp id name sc rhs body =
   case (scheme-params sc, scheme-requirements sc, deferred-value (writer-program w) rhs, body) of
+    -- An immediately scrutinized binding is not an escape. Lower the
+    -- producer with the ordinary case path so both local and imported
+    -- result workers retain their specialized representation.
+    ([], [], _, CCase at ty (CLocal _ _ key _ []) alternatives)
+      | key == id && not (term-uses-id id alternatives) && not (term-can-yield rhs) ->
+      Some (hooks.hook-expr definitions locals w (CCase at ty rhs alternatives))
     ([], [], Some plan, CIf isp ity cond yes no) | not (term-uses-id id cond) && not (term-can-yield rhs) ->
       let in-yes = term-uses-id id yes in
       let in-no = term-uses-id id no in
@@ -337,15 +353,13 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
               else
                 (case capture-values saved planned of
                   (captured, cap-vals) ->
-                    let mode = (if not ((writer-program captured).reclaim) || in-loop-locals locals || not (all (\x -> case x of
+                    let mode = (if in-loop-locals locals || not (all (\x -> case x of
                           Local _ _ _ -> True
                           Borrowed _ _ _ -> True
                           GivenLocal _ _ _ -> True
                           SelfValue _ _ _ _ -> True
                           other -> False) saved) then 0
-                          else (
-                            let pinfo = writer-program captured in
-                            frame-let-mode id body (program-frame-borrows pinfo) (program-consumed-params pinfo) (program-imported-borrows pinfo) False)) in
+                          else activation-mode captured id body) in
                     let frame-res =
                           if mode == 0 then None
                           else (alloc-frame-closure hooks) definitions locals captured lsp id ty name classes ret-class cap-tys cap-vals mode [kw] body in
@@ -356,10 +370,23 @@ try-let-lambda hooks definitions locals w sp id ty rhs body = case rhs of
                           (ready, clo-word) -> case hooks.hook-expr definitions (kw : (Local id ty clo-word) : locals) ready body of
                             (done, result) -> Some (count-op False ty clo-word done, result))))))
   other -> None
+-- A literal handler creates its own prompt. Even a captured continuation
+-- inside it cannot suspend the enclosing strict binding when neither
+-- unhandled body effects nor handler clauses can yield to the caller.
+-- Still emit the handler in place, including its own yield checks.
+contained-handler: CoreTerm -> Bool
+contained-handler term = case term of
+  CHandle _ _ _ residual _ (CHandler _ ty _ _) -> case (residual, handler-parts ty) of
+    (UError, _) -> False
+    (_, Some (_, _, _, UError)) -> False
+    (_, Some (_, _, _, row)) -> not (row-can-yield residual || row-can-yield row)
+    _ -> False
+  _ -> False
+
 emit-let: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 emit-let hooks definitions locals w sp id ty rhs body =
-  if ev-in-ev-function locals && term-can-yield rhs then
-    (ev-let-yielding hooks) definitions locals w sp id ty rhs body
+  if ev-in-ev-function locals && term-can-yield rhs && not (contained-handler rhs) then
+    (ev-let-yielding False hooks) definitions locals w sp id ty rhs body
   else if not (term-uses-id id body) then
     (case hooks.hook-expr definitions locals w rhs of
       (bound, value) -> hooks.hook-expr definitions locals (count-op False ty value bound) body)
@@ -395,8 +422,12 @@ ev-clause-arg-types closure = case closure of
     UUsageArrow u arrow -> ev-clause-arg-types (CLambda sp arrow pat body)
     other -> []
   other -> []
-ev-let-yielding: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
-ev-let-yielding hooks definitions locals w sp id rhs-ty rhs body = case body of
+-- For a tail edge the caller emits the normal successor in the current
+-- loop. Capture still installs the original continuation, with its own
+-- references. The fast edge transfers just the owned RHS to the caller.
+ev-let-yielding: Bool -> ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> Nat -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
+ev-let-yielding inline-fast hooks definitions locals w sp id rhs-ty rhs body = case body of
+  _ | inline-fast && contained-handler rhs -> hooks.hook-expr definitions locals w rhs
   CLocal _ _ key _ [] | key == id -> hooks.hook-expr definitions locals w rhs
   other ->
     let out-ty = core-type body in
@@ -435,7 +466,7 @@ ev-let-yielding hooks definitions locals w sp id rhs-ty rhs body = case body of
                       let w18 = line-label (emit-bubble-walk locals w17) fast-l in
                       let (w19, loaded-val) = fresh w18 "%evlv" in
                       let w20 = insn6 w19 "  " loaded-val " = load " rhs-llvm ", ptr " val-slot in
-                      case capture-values saved w20 of
+                      if inline-fast then (w20, loaded-val) else case capture-values saved w20 of
                         (w21, fcap-vals) ->
                           let call-args = typed-values (value-param-llvms (w21.context) (cap-tys <> [rhs-ty])) (fcap-vals <> [loaded-val]) in
                           case value-sret-info (w21.context) out-ty of
@@ -470,7 +501,7 @@ ev-perform hooks definitions locals w sp name fn-ty args =
               (w11, packed-ab) ->
                 let (w12, marker-ab) = fresh w11 "%evma" in
                 let w13 = (insn-parts (insn5 w12 "  " marker-ab " = call i64 @cinch_ev_entry_marker(ptr " entry ")") ["  call i64 @cinch_ev_abort(i64 ", marker-ab, ", i64 ", slot-str, ", i64 ", packed-ab, ")"])
-                    w14 = line-label (emit-bubble-walk locals w13) cap-lbl
+                    w14 = line-label (emit-bubble-walk locals (trace-site sp w13)) cap-lbl
                 in case ev-pack-args w14 sp arg-tys vals of
                   (w15, packed-cap) ->
                     let (w16, marker-cap) = fresh w15 "%evmc" in
@@ -551,19 +582,54 @@ ev-handle-emit-uncaught locals w sp out-ty hash-str vtable abort-mask capture-ma
       let w7 = insn3 w6 "  " id-clo " = call i64 @cinch_ev_id_closure()"
           w8 = insn-parts w7 ["  call i64 @cinch_ev_yield_rehandle(i64 ", hash-str, ", i64 ", vtable, ", i64 ", id-clo, ", i64 0, i64 0)"]
       in emit-bubble-walk locals (count-line False vtable (count-line False id-clo w8))
+-- Only after the marker matched do this handler's masks describe the yield.
+-- An abort dispatch supplies the runtime identity, a capture takes ownership
+-- of the pending suffix. Unknown outer markers still go through rehandle.
+abort-reply: Writer -> (Writer, String)
+abort-reply w =
+  let (next, id-clo) = fresh w "%evid"
+  in (insn3 next "  " id-clo " = call i64 @cinch_ev_id_closure()", id-clo)
+
+capture-reply: Span -> String -> Nat -> String -> String -> Nat -> Nat -> Writer -> (Writer, String)
+capture-reply sp dname out-class hash-str vtable abort-mask capture-mask w =
+  let vtable-ty = UFun (UCon "Unit" KType) (UCon "Unit" KType)
+      (w1, dclo) = closure-with sp dname [1, 0, 1] out-class [vtable-ty] [vtable] (count-line True vtable w)
+      (w2, k) = fresh w1 "%evkc"
+      w3 = insn-parts w2 ["  ", k, " = call i64 @cinch_ev_take_yield_cont(i64 ", hash-str, ", i64 ", vtable, ", i64 ", dclo,
+        ", i64 ", nat-to-string abort-mask, ", i64 ", nat-to-string capture-mask, ")"]
+  in (count-line False dclo w3, k)
+
+caught-reply: Span -> String -> Nat -> String -> String -> Nat -> Nat -> String -> Writer -> (Writer, String)
+caught-reply sp dname out-class hash-str vtable abort-mask capture-mask yflag w =
+  if capture-mask == 0 then abort-reply w
+  else if abort-mask == 0 then capture-reply sp dname out-class hash-str vtable abort-mask capture-mask w
+  else
+    let (w1, is-cap) = fresh w "%evcc"
+        (w2, cap) = fresh w1 "evhcap"
+        (w3, ab) = fresh w2 "evhab"
+        (w4, join) = fresh w3 "evhjn"
+        (w5, slot) = fresh w4 "%evks"
+        w6 = insn5 (insn3 w5 "  " slot " = alloca i64") "  " is-cap " = icmp eq i64 " yflag ", 2"
+        w7 = line-label (insn6 w6 "  br i1 " is-cap ", label %" cap ", label %" ab) ab
+        (w8, id-clo) = abort-reply w7
+        w9 = line-label (insn2 (insn4 w8 "  store i64 " id-clo ", ptr " slot) "  br label %" join) cap
+        (wa, k) = capture-reply sp dname out-class hash-str vtable abort-mask capture-mask w9
+        wb = line-label (insn2 (insn4 wa "  store i64 " k ", ptr " slot) "  br label %" join) join
+        (wc, result) = fresh wb "%evkv"
+    in (insn4 wc "  " result " = load i64, ptr " slot, result)
+
 ev-handle: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> UType -> UType -> UType -> CoreTerm -> CoreTerm -> (Writer, String)
 ev-handle hooks definitions locals w sp ty label residual body handled-by = case handled-by of
   CHandler hsp hty returned operations -> case handler-parts hty of
     Some (hlabel, hinput, houtput, hrow) ->
-      let stripped = handler-strip-evidence handled-by in
+      let original = handler-strip-evidence handled-by in
       let abort-mask = handler-abort-mask handled-by in
-      let capture-mask = handler-capture-mask handled-by in
+      let (stripped, capture-mask) = prepare-resumptions label (handler-capture-mask handled-by) original in
       let has-dispatch = abort-mask + capture-mask > 0 in
       let hash-str = ev-label-hash label in
       let body-llvm = value-llvm (w.context) (core-type body) in
       let out-llvm = value-llvm (w.context) ty in
       let out-class = (case word-class (w.context) ty of Some c -> c; None -> 0) in
-      let vtable-ty = UFun (UCon "Unit" KType) (UCon "Unit" KType) in
       case hooks.hook-expr definitions locals w stripped of
         (w1, vtable) ->
           let (w1d, dispatch-opt) = (if has-dispatch then
@@ -619,27 +685,14 @@ ev-handle hooks definitions locals w sp ty label residual body handled-by = case
                       let (wc, ct-l) = fresh wb "evhct" in
                       let (wd, prop-l) = fresh wc "evhpr" in
                       let (we, slw) = fresh wd "%evsl" in
-                      let (wf, is-cap) = fresh we "%evcc" in
-                      let (wg, ct-cap-l) = fresh wf "evhcap" in
-                      let (wh, ct-ab-l) = fresh wg "evhab" in
-                      let (wi, ct-join-l) = fresh wh "evhjn" in
-                      let (wj, k-slot) = fresh wi "%evks" in
-                      let wk = (line-label (insn6 (insn5 (insn5 wj "  " caught " = call i64 @cinch_ev_is_caught(i64 " marker ")") "  " is-ct " = icmp ne i64 " caught ", 0") "  br i1 " is-ct ", label %" ct-l ", label %" prop-l) prop-l) in
+                      let wk = (line-label (insn6 (insn5 (insn5 we "  " caught " = call i64 @cinch_ev_is_caught(i64 " marker ")") "  " is-ct " = icmp ne i64 " caught ", 0") "  br i1 " is-ct ", label %" ct-l ", label %" prop-l) prop-l) in
                       let wl = ev-handle-emit-uncaught locals wk sp ty hash-str vtable abort-mask capture-mask yflag out-llvm (Some dname) in
-                      let wm = (line-label (insn6 (insn5 (insn3 (insn3 (line-label wl ct-l) "  " k-slot " = alloca i64") "  " slw " = call i64 @cinch_ev_yield_slot()") "  " is-cap " = icmp eq i64 " yflag ", 2") "  br i1 " is-cap ", label %" ct-cap-l ", label %" ct-ab-l) ct-ab-l) in
-                      let (wn, id-clo) = fresh wm "%evid" in
-                      let wo = line-label (insn2 (insn4 (insn3 wn "  " id-clo " = call i64 @cinch_ev_id_closure()") "  store i64 " id-clo ", ptr " k-slot) "  br label %" ct-join-l) ct-cap-l
-                          wp = count-line True vtable wo
-                      in (case closure-with sp dname [1, 0, 1] out-class [vtable-ty] [vtable] wp of
-                        (wq, dclo) ->
-                          let (wr, k-clo) = fresh wq "%evkc" in
-                          let ws = insn-parts wr ["  ", k-clo, " = call i64 @cinch_ev_take_yield_cont(i64 ", hash-str, ", i64 ", vtable, ", i64 ", dclo, ", i64 ", nat-to-string abort-mask, ", i64 ", nat-to-string capture-mask, ")"] in
-                          let wt = line-label (insn2 (insn4 (count-line False dclo ws) "  store i64 " k-clo ", ptr " k-slot) "  br label %" ct-join-l) ct-join-l in
-                          let (wu, k-val) = fresh wt "%evkv" in
-                          let (wv, disp-res) = fresh wu "%evdr" in
-                          let ww = insn-parts (insn4 wv "  " k-val " = load i64, ptr " k-slot) ["  ", disp-res, " = call ", out-llvm, " ", symbol dname, "(i64 ", vtable, ", i64 ", slw, ", i64 ", k-val, ")"] in
-                          let (wx, checked-disp) = if ev-in-ev-function locals then emit-yield-guard locals ty disp-res ww else (ww, disp-res) in
-                          insn2 (insn6 wx "  store " out-llvm " " checked-disp ", ptr " out-slot) "  br label %" done-l)) in
+                      let wm = insn3 (line-label wl ct-l) "  " slw " = call i64 @cinch_ev_yield_slot()" in
+                      let (wu, k-val) = caught-reply sp dname out-class hash-str vtable abort-mask capture-mask yflag wm in
+                      let (wv, disp-res) = fresh wu "%evdr" in
+                      let ww = insn-parts wv ["  ", disp-res, " = call ", out-llvm, " ", symbol dname, "(i64 ", vtable, ", i64 ", slw, ", i64 ", k-val, ")"] in
+                      let (wx, checked-disp) = if ev-in-ev-function locals then emit-yield-guard locals ty disp-res ww else (ww, disp-res) in
+                      insn2 (insn6 wx "  store " out-llvm " " checked-disp ", ptr " out-slot) "  br label %" done-l) in
                   let (w25, final-val) = fresh (line-label w24 done-l) "%evfin" in
                   (insn6 w25 "  " final-val " = load " out-llvm ", ptr " out-slot, final-val)
     None -> unsupported w sp "evidence handler needs a checked handler type"
@@ -713,7 +766,7 @@ ev-external-try-throw hooks definitions locals w sp actuals res-arg = case actua
                 let (w10, entry) = fresh w9 "%evte" in
                 let (w11, marker) = fresh w10 "%evtm" in
                 let w12 = (insn5 (insn5 (insn5 w11 "  " entry " = call ptr @cinch_ev_lookup(i64 " hash-str ")") "  " marker " = call i64 @cinch_ev_entry_marker(ptr " entry ")") "  call i64 @cinch_ev_abort(i64 " marker ", i64 1, i64 " err-val ")")
-                    w13 = line-label (emit-bubble-walk locals w12) ok-l
+                    w13 = line-label (emit-bubble-walk locals (trace-site sp w12)) ok-l
                 in case load-word w13 ptr "0" of
                   (w14, ok-val) ->
                     (count-line False res-word (count-op True ok-ty ok-val w14), ok-val)
@@ -821,7 +874,7 @@ ev-external-arena-run hooks definitions locals w sp budgeted err-code ok-code bu
   case hooks.hook-expr definitions locals w0 body-arg of
     (w1, bundle-w) ->
       let (w2, bptr) = fresh w1 "%abp" in
-      case load-word (insn5 w2 "  " bptr " = inttoptr i64 " bundle-w " to ptr") bptr "0" of
+      case load-word (insn5 w2 "  " bptr " = inttoptr i64 " bundle-w " to ptr") bptr "1" of
         (w3, body-fn) ->
           let ok-key = arena-ok-helper ok-code
               err-key = arena-err-helper err-code
@@ -838,7 +891,7 @@ ev-external-run-mut hooks definitions locals w sp body-arg =
   case hooks.hook-expr definitions locals w body-arg of
     (w1, bundle-w) ->
       let (w2, bptr) = fresh w1 "%rmp" in
-      case load-word (insn5 w2 "  " bptr " = inttoptr i64 " bundle-w " to ptr") bptr "0" of
+      case load-word (insn5 w2 "  " bptr " = inttoptr i64 " bundle-w " to ptr") bptr "1" of
         (w3, body-fn) ->
           case call w3 "@cinch_run_mut" [body-fn] of
             (w4, res-w) -> (count-line False bundle-w w4, res-w)
@@ -878,7 +931,7 @@ alloc-extract-body hooks definitions locals w body-arg =
   case hooks.hook-expr definitions locals w body-arg of
     (w1, bundle-w) ->
       let (w2, bptr) = fresh w1 "%albp" in
-      case load-word (insn5 w2 "  " bptr " = inttoptr i64 " bundle-w " to ptr") bptr "0" of
+      case load-word (insn5 w2 "  " bptr " = inttoptr i64 " bundle-w " to ptr") bptr "1" of
         (w3, body-fn) -> (count-line False bundle-w (count-line True body-fn w3), body-fn)
 ev-external-allocator: ExprHooks -> List CoreDefinition -> List Local -> Writer -> Span -> String -> List UType -> List String -> List CoreTerm -> Option (Writer, String)
 ev-external-allocator hooks definitions locals w sp dname actuals givens args =

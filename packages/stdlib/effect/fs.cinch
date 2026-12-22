@@ -9,7 +9,7 @@
 -- failure is a NAMED `FsError` value in a `Result` (the house style:
 -- `Text.Parse`'s named vocabulary shape), never a fault.
 --
--- Read and write issue their calls in Cinch through `Prim.Sys`, the
+-- Read, write and rename issue their calls in Cinch through `Prim.Sys`, the
 -- facade over the platform layer: on a Darwin target it re-exports
 -- `Prim.Sys.Darwin`, which binds `open`/`creat`/`read`/`write`/`close`/
 -- `lseek` with `foreign import ccall`, and on a Linux target it
@@ -19,8 +19,7 @@
 -- (`NotFound` ... `IoError`). The import line here is the same for every
 -- target: the selection is the compile target's, made in the facade.
 --
--- The remaining operations (atomic rename, metadata, the directory
--- listing) still cross through the runtime's `cinch_fs_*` word buffers
+-- Metadata and directory listing still cross through the runtime's `cinch_fs_*` word buffers
 -- (`seed/runtime/src/platform.rs`, the plain `foreign import ccall`
 -- machinery): machine scalars only, so paths and content cross through
 -- word buffers filled and drained one byte at a time below. The error
@@ -54,14 +53,17 @@ import data/option
 import data/path
 import data/result
 import data/string
+import effect/dispose (Dispose)
+import effect/throw (Throw)
 import prim/sys
 import relation/eq
 import relation/ord
 
-export FsError, NotFound, PermissionDenied, AlreadyExists, NotADirectory, IsADirectory, InvalidName, IoError
-export FileKind, FileIsFile, FileIsDirectory, FileIsOther
+export FsError (..)
+export FileKind (..)
 export FileMeta (..), file-meta-kind, file-meta-size
 export fs-read, fs-write, fs-list, fs-metadata, fs-rename
+export FsEffect, FsFile (..), fs-open-file!, fs-read-file!, fs-write-file!, fs-close-file!, with-fs-file!
 
 
 -- What went wrong, named (the `std::io::ErrorKind` vocabulary the
@@ -102,10 +104,7 @@ foreign import ccall "cinch_buf_push" buf-push: I64 -> I64 -> [IO] I64
 foreign import ccall "cinch_buf_len" buf-len: I64 -> [IO] I64
 foreign import ccall "cinch_buf_get" buf-get: I64 -> I64 -> [IO] I64
 
--- The filesystem words still provided by the runtime: metadata, the
--- directory listing and the atomic rename. Read and write go through
--- `Prim.Sys`, which issues the calls themselves in Cinch.
-foreign import ccall "cinch_fs_rename" raw-fs-rename: I64 -> I64 -> [IO] I64
+-- Metadata and directory listing still use word buffers.
 foreign import ccall "cinch_fs_meta_kind" raw-fs-meta-kind: I64 -> [IO] I64
 foreign import ccall "cinch_fs_meta_size" raw-fs-meta-size: I64 -> [IO] I64
 foreign import ccall "cinch_fs_dir_open" raw-fs-dir-open: I64 -> [IO] I64
@@ -264,15 +263,20 @@ write-fill fd buf i =
 -- the whole old or the whole new content, never a partial).
 fs-rename: Path -> Path -> [IO] Result FsError Unit
 fs-rename src dst = do
-  fh <- path-buf src
-  th <- path-buf dst
-  case raw-fs-rename fh th of
-    0 -> case buf-free fh of
-      _ -> case buf-free th of
-        _ -> Ok ()
-    c -> case buf-free fh of
-      _ -> case buf-free th of
-        _ -> Err (fs-error-code c)
+  let source = path-to-string src
+  let target = path-to-string dst
+  case contains-nul source || contains-nul target of
+    True -> Err InvalidName
+    False -> case sys-rename source target of
+      Err e -> Err (fs-error-of-sys e)
+      Ok done -> Ok done
+
+-- C paths terminate at NUL. Reject either invalid input before a
+-- truncated path can rename or replace another file.
+contains-nul: String -> Bool
+contains-nul name =
+  let bytes = string-to-bytes name in
+  0 <= bytes-find-byte-from bytes 0 (bytes-len-i64 bytes) 0
 
 -- The kind and size of what `p` names.
 fs-metadata: Path -> [IO] Result FsError FileMeta
@@ -337,3 +341,32 @@ insert-name x xs = case xs of
   Cons y ys -> case x <= y of
     True -> Cons x (Cons y ys)
     False -> Cons y (insert-name x ys)
+
+-- =========================================================================
+-- Mockable fine-grained filesystem effect surface (`#[direct] effect Fs`)
+-- =========================================================================
+
+-- | A linear open-handle owned by the `Fs` effect.
+data %1 FsFile
+  | MkFsFile: I64 -> FsFile
+
+#[direct]
+effect FsEffect
+  fs-open-file!: Path -> [FsEffect, Throw FsError] FsFile
+  fs-read-file!: Mut FsFile -> [FsEffect, Throw FsError] Bytes
+  fs-write-file!: Mut FsFile -> Bytes -> [FsEffect, Throw FsError] Unit
+  fs-close-file!: FsFile %1 -> [FsEffect] Unit
+
+with-fs-file!:
+  forall a.
+  [FsEffect, Throw FsError] FsFile ->
+  (forall (s: Region). Mut s FsFile -> [FsEffect, Throw FsError] a) ->
+  [FsEffect, Throw FsError] a
+with-fs-file! acquire body = do
+  using f <- acquire with (\h -> fs-close-file! h)
+  result <- body f
+  fs-close-file! f
+  pure result
+
+instance Dispose_FsFile: Dispose FsFile [FsEffect]
+  dispose h = fs-close-file! h

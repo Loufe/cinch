@@ -10,7 +10,6 @@
 #[path = "../tests/common/cinch_corpus.rs"]
 pub(crate) mod cinch_corpus;
 pub mod ad;
-pub mod analysis;
 pub mod base_artifact;
 mod applications;
 pub mod arrays;
@@ -19,17 +18,12 @@ pub mod ast;
 pub mod cabi;
 pub(crate) mod cancellable;
 pub mod check;
-pub mod cinchdoc;
 pub mod coalesce;
 pub mod codegen;
 pub mod core_facts;
 pub mod coretext;
 pub mod discr_tree;
-pub mod doc_html;
-pub mod doc_search;
-mod surface;
 pub mod grind;
-pub mod highlight;
 pub mod core;
 pub mod source_carriers;
 pub mod driver;
@@ -45,26 +39,18 @@ pub mod jit;
 pub mod jit_specialize;
 #[cfg(all(feature = "jit", any(target_os = "macos", target_os = "linux")))]
 pub mod native_jit;
+pub mod json_util;
 pub mod multiversion;
 pub mod known;
 pub mod lambda_set;
 pub mod layout;
 pub mod lexer;
 pub mod loopmeta;
-pub mod lsp;
 pub mod manifest;
-pub mod meta_cli;
 pub mod meta_dataflow;
-pub mod meta_lsp;
 pub mod meta_driver;
-pub mod model_cli;
-pub mod hotpatch_cli;
-pub mod watch_cli;
-pub mod watch_engine;
 pub mod wrap_fn;
 pub mod mutate;
-pub mod mutation_harness;
-mod mutation_runtime;
 mod property_laws;
 mod native_wire;
 pub mod omega;
@@ -77,13 +63,10 @@ pub mod provenance;
 pub mod production_provenance;
 pub mod query_cache;
 pub mod rc;
+pub mod managed;
 pub mod runtime_abi;
 pub mod sct;
 pub mod sarif;
-pub mod serve_daemon;
-pub mod repl;
-#[cfg(not(target_os = "wasi"))]
-pub mod repl_tui;
 pub mod repr;
 pub mod simp;
 pub mod tactics_math;
@@ -141,5 +124,3 @@ impl std::error::Error for Error {}
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 mod dictionary_values;
-
-pub mod cxx;

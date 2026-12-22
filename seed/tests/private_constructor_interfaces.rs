@@ -154,3 +154,37 @@ fn private_constructor_and_nested_helpers_drive_structural_share() {
     );
     common::cleanup(&neg_dir);
 }
+
+#[test]
+fn runtime_tables_follow_transitive_constructor_fields() {
+    // Main sees Envelope constructors. Branch and Leaf occur only in
+    // constructor fields and still need their defining runtime layouts.
+    let fixture = |name| common::cinch_corpus::source("private_constructor_interfaces", name);
+    let dir = common::project("runtime_carriers", &[
+        ("leaf.cinch", fixture("runtime_leaf")),
+        ("branch.cinch", fixture("runtime_branch")),
+        ("envelope.cinch", fixture("runtime_envelope")),
+        ("Main.cinch", fixture("runtime_main")),
+    ]);
+    let exe = dir.join("prog");
+    let profile = cinch::core::TargetProfile {
+        reclaim: true,
+        rc_debug: true,
+        ..cinch::core::TargetProfile::native()
+    };
+    let code = common::drive_with_profile_opts(
+        cinch::driver::Mode::Build, cinch::check::StageMode::Refresh, &dir,
+        "Main.cinch", Some(exe.clone()), &profile,
+        &cinch::driver::DriverOptions { opt_level: Some(2), ..Default::default() },
+    ).unwrap();
+    assert_eq!(code, 0);
+    let out = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("leaked=0"), "{stderr}");
+    common::cleanup(&dir);
+}

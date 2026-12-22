@@ -128,7 +128,7 @@ impl Shape {
 fn choose_shape(source: &str) -> Shape {
     let program = cinch::driver::check_sources(source, "<shared-fallback-core>")
         .expect("the real source checker lowers the covered matrix to Core");
-    let choose = program.fns.iter().find(|unit| unit.id.0 == "main.choose")
+    let choose = program.fns.iter().find(|unit| unit.id.symbol() == "main.choose")
         .expect("the actual checked main.choose unit exists");
     Shape::of(&choose.body)
 }

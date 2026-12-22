@@ -64,7 +64,7 @@ impl CollectorOrigins {
     pub fn projection_mut(&mut self) -> &mut crate::production_provenance::ProductionSourceProjection { &mut self.projection }
     pub fn entries(&self) -> &[CollectorOrigin] { &self.entries }
     pub fn origin(&self, residual: &GlobalId) -> Option<&CollectorOrigin> {
-        self.entries.binary_search_by(|entry| entry.residual.0.cmp(&residual.0))
+        self.entries.binary_search_by(|entry| entry.residual.symbol().cmp(&residual.symbol()))
             .ok().map(|index| &self.entries[index])
     }
 }
@@ -185,12 +185,12 @@ fn validate_object_roots(program: &Program, roots: &[ObjectRoot]) -> crate::Resu
     }
     let mut units = HashMap::new();
     for function in &program.fns {
-        units.entry(function.id.0.as_str()).or_insert(function.repr.tparams);
+        units.entry(function.id.as_str()).or_insert(function.repr.tparams);
     }
     let mut dictionaries = HashMap::new();
     let mut families: HashMap<&str, (&InstanceDef, bool)> = HashMap::new();
     for instance in &program.instances {
-        dictionaries.entry(instance.id.0.as_str()).or_insert(instance.tparams);
+        dictionaries.entry(instance.id.as_str()).or_insert(instance.tparams);
         let (first, consistent) = families.entry(&instance.class).or_insert((instance, true));
         *consistent &= instance.own.len() == instance.method_count
             && instance.method_count == first.method_count && instance.own == first.own;
@@ -294,7 +294,7 @@ impl<'a> Cx<'a> {
 
     fn generic(&self, id: &str) -> Option<&'a FnDef> {
         let f = *self.fns.get(id)?;
-        let body = (f.prim.is_none() || matches!(f.prim, Some(crate::core::PrimOp::Ad { .. } | crate::core::PrimOp::Array { .. } | crate::core::PrimOp::ArrayCompute { .. } | crate::core::PrimOp::Stm { .. } | crate::core::PrimOp::MVar { .. } | crate::core::PrimOp::RwLock { .. } | crate::core::PrimOp::Channel { .. } | crate::core::PrimOp::Slots { .. } | crate::core::PrimOp::Alloc { .. }))) && f.ctor.is_none() && !f.meta.prim_body;
+        let body = (f.prim.is_none() || matches!(f.prim, Some(crate::core::PrimOp::Ad { .. } | crate::core::PrimOp::Array { .. } | crate::core::PrimOp::ArrayCompute { .. } | crate::core::PrimOp::Stm { .. } | crate::core::PrimOp::MVar { .. } | crate::core::PrimOp::RwLock { .. } | crate::core::PrimOp::Channel { .. } | crate::core::PrimOp::Slots { .. } | crate::core::PrimOp::Managed { .. } | crate::core::PrimOp::Alloc { .. }))) && f.ctor.is_none() && !f.meta.prim_body;
         (body && f.repr.tparams > 0 && !self.pinned.contains(id)).then_some(f)
     }
 
@@ -334,9 +334,9 @@ impl<'a> Cx<'a> {
     }
 
     fn reach_method(&mut self, method: &GlobalId, v: Vector) {
-        if let Some(f) = self.generic(&method.0) {
+        if let Some(f) = self.generic(&method.symbol()) {
             let (v, _) = fit(&v, f.repr.tparams);
-            self.reach_unit(&method.0, v);
+            self.reach_unit(&method.symbol(), v);
         }
     }
 
@@ -364,26 +364,26 @@ impl<'a> Cx<'a> {
     fn scan(&mut self, e: &Core) {
         match e {
             Core::Global(g, v) => {
-                if let Some(f) = self.generic(&g.0) {
+                if let Some(f) = self.generic(&g.symbol()) {
                     let (v, filled) = fit(v, f.repr.tparams);
                     self.unrecorded += filled as usize;
-                    self.reach_unit(&g.0, v);
+                    self.reach_unit(&g.symbol(), v);
                 } else {
-                    self.reach_ctor(&g.0, v);
+                    self.reach_ctor(&g.symbol(), v);
                 }
             }
             Core::Lam { fn_id: g, classes: v, .. } => {
-                if let Some(f) = self.generic(&g.0) {
+                if let Some(f) = self.generic(&g.symbol()) {
                     let (v, filled) = fit(v, f.repr.tparams);
                     self.unrecorded += filled as usize;
-                    self.reach_unit(&g.0, v);
+                    self.reach_unit(&g.symbol(), v);
                 } else {
-                    self.reach_ctor(&g.0, v);
+                    self.reach_ctor(&g.symbol(), v);
                 }
             }
-            Core::Ctor(g, v) => self.reach_ctor(&g.0, v),
+            Core::Ctor(g, v) => self.reach_ctor(&g.symbol(), v),
             Core::InstDict(g, _, iv) => {
-                let base = g.0.strip_suffix("#self").unwrap_or(g.0.as_str());
+                let base = g.as_str().strip_suffix("#self").unwrap_or(g.as_str());
                 if let Some(inst) = self.insts.get(base).copied() {
                     let (iv, filled) = fit(iv, inst.tparams);
                     self.unrecorded += filled as usize;
@@ -527,8 +527,8 @@ impl<'a> Cx<'a> {
     }
 
     fn method_name(&self, m: &GlobalId, v: &[Class]) -> GlobalId {
-        match self.generic(&m.0) {
-            Some(f) => GlobalId((spec_name(&m.0, &fit(v, f.repr.tparams).0)).into()),
+        match self.generic(&m.symbol()) {
+            Some(f) => GlobalId::from_interned((spec_name(&m.symbol(), &fit(v, f.repr.tparams).0)).into()),
             None => m.clone(),
         }
     }
@@ -538,22 +538,22 @@ impl<'a> Cx<'a> {
     fn rename(&self, e: &mut Core, slots: &HashMap<&str, MethodSlots>) {
         match e {
             Core::Global(g, v) | Core::Ctor(g, v) => {
-                if let Some(f) = self.generic(&g.0).or_else(|| self.ctor_generic(&g.0)) {
+                if let Some(f) = self.generic(&g.symbol()).or_else(|| self.ctor_generic(&g.symbol())) {
                     *v = fit(v, f.repr.tparams).0;
-                    *g = GlobalId((spec_name(&g.0, v)).into());
+                    *g = GlobalId::from_interned((spec_name(&g.symbol(), v)).into());
                 }
             }
             Core::Lam { fn_id: g, classes: v, .. } => {
-                if let Some(f) = self.generic(&g.0).or_else(|| self.ctor_generic(&g.0)) {
+                if let Some(f) = self.generic(&g.symbol()).or_else(|| self.ctor_generic(&g.symbol())) {
                     *v = fit(v, f.repr.tparams).0.into();
-                    *g = GlobalId((spec_name(&g.0, v)).into());
+                    *g = GlobalId::from_interned((spec_name(&g.symbol(), v)).into());
                 }
             }
             Core::InstDict(g, _, iv) => {
-                let base = g.0.strip_suffix("#self").unwrap_or(g.0.as_str());
+                let base = g.as_str().strip_suffix("#self").unwrap_or(g.as_str());
                 if let Some(inst) = self.insts.get(base) {
                     *iv = fit(iv, inst.tparams).0.into();
-                    *g = GlobalId((inst_name(base, iv)).into());
+                    *g = GlobalId::from_interned((inst_name(base, iv)).into());
                 }
             }
             Core::DictProj(_, i, site, _) => {
@@ -591,28 +591,28 @@ impl RenameInfo {
             Core::Global(g, v) | Core::Ctor(g, v) => {
                 if let Some(&tparams) = self
                     .generic_tparams
-                    .get(g.0.as_str())
-                    .or_else(|| self.ctor_generic_tparams.get(g.0.as_str()))
+                    .get(g.as_str())
+                    .or_else(|| self.ctor_generic_tparams.get(g.as_str()))
                 {
                     *v = fit(v, tparams).0;
-                    *g = GlobalId((spec_name(&g.0, v)).into());
+                    *g = GlobalId::from_interned((spec_name(&g.symbol(), v)).into());
                 }
             }
             Core::Lam { fn_id: g, classes: v, .. } => {
                 if let Some(&tparams) = self
                     .generic_tparams
-                    .get(g.0.as_str())
-                    .or_else(|| self.ctor_generic_tparams.get(g.0.as_str()))
+                    .get(g.as_str())
+                    .or_else(|| self.ctor_generic_tparams.get(g.as_str()))
                 {
                     *v = fit(v, tparams).0.into();
-                    *g = GlobalId((spec_name(&g.0, v)).into());
+                    *g = GlobalId::from_interned((spec_name(&g.symbol(), v)).into());
                 }
             }
             Core::InstDict(g, _, iv) => {
-                let base = g.0.strip_suffix("#self").unwrap_or(g.0.as_str());
+                let base = g.as_str().strip_suffix("#self").unwrap_or(g.as_str());
                 if let Some(&tparams) = self.inst_tparams.get(base) {
                     *iv = fit(iv, tparams).0.into();
-                    *g = GlobalId((inst_name(base, iv)).into());
+                    *g = GlobalId::from_interned((inst_name(base, iv)).into());
                 }
             }
             Core::DictProj(_, i, site, _) => {
@@ -717,7 +717,7 @@ fn rewrite_poly_niche(
                 rewrite_poly_niche(a, program, next_local);
             }
             if let Core::Ctor(g, classes) = &**head {
-                if let Some((dname, cplan)) = program.poly_niche_ctors.get(g.0.as_str()) {
+                if let Some((dname, cplan)) = program.poly_niche_ctors.get(g.as_str()) {
                     if program.poly_niche.get(dname).is_some_and(|p| p.active(classes)) {
                         match (args.len(), cplan) {
                             (0, PolyNicheCtor::Nullary { sentinel }) => {
@@ -746,7 +746,7 @@ fn rewrite_poly_niche(
         }
         Core::Ctor(g, classes) => {
             if let Some((dname, PolyNicheCtor::Nullary { sentinel })) =
-                program.poly_niche_ctors.get(g.0.as_str())
+                program.poly_niche_ctors.get(g.as_str())
             {
                 if program.poly_niche.get(dname).is_some_and(|p| p.active(classes)) {
                     *e = Core::Int(*sentinel);
@@ -769,7 +769,7 @@ fn rewrite_poly_niche(
         let marker = if let Core::App(head, args) = &**scrut {
             if args.len() == 1 {
                 if let Core::Global(g, classes) = &**head {
-                    g.0.strip_prefix("$poly_niche_scrut$")
+                    g.as_str().strip_prefix("$poly_niche_scrut$")
                         .map(|dname| (dname.to_string(), classes.clone()))
                 } else {
                     None
@@ -901,8 +901,8 @@ pub fn specialize(program: &Program, report: &mut OptReport) -> Program {
 fn collector(program: &Program) -> Cx<'_> {
     let mut cx = Cx {
         prefixes: &program.imported_families,
-        fns: program.fns.iter().map(|f| (f.id.0.as_str(), f)).collect(),
-        insts: program.instances.iter().map(|i| (i.id.0.as_str(), i)).collect(),
+        fns: program.fns.iter().map(|f| (f.id.as_str(), f)).collect(),
+        insts: program.instances.iter().map(|i| (i.id.as_str(), i)).collect(),
         pinned: {
             let mut set: HashSet<&str> = program.foreigns.values().map(|p| p.unit.as_str()).collect();
             if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
@@ -926,7 +926,7 @@ fn collector(program: &Program) -> Cx<'_> {
             let mut by_type: HashMap<&str, Vec<&str>> = HashMap::new();
             for f in program.fns.iter().filter(|f| f.ctor.is_some()) {
                 if let Some(d) = f.repr.data.as_deref() {
-                    by_type.entry(d).or_default().push(f.id.0.as_str());
+                    by_type.entry(d).or_default().push(f.id.as_str());
                 }
             }
             by_type
@@ -945,13 +945,13 @@ fn collector(program: &Program) -> Cx<'_> {
 pub(crate) fn plan_linked_families(program: &mut Program, templates: &[FnDef], demands: &BTreeSet<(String, Vector)>) {
     let mut cx = collector(program);
     for f in templates {
-        cx.fns.entry(f.id.0.as_str()).or_insert(f);
+        cx.fns.entry(f.id.as_str()).or_insert(f);
     }
     for (unit, classes) in demands {
         if cx.generic(unit).is_some() { cx.reach_unit(unit, classes.clone()); }
     }
     for f in &program.fns {
-        if cx.generic(&f.id.0).is_none() {
+        if cx.generic(&f.id.symbol()).is_none() {
             cx.scan(&f.body);
         }
     }
@@ -990,7 +990,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
         }
     }
     for f in &program.fns {
-        if cx.generic(&f.id.0).is_none() {
+        if cx.generic(&f.id.symbol()).is_none() {
             cx.scan(&f.body);
         }
     }
@@ -1004,20 +1004,20 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
     let mut constructor_demands = std::mem::take(&mut cx.ctors);
     let slots = cx.method_slots();
     for f in &program.fns {
-        if cx.generic(&f.id.0).is_some() {
-            for v in unit_demands.remove(f.id.0.as_str()).unwrap_or_default() {
+        if cx.generic(&f.id.symbol()).is_some() {
+            for v in unit_demands.remove(f.id.as_str()).unwrap_or_default() {
                 let mut copy = f.clone();
-                copy.id = GlobalId((spec_name(&f.id.0, &v)).into());
+                copy.id = GlobalId::from_interned((spec_name(&f.id.symbol(), &v)).into());
                 subst_classes(&mut copy.body, &v);
                 lower_poly_niche_fn(&mut copy, program);
                 cx.rename(&mut copy.body, &slots);
                 copy.repr.params = crate::repr::subst_all(&copy.repr.params, &v);
                 copy.repr.result = copy.repr.result.map(|c| c.subst(&v));
                 copy.repr.tparams = 0;
-                if let Some(crate::core::PrimOp::Ad { classes, .. } | crate::core::PrimOp::Array { classes, .. } | crate::core::PrimOp::ArrayCompute { classes, .. } | crate::core::PrimOp::Stm { classes, .. } | crate::core::PrimOp::MVar { classes, .. } | crate::core::PrimOp::RwLock { classes, .. } | crate::core::PrimOp::Channel { classes, .. } | crate::core::PrimOp::Slots { classes, .. } | crate::core::PrimOp::Alloc { classes, .. }) = &mut copy.prim {
+                if let Some(crate::core::PrimOp::Ad { classes, .. } | crate::core::PrimOp::Array { classes, .. } | crate::core::PrimOp::ArrayCompute { classes, .. } | crate::core::PrimOp::Stm { classes, .. } | crate::core::PrimOp::MVar { classes, .. } | crate::core::PrimOp::RwLock { classes, .. } | crate::core::PrimOp::Channel { classes, .. } | crate::core::PrimOp::Slots { classes, .. } | crate::core::PrimOp::Managed { classes, .. } | crate::core::PrimOp::Alloc { classes, .. }) = &mut copy.prim {
                     *classes = [v.first().copied().unwrap_or(Class::Raw), v.get(1).copied().unwrap_or(Class::Raw)];
                 }
-                report.versions.push(copy.id.0.to_string());
+                report.versions.push(copy.id.to_string());
                 if let Some(origins) = origins.as_deref_mut() {
                     origins.projection.copy_unit(&f.id, &copy);
                     origins.entries.push(CollectorOrigin {
@@ -1026,18 +1026,18 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
                 }
                 out.fns.push(copy);
             }
-        } else if cx.ctor_generic(&f.id.0).is_some() {
+        } else if cx.ctor_generic(&f.id.symbol()).is_some() {
             // A constructor unit has no body to rename: its copies differ
             // in their field classes alone (or become 1-word niche functions
             // when a polymorphic pointer-tagged niche plan activates).
-            for v in constructor_demands.remove(f.id.0.as_str()).unwrap_or_default() {
+            for v in constructor_demands.remove(f.id.as_str()).unwrap_or_default() {
                 let mut copy = f.clone();
-                copy.id = GlobalId((spec_name(&f.id.0, &v)).into());
+                copy.id = GlobalId::from_interned((spec_name(&f.id.symbol(), &v)).into());
                 copy.repr.params = crate::repr::subst_all(&copy.repr.params, &v);
                 copy.repr.result = copy.repr.result.map(|c| c.subst(&v));
                 copy.repr.fields = crate::repr::subst_all(&copy.repr.fields, &v);
                 copy.repr.tparams = 0;
-                if let Some((dname, cplan)) = program.poly_niche_ctors.get(f.id.0.as_str()) {
+                if let Some((dname, cplan)) = program.poly_niche_ctors.get(f.id.as_str()) {
                     if program.poly_niche.get(dname).is_some_and(|p| p.active(&v)) {
                         copy.ctor = None;
                         copy.repr.result = Some(Class::TObj);
@@ -1059,7 +1059,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
                         };
                     }
                 }
-                report.versions.push(copy.id.0.to_string());
+                report.versions.push(copy.id.to_string());
                 if let Some(origins) = origins.as_deref_mut() {
                     origins.projection.copy_unit(&f.id, &copy);
                     origins.entries.push(CollectorOrigin {
@@ -1083,7 +1083,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
     }
 
     for inst in &program.instances {
-        let Some(ivs) = cx.inst_copies.get(inst.id.0.as_str()) else {
+        let Some(ivs) = cx.inst_copies.get(inst.id.as_str()) else {
             // An unreached dictionary whose methods are all monomorphic
             // roots stays emitted as it was; any other would name generic
             // bodies that are no longer emitted.
@@ -1108,11 +1108,11 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
                 }
             }
             let mut copy = inst.clone();
-            copy.id = GlobalId((inst_name(&inst.id.0, iv)).into());
+            copy.id = GlobalId::from_interned((inst_name(&inst.id.symbol(), iv)).into());
             copy.method_count = methods.len();
             copy.methods = methods;
             if !iv.is_empty() {
-                report.versions.push(copy.id.0.to_string());
+                report.versions.push(copy.id.to_string());
             }
             out.instances.push(copy);
         }
@@ -1140,7 +1140,7 @@ fn specialize_with_roots(program: &Program, report: &mut OptReport, roots: &[Obj
         }
     }
     if let Some(origins) = origins.as_deref_mut() {
-        origins.entries.sort_unstable_by(|left, right| left.residual.0.cmp(&right.residual.0));
+        origins.entries.sort_unstable_by(|left, right| left.residual.symbol().cmp(&right.residual.symbol()));
     }
     bind_imported_copies(&mut out);
     out
@@ -1191,6 +1191,42 @@ pub(crate) fn optimize_object_with_foreign_and_origins(
     Ok((program, report, families, origins))
 }
 
+// A library cannot infer its dictionary ABI from local projections. Seed every
+// word representation before collecting bodies so each newly reached instance
+// gets the same slots. Explicit demands (including aggregate layouts) still
+// participate, and an imported family retains its provider's physical offsets.
+fn library_method_roots(program: &Program, roots: &[ObjectRoot]) -> crate::Result<Vec<ObjectRoot>> {
+    let mut result = roots.to_vec();
+    let mut seen = HashSet::new();
+    for inst in &program.instances {
+        let class = &inst.class;
+        if class.starts_with("#poly.") || program.imported_families.contains_key(class)
+            || !seen.insert(class) {
+            continue;
+        }
+        let mut slots = 0;
+        for (slot, &arity) in inst.own.iter().enumerate() {
+            let variable: Vec<_> = (0..arity)
+                .filter(|&index| !inst.own_formers.contains(&(slot, index)))
+                .collect();
+            let count = 3usize.saturating_pow(variable.len() as u32);
+            slots = count.saturating_add(slots);
+            if slots >= u16::MAX as usize {
+                return Err(crate::Error::plain(format!("too many dictionary slots for {class}")));
+            }
+            for mut index in 0..count {
+                let mut own = vec![Class::Obj; arity];
+                for &position in variable.iter().rev() {
+                    own[position] = [Class::Raw, Class::Obj, Class::TObj][index % 3];
+                    index /= 3;
+                }
+                result.push(ObjectRoot::Method { class: class.clone(), slot, own });
+            }
+        }
+    }
+    Ok(result)
+}
+
 fn optimize_object_with_foreign_impl(
     program: &Program,
     profile: &crate::core::TargetProfile,
@@ -1203,7 +1239,8 @@ fn optimize_object_with_foreign_impl(
     let (residual, mut report) = crate::core::optimize_with_projection(program, profile, origins.as_deref_mut().map(|o| &mut o.projection))?;
     validate_object_roots(&residual, roots)?;
     let mut families = Vec::new();
-    let mut out = specialize_with_roots(&residual, &mut report, roots, Some(&mut families), origins.as_deref_mut());
+    let roots = library_method_roots(&residual, roots)?;
+    let mut out = specialize_with_roots(&residual, &mut report, &roots, Some(&mut families), origins.as_deref_mut());
     crate::multiversion::apply_with_projection(&mut out, profile, origins.as_deref_mut().map(|o| &mut o.projection));
     crate::simplify::simplify_with_foreign_and_projection(&mut out, foreign, simplifier, &mut report.simplify, origins.as_deref_mut().map(|o| &mut o.projection));
     if report.unrecorded != 0 {
@@ -1251,7 +1288,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
     let (rename_info, mut unit_demands, mut constructor_demands, new_instances, unrecorded) = {
         let mut cx = collector(&program);
         for f in &program.fns {
-            if cx.generic(&f.id.0).is_none() {
+            if cx.generic(&f.id.symbol()).is_none() {
                 cx.scan(&f.body);
             }
         }
@@ -1262,7 +1299,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
 
         let mut new_instances = Vec::new();
         for inst in &program.instances {
-            let Some(ivs) = cx.inst_copies.get(inst.id.0.as_str()) else {
+            let Some(ivs) = cx.inst_copies.get(inst.id.as_str()) else {
                 if inst.tparams == 0 && inst.own.iter().all(|k| *k == 0) {
                     new_instances.push(inst.clone());
                 }
@@ -1284,11 +1321,11 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
                     }
                 }
                 let mut copy = inst.clone();
-                copy.id = GlobalId((inst_name(&inst.id.0, iv)).into());
+                copy.id = GlobalId::from_interned((inst_name(&inst.id.symbol(), iv)).into());
                 copy.method_count = methods.len();
                 copy.methods = methods;
                 if !iv.is_empty() {
-                    report.versions.push(copy.id.0.to_string());
+                    report.versions.push(copy.id.to_string());
                 }
                 new_instances.push(copy);
             }
@@ -1297,16 +1334,16 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
         let mut generic_tparams = HashMap::new();
         let mut ctor_generic_tparams = HashMap::new();
         for f in &program.fns {
-            if let Some(gf) = cx.generic(&f.id.0) {
-                generic_tparams.insert(f.id.0.to_string(), gf.repr.tparams);
-            } else if let Some(cf) = cx.ctor_generic(&f.id.0) {
-                ctor_generic_tparams.insert(f.id.0.to_string(), cf.repr.tparams);
+            if let Some(gf) = cx.generic(&f.id.symbol()) {
+                generic_tparams.insert(f.id.to_string(), gf.repr.tparams);
+            } else if let Some(cf) = cx.ctor_generic(&f.id.symbol()) {
+                ctor_generic_tparams.insert(f.id.to_string(), cf.repr.tparams);
             }
         }
         let inst_tparams: HashMap<String, usize> = program
             .instances
             .iter()
-            .map(|i| (i.id.0.to_string(), i.tparams))
+            .map(|i| (i.id.to_string(), i.tparams))
             .collect();
         let owned_slots: HashMap<String, MethodSlots> = slots
             .into_iter()
@@ -1333,13 +1370,13 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
     program.instances = new_instances;
     let mut new_fns = Vec::with_capacity(old_fns.len());
     for mut f in old_fns {
-        if rename_info.generic_tparams.contains_key(f.id.0.as_str()) {
-            let demands = unit_demands.remove(f.id.0.as_str()).unwrap_or_default();
+        if rename_info.generic_tparams.contains_key(f.id.as_str()) {
+            let demands = unit_demands.remove(f.id.as_str()).unwrap_or_default();
             let total = demands.len();
-            let orig_id = f.id.0.to_string();
+            let orig_id = f.id.to_string();
             for (idx, v) in demands.into_iter().enumerate() {
                 let mut copy = if idx + 1 == total { f.clone() } else { f.clone() };
-                copy.id = GlobalId((spec_name(&orig_id, &v)).into());
+                copy.id = GlobalId::from_interned((spec_name(&orig_id, &v)).into());
                 subst_classes(&mut copy.body, &v);
                 lower_poly_niche_fn(&mut copy, &program);
                 rename_info.rename(&mut copy.body);
@@ -1355,6 +1392,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
                     | crate::core::PrimOp::RwLock { classes, .. }
                     | crate::core::PrimOp::Channel { classes, .. }
                     | crate::core::PrimOp::Slots { classes, .. }
+                    | crate::core::PrimOp::Managed { classes, .. }
                     | crate::core::PrimOp::Alloc { classes, .. },
                 ) = &mut copy.prim
                 {
@@ -1363,14 +1401,14 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
                         v.get(1).copied().unwrap_or(Class::Raw),
                     ];
                 }
-                report.versions.push(copy.id.0.to_string());
+                report.versions.push(copy.id.to_string());
                 new_fns.push(copy);
             }
-        } else if rename_info.ctor_generic_tparams.contains_key(f.id.0.as_str()) {
-            let orig_id = f.id.0.to_string();
+        } else if rename_info.ctor_generic_tparams.contains_key(f.id.as_str()) {
+            let orig_id = f.id.to_string();
             for v in constructor_demands.remove(orig_id.as_str()).unwrap_or_default() {
                 let mut copy = f.clone();
-                copy.id = GlobalId((spec_name(&orig_id, &v)).into());
+                copy.id = GlobalId::from_interned((spec_name(&orig_id, &v)).into());
                 copy.repr.params = crate::repr::subst_all(&copy.repr.params, &v);
                 copy.repr.result = copy.repr.result.map(|c| c.subst(&v));
                 copy.repr.fields = crate::repr::subst_all(&copy.repr.fields, &v);
@@ -1400,7 +1438,7 @@ fn specialize_with_roots_owned(mut program: Program, report: &mut OptReport) -> 
                         };
                     }
                 }
-                report.versions.push(copy.id.0.to_string());
+                report.versions.push(copy.id.to_string());
                 new_fns.push(copy);
             }
         } else {
@@ -1427,14 +1465,14 @@ pub(crate) fn bind_imported_copies(program: &mut Program) {
     if program.imported_units.is_empty() {
         return;
     }
-    let defined: HashSet<String> = program.fns.iter().map(|f| f.id.0.to_string()).collect();
+    let defined: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
     let imported = &program.imported_units;
     let copy = |unit: &GlobalId, classes: &[Class]| -> Option<GlobalId> {
-        if classes.is_empty() || classes.iter().any(|c| c.is_param()) || defined.contains(&*unit.0) {
+        if classes.is_empty() || classes.iter().any(|c| c.is_param()) || defined.contains(&*unit.symbol()) {
             return None;
         }
-        let name = spec_name(&unit.0, classes);
-        imported.contains_key(&name).then(|| GlobalId(name.into()))
+        let name = spec_name(&unit.symbol(), classes);
+        imported.contains_key(&name).then(|| GlobalId::from_interned(name.into()))
     };
     #[crate::grows_stack]
     fn walk(e: &mut Core, copy: &dyn Fn(&GlobalId, &[Class]) -> Option<GlobalId>) {
@@ -1469,7 +1507,7 @@ pub fn unbound_imported_copies(program: &Program) -> Vec<(String, Vec<Class>)> {
         return Vec::new();
     }
     let packages: HashSet<&str> = program.external_modules.iter().map(String::as_str).collect();
-    let defined: HashSet<&str> = program.fns.iter().map(|f| &*f.id.0).collect();
+    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
     let mut out = BTreeSet::new();
     #[crate::grows_stack]
     fn walk(e: &Core, check: &mut dyn FnMut(&GlobalId, &[Class])) {
@@ -1485,10 +1523,10 @@ pub fn unbound_imported_copies(program: &Program) -> Vec<(String, Vec<Class>)> {
         }
     }
     let mut check = |unit: &GlobalId, classes: &[Class]| {
-        if !classes.is_empty() && !defined.contains(&*unit.0) && !program.imported_units.contains_key(&*unit.0)
-            && crate::core::symbol_in_modules(&unit.0, &packages)
+        if !classes.is_empty() && !defined.contains(&*unit.symbol()) && !program.imported_units.contains_key(&*unit.symbol())
+            && crate::core::symbol_in_modules(&unit.symbol(), &packages)
         {
-            out.insert((unit.0.to_string(), classes.to_vec()));
+            out.insert((unit.to_string(), classes.to_vec()));
         }
     };
     for f in &program.fns {

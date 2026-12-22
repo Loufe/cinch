@@ -313,8 +313,8 @@ fn write_row(row: &ast::EffectRow, out: &mut Writer<'_>) -> Result<()> {
             }
         }
     }
-    if let Some(tail) = &row.tail {
-        if !row.labels.is_empty() {
+    for (i, tail) in row.tails.iter().enumerate() {
+        if i > 0 || !row.labels.is_empty() {
             out.push_str(", ");
         }
         out.push_str("..");

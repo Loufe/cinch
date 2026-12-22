@@ -23,6 +23,7 @@
 //! DCodata def [binder] [field]
 //! DTypeAlias def [binder] kind? type
 //! DTypeFamily def [binder] kind? closed [[[type], type]]
+//! DResolve named def? [param] [binder] target parent? [[label?, [[before, label]], guard, [sig], [equation]]]
 //! DTypeInstance ref [type] type
 //! DOpaque def [binder] kind
 //! DEffect def [[name, kind?]] [[def, type, multishot]]
@@ -354,6 +355,36 @@ impl Encoder<'_> {
                 let laws = self.typed_names(&class.laws)?;
                 node("DSignature", [def, params, methods, defaults, laws])
             }
+            Decl::Resolve(policy) => {
+                self.at(policy.span);
+                let name = policy.name.as_ref().map_or(J::Null, |n| self.named(n));
+                let params = self.segments(&policy.params);
+                let binders = self.params(&policy.forall_binders)?;
+                let target = self.ty(&policy.target)?;
+                let parent = self.optional_type(&policy.extending)?;
+                // An extending module reorders and specializes these clauses;
+                // storing only the final ranks would lose the inherited edges.
+                let clauses = policy.clauses.iter().map(|clause| {
+                    self.at(clause.span);
+                    let label = clause.name.as_ref().map_or(J::Null, |n| {
+                        self.at(n.span);
+                        J::from(n.text.as_str())
+                    });
+                    let order = clause.order.iter().map(|edge| {
+                        let (before, name) = match edge {
+                            ast::ResolveOrderRel::Before(n) => (true, n),
+                            ast::ResolveOrderRel::After(n) => (false, n),
+                        };
+                        self.at(name.span);
+                        J::Arr(vec![before.into(), name.text.as_str().into()])
+                    }).collect();
+                    let guard = self.ty(&clause.guard)?;
+                    let sigs = self.typed_names(&clause.method_sigs)?;
+                    let methods = clause.methods.iter().map(|eq| self.equation(eq)).collect::<R<Vec<_>>>()?;
+                    Ok(J::Arr(vec![label, J::Arr(order), guard, sigs, J::Arr(methods)]))
+                }).collect::<R<Vec<_>>>()?;
+                node("DResolve", [policy.named.into(), name, params, binders, target, parent, J::Arr(clauses)])
+            }
             Decl::Instance(inst) => {
                 if !inst.repr_builders.is_empty() || !inst.repr_justifies.is_empty() || !inst.repr_specializes.is_empty() {
                     return Err(err("representation instances are imported with sealed facts"));
@@ -581,6 +612,26 @@ pub(super) fn header_syntax(value: &J, home: &str, defined: &mut Vec<(&'static s
             for eq in array(defaults)? { super::terms::equation_syntax(eq)?; }
             typed_names_syntax(laws)?;
         }
+        ("DResolve", [named, name, params, binders, target, parent, clauses]) => {
+            boolean(named)?;
+            if !matches!(name, J::Null) { define("resolve-header", name)?; }
+            segments_syntax(params)?;
+            params_syntax(binders)?;
+            type_syntax(target)?;
+            if !matches!(parent, J::Null) { type_syntax(parent)?; }
+            for clause in array(clauses)? {
+                let [label, order, guard, sigs, methods] = array(clause)? else { return Err(err("invalid resolve clause")) };
+                if let Some(name) = optional_text(label)? { local(name)?; }
+                for edge in array(order)? {
+                    let [before, name] = array(edge)? else { return Err(err("invalid resolve edge")) };
+                    boolean(before)?;
+                    local(text(name)?)?;
+                }
+                type_syntax(guard)?;
+                typed_names_syntax(sigs)?;
+                for eq in array(methods)? { super::terms::equation_syntax(eq)?; }
+            }
+        }
         ("DInstanceHead", [named, name, params, binders, ctx, target, sigs]) => {
             boolean(named)?;
             if !matches!(name, J::Null) { define("instance-header", name)?; }
@@ -648,7 +699,7 @@ pub(super) fn header_syntax(value: &J, home: &str, defined: &mut Vec<(&'static s
 pub(super) fn is_header(tag: &str) -> bool {
     matches!(tag, "DModule" | "DImport" | "DExport" | "DFixity" | "DSig" | "DData" | "DRecord"
         | "DCodata" | "DTypeAlias" | "DTypeFamily" | "DTypeInstance" | "DOpaque" | "DEffect"
-        | "DAttributed" | "DSignature" | "DInstanceHead" | "DOpenData" | "DExtend" | "DTransparent" | "DWorld" | "DProp"
+        | "DAttributed" | "DSignature" | "DResolve" | "DInstanceHead" | "DOpenData" | "DExtend" | "DTransparent" | "DWorld" | "DProp"
         | "DPrim" | "DMeta" | "DForeign" | "DMachine")
 }
 
@@ -1064,6 +1115,29 @@ impl Decoder<'_> {
                 let laws = self.typed_names(laws)?;
                 Decl::Signature(ast::SigDecl { name, params, type_members: Vec::new(), member_decls: Vec::new(), methods, defaults, laws, span })
             }
+            ("DResolve", [named, name, params, binders, target, parent, clauses]) => {
+                let span = self.span()?;
+                let name = match name { J::Null => None, n => Some(self.definition(home, n)?) };
+                let params = self.segments(params)?;
+                let forall_binders = self.params(binders)?;
+                let target = self.ty(target)?;
+                let extending = self.optional_type(parent)?;
+                let clauses = array(clauses)?.iter().map(|clause| {
+                    let [label, order, guard, sigs, methods] = array(clause)? else { return Err(err("invalid resolve clause")) };
+                    let span = self.span()?;
+                    let name = match label { J::Null => None, n => Some(self.name(n)?) };
+                    let order = array(order)?.iter().map(|edge| {
+                        let [before, name] = array(edge)? else { return Err(err("invalid resolve edge")) };
+                        let name = self.name(name)?;
+                        Ok(if boolean(before)? { ast::ResolveOrderRel::Before(name) } else { ast::ResolveOrderRel::After(name) })
+                    }).collect::<R<Vec<_>>>()?;
+                    let guard = self.ty(guard)?;
+                    let method_sigs = self.typed_names(sigs)?;
+                    let methods = array(methods)?.iter().map(|eq| self.equation(eq)).collect::<R<Vec<_>>>()?;
+                    Ok(ast::ResolveClause { name, order, guard, method_sigs, methods, span })
+                }).collect::<R<Vec<_>>>()?;
+                Decl::Resolve(ast::ResolveDecl { named: boolean(named)?, name, params, forall_binders, target, extending, clauses, span })
+            }
             ("DInstanceHead", [named, name, params, binders, ctx, target, sigs]) => {
                 let span = self.span()?;
                 let name = match name { J::Null => None, n => Some(self.definition(home, n)?) };
@@ -1076,6 +1150,7 @@ impl Decoder<'_> {
                     named: boolean(named)?, name, params, forall_binders, ctx, target,
                     methods: Vec::new(), method_sigs,
                     repr_builders: Vec::new(), repr_justifies: Vec::new(), repr_specializes: Vec::new(),
+                    resolve_ladder: None, resolve_rank: 0,
                     span,
                 })
             }

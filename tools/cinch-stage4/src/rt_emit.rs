@@ -5,6 +5,8 @@
 //! `argc`/`argv`, Apple Silicon hardware `CC_SHA256`, monotonic nanosecond timers, and
 //! multi-threaded `pthread` parallel execution — linking ONLY `/usr/lib/libSystem.B.dylib`!
 
+mod arena;
+mod platform;
 use crate::aarch64::*;
 use crate::runtime_abi::*;
 
@@ -31,6 +33,7 @@ const XZR: u32 = 31;
 /// Offsets of `__DATA` runtime globals.
 pub const DATA_OFF_ARGC: u32 = 0;
 pub const DATA_OFF_ARGV: u32 = 8;
+pub const DATA_OFF_ARENA_KEY: u32 = 16;
 
 /// Built-in runtime image ready to append to `__text`.
 pub struct EmittedRuntime {
@@ -45,6 +48,7 @@ struct RtAsm<'a> {
     relocs: Vec<CodeReloc>,
     imports: &'a mut DynamicImportTable,
     // Internal helper word offsets
+    scoped_alloc: Option<u32>,
     ensure_off: u32,
     cstr_copy_off: u32,
 }
@@ -55,6 +59,7 @@ impl<'a> RtAsm<'a> {
             words: Vec::with_capacity(2048),
             relocs: Vec::with_capacity(128),
             imports,
+            scoped_alloc: None,
             ensure_off: 0,
             cstr_copy_off: 0,
         }
@@ -232,12 +237,8 @@ impl<'a> RtAsm<'a> {
         self.push(enc_and_reg(X19, X19, X9)); // x19 = payload_bytes
         self.push(enc_mov_reg(X20, X1));      // x20 = tag
         self.push(enc_mov_reg(X21, X2));      // x21 = ptr_mask
-        self.push(enc_movz(X0, 1, 0));
         self.push(enc_add_imm(X1, X19, 16));
-        self.bl_extern("calloc");
-        // [raw + 0] = 1 (rc)
-        self.push(enc_movz(X9, 1, 0));
-        self.push(enc_str_uoff(X9, X0, 0));
+        self.allocate_block();
         // meta = (1 << 56) | ((payload_bytes >> 3) << 48) | ((ptr_mask & 0xffffff) << 24) | (tag & 0xffffff)
         self.push(enc_and_mask24(X9, X20));
         self.push(enc_and_mask24(X10, X21));
@@ -269,10 +270,7 @@ impl<'a> RtAsm<'a> {
         self.push(enc_movz(X9, 3, 0));
         self.push(enc_lslv(X1, X21, X9)); // payload_bytes
         self.push(enc_add_imm(X1, X1, 16));
-        self.push(enc_movz(X0, 1, 0));
-        self.bl_extern("calloc");
-        self.push(enc_movz(X9, 1, 0));
-        self.push(enc_str_uoff(X9, X0, 0));
+        self.allocate_block();
         self.push(enc_movz(X9, 2, 0));
         self.push(enc_movz(X10, 56, 0));
         self.push(enc_lslv(X9, X9, X10));
@@ -303,6 +301,8 @@ impl<'a> RtAsm<'a> {
         self.push(enc_b_cond(COND_HS, 2));
         self.push(enc_ret());
         self.push(enc_ldur(X9, X0, -16));
+        self.push(enc_cbnz(X9, 2)); // zero RC belongs to the enclosing arena
+        self.push(enc_ret());
         self.push(enc_cmp_imm(X9, 1));
         self.push(enc_b_cond(COND_GT, 2));
         self.push(enc_b(4));
@@ -333,6 +333,26 @@ impl<'a> RtAsm<'a> {
         self.push(enc_str_uoff(XZR, X20, 8));
         self.push(enc_str_uoff(X19, X20, 16));
         self.push(enc_mov_reg(X0, X20));
+        self.epilogue(32, 1);
+        start
+    }
+
+    // List cells are [head, tail]. Append one word per cell, retaining
+    // order without a separate length traversal or temporary list.
+    fn emit_array_from_list(&mut self, new: u32, push_word: u32) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_mov_reg(X19, X0));
+        self.push(enc_movz(X0, 0, 0));
+        self.bl_local(new);
+        let empty = self.words.len();
+        self.push(enc_cbz(X19, 0));
+        let next = self.words.len();
+        self.push(enc_ldr_uoff(X1, X19, 0));
+        self.push(enc_ldr_uoff(X19, X19, 8));
+        self.bl_local(push_word);
+        self.push(enc_cbnz(X19, next as i32 - self.words.len() as i32));
+        self.words[empty] = enc_cbz(X19, (self.words.len() - empty) as i32);
         self.epilogue(32, 1);
         start
     }
@@ -390,6 +410,40 @@ impl<'a> RtAsm<'a> {
         self.words[br_zero] = enc_cbz(X20, (done as i64 - br_zero as i64) as i32);
         self.push(enc_mov_reg(X0, X19));
         self.epilogue(32, 1);
+        start
+    }
+
+    fn emit_buf_compare(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_ldr_uoff(X19, X0, 8));
+        self.push(enc_ldr_uoff(X20, X1, 8));
+        self.push(enc_mov_reg(X2, X19));
+        self.push(enc_cmp_reg(X19, X20));
+        self.push(enc_b_cond(COND_LO, 2));
+        self.push(enc_mov_reg(X2, X20));
+        let empty = self.words.len();
+        self.push(enc_cbz(X2, 0));
+        self.push(enc_ldr_uoff(X0, X0, 0));
+        self.push(enc_ldr_uoff(X1, X1, 0));
+        self.bl_extern("memcmp");
+        // memcmp returns a signed C int. Compare W0, ignoring the upper word.
+        self.push(enc_cmp_imm(X0, 0) & !(1 << 31));
+        self.push(enc_b_cond(COND_NE, 2));
+        self.words[empty] = enc_cbz(X2, (self.words.len() - empty) as i32);
+        self.push(enc_cmp_reg(X19, X20));
+        self.push(enc_cset(X0, COND_GT));
+        self.push(enc_cset(X9, COND_LT));
+        self.push(enc_sub_reg(X0, X0, X9));
+        self.epilogue(32, 1);
+        start
+    }
+
+    fn emit_memmove(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(16, 0);
+        self.bl_extern("memmove");
+        self.epilogue(16, 0);
         start
     }
 
@@ -501,18 +555,18 @@ impl<'a> RtAsm<'a> {
         start
     }
 
-    fn emit_buf_eq(&mut self) -> u32 {
-        // (x0 = a, x1 = b) -> 0/1
+    fn emit_buf_eq(&mut self, literal_a: bool, literal_b: bool) -> u32 {
+        // Buffers hold [data, len, cap], literals hold [len, bytes...].
         let start = self.align16();
-        self.push(enc_ldr_uoff(X9, X0, 8));
-        self.push(enc_ldr_uoff(X10, X1, 8));
+        self.push(enc_ldr_uoff(X9, X0, if literal_a { 0 } else { 8 }));
+        self.push(enc_ldr_uoff(X10, X1, if literal_b { 0 } else { 8 }));
         self.push(enc_cmp_reg(X9, X10));
         self.push(enc_b_cond(COND_EQ, 3));
         self.push(enc_movz(X0, 0, 0));
         self.push(enc_ret());
         self.prologue(16, 0);
-        self.push(enc_ldr_uoff(X0, X0, 0));
-        self.push(enc_ldr_uoff(X1, X1, 0));
+        self.push(if literal_a { enc_add_imm(X0, X0, 8) } else { enc_ldr_uoff(X0, X0, 0) });
+        self.push(if literal_b { enc_add_imm(X1, X1, 8) } else { enc_ldr_uoff(X1, X1, 0) });
         self.push(enc_mov_reg(X2, X9));
         self.bl_extern("memcmp");
         self.push(enc_cmp_imm(X0, 0));
@@ -561,18 +615,45 @@ impl<'a> RtAsm<'a> {
         start
     }
 
-    fn emit_str_to_buf(&mut self) -> u32 {
-        // (x0 = rodata_str `[len: u64, bytes..., 0]`) -> zero-copy ByteBuf { data = s+8, len, cap = 0 }
-        let start = self.align16();
-        self.prologue(32, 1);
-        self.push(enc_mov_reg(X19, X0));
+    // Immutable views use zero capacity, as for constant byte strings.
+    fn byte_view(&mut self) {
         self.push(enc_movz(X0, 24, 0));
         self.bl_extern("malloc");
-        self.push(enc_add_imm(X9, X19, 8));
-        self.push(enc_ldr_uoff(X10, X19, 0));
-        self.push(enc_str_uoff(X9, X0, 0));
-        self.push(enc_str_uoff(X10, X0, 8));
+        self.push(enc_str_uoff(X19, X0, 0));
+        self.push(enc_str_uoff(X20, X0, 8));
         self.push(enc_str_uoff(XZR, X0, 16));
+    }
+
+    fn emit_str_to_buf(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_add_imm(X19, X0, 8));
+        self.push(enc_ldr_uoff(X20, X0, 0));
+        self.byte_view();
+        self.epilogue(32, 1);
+        start
+    }
+
+    fn emit_map_package(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(32, 1);
+        self.push(enc_mov_reg(X20, X1));
+        self.push(enc_mov_reg(X4, X0)); // fd
+        self.push(enc_movz(X0, 0, 0));
+        self.push(enc_movz(X2, 1, 0)); // PROT_READ
+        self.push(enc_movz(X3, 2, 0)); // MAP_PRIVATE
+        self.push(enc_movz(5, 0, 0)); // offset
+        self.bl_extern("mmap");
+        self.push(enc_mov_reg(X19, X0));
+        self.push(enc_add_imm(X9, X0, 1)); // MAP_FAILED == -1
+        let failed = self.words.len();
+        self.push(enc_cbz(X9, 0));
+        self.byte_view();
+        self.epilogue(32, 1);
+        self.words[failed] = enc_cbz(X9, (self.words.len() - failed) as i32);
+        self.bl_extern("__error");
+        self.push(enc_ldr_w_uoff(X0, X0, 0));
+        self.push(enc_sub_reg(X0, XZR, X0));
         self.epilogue(32, 1);
         start
     }
@@ -616,6 +697,58 @@ impl<'a> RtAsm<'a> {
         start
     }
 
+    // x19 is the descriptor, x20 the requested length. Leave the
+    // descriptor open and the counted result in x22, including short reads.
+    fn read_buffer(&mut self) {
+        // Allocate ByteBuf of cap = limit + 1
+        self.push(enc_add_imm(X21, X20, 1));
+        self.push(enc_cmp_imm(X21, 64));
+        self.push(enc_b_cond(COND_HS, 2));
+        self.push(enc_movz(X21, 64, 0));
+        self.push(enc_movz(X0, 24, 0));
+        self.bl_extern("malloc");
+        self.push(enc_mov_reg(X22, X0)); // buf
+        self.push(enc_mov_reg(X0, X21));
+        self.bl_extern("malloc");
+        self.push(enc_mov_reg(X23, X0)); // data
+        self.push(enc_str_uoff(X23, X22, 0));
+        self.push(enc_str_uoff(X20, X22, 8));
+        self.push(enc_str_uoff(X21, X22, 16));
+
+        // Read loop: x24 = got = 0; while got < limit { n = read(fd, data + got, limit - got); if n <= 0 break; got += n }
+        self.push(enc_movz(X24, 0, 0));
+        let lp = self.words.len() as i64;
+        self.push(enc_cmp_reg(X24, X20));
+        let br_done_rd = self.words.len();
+        self.push(enc_b_cond(COND_HS, 0));
+        self.push(enc_mov_reg(X0, X19));
+        self.push(enc_add_reg(X1, X23, X24));
+        self.push(enc_sub_reg(X2, X20, X24));
+        self.bl_extern("read");
+        self.push(enc_cmp_imm(X0, 0));
+        let br_eof = self.words.len();
+        self.push(enc_b_cond(COND_LE, 0));
+        self.push(enc_add_reg(X24, X24, X0));
+        self.push(enc_b((lp - self.words.len() as i64) as i32));
+
+        let done_rd = self.words.len();
+        self.words[br_done_rd] = enc_b_cond(COND_HS, (done_rd as i64 - br_done_rd as i64) as i32);
+        self.words[br_eof] = enc_b_cond(COND_LE, (done_rd as i64 - br_eof as i64) as i32);
+        self.push(enc_str_uoff(X24, X22, 8));
+        self.push(enc_strb_reg(XZR, X23, X24)); // NUL terminate
+    }
+
+    fn emit_io_read(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(64, 3);
+        self.push(enc_mov_reg(X20, X0));
+        self.push(enc_movz(X19, 0, 0));
+        self.read_buffer();
+        self.push(enc_mov_reg(X0, X22));
+        self.epilogue(64, 3);
+        start
+    }
+
     fn emit_fs_read_file(&mut self) -> u32 {
         // (x0 = path_buf) -> ByteBuf (or 0 on open failure)
         // Frame: [0..16] fp/lr, [16..64] x19..x24, [64..208] struct stat (144 B), [208..1232] cpath (1024 B)
@@ -640,42 +773,7 @@ impl<'a> RtAsm<'a> {
         self.push(enc_add_imm(X1, SP, 64));
         self.bl_extern("fstat");
         self.push(enc_ldr_uoff(X20, SP, 160)); // file_size
-        // Allocate ByteBuf of cap = file_size + 1
-        self.push(enc_add_imm(X21, X20, 1));
-        self.push(enc_cmp_imm(X21, 64));
-        self.push(enc_b_cond(COND_HS, 2));
-        self.push(enc_movz(X21, 64, 0));
-        self.push(enc_movz(X0, 24, 0));
-        self.bl_extern("malloc");
-        self.push(enc_mov_reg(X22, X0)); // buf
-        self.push(enc_mov_reg(X0, X21));
-        self.bl_extern("malloc");
-        self.push(enc_mov_reg(X23, X0)); // data
-        self.push(enc_str_uoff(X23, X22, 0));
-        self.push(enc_str_uoff(X20, X22, 8));
-        self.push(enc_str_uoff(X21, X22, 16));
-
-        // Read loop: x24 = got = 0; while got < file_size { n = read(fd, data + got, file_size - got); if n <= 0 break; got += n }
-        self.push(enc_movz(X24, 0, 0));
-        let lp = self.words.len() as i64;
-        self.push(enc_cmp_reg(X24, X20));
-        let br_done_rd = self.words.len();
-        self.push(enc_b_cond(COND_HS, 0));
-        self.push(enc_mov_reg(X0, X19));
-        self.push(enc_add_reg(X1, X23, X24));
-        self.push(enc_sub_reg(X2, X20, X24));
-        self.bl_extern("read");
-        self.push(enc_cmp_imm(X0, 0));
-        let br_eof = self.words.len();
-        self.push(enc_b_cond(COND_LE, 0));
-        self.push(enc_add_reg(X24, X24, X0));
-        self.push(enc_b((lp - self.words.len() as i64) as i32));
-
-        let done_rd = self.words.len();
-        self.words[br_done_rd] = enc_b_cond(COND_HS, (done_rd as i64 - br_done_rd as i64) as i32);
-        self.words[br_eof] = enc_b_cond(COND_LE, (done_rd as i64 - br_eof as i64) as i32);
-        self.push(enc_str_uoff(X24, X22, 8));
-        self.push(enc_strb_reg(XZR, X23, X24)); // NUL terminate
+        self.read_buffer();
         self.push(enc_mov_reg(X0, X19));
         self.bl_extern("close");
         self.push(enc_mov_reg(X0, X22));
@@ -737,26 +835,7 @@ impl<'a> RtAsm<'a> {
         let br_err = self.words.len();
         self.push(enc_b_cond(COND_LT, 0));
 
-        // Write loop
-        self.push(enc_ldr_uoff(X21, X19, 0)); // data ptr
-        self.push(enc_ldr_uoff(X22, X19, 8)); // total len
-        self.push(enc_movz(X23, 0, 0));       // sent = 0
-        let lp = self.words.len() as i64;
-        self.push(enc_cmp_reg(X23, X22));
-        let br_done_wr = self.words.len();
-        self.push(enc_b_cond(COND_HS, 0));
-        self.push(enc_mov_reg(X0, X20));
-        self.push(enc_add_reg(X1, X21, X23));
-        self.push(enc_sub_reg(X2, X22, X23));
-        self.bl_extern("write");
-        self.push(enc_cmp_imm(X0, 0));
-        let br_wr_err = self.words.len();
-        self.push(enc_b_cond(COND_LE, 0));
-        self.push(enc_add_reg(X23, X23, X0));
-        self.push(enc_b((lp - self.words.len() as i64) as i32));
-
-        let done_wr = self.words.len();
-        self.words[br_done_wr] = enc_b_cond(COND_HS, (done_wr as i64 - br_done_wr as i64) as i32);
+        let br_wr_err = self.write_all();
         self.push(enc_mov_reg(X0, X20));
         self.bl_extern("close");
         if make_exec {
@@ -779,6 +858,45 @@ impl<'a> RtAsm<'a> {
         self.words[br_err] = enc_b_cond(COND_LT, (err_pos as i64 - br_err as i64) as i32);
         emit_imm64(&mut self.words, X0, -1);
         self.epilogue(frame, 3);
+        start
+    }
+
+    // X19 holds the buffer, X20 the descriptor. Return the failure branch
+    // so the caller can clean up an owned file or trap on a failed ioWrite.
+    fn write_all(&mut self) -> usize {
+        // Write loop
+        self.push(enc_ldr_uoff(X21, X19, 0)); // data ptr
+        self.push(enc_ldr_uoff(X22, X19, 8)); // total len
+        self.push(enc_movz(X23, 0, 0));       // sent = 0
+        let lp = self.words.len() as i64;
+        self.push(enc_cmp_reg(X23, X22));
+        let br_done_wr = self.words.len();
+        self.push(enc_b_cond(COND_HS, 0));
+        self.push(enc_mov_reg(X0, X20));
+        self.push(enc_add_reg(X1, X21, X23));
+        self.push(enc_sub_reg(X2, X22, X23));
+        self.bl_extern("write");
+        self.push(enc_cmp_imm(X0, 0));
+        let br_wr_err = self.words.len();
+        self.push(enc_b_cond(COND_LE, 0));
+        self.push(enc_add_reg(X23, X23, X0));
+        self.push(enc_b((lp - self.words.len() as i64) as i32));
+
+        let done_wr = self.words.len();
+        self.words[br_done_wr] = enc_b_cond(COND_HS, (done_wr as i64 - br_done_wr as i64) as i32);
+        br_wr_err
+    }
+
+    fn emit_io_write(&mut self) -> u32 {
+        let start = self.align16();
+        self.prologue(64, 3);
+        self.push(enc_mov_reg(X19, X0));
+        self.push(enc_movz(X20, 1, 0));
+        let failed = self.write_all();
+        self.push(enc_movz(X0, 0, 0));
+        self.epilogue(64, 3);
+        self.words[failed] = enc_b_cond(COND_LE, (self.words.len() - failed) as i32);
+        self.push(0xd420_0000); // brk #0
         start
     }
 
@@ -936,12 +1054,18 @@ impl<'a> RtAsm<'a> {
 
 /// Emit the complete self-contained AArch64 runtime library into a contiguous word slab,
 /// registering all required `/usr/lib/libSystem.B.dylib` symbols in `imports`.
-pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime {
+pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable, arenas: bool) -> EmittedRuntime {
     let mut asm = RtAsm::new(imports);
     asm.ensure_off = asm.emit_buf_ensure();
     asm.cstr_copy_off = asm.emit_copy_cstr();
 
     let mut rt_offsets = [u32::MAX; RT_COUNT];
+    if arenas {
+        asm.scoped_alloc = Some(asm.emit_scoped_alloc());
+        rt_offsets[RT_ARENA_NEW as usize] = asm.emit_enter_arena(false);
+        rt_offsets[RT_ARENA_PHASE as usize] = asm.emit_enter_arena(true);
+        rt_offsets[RT_ARENA_LEAVE as usize] = asm.emit_leave_arena();
+    }
     rt_offsets[RT_ALLOC_CTOR as usize] = asm.emit_alloc_ctor();
     rt_offsets[RT_ALLOC_CLOSURE as usize] = asm.emit_alloc_closure();
     rt_offsets[RT_RC_DUP as usize] = asm.emit_rc_dup();
@@ -951,15 +1075,22 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_BUF_PUSH_U16 as usize] = asm.emit_buf_push_scalar(2, false);
     rt_offsets[RT_BUF_PUSH_U32 as usize] = asm.emit_buf_push_scalar(4, false);
     rt_offsets[RT_BUF_PUSH_U64 as usize] = asm.emit_buf_push_scalar(8, false);
+    rt_offsets[RT_ARRAY_FROM_LIST as usize] = asm.emit_array_from_list(
+        rt_offsets[RT_BUF_NEW as usize], rt_offsets[RT_BUF_PUSH_U64 as usize],
+    );
     rt_offsets[RT_BUF_PUSH_U32_BE as usize] = asm.emit_buf_push_scalar(4, true);
     rt_offsets[RT_BUF_PUSH_U64_BE as usize] = asm.emit_buf_push_scalar(8, true);
     rt_offsets[RT_BUF_PUSH_ZEROS as usize] = asm.emit_buf_push_zeros();
+    rt_offsets[RT_MEMMOVE as usize] = asm.emit_memmove();
     rt_offsets[RT_BUF_PUSH_BUF as usize] = asm.emit_buf_push_buf();
     rt_offsets[RT_BUF_PUSH_STR as usize] = asm.emit_buf_push_str();
     rt_offsets[RT_BUF_SET_LEN as usize] = asm.emit_buf_set_len();
     rt_offsets[RT_BUF_RESIZE_ZERO as usize] = asm.emit_buf_resize_zero();
     rt_offsets[RT_BUF_FREE as usize] = asm.emit_buf_free();
-    rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq();
+    rt_offsets[RT_BUF_COMPARE as usize] = asm.emit_buf_compare();
+    rt_offsets[RT_BUF_EQ as usize] = asm.emit_buf_eq(false, false);
+    rt_offsets[RT_BUF_LITERAL_EQ as usize] = asm.emit_buf_eq(false, true);
+    rt_offsets[RT_LITERAL_EQ as usize] = asm.emit_buf_eq(true, true);
     rt_offsets[RT_BUF_SLICE_EQ as usize] = asm.emit_buf_slice_eq();
     rt_offsets[RT_BUF_FNV1A as usize] = asm.emit_buf_fnv1a();
     rt_offsets[RT_STR_TO_BUF as usize] = asm.emit_str_to_buf();
@@ -968,6 +1099,12 @@ pub fn emit_aarch64_runtime(imports: &mut DynamicImportTable) -> EmittedRuntime 
     rt_offsets[RT_FS_READ_FILE as usize] = asm.emit_fs_read_file();
     rt_offsets[RT_FS_WRITE_FILE as usize] = asm.emit_fs_write(false);
     rt_offsets[RT_FS_WRITE_EXEC as usize] = asm.emit_fs_write(true);
+    rt_offsets[RT_MAP_PACKAGE as usize] = asm.emit_map_package();
+    rt_offsets[RT_IO_READ as usize] = asm.emit_io_read();
+    rt_offsets[RT_RANDOM_BYTES as usize] = asm.emit_random_bytes(rt_offsets[RT_BUF_NEW as usize]);
+    rt_offsets[RT_FS_MKDIR as usize] = asm.emit_path_operation(true);
+    rt_offsets[RT_FS_REMOVE as usize] = asm.emit_path_operation(false);
+    rt_offsets[RT_IO_WRITE as usize] = asm.emit_io_write();
     rt_offsets[RT_IO_PRINT_BUF as usize] = asm.emit_io_print_buf(1);
     rt_offsets[RT_IO_EPRINT_BUF as usize] = asm.emit_io_print_buf(2);
     rt_offsets[RT_IO_PRINT_INT as usize] = asm.emit_io_print_int();

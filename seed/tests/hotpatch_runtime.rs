@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn cinch_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cinch"))
+    common::stage3_cli::stage3_compiler()
 }
 
 fn repo_root() -> PathBuf {
@@ -42,6 +42,22 @@ fn run_cinch(args: &[&str], cwd: &Path) -> std::process::Output {
     cmd.args(args).current_dir(cwd);
     if std::env::var_os("CINCH_CLANG").is_none() && Path::new("/usr/bin/clang-20").exists() {
         cmd.env("CINCH_CLANG", "clang-20");
+    }
+    let root = repo_root();
+    let base_cpk = root.join("build/bootstrap/stage3/base.cpk");
+    let base_objs = root.join("build/bootstrap/stage3/serve-base-objects.json");
+    if std::env::var_os("CINCH_INTERFACES").is_none() && base_cpk.is_file() {
+        cmd.env("CINCH_INTERFACES", &base_cpk);
+    }
+    if std::env::var_os("CINCH_OBJECTS").is_none() && base_objs.is_file() {
+        cmd.env("CINCH_OBJECTS", &base_objs);
+    }
+    if std::env::var_os("CINCH_BASE").is_none() {
+        cmd.env("CINCH_BASE", root.join("packages/stdlib"));
+    }
+    let rt_archive = root.join("seed/runtime/target/release/libcinchruntime.a");
+    if std::env::var_os("CINCH_RUNTIME_ARCHIVE").is_none() && rt_archive.is_file() {
+        cmd.env("CINCH_RUNTIME_ARCHIVE", &rt_archive);
     }
     cmd.output().expect("spawn cinch")
 }
@@ -224,7 +240,9 @@ fn cli_hotpatch_inspect_verify_bundle_and_live_swap_with_migration_and_rollback(
     let host_path = dir.join("Host.cinch");
     fs::write(&host_path, host_src).unwrap();
 
-    let run_out = run_cinch(&["run", host_path.to_str().unwrap()], &repo_root());
+    let mut run_cmd = Command::new(env!("CARGO_BIN_EXE_cinch"));
+    run_cmd.args(["run", host_path.to_str().unwrap()]).current_dir(&repo_root());
+    let run_out = run_cmd.output().expect("spawn cinch run");
     assert!(
         run_out.status.success(),
         "live hotpatch host failed (status={:?}):\nstdout: {}\nstderr: {}",

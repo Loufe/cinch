@@ -1,6 +1,6 @@
 //! Typed physical ABI facts and real public/closure entries from Cinch Core.
 mod common;
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::process::Command;
 fn global(name: &str) -> String { cinch::interface::module_global("Library", name) }
 fn fixture_sources(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
