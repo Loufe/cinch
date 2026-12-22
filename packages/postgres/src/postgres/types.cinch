@@ -1,16 +1,16 @@
 -- | PostgreSQL 19 `Postgres` dialect capability instances, zero-copy binary
 -- wire codecs (`SqlCodec Postgres a`), dynamic `OidRegistry` for relocatable
 -- extensions and user-defined catalog types, and frictionless signatures/codecs
--- for SQL Domains (`PgDomain`), Enums (`PgEnum`), Composites (`PgComposite`),
--- Ranges (`PgRange`), and 1-D Arrays (`PgArray`).
+-- for SQL Domains (`Domain`), Enums (`Enum`), Composites (`Composite`),
+-- Ranges (`Range`), and 1-D Arrays (`PgArray`).
 --
 -- Idiomatic base-library design:
 --   * Reuses stdlib `data/uuid.Uuid` (`UuidBits hi lo`) directly as the canonical
 --     UUID carrier (`SqlCodec Postgres Uuid`).
 --   * Uses `deriving (Eq)` across all scalar, array, range, composite, and OID
 --     records/ADTs with zero hand-rolled list-equality loops.
---   * Uses contiguous `Array` (`data/array`) for `PgNumeric` base-10000 digits,
---     `PgArray` elements, `PgComposite` field cells, and `OidRegistry` entries.
+--   * Uses contiguous `Array` (`data/array`) for `Numeric` base-10000 digits,
+--     `PgArray` elements, `Composite` field cells, and `OidRegistry` entries.
 --   * Uses `algebra/bits` (`&`, `|`, `<<`, `>>`, `test-bit`) for endianness and
 --     binary range flag decoding.
 
@@ -276,7 +276,7 @@ data Date = {
   days-since-pg-epoch: I32,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgDate` (`OID 1082`, 4-byte big-endian).
+-- | Binary `SqlCodec Postgres Date` (`OID 1082`, 4-byte big-endian).
 instance Codec Postgres Date
   codec-type-ident _ _ = StaticType oid-date "date"
   codec-wire-format _ _ = BinaryFormat
@@ -290,7 +290,7 @@ data Time = {
   micros-since-midnight: I64,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgTime` (`OID 1083`, 8-byte big-endian).
+-- | Binary `SqlCodec Postgres Time` (`OID 1083`, 8-byte big-endian).
 instance Codec Postgres Time
   codec-type-ident _ _ = StaticType oid-time "time"
   codec-wire-format _ _ = BinaryFormat
@@ -304,7 +304,7 @@ data Timestamp = {
   pg-micros: I64,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgTimestamp` (`OID 1114`).
+-- | Binary `SqlCodec Postgres Timestamp` (`OID 1114`).
 instance Codec Postgres Timestamp
   codec-type-ident _ _ = StaticType oid-timestamp "timestamp"
   codec-wire-format _ _ = BinaryFormat
@@ -318,17 +318,17 @@ data Timestamptz = {
   pg-utc-micros: I64,
 } deriving (Eq)
 
--- | Convert `PgTimestamptz` to Unix epoch microseconds.
+-- | Convert `Timestamptz` to Unix epoch microseconds.
 timestamptz-to-unix-micros: Timestamptz -> I64
 timestamptz-to-unix-micros ts = wrapping-add-i64 ts.pg-utc-micros epoch-unix-micros
 
--- | Construct `PgTimestamptz` from Unix epoch microseconds.
+-- | Construct `Timestamptz` from Unix epoch microseconds.
 timestamptz-from-unix-micros: I64 -> Timestamptz
 timestamptz-from-unix-micros unix-us = Timestamptz {
   pg-utc-micros = wrapping-sub-i64 unix-us epoch-unix-micros,
 }
 
--- | Binary `SqlCodec Postgres PgTimestamptz` (`OID 1184`, 8-byte big-endian).
+-- | Binary `SqlCodec Postgres Timestamptz` (`OID 1184`, 8-byte big-endian).
 instance Codec Postgres Timestamptz
   codec-type-ident _ _ = StaticType oid-timestamptz "timestamptz"
   codec-wire-format _ _ = BinaryFormat
@@ -344,7 +344,7 @@ data Interval = {
   months: I32,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgInterval` (`OID 1186`, 16 bytes).
+-- | Binary `SqlCodec Postgres Interval` (`OID 1186`, 16 bytes).
 instance Codec Postgres Interval
   codec-type-ident _ _ = StaticType oid-interval "interval"
   codec-wire-format _ _ = BinaryFormat
@@ -364,7 +364,7 @@ data Json = {
   raw-json: String,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgJson` (`OID 114`).
+-- | Binary `SqlCodec Postgres Json` (`OID 114`).
 instance Codec Postgres Json
   codec-type-ident _ _ = StaticType oid-json "json"
   codec-wire-format _ _ = BinaryFormat
@@ -379,7 +379,7 @@ data Jsonb = {
   raw-json: String,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgJsonb` (`OID 3802`).
+-- | Binary `SqlCodec Postgres Jsonb` (`OID 3802`).
 instance Codec Postgres Jsonb
   codec-type-ident _ _ = StaticType oid-jsonb "jsonb"
   codec-wire-format _ _ = BinaryFormat
@@ -428,7 +428,7 @@ read-num-digits v off rem col rev-acc =
       if d >= 10000 then Err (MalformedPayload col "pg numeric digit >= 10000")
       else read-num-digits v (wrapping-add-i64 off 2) (wrapping-sub-u16 rem 1) col (d : rev-acc)
 
--- | Binary `SqlCodec Postgres PgNumeric` (`OID 1700`, 8-byte header + `2 * ndigits` bytes).
+-- | Binary `SqlCodec Postgres Numeric` (`OID 1700`, 8-byte header + `2 * ndigits` bytes).
 instance Codec Postgres Numeric
   codec-type-ident _ _ = StaticType oid-numeric "numeric"
   codec-wire-format _ _ = BinaryFormat
@@ -484,7 +484,7 @@ data Inet = {
   octets: Bytes,
 } deriving (Eq)
 
--- | Binary `SqlCodec Postgres PgInet` (`OID 869` / `650`).
+-- | Binary `SqlCodec Postgres Inet` (`OID 869` / `650`).
 instance Codec Postgres Inet
   codec-type-ident _ v =
     if v.is-cidr then StaticType oid-cidr "cidr" else StaticType oid-inet "inet"
@@ -623,7 +623,7 @@ push-range-bound bb bnd = case bnd of
     let b = finish (codec-encode Postgres v (bytes-builder/new ())) in
     push-bytes (push-u32-be bb (wrapping-i64-to-u32 (len-i64 b))) b
 
--- | Encode any `PgRange a` in PostgreSQL's binary range format (`flags_u8 + [lower] + [upper]`).
+-- | Encode any `Range a` in PostgreSQL's binary range format (`flags_u8 + [lower] + [upper]`).
 encode-pg-range: forall a. Codec Postgres a => Range a -> BytesBuilder %1 -> BytesBuilder
 encode-pg-range rng bb = case rng of
   EmptyRange -> push-u8 bb 1
@@ -662,7 +662,7 @@ decode-one-bound sub-oid is-inf is-inc v pos col =
             Err e -> Err e
             Ok val -> Ok (if is-inc then Inclusive val else Exclusive val, next-p)
 
--- | Decode any `PgRange a` from PostgreSQL's binary range wire format using `algebra/bits.test-bit`.
+-- | Decode any `Range a` from PostgreSQL's binary range wire format using `algebra/bits.test-bit`.
 decode-pg-range:
   forall a.
   Codec Postgres a =>
@@ -783,7 +783,7 @@ push-one-comp-field bb f =
     None -> push-u32-be bb1 0xFFFFFFFF
     Some b -> push-bytes (push-u32-be bb1 (wrapping-i64-to-u32 (len-i64 b))) b
 
--- | Encode a `PgComposite` value in PostgreSQL's binary `record_send` format (`nfields: I32` + `(oid, len, data)...`).
+-- | Encode a `Composite` value in PostgreSQL's binary `record_send` format (`nfields: I32` + `(oid, len, data)...`).
 encode-pg-composite: forall rec. Composite rec => rec -> BytesBuilder %1 -> BytesBuilder
 encode-pg-composite rec bb =
   let
@@ -811,7 +811,7 @@ read-comp-cells v pos rem col rev-acc =
           read-comp-cells v next-p (wrapping-sub-u32 rem 1) col (data-cell sub-v foid -1 BinaryFormat : rev-acc)
       _ -> Err (MalformedPayload col "truncated pg composite field header")
 
--- | Decode a `PgComposite` value from PostgreSQL's binary `record_recv` wire payload.
+-- | Decode a `Composite` value from PostgreSQL's binary `record_recv` wire payload.
 decode-pg-composite: forall rec. Composite rec => U64 -> WireCell -> Result DecodeError rec
 decode-pg-composite col cell =
   if cell.view.len < 4 then Err (MalformedPayload col "pg composite header < 4 bytes")

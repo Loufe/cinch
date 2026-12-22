@@ -3,13 +3,13 @@
 --      `CREATE DOMAIN`, `CREATE TYPE ... AS ENUM / (...) / RANGE`, `CREATE EXTENSION`,
 --      `CREATE VIEW`, `ALTER TABLE`, `DROP TABLE`, including PG18/19 `VIRTUAL`
 --      generated columns, `WITHOUT OVERLAPS` temporal keys, and `[NOT] ENFORCED`
---      constraints) via the zero-FFI `postgres/parser` into a `PgSchemaCatalog`,
+--      constraints) via the zero-FFI `postgres/parser` into a `SchemaCatalog`,
 --      and generates idiomatic Draft-0.3 Cinch HKD table + enum + domain modules.
---   2. Code-First: Diffs desired vs baseline `PgSchemaCatalog` snapshots into
+--   2. Code-First: Diffs desired vs baseline `SchemaCatalog` snapshots into
 --      deterministic forward (`up-sql`) and reversible (`down-sql`) PostgreSQL 19
 --      migration statements.
---   3. Live Introspection: Reads `pg_catalog` over any `PgReadable` `PgConn` into
---      a `PgSchemaCatalog` for online drift verification.
+--   3. Live Introspection: Reads `pg_catalog` over any `PgReadable` `Conn` into
+--      a `SchemaCatalog` for online drift verification.
 
 import algebra/semigroup ((<>))
 import category/applicative ((<*>))
@@ -165,22 +165,22 @@ type-to-cinch-type domains enums raw-ty =
   else if t == "int8" || t == "bigint" || t == "bigserial" then "I64"
   else if t == "float4" || t == "real" then "F32"
   else if t == "float8" || t == "double precision" then "F64"
-  else if t == "numeric" || t == "decimal" then "PgNumeric"
+  else if t == "numeric" || t == "decimal" then "Numeric"
   else if t == "text" || t == "varchar" || t == "character varying" || t == "char" || t == "bpchar" || t == "name" || t == "citext" then "String"
   else if t == "bytea" then "Bytes"
   else if t == "uuid" then "Uuid"
-  else if t == "date" then "PgDate"
-  else if t == "time" || t == "time without time zone" then "PgTime"
-  else if t == "timestamp" || t == "timestamp without time zone" then "PgTimestamp"
-  else if t == "timestamptz" || t == "timestamp with time zone" then "PgTimestamptz"
-  else if t == "interval" then "PgInterval"
-  else if t == "json" then "PgJson"
-  else if t == "jsonb" then "PgJsonb"
-  else if t == "inet" || t == "cidr" then "PgInet"
-  else if t == "int4range" then "PgRange I32"
-  else if t == "int8range" then "PgRange I64"
-  else if t == "daterange" then "PgRange PgDate"
-  else if t == "tstzrange" then "PgRange PgTimestamptz"
+  else if t == "date" then "Date"
+  else if t == "time" || t == "time without time zone" then "Time"
+  else if t == "timestamp" || t == "timestamp without time zone" then "Timestamp"
+  else if t == "timestamptz" || t == "timestamp with time zone" then "Timestamptz"
+  else if t == "interval" then "Interval"
+  else if t == "json" then "Json"
+  else if t == "jsonb" then "Jsonb"
+  else if t == "inet" || t == "cidr" then "Inet"
+  else if t == "int4range" then "Range I32"
+  else if t == "int8range" then "Range I64"
+  else if t == "daterange" then "Range Date"
+  else if t == "tstzrange" then "Range Timestamptz"
   else if t == "vector" then "Vector"
   else if t == "geometry" || t == "geography" then "Geometry"
   else
@@ -235,7 +235,7 @@ find-domain-by-name ds wanted = case ds of
   d : rest -> if lower-ascii d.domain-name == wanted then Some d else find-domain-by-name rest wanted
 
 -- =========================================================================
--- 3. DB-First: Replay PostgreSQL 19 DDL AST into `PgSchemaBundle`
+-- 3. DB-First: Replay PostgreSQL 19 DDL AST into `SchemaBundle`
 -- =========================================================================
 
 schema-or-public: Option String -> String
@@ -453,7 +453,7 @@ apply-ddl-stmts b stmts = case stmts of
   Nil -> b
   s : rest -> apply-ddl-stmts (apply-ddl-stmt b s) rest
 
--- | Replay a multi-statement PostgreSQL 19 DDL script into a `PgSchemaBundle` using pre-built `PgParserTables`.
+-- | Replay a multi-statement PostgreSQL 19 DDL script into a `SchemaBundle` using pre-built `PgParserTables`.
 #[diverges]
 catalog-from-with: PgParserTables -> String -> Result String SchemaBundle
 catalog-from-with tbl ddl-sql =
@@ -461,14 +461,14 @@ catalog-from-with tbl ddl-sql =
     Err pe -> Err ("pg19 DDL parse error: " <> pe.message)
     Ok stmts -> Ok (apply-ddl-stmts empty-schema-bundle stmts)
 
--- | Replay a multi-statement PostgreSQL 19 DDL script into a `PgSchemaBundle`.
+-- | Replay a multi-statement PostgreSQL 19 DDL script into a `SchemaBundle`.
 #[diverges]
 to-catalog: String -> Result String SchemaBundle
 to-catalog ddl-sql =
   catalog-from-with (build-parser ()) ddl-sql
 
 -- =========================================================================
--- 4. DB-First Codegen: `PgSchemaBundle` -> Idiomatic Draft-0.3 Cinch Source
+-- 4. DB-First Codegen: `SchemaBundle` -> Idiomatic Draft-0.3 Cinch Source
 -- =========================================================================
 
 emit-enum-ctors: List String -> String
@@ -547,7 +547,7 @@ emit-cinch-schema-module bundle =
     <> emit-table-decls bundle.domains bundle.enums bundle.catalog.tables
 
 -- =========================================================================
--- 5. Code-First Schema Diffing (`PgSchemaCatalog` -> Up/Down PG19 DDL)
+-- 5. Code-First Schema Diffing (`SchemaCatalog` -> Up/Down PG19 DDL)
 -- =========================================================================
 
 data SchemaDiff = {
@@ -682,7 +682,7 @@ diff-dropped-tables des-ts cur-ts = case cur-ts of
           d = emit-create-table ct
         in (u : ru, rd <> [d])
 
--- | Diff `current` vs `desired` `PgSchemaCatalog` snapshots into deterministic
+-- | Diff `current` vs `desired` `SchemaCatalog` snapshots into deterministic
 -- forward (`up-sql`) and reversible (`down-sql`) PostgreSQL 19 DDL migrations.
 diff-schema-catalogs: SchemaCatalog -> SchemaCatalog -> SchemaDiff
 diff-schema-catalogs current desired =
@@ -696,7 +696,7 @@ diff-schema-catalogs current desired =
   }
 
 -- =========================================================================
--- 6. Live `pg_catalog` Schema Introspection over `PgConn`
+-- 6. Live `pg_catalog` Schema Introspection over `Conn`
 -- =========================================================================
 
 data RawCatAttrRow = {

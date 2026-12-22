@@ -96,10 +96,10 @@ data SslMode
   | Disable
   -- | Attempt `SSLRequest`; fall back to plaintext if server replies `'N'`.
   | Prefer
-  -- | Require TLS (`SSLRequest` `'S'`); fail closed if server replies `'N'` or no `PgTlsUpgrader` is configured.
+  -- | Require TLS (`SSLRequest` `'S'`); fail closed if server replies `'N'` or no `TlsUpgrader` is configured.
   | Require
 
--- | Structural equality for `PgSslMode`.
+-- | Structural equality for `SslMode`.
 instance Eq SslMode
   (==) a b = case (a, b) of
     (Disable, Disable) -> True
@@ -116,7 +116,7 @@ data ByteStream (r: Region) = {
   tls-channel-binding: Option (String, Bytes),
 }
 
--- | Callback upgrading a plaintext `PgByteStream r` after `'S'` (`SSLRequest` accepted) to a TLS-encrypted `PgByteStream r`.
+-- | Callback upgrading a plaintext `ByteStream r` after `'S'` (`SSLRequest` accepted) to a TLS-encrypted `ByteStream r`.
 type TlsUpgrader (r: Region) =
   String -> ByteStream r -> [IO, STM] Result (Error wire/ServerError) (ByteStream r)
 
@@ -155,7 +155,7 @@ slice-bytes: Bytes -> I64 -> I64 -> Bytes
 slice-bytes b start len =
   byte-view-to-bytes (ByteView { buf = b, offset = start, len = len })
 
--- | Project a `MemoryPipe` as a `PgByteStream r`.
+-- | Project a `MemoryPipe` as a `ByteStream r`.
 #[diverges]
 memory-pipe-stream: forall (r: Region). MemoryPipe -> ByteStream r
 memory-pipe-stream mp = ByteStream {
@@ -199,7 +199,7 @@ write-fd-all fd buf off =
         if wrote <= 0 then Err (BadConn "pg io: socket write returned 0 bytes")
         else write-fd-all fd buf (wrapping-add-i64 off wrote)
 
--- | Wrap an OS socket handle `fd` into a `PgByteStream r`.
+-- | Wrap an OS socket handle `fd` into a `ByteStream r`.
 #[diverges]
 fd-to-byte-stream: forall (r: Region). I64 -> ByteStream r
 fd-to-byte-stream fd = ByteStream {
@@ -213,7 +213,7 @@ fd-to-byte-stream fd = ByteStream {
   tls-channel-binding = None,
 }
 
--- | Open a TCP `PgByteStream r` to `(host, port)`.
+-- | Open a TCP `ByteStream r` to `(host, port)`.
 #[diverges]
 open-tcp-stream: forall (r: Region). String -> I64 -> [IO, STM] Result (Error wire/ServerError) (ByteStream r)
 open-tcp-stream host port =
@@ -221,7 +221,7 @@ open-tcp-stream host port =
     Ok fd -> Ok (fd-to-byte-stream fd)
     Err _ -> Err (BadConn ("pg io: failed to connect TCP " <> host))
 
--- | Open a Unix-domain socket `PgByteStream r` to `sock-path` (e.g. `"/tmp/.s.PGSQL.5432"`).
+-- | Open a Unix-domain socket `ByteStream r` to `sock-path` (e.g. `"/tmp/.s.PGSQL.5432"`).
 #[diverges]
 open-unix-stream: forall (r: Region). String -> [IO, STM] Result (Error wire/ServerError) (ByteStream r)
 open-unix-stream sock-path =
@@ -229,7 +229,7 @@ open-unix-stream sock-path =
     Ok fd -> Ok (fd-to-byte-stream fd)
     Err _ -> Err (BadConn ("pg io: failed to connect Unix socket " <> sock-path))
 
--- | Open a `PgByteStream r` for `endpoint`.
+-- | Open a `ByteStream r` for `endpoint`.
 #[diverges]
 open-endpoint-stream: forall (r: Region). Endpoint -> [IO, STM] Result (Error wire/ServerError) (ByteStream r)
 open-endpoint-stream ep = case ep of
@@ -271,7 +271,7 @@ data ConnectConfig (r: Region) = {
   prefer-v32: Bool,
 }
 
--- | Construct ergonomic default `PgConnectConfig` targeting `127.0.0.1:5432` with PostgreSQL 19 v3.2 enabled.
+-- | Construct ergonomic default `ConnectConfig` targeting `127.0.0.1:5432` with PostgreSQL 19 v3.2 enabled.
 default-pg-config: forall (r: Region). String -> String -> String -> ConnectConfig r
 default-pg-config user password database = ConnectConfig {
   endpoint = TcpEndpoint "127.0.0.1" 5432,
@@ -300,7 +300,7 @@ data PipelineOp = {
   params: List (WireFormat, Option Bytes),
 }
 
--- | Live single-connection PostgreSQL handle governed by `postgres/kernel.PgConnState`.
+-- | Live single-connection PostgreSQL handle governed by `postgres/kernel.ConnState`.
 data RawConn (r: Region) = {
   stream: ByteStream r,
   rx-buf: TVar Bytes,
@@ -313,7 +313,7 @@ data RawConn (r: Region) = {
   cancel-tok: TVar CancelToken,
 }
 
--- | Map `PgTxStatus` (`'I'`, `'T'`, `'E'`) onto `data/sql/kernel.TxPhase` for `effect/sql/backend.Pool`.
+-- | Map `TxStatus` (`'I'`, `'T'`, `'E'`) onto `data/sql/kernel.TxPhase` for `effect/sql/backend.Pool`.
 raw-conn-tx-phase: forall (r: Region). RawConn r -> [STM] sql-kernel/TxPhase
 raw-conn-tx-phase conn = do
   st <- tvar-read-io conn.kstate
@@ -425,7 +425,7 @@ compact-rx-if-needed conn = do
           ()
         False -> ()
 
--- | Read and decode the next complete `PgBackendMsg`, automatically capturing async
+-- | Read and decode the next complete `BackendMsg`, automatically capturing async
 -- `ParameterStatus` (`'S'`), `NoticeResponse` (`'N'`), and `NotificationResponse` (`'A'`) frames!
 #[diverges]
 recv-next-msg: forall (r: Region). RawConn r -> [IO, STM] Result (Error wire/ServerError) BackendMsg
@@ -488,7 +488,7 @@ negotiate-ssl cfg base-stream =
                 let host-name = case cfg.endpoint of { TcpEndpoint h _ -> h; _ -> "localhost" } in
                 case cfg.tls-upgrader of
                   Some upgrader -> upgrader host-name base-stream
-                  None -> Err (ProtocolError "pg ssl: server accepted TLS ('S') but no PgTlsUpgrader configured")
+                  None -> Err (ProtocolError "pg ssl: server accepted TLS ('S') but no TlsUpgrader configured")
               else if b == 78 then
                 -- 'N': server declined TLS
                 if cfg.ssl-mode == Prefer then Ok base-stream
@@ -502,7 +502,7 @@ has-mech wanted xs = case xs of
   Nil -> False
   Cons m rest -> m == wanted || has-mech wanted rest
 
--- | Map `PgTxStatus` to its `ReadyForQuery` kernel event.
+-- | Map `TxStatus` to its `ReadyForQuery` kernel event.
 rfq-event: TxStatus -> WireEvent
 rfq-event st = case st of
   TxIdle -> RecvReadyIdle
@@ -592,7 +592,7 @@ await-startup-ready conn =
       apply-kernel-event conn (rfq-event tx-st)
     Ok _ -> await-startup-ready conn
 
--- | Perform PostgreSQL v3.2 / v3.0 startup and authentication over an already-opened `PgByteStream r`.
+-- | Perform PostgreSQL v3.2 / v3.0 startup and authentication over an already-opened `ByteStream r`.
 #[diverges]
 startup-on-stream:
   forall (r: Region).
@@ -702,7 +702,7 @@ complete-auth-phase conn cfg =
       _ <- conn.stream.close-raw ()
       Err (ProtocolError "pg auth: unexpected backend frame during authentication")
 
--- | Connect and authenticate a new `PgRawConn r` (or run over a provided `Option (PgByteStream r)` for deterministic tests).
+-- | Connect and authenticate a new `RawConn r` (or run over a provided `Option (ByteStream r)` for deterministic tests).
 #[diverges]
 connect-pg-raw:
   forall (r: Region).
@@ -727,7 +727,7 @@ raw-close-conn conn = do
   _ <- conn.stream.close-raw ()
   Ok ()
 
--- | Drain frames of a Simple Query (`'Q'`) until `ReadyForQuery` (`'Z'`), returning the last `PgExecMeta`.
+-- | Drain frames of a Simple Query (`'Q'`) until `ReadyForQuery` (`'Z'`), returning the last `ExecMeta`.
 #[diverges]
 collect-simple-loop:
   forall (r: Region).
@@ -864,7 +864,7 @@ raw-extended-exec dialect conn stmt-name sql needs-parse param-oids params =
   (\(_, emeta) -> emeta)
     <$> raw-extended-query dialect conn stmt-name sql needs-parse param-oids params unit-dec
 
--- | Serialize a batch of `PgPipelineOp` commands into one `%1`-linear `BytesBuilder`.
+-- | Serialize a batch of `PipelineOp` commands into one `%1`-linear `BytesBuilder`.
 encode-pipeline-ops: List PipelineOp -> BytesBuilder %1 -> BytesBuilder
 encode-pipeline-ops ops bb = case ops of
   Nil -> encode-sync bb
@@ -1054,7 +1054,7 @@ decode-copied-rows-loop dialect dec fields rows rev-acc = case rows of
       Err de -> Err (DecodeFailed de)
       Ok v -> decode-copied-rows-loop dialect dec fields rest (v : rev-acc)
 
--- | Subscribe to a PostgreSQL pub/sub channel (`LISTEN "<channel>"`), marking `dirty-listen` in `PgConnState`
+-- | Subscribe to a PostgreSQL pub/sub channel (`LISTEN "<channel>"`), marking `dirty-listen` in `ConnState`
 -- so `decide-pg-checkin` guarantees `UNLISTEN *` / `DISCARD ALL` before returning to a pool!
 #[diverges]
 raw-listen:
@@ -1084,7 +1084,7 @@ raw-notify conn channel payload =
     ]
   in (\_ -> ()) <$> raw-extended-exec () conn "" "SELECT pg_notify($1, $2)" True [25, 25] params
 
--- | Atomically drain all buffered asynchronous `PgNotification` events delivered on `conn`.
+-- | Atomically drain all buffered asynchronous `Notification` events delivered on `conn`.
 raw-drain-notifications: forall (r: Region). RawConn r -> [STM] List Notification
 raw-drain-notifications conn =
   atomically $ stm-bind (tvar-read conn.notifications) (\ns ->

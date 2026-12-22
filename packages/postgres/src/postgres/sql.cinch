@@ -2,7 +2,7 @@
 -- analyzer (`postgres/sql`) backed by our pure-Cinch PostgreSQL 19 parser
 -- (`postgres/parser`).
 --
--- Given a `PgSchemaCatalog` and raw `sql!{ ... ${expr} ... }` literal chunks:
+-- Given a `SchemaCatalog` and raw `sql!{ ... ${expr} ... }` literal chunks:
 --   1. Parses the query + `${hole}` splices with the zero-FFI PG19 LR parser.
 --   2. Infers `RowCardinality` (`ZeroRows`, `ExactlyOne`, `AtMostOne`, `ManyRows`),
 --      mapping `LIMIT 1` and single-table `PRIMARY KEY` / `UNIQUE NOT NULL`
@@ -17,7 +17,7 @@
 --      generated columns, `WITHOUT OVERLAPS`, `uuidv7()`, `JSON_TABLE`, `MERGE`).
 --   5. Synthesizes required `RequiredAccess` (`RequiresReadable`, `RequiresWritable`,
 --      `RequiresStandby`), detecting data-modifying CTEs (`WITH d AS (DELETE ...) SELECT ...`)
---      so write-in-read queries cannot execute on `PgReadOnly` or `PgReplica`!
+--      so write-in-read queries cannot execute on `ReadOnly` or `Replica`!
 --   6. Infers bidirectional `${hole}` parameter SQL types and nullability.
 
 import algebra/semigroup ((<>))
@@ -79,11 +79,11 @@ data RowCardinality
 
 -- | Required connection capability synthesized from a SQL statement (including CTEs).
 data RequiredAccess
-  -- | Pure read (`PgReadWrite`, `PgReadOnly`, or `PgReplica`).
+  -- | Pure read (`ReadWrite`, `ReadOnly`, or `Replica`).
   | RequiresReadable
-  -- | Mutating statement or `SELECT` containing a data-modifying CTE (`PgReadWrite` only).
+  -- | Mutating statement or `SELECT` containing a data-modifying CTE (`ReadWrite` only).
   | RequiresWritable
-  -- | Hot-standby replay inspection (`pg_last_wal_replay_lsn()` -> `PgReplica` only).
+  -- | Hot-standby replay inspection (`pg_last_wal_replay_lsn()` -> `Replica` only).
   | RequiresStandby
   deriving (Eq)
 
@@ -688,7 +688,7 @@ infer-select-cardinality cat sel =
       else ManyRows
 
 -- =========================================================================
--- 6. Required Access Mode (`PgWritable` on Data-Modifying CTEs!) & Version Floor
+-- 6. Required Access Mode (`Writable` on Data-Modifying CTEs!) & Version Floor
 -- =========================================================================
 
 merge-access: RequiredAccess -> RequiredAccess -> RequiredAccess
@@ -1097,7 +1097,7 @@ infer-holes-in-stmt cat stmt = case stmt of
   _ -> Nil
 
 -- =========================================================================
--- 8. Top-Level `sql!{}` Analyzer & Runtime `PgSqlFragment` Execution
+-- 8. Top-Level `sql!{}` Analyzer & Runtime `SqlFragment` Execution
 -- =========================================================================
 
 -- | Splice `parts: List String` (`N + 1` literal pieces around `N` `${expr}` holes)
@@ -1108,7 +1108,7 @@ render-island-placeholder parts idx1 = case parts of
   last-part : Nil -> last-part
   p : rest -> p <> "$" <> show idx1 <> render-island-placeholder rest (idx1 + 1)
 
--- | Analyze one parsed `PgStmt` against `PgSchemaCatalog`.
+-- | Analyze one parsed `Stmt` against `SchemaCatalog`.
 #[diverges]
 analyze-stmt: SchemaCatalog -> String -> Stmt -> Analysis
 analyze-stmt cat param-sql stmt =
@@ -1169,14 +1169,14 @@ data SqlFragment = {
 }
 
 -- | Default `sql!{ ... ${pg-param reg val} ... }` syntax-island handler turning literal
--- chunks and interpolated `PgParam`s into a binary-bound `PgSqlFragment`.
+-- chunks and interpolated `Param`s into a binary-bound `SqlFragment`.
 sql: List String -> List Param -> SqlFragment
 sql parts params = SqlFragment {
   sql = render-island-placeholder parts 1,
   params = params,
 }
 
--- | Execute a mutating `PgSqlFragment` (`ZeroRows`) with compile-time version and `PgWritable` checks.
+-- | Execute a mutating `SqlFragment` (`ZeroRows`) with compile-time version and `Writable` checks.
 #[diverges]
 exec-fragment:
   forall (r: Region) (ver: Nat) access.
@@ -1189,7 +1189,7 @@ exec-fragment:
 exec-fragment min-v conn frag =
   exec-versioned min-v conn frag.sql frag.params
 
--- | Execute a `ManyRows` `PgSqlFragment` on any `PgReadable` connection with `min-v <= ver`.
+-- | Execute a `ManyRows` `SqlFragment` on any `PgReadable` connection with `min-v <= ver`.
 #[diverges]
 query-many:
   forall (r: Region) (ver: Nat) access a.
@@ -1203,7 +1203,7 @@ query-many:
 query-many min-v conn frag dec =
   query-versioned min-v conn frag.sql frag.params dec
 
--- | Execute an `AtMostOne` (`LIMIT 1` / PK lookup) `PgSqlFragment` yielding `Option a`.
+-- | Execute an `AtMostOne` (`LIMIT 1` / PK lookup) `SqlFragment` yielding `Option a`.
 #[diverges]
 query-opt:
   forall (r: Region) (ver: Nat) access a.
@@ -1217,7 +1217,7 @@ query-opt:
 query-opt min-v conn frag dec =
   query-opt-versioned min-v conn frag.sql frag.params dec
 
--- | Execute an `ExactlyOne` (`SELECT COUNT(*) ...`) `PgSqlFragment` yielding `a`.
+-- | Execute an `ExactlyOne` (`SELECT COUNT(*) ...`) `SqlFragment` yielding `a`.
 #[diverges]
 query-one:
   forall (r: Region) (ver: Nat) access a.

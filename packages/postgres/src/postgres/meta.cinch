@@ -10,7 +10,7 @@
 --      columns) or scalar/unit return type from `SqlAnalysis.columns`, mapping
 --      `NotNull a -> a` and `Null a -> Option a`.
 --   2. Wraps the return carrier according to `SqlAnalysis.cardinality`:
---      * `ZeroRows`   -> `PgExecMeta`
+--      * `ZeroRows`   -> `ExecMeta`
 --      * `ExactlyOne` -> `RowType`
 --      * `AtMostOne`  -> `Option RowType` (e.g. `LIMIT 1` or primary-key lookup!)
 --      * `ManyRows`   -> `List RowType`
@@ -18,8 +18,8 @@
 --      (e.g. `190000 <= ver` for `WAIT FOR LSN` / `REPACK` / `IGNORE NULLS`,
 --      `180000 <= ver` for `RETURNING WITH (OLD, NEW)` / `uuidv7()`) and
 --      orthogonal connection access constraints (`PgReadable access =>`,
---      `PgWritable access =>` including data-modifying CTEs, or
---      `PgStandby access =>` for standby replay queries) onto the synthesized
+--      `Writable access =>` including data-modifying CTEs, or
+--      `Standby access =>` for standby replay queries) onto the synthesized
 --      site helper `__island_<hex>`.
 --   4. Synthesizes `compiler/Artifact` numbered migration SQL files from
 --      `diff-schema-catalogs` and `compiler/Diagnostic` rows from
@@ -168,7 +168,7 @@ render-hole-types-loop doms enums cur total holes =
     let
       hty = case find-hole-at cur holes of
         Some h -> analyzed-hole-cinch-type doms enums h
-        None -> "PgParam"
+        None -> "Param"
     in hty <> " -> " <> render-hole-types-loop doms enums (cur + 1) total holes
 
 render-hole-binders: Nat -> Nat -> String
@@ -181,14 +181,14 @@ render-hole-params-list cur total =
   if cur >= total then ""
   else
     let sep = if cur + 1 >= total then "" else ", " in
-    "pg-param (conn-oid-registry conn) h" <> nat-to-string cur <> sep <> render-hole-params-list (cur + 1) total
+    "param (oid-registry conn) h" <> nat-to-string cur <> sep <> render-hole-params-list (cur + 1) total
 
 access-constraint-prefix: RequiredAccess -> RowCardinality -> String
 access-constraint-prefix acc card = case acc of
-  RequiresStandby -> "PgReadable access => PgStandby access => "
+  RequiresStandby -> "PgReadable access => Standby access => "
   RequiresWritable ->
-    if card == ZeroRows then "PgWritable access => "
-    else "PgReadable access => PgWritable access => "
+    if card == ZeroRows then "Writable access => "
+    else "PgReadable access => Writable access => "
   RequiresReadable -> "PgReadable access => "
 
 escape-cinch-str-bytes: Bytes -> Nat -> List U8 -> List U8
@@ -226,7 +226,7 @@ synthesize-sql-island-decls fn-name hole-count doms enums analysis =
   let
     row-rec-name = "SqlRow" <> snake-to-pascal fn-name
     (row-decl-opt, row-ty-s, dec-s) = case analysis.columns of
-      Nil -> (None, "PgExecMeta", "")
+      Nil -> (None, "ExecMeta", "")
       c0 : Nil ->
         let
           cty = analyzed-col-cinch-type doms enums c0
@@ -238,7 +238,7 @@ synthesize-sql-island-decls fn-name hole-count doms enums analysis =
           dexpr = render-row-decoder-expr row-rec-name 0 cols
         in (Some rdecl, row-rec-name, dexpr)
     out-carrier = case analysis.cardinality of
-      ZeroRows -> "PgExecMeta"
+      ZeroRows -> "ExecMeta"
       ExactlyOne -> row-ty-s
       AtMostOne -> "Option " <> wrap-if-compound row-ty-s
       ManyRows -> "List " <> wrap-if-compound row-ty-s
@@ -248,17 +248,17 @@ synthesize-sql-island-decls fn-name hole-count doms enums analysis =
     sig-s =
       fn-name <> ": forall (r: Region) (ver: Nat) access. "
         <> acc-guard <> ver-guard
-        <> hole-tys <> "PgConn r ver access -> [IO, STM] Result (BackendError PgServerError) "
+        <> hole-tys <> "Conn r ver access -> [IO, STM] Result (Error ServerError) "
         <> wrap-if-compound out-carrier
     params-s =
       if hole-count == 0 then "Nil"
       else "[" <> render-hole-params-list 0 hole-count <> "]"
     sql-lit = quote-cinch-str analysis.parameterized-sql
     call-s = case analysis.cardinality of
-      ZeroRows -> "conn-exec conn " <> sql-lit <> " " <> params-s
-      ExactlyOne -> "conn-query-one conn " <> sql-lit <> " " <> params-s <> " (" <> dec-s <> ")"
-      AtMostOne -> "conn-query-opt conn " <> sql-lit <> " " <> params-s <> " (" <> dec-s <> ")"
-      ManyRows -> "conn-query conn " <> sql-lit <> " " <> params-s <> " (" <> dec-s <> ")"
+      ZeroRows -> "exec conn " <> sql-lit <> " " <> params-s
+      ExactlyOne -> "query-one conn " <> sql-lit <> " " <> params-s <> " (" <> dec-s <> ")"
+      AtMostOne -> "query-opt conn " <> sql-lit <> " " <> params-s <> " (" <> dec-s <> ")"
+      ManyRows -> "query conn " <> sql-lit <> " " <> params-s <> " (" <> dec-s <> ")"
     body-s = fn-name <> render-hole-binders 0 hole-count <> " conn = " <> call-s
   in SynthesizedIslandDecls {
     fn-name = fn-name,

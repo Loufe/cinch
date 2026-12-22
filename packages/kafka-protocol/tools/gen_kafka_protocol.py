@@ -290,8 +290,8 @@ def cinch_default_of(field: dict) -> str:
             return 'mk-kafka-string ""'
         if p == "bytes":
             if raw_def == "null" or nullable:
-                return "null-bytes"
-            return "mk-bytes (new 0)"
+                return "null-kafka-bytes"
+            return "mk-kafka-bytes (new 0)"
         if p == "uuid":
             return "null-uuid"
     if kind == "struct":
@@ -364,13 +364,13 @@ def elem_put_expr(inner, flex_ver: int | None, force_compact: bool = False) -> s
                 return "put-compact-kafka-string"
             if flex_ver is not None:
                 return f"(put-versioned-string ver {flex_ver})"
-            return "put-string"
+            return "put-kafka-string"
         if p == "bytes":
             if force_compact:
                 return "put-compact-kafka-bytes"
             if flex_ver is not None:
                 return f"(put-versioned-bytes ver {flex_ver})"
-            return "put-bytes"
+            return "put-kafka-bytes"
     if kind == "struct":
         sname = inner[1]
         return f"({member('put', sname)} ver)"
@@ -410,7 +410,7 @@ def elem_get_expr(inner, flex_ver: int | None, force_compact: bool = False) -> s
                 return "get-compact-kafka-bytes"
             if flex_ver is not None:
                 return f"(get-versioned-bytes ver {flex_ver})"
-            return "get-bytes"
+            return "get-kafka-bytes"
     if kind == "struct":
         sname = inner[1]
         return f"({member('get', sname)} ver)"
@@ -447,13 +447,13 @@ def field_put_fn(f: dict, flex_ver: int | None, force_compact: bool = False) -> 
                 return "put-compact-kafka-string"
             if field_uses_compact(f, flex_ver):
                 return f"(put-versioned-string ver {flex_ver})"
-            return "put-string"
+            return "put-kafka-string"
         if p == "bytes":
             if force_compact:
                 return "put-compact-kafka-bytes"
             if field_uses_compact(f, flex_ver):
                 return f"(put-versioned-bytes ver {flex_ver})"
-            return "put-bytes"
+            return "put-kafka-bytes"
     if kind == "struct":
         sname = ftype[1]
         fn = f"({member('put', sname)} ver)"
@@ -466,7 +466,7 @@ def field_put_fn(f: dict, flex_ver: int | None, force_compact: bool = False) -> 
             return f"(put-compact-array {ep})"
         if field_uses_compact(f, flex_ver):
             return f"(put-versioned-array ver {flex_ver} {ep})"
-        return f"(put-array {ep})"
+        return f"(put-kafka-array {ep})"
     raise ValueError(f"Unsupported field put fn: {f}")
 
 
@@ -510,7 +510,7 @@ def field_get_expr(f: dict, pos_var: str, flex_ver: int | None, force_compact: b
                 return f"(case get-compact-bytes buf {pos_var} end of Err err -> Err err; Ok (cb, np) -> Ok (from-bytes cb, np))"
             if field_uses_compact(f, flex_ver):
                 return f"get-versioned-bytes ver {flex_ver} buf {pos_var} end"
-            return f"get-bytes buf {pos_var} end"
+            return f"get-kafka-bytes buf {pos_var} end"
     if kind == "struct":
         sname = ftype[1]
         fn = f"{member('get', sname)} ver"
@@ -523,7 +523,7 @@ def field_get_expr(f: dict, pos_var: str, flex_ver: int | None, force_compact: b
             return f"get-compact-array {eg} buf {pos_var} end"
         if field_uses_compact(f, flex_ver):
             return f"get-versioned-array ver {flex_ver} {eg} buf {pos_var} end"
-        return f"get-array {eg} buf {pos_var} end"
+        return f"get-kafka-array {eg} buf {pos_var} end"
     raise ValueError(f"Unsupported field get: {f}")
 
 
@@ -586,7 +586,7 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
             # For uuid tagged fields, skip emitting if default null
             extra_cond = None
             if ftype == ("prim", "uuid"):
-                extra_cond = f"not (equal (un-uuid msg.{fk}) nil)"
+                extra_cond = f"not (equal (un-kafka-uuid msg.{fk}) nil)"
             if tguard is None and extra_cond is None:
                 cond = None
             elif tguard is None:
@@ -698,9 +698,9 @@ MESSAGE_IMPORTS: list[tuple[str, list[str] | None]] = [
     ("import kafka/protocol/primitives", emitted_names(
         "Nullable Null NotNull",
         "KafkaString mk-kafka-string null-kafka-string from-compact-string",
-        "KafkaBytes mk-bytes null-bytes from-bytes",
+        "KafkaBytes mk-kafka-bytes null-kafka-bytes from-bytes",
         "KafkaArray empty-kafka-array null-kafka-array",
-        "Uuid un-uuid null-uuid empty-tagged-fields lookup-tagged-field insert-tagged-field",
+        "Uuid un-kafka-uuid null-uuid empty-tagged-fields lookup-tagged-field insert-tagged-field",
     )),
     ("import kafka/protocol/wire", emitted_names(
         "Error UnsupportedVersion",

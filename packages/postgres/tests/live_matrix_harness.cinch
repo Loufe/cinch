@@ -14,16 +14,16 @@
 --       `NegotiateProtocolVersion` (`minor == 0`, 4-byte cancel key on PG 15..17 vs
 --       `minor == 2`, >= 4-byte v3.2 cancel key on PG 18..19).
 --   02. Dependent Server-Version Proof Matrix (`pg-v14..pg-v19`, `connect-pg-any-rw`,
---       `require-pg-version`) & Access-Mode Separation (`PgReadWrite`, `PgReadOnly`, `PgReplica`).
+--       `require-pg-version`) & Access-Mode Separation (`ReadWrite`, `ReadOnly`, `Replica`).
 --   03. Advisory-Lock Checksummed Migrations (`run-pg-migrations`, transactional +
 --       non-transactional `CONCURRENTLY`, idempotency, checksum-tamper rejection) &
 --       live `pg_catalog` introspection (`introspect-live-catalog` + `lint-schema-drift`).
 --   04. Full 20-Type Binary Wire Codec Torture Matrix (`Bool`, `I16`, `I32`, `I64`, `F32`, `F64`,
---       multi-byte UTF-8 `String`, NUL-embedded `Bytes`, `Uuid`, `PgDate`, `PgTime`,
---       `PgTimestamp`, `PgTimestamptz`, signed `PgInterval`, `PgJson`, `PgJsonb`,
---       4 `PgNumeric` edge cases incl. `0.00` / negative fraction / `NaN`, IPv4 + IPv6 `PgInet`,
---       empty + nullable `PgArray`, empty + half-open + `int8range` + `daterange` `PgRange`).
---   05. User-Defined SQL Types (`PgDomain`, `PgEnum`, `PgComposite`) & Relocated Extensions
+--       multi-byte UTF-8 `String`, NUL-embedded `Bytes`, `Uuid`, `Date`, `Time`,
+--       `Timestamp`, `Timestamptz`, signed `Interval`, `Json`, `Jsonb`,
+--       4 `Numeric` edge cases incl. `0.00` / negative fraction / `NaN`, IPv4 + IPv6 `Inet`,
+--       empty + nullable `PgArray`, empty + half-open + `int8range` + `daterange` `Range`).
+--   05. User-Defined SQL Types (`Domain`, `Enum`, `Composite`) & Relocated Extensions
 --       (`ext_reloc.vector` `pgvector` L2/cosine/IP + `ext_reloc.geometry` PostGIS EWKB
 --       2D/3D Point, LineString, Polygon, `ST_Area`, `ST_Contains`, `ST_DWithin`).
 --   06. Relational Query Algebra (`INNER JOIN`, `LEFT JOIN` `NullExprCtx`, `GROUP BY` +
@@ -202,7 +202,7 @@ log-line env msg = do
   ()
 
 -- =========================================================================
--- 1. User-Defined Custom SQL Types (`PgDomain`, `PgEnum`, `PgComposite`)
+-- 1. User-Defined Custom SQL Types (`Domain`, `Enum`, `Composite`)
 -- =========================================================================
 
 -- | `CREATE DOMAIN pos_cents AS int4 CHECK (VALUE > 0)`
@@ -466,7 +466,7 @@ check-transports-and-version-matrix env = do
                             Err _ -> False
                           if not (rep-on-pri-rejected && rw-on-rep-rejected && ro-enforced-on-server) then 18
                             else do
-                              _ <- log-line env "PASS 02: Dependent version proof matrix (v14..v19) + PgReadWrite/PgReadOnly/PgReplica separation"
+                              _ <- log-line env "PASS 02: Dependent version proof matrix (v14..v19) + ReadWrite/ReadOnly/Replica separation"
                               0
 
 -- =========================================================================
@@ -564,7 +564,7 @@ check-binary-codecs-torture env conn reg =
     Ok got1 ->
       if got1 /= ((True, (-32000: I16), (-2000000000: I32)), ((9000000000000000000: I64), f32-bits (-3.5: F32), f64-bits (2.718281828459045: F64)), (utf8-s, raw-bs, u-val)) then 31
       else
-        -- Temporal + JSON/JSONB + PgNumeric (zero, positive, negative fraction, NaN)
+        -- Temporal + JSON/JSONB + Numeric (zero, positive, negative fraction, NaN)
         let
           dt = Date { days-since-pg-epoch = -365 }
           tm = Time { micros-since-midnight = 45296123456 }
@@ -632,7 +632,7 @@ pg-uuid-fallback _ = case types/from-bytes (bytes/new 16) of
   Err _ -> pg-uuid-fallback ()
 
 -- =========================================================================
--- 6. Suite 05: Custom `PgDomain`, `PgEnum`, `PgComposite` & Relocated `pgvector` / `postgis`
+-- 6. Suite 05: Custom `Domain`, `Enum`, `Composite` & Relocated `pgvector` / `postgis`
 -- =========================================================================
 
 #[diverges]
@@ -694,7 +694,7 @@ check-custom-types-and-extensions env conn reg =
                 _ -> False
               if not dom-chk-ok then 44
                 else do
-                  _ <- log-line env "PASS 05: PgDomain (23514 check) + PgEnum + PgComposite + relocated pgvector & PostGIS EWKB (Point2D/3D/Line/Polygon)"
+                  _ <- log-line env "PASS 05: Domain (23514 check) + Enum + Composite + relocated pgvector & PostGIS EWKB (Point2D/3D/Line/Polygon)"
                   0
 
 -- =========================================================================
@@ -817,7 +817,7 @@ check-pipeline-copy-notify-and-pool-lru env conn reg =
               Ok got-cp ->
                 if got-cp /= [((40: I32), Some "copied-40"), ((50: I32), (None: Option String))] then 64
                 else do
-                  -- 3. 1-connection `PgPool` with `stmt-cache-cap = 2`: run 4 distinct queries to force
+                  -- 3. 1-connection `Pool` with `stmt-cache-cap = 2`: run 4 distinct queries to force
                   --    live wire `'C'` (`Close Statement`) LRU eviction + verify `UNLISTEN *` checkin hygiene!
                   pool1 <- open-pg-rw v14 (pri-cfg env live-pass) 1 1 2
                   let i-dec = (decode-col 0: RowDecoder Postgres I32)
@@ -895,7 +895,7 @@ cancel-sleeper-worker env pub-slot =
       let is-canceled-err = case sleep-res of
             Err (ServerError se) -> se.sqlstate == "57014"
             _ -> False
-      -- Connection MUST remain usable in `WireReady`/`PgTxIdle` immediately after query cancellation!
+      -- Connection MUST remain usable in `WireReady`/`TxIdle` immediately after query cancellation!
       reuse-res <- conn/query-one c "SELECT 99::int4" Nil (decode-col 0: RowDecoder Postgres I32)
       let reuse-ok = reuse-res == Ok 99
       _ <- ignore (close-pg c)

@@ -1,14 +1,14 @@
 -- | Transactional PostgreSQL advisory-lock migration runner and compile-time /
 -- pre-deploy safety lints (`postgres/migrate`):
 --   1. `run-pg-migrations`: Acquires a namespace-keyed `pg_advisory_lock(key)`
---      on a `PgReadable + PgWritable` primary connection, bootstraps
+--      on a `PgReadable + Writable` primary connection, bootstraps
 --      `_cinch_schema_migrations`, verifies FNV-1a 64-bit checksums of all
 --      already-applied migrations (`MigrationChecksumMismatch` on drift), runs
 --      pending transactional migrations inside `BEGIN ... COMMIT` (with
 --      `ROLLBACK` on error) and online `CONCURRENTLY` / `REPACK` migrations
 --      outside explicit transaction blocks, and always releases the advisory lock.
 --   2. `lint-schema-drift` (`pg-schema-drift`): Compares code's expected
---      `PgSchemaCatalog` against a DDL or live `pg_catalog` snapshot.
+--      `SchemaCatalog` against a DDL or live `pg_catalog` snapshot.
 --   3. `lint-unsafe-migration-with` (`pg-unsafe-migration`): Parses migration
 --      SQL with the pure-Cinch PG19 parser and flags production lock hazards
 --      (`CREATE INDEX` without `CONCURRENTLY`, `ADD COLUMN NOT NULL` without
@@ -125,7 +125,7 @@ advisory-lock-key: String -> I64
 advisory-lock-key ns =
   wrapping-u64-to-i64 (fnv64-str ("cinch.postgres.migrations:" <> ns))
 
--- | Construct a transactional `PgMigration` (`BEGIN ... COMMIT`).
+-- | Construct a transactional `Migration` (`BEGIN ... COMMIT`).
 mk-migration: I64 -> String -> String -> String -> Migration
 mk-migration ver nm up down = Migration {
   version = ver,
@@ -136,7 +136,7 @@ mk-migration ver nm up down = Migration {
   checksum = migration-checksum-hex up,
 }
 
--- | Construct a non-transactional `PgMigration` (e.g. `CREATE INDEX CONCURRENTLY`, PG19 `REPACK`).
+-- | Construct a non-transactional `Migration` (e.g. `CREATE INDEX CONCURRENTLY`, PG19 `REPACK`).
 mk-non-tx-migration: I64 -> String -> String -> String -> Migration
 mk-non-tx-migration ver nm up down = Migration {
   version = ver,
@@ -232,8 +232,8 @@ apply-pending-loop conn pending rev-vers = case pending of
       Err e -> Err e
       Ok _ -> apply-pending-loop conn rest (m.version : rev-vers)
 
--- | Execute pending `PgMigration`s under a PostgreSQL session advisory lock on a
--- `PgReadable + PgWritable` primary connection (compile-time rejected on `PgReadOnly` / `PgReplica`!).
+-- | Execute pending `Migration`s under a PostgreSQL session advisory lock on a
+-- `PgReadable + Writable` primary connection (compile-time rejected on `ReadOnly` / `Replica`!).
 #[diverges]
 run-pg-migrations:
   forall (r: Region) (ver: Nat) access.

@@ -1,5 +1,5 @@
 -- | Dependently-versioned and access-mode-typed PostgreSQL 19 client
--- (`PgConn (r: Region) (ver: Nat) access`).
+-- (`Conn (r: Region) (ver: Nat) access`).
 --
 -- Two orthogonal compile-time safety axes are carried on every connection:
 --
@@ -8,19 +8,19 @@
 --      `pg-v19 = 190000`):
 --      * Verified at handshake from `ParameterStatus` `"server_version"` via
 --        `case decide (min-ver <= actual-ver) of Yes proof -> ...` and stored as
---        an erased proof witness inside `PgConn r ver access`!
+--        an erased proof witness inside `Conn r ver access`!
 --      * Version-specific features (`conn-uuidv7` >= 180000, `conn-wait-for-lsn`
 --        >= 190000, `conn-repack` >= 190000, and `sql!{}` queries using PG17/18/19
 --        constructs) carry `(min_ver <= ver) =>` refinement preconditions so
 --        invoking unsupported features on older connections fails at compile time.
 --
 --   2. Primary / ReadOnly / Replica access capability (`access`):
---      * `PgReadWrite`: verified primary (`in_hot_standby = off`,
---        `default_transaction_read_only = off`); implements `PgReadable` and `PgWritable`.
---      * `PgReadOnly`: read-only session (`default_transaction_read_only = on`)
+--      * `ReadWrite`: verified primary (`in_hot_standby = off`,
+--        `default_transaction_read_only = off`); implements `PgReadable` and `Writable`.
+--      * `ReadOnly`: read-only session (`default_transaction_read_only = on`)
 --        or narrowed read-only view; implements `PgReadable` ONLY.
---      * `PgReplica`: hot-standby streaming replica (`in_hot_standby = on`);
---        implements `PgReadable` and `PgStandby` ONLY (forbids all writes and
+--      * `Replica`: hot-standby streaming replica (`in_hot_standby = on`);
+--        implements `PgReadable` and `Standby` ONLY (forbids all writes and
 --        primary-only `pg_current_wal_lsn()`, permits `WAIT FOR LSN` and
 --        `pg_last_wal_replay_lsn()`).
 
@@ -105,17 +105,17 @@ v19 = 190000
 
 -- | Access-mode marker: primary read-write database connection.
 data ReadWrite
-  -- | Witness for `PgReadWrite`.
+  -- | Witness for `ReadWrite`.
   | ReadWrite
 
 -- | Access-mode marker: read-only session or read-only transaction handle.
 data ReadOnly
-  -- | Witness for `PgReadOnly`.
+  -- | Witness for `ReadOnly`.
   | ReadOnly
 
 -- | Access-mode marker: hot-standby streaming replica connection (`in_hot_standby = on`).
 data Replica
-  -- | Witness for `PgReplica`.
+  -- | Witness for `Replica`.
   | Replica
 
 -- | Capability witness that `access` permits non-mutating reads (`SELECT`, `VALUES`, `COPY TO STDOUT`).
@@ -136,12 +136,12 @@ instance PgReadable Replica
   pg-readable-tag _ = True
 
 -- | Capability witness that `access` permits mutations, DDL, `COPY FROM STDIN`, `NOTIFY`, and primary WAL queries.
--- Deliberately uninhabited for `PgReadOnly` and `PgReplica`!
+-- Deliberately uninhabited for `ReadOnly` and `Replica`!
 signature Writable access
   -- | Write capability witness.
   pg-writable-tag: access -> Bool
 
--- | Only `PgReadWrite` implements `PgWritable`.
+-- | Only `ReadWrite` implements `Writable`.
 instance Writable ReadWrite
   pg-writable-tag _ = True
 
@@ -150,7 +150,7 @@ signature Standby access
   -- | Standby replica capability witness.
   pg-standby-tag: access -> Bool
 
--- | `PgReplica` implements `PgStandby`.
+-- | `Replica` implements `Standby`.
 instance Standby Replica
   pg-standby-tag _ = True
 
@@ -195,7 +195,7 @@ serializable-ro-tx = TxConfig {
   deferrable = True,
 }
 
--- | Render `PgTxConfig` to its exact PostgreSQL `BEGIN ...` statement.
+-- | Render `TxConfig` to its exact PostgreSQL `BEGIN ...` statement.
 render-begin-sql: TxConfig -> String
 render-begin-sql cfg =
   let
@@ -227,13 +227,13 @@ data Param = {
   payload: Option Bytes,
 }
 
--- | Encode a non-null Cinch value `v` into a binary `PgParam` using `reg` to resolve extension/domain/user OIDs.
+-- | Encode a non-null Cinch value `v` into a binary `Param` using `reg` to resolve extension/domain/user OIDs.
 param: forall a. Codec Postgres a => OidRegistry -> a -> Param
 param reg v =
   let (oid, (fmt, pay)) = encode-typed-param reg v (Some v) in
   Param { oid = oid, format = fmt, payload = pay }
 
--- | Encode a typed SQL `NULL` `PgParam` carrying the resolved OID of `witness`.
+-- | Encode a typed SQL `NULL` `Param` carrying the resolved OID of `witness`.
 null-param: forall a. Codec Postgres a => OidRegistry -> a -> Param
 null-param reg witness =
   let (oid, (fmt, _)) = encode-typed-param reg witness None in
@@ -245,7 +245,7 @@ opt-param reg witness opt-v =
   let (oid, (fmt, pay)) = encode-typed-param reg witness opt-v in
   Param { oid = oid, format = fmt, payload = pay }
 
--- | Split `List PgParam` into `(List U32, List (WireFormat, Option Bytes))`.
+-- | Split `List Param` into `(List U32, List (WireFormat, Option Bytes))`.
 unzip-pg-params: list/List Param -> (list/List U32, list/List (WireFormat, Option Bytes))
 unzip-pg-params ps =
   ((\p -> (p: Param).oid) <$> ps, (\p -> ((p: Param).format, (p: Param).payload)) <$> ps)
@@ -264,7 +264,7 @@ data Conn (r: Region) (ver: Nat) access
       TVar U64 ->
       Conn r ver access
 
--- | Access underlying `PgRawConn r` (package-internal protocol transport).
+-- | Access underlying `RawConn r` (package-internal protocol transport).
 raw: forall (r: Region) (ver: Nat) access. Conn r ver access -> RawConn r
 raw c = case c of
   MkPgConn raw actual _ _ _ -> raw
@@ -283,7 +283,7 @@ oid-registry: forall (r: Region) (ver: Nat) access. Conn r ver access -> [STM] O
 oid-registry c = case c of
   MkPgConn _ actual _ reg-tv _ -> tvar-read-io reg-tv
 
--- | Seal a `PgRawConn r` at minimum version `min-ver`, verifying `min-ver <= actual` via `decide`!
+-- | Seal a `RawConn r` at minimum version `min-ver`, verifying `min-ver <= actual` via `decide`!
 #[diverges]
 seal-conn-at-version:
   forall (r: Region) access.
@@ -336,7 +336,7 @@ connect-pg-rw min-ver cfg custom-stream =
         ctok <- tvar-read-io raw.cancel-tok
         (\c -> (c, ctok)) <$> seal-conn-at-version min-ver raw
 
--- | Connect to a **read-only** PostgreSQL session at `min-ver` (`PgConn r min-ver PgReadOnly`),
+-- | Connect to a **read-only** PostgreSQL session at `min-ver` (`Conn r min-ver ReadOnly`),
 -- issuing `SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY` when not already read-only on the server!
 #[diverges]
 connect-pg-ro:
@@ -358,7 +358,7 @@ connect-pg-ro min-ver cfg custom-stream =
           ctok <- tvar-read-io raw.cancel-tok
           (\c -> (c, ctok)) <$> seal-conn-at-version min-ver raw
 
--- | Connect to a **hot-standby streaming replica** at `min-ver` (`PgConn r min-ver PgReplica`),
+-- | Connect to a **hot-standby streaming replica** at `min-ver` (`Conn r min-ver Replica`),
 -- verifying `in_hot_standby = on`!
 #[diverges]
 connect-pg-replica:
@@ -379,7 +379,7 @@ connect-pg-replica min-ver cfg custom-stream =
         (\c -> (c, ctok)) <$> seal-conn-at-version min-ver raw
 
 -- | Existentially connect to a primary read-write PostgreSQL server of unknown version, returning
--- the dependent `Sigma (ver: Nat)` pair of the discovered `server_version_num` and `PgConn r ver PgReadWrite`!
+-- the dependent `Sigma (ver: Nat)` pair of the discovered `server_version_num` and `Conn r ver ReadWrite`!
 #[diverges]
 connect-pg-any-rw:
   forall (r: Region).
@@ -406,7 +406,7 @@ connect-pg-any-rw cfg custom-stream =
             _ <- ignore (raw-close-conn raw)
             Err (ProtocolError "unreachable reflexivity failure")
 
--- | Dynamically probe whether `conn` satisfies `req-ver <= actual_ver`, narrowing to `Some (PgConn r req-ver access)`
+-- | Dynamically probe whether `conn` satisfies `req-ver <= actual_ver`, narrowing to `Some (Conn r req-ver access)`
 -- with a freshly discharged erased proof witness (enabling safe runtime fallback paths on mixed fleets!).
 require-pg-version:
   forall (r: Region) (cur_v: Nat) access.
@@ -419,7 +419,7 @@ require-pg-version req-ver conn = case conn of
       Yes proof-witness -> Some (MkPgConn raw actual proof-witness reg-tv seq-tv)
       No _ -> None
 
--- | Statically widen a connection `PgConn r hi access` to an older floor `PgConn r lo access` whenever `lo <= hi`!
+-- | Statically widen a connection `Conn r hi access` to an older floor `Conn r lo access` whenever `lo <= hi`!
 widen-pg-version:
   forall (r: Region) (hi: Nat) access.
   (lo <= hi) =>
@@ -428,8 +428,8 @@ widen-pg-version:
   Option (Conn r lo access)
 widen-pg-version lo conn = require-pg-version lo conn
 
--- | Zero-cost capability downgrade viewing any `PgReadable` connection (`PgReadWrite` or `PgReplica`)
--- as a strictly read-only `PgConn r ver PgReadOnly` so callees cannot mutate through it!
+-- | Zero-cost capability downgrade viewing any `PgReadable` connection (`ReadWrite` or `Replica`)
+-- as a strictly read-only `Conn r ver ReadOnly` so callees cannot mutate through it!
 as-readonly:
   forall (r: Region) (ver: Nat) access.
   PgReadable access =>
@@ -508,7 +508,7 @@ query-prepared conn stmt-name sql needs-parse params decoder =
   (\(rows, _) -> rows)
     <$> raw-extended-query Postgres (raw conn) stmt-name sql needs-parse oids wire-ps decoder
 
--- | Execute a mutating named or unnamed Extended Query (`PgWritable access =>` - statically rejects `PgReadOnly` and `PgReplica`!).
+-- | Execute a mutating named or unnamed Extended Query (`Writable access =>` - statically rejects `ReadOnly` and `Replica`!).
 #[diverges]
 exec-prepared:
   forall (r: Region) (ver: Nat) access.
@@ -568,7 +568,7 @@ query-one conn sql params decoder =
     Ok list/Nil -> Err NoRows
     Ok (list/Cons first _) -> Ok first
 
--- | Version-gated read query (`(req-ver <= ver) =>`) invoked by `sql!{ ... }` and `PgSelect` when a query uses
+-- | Version-gated read query (`(req-ver <= ver) =>`) invoked by `sql!{ ... }` and `Select` when a query uses
 -- version-specific SQL features (e.g. `JSON_TABLE` >= 170000 or `IGNORE NULLS` >= 190000)!
 #[diverges]
 query-versioned:
@@ -614,7 +614,7 @@ query-one-versioned:
 query-one-versioned _ conn sql params decoder =
   query-one conn sql params decoder
 
--- | Execute a mutating `INSERT` / `UPDATE` / `DELETE` / DDL statement (`PgWritable access =>` - rejected on `PgReadOnly` and `PgReplica`!).
+-- | Execute a mutating `INSERT` / `UPDATE` / `DELETE` / DDL statement (`Writable access =>` - rejected on `ReadOnly` and `Replica`!).
 #[diverges]
 exec:
   forall (r: Region) (ver: Nat) access.
@@ -627,7 +627,7 @@ exec conn sql params =
   exec-prepared conn "" sql True params
 
 
--- | Execute a mutating or multi-statement Simple Query (`'Q'`, e.g. `BEGIN`, `COMMIT`, multi-statement DDL) on a `PgWritable` connection.
+-- | Execute a mutating or multi-statement Simple Query (`'Q'`, e.g. `BEGIN`, `COMMIT`, multi-statement DDL) on a `Writable` connection.
 #[diverges]
 simple-exec:
   forall (r: Region) (ver: Nat) access.
@@ -637,7 +637,7 @@ simple-exec:
   [IO, STM] Result (Error ServerError) ExecMeta
 simple-exec conn sql =
   raw-simple-exec (raw conn) sql
--- | Version-gated mutating statement (`PgWritable access =>`, `(req-ver <= ver) =>`) for `MERGE` (>= 150000),
+-- | Version-gated mutating statement (`Writable access =>`, `(req-ver <= ver) =>`) for `MERGE` (>= 150000),
 -- `RETURNING WITH (OLD AS ..., NEW AS ...)` (>= 180000), `WITHOUT OVERLAPS` (>= 180000), etc.!
 #[diverges]
 exec-versioned:
@@ -652,7 +652,7 @@ exec-versioned:
 exec-versioned _ conn sql params =
   exec conn sql params
 
--- | Stream rows into PostgreSQL via binary `COPY <table> FROM STDIN (FORMAT binary)` (`PgWritable access =>`!).
+-- | Stream rows into PostgreSQL via binary `COPY <table> FROM STDIN (FORMAT binary)` (`Writable access =>`!).
 #[diverges]
 copy-in:
   forall (r: Region) (ver: Nat) access.
@@ -686,7 +686,7 @@ listen:
   [IO, STM] Result (Error ServerError) Unit
 listen conn channel = raw-listen (raw conn) channel
 
--- | Publish `(channel, payload)` via `pg_notify($1, $2)` (`PgWritable access =>` - PostgreSQL forbids `NOTIFY` on hot-standby replicas!).
+-- | Publish `(channel, payload)` via `pg_notify($1, $2)` (`Writable access =>` - PostgreSQL forbids `NOTIFY` on hot-standby replicas!).
 #[diverges]
 notify:
   forall (r: Region) (ver: Nat) access.
@@ -697,7 +697,7 @@ notify:
   [IO, STM] Result (Error ServerError) Unit
 notify conn channel payload = raw-notify (raw conn) channel payload
 
--- | Atomically drain buffered asynchronous `PgNotification` events on `conn`.
+-- | Atomically drain buffered asynchronous `Notification` events on `conn`.
 drain-notifications: forall (r: Region) (ver: Nat) access. Conn r ver access -> [STM] list/List Notification
 drain-notifications conn = raw-drain-notifications (raw conn)
 
@@ -714,7 +714,7 @@ uuidv7 conn =
   query-one conn "SELECT uuidv7()" list/Nil (decode-col 0)
 
 -- | Capture the primary's current write WAL position via `pg_current_wal_lsn()::text`!
--- Statically requires `PgWritable access` because PostgreSQL rejects `pg_current_wal_lsn()` during recovery on replicas!
+-- Statically requires `Writable access` because PostgreSQL rejects `pg_current_wal_lsn()` during recovery on replicas!
 -- | Parse a PostgreSQL `"HI/LO"` hex `pg_lsn` string (e.g. `"0/16B3748"`) into its 64-bit numeric `U64` LSN!
 parse-hex-seg-u64: Bytes -> I64 -> U64 -> (U64, I64)
 parse-hex-seg-u64 b pos acc =
@@ -752,7 +752,7 @@ current-wal-lsn conn =
   mk-pg-causal-token
     <$> query-one conn "SELECT pg_current_wal_lsn()::text" list/Nil (decode-col 0)
 
--- | Query a hot-standby replica's last replayed WAL position via `pg_last_wal_replay_lsn()::text` (`PgStandby access =>`)!
+-- | Query a hot-standby replica's last replayed WAL position via `pg_last_wal_replay_lsn()::text` (`Standby access =>`)!
 #[diverges]
 last-replay-lsn:
   forall (r: Region) (ver: Nat) access.
@@ -777,7 +777,7 @@ wait-for-lsn:
 wait-for-lsn conn tok =
   (\_ -> ()) <$> raw-simple-exec (raw conn) ("WAIT FOR LSN '" <> tok.gtid <> "'")
 -- | Execute PostgreSQL 19 `REPACK [<table> [USING INDEX <idx>]]` online table compaction!
--- Statically requires BOTH `PgWritable access` (forbids replicas/read-only) AND `(190000 <= ver)` (compile-time error on PostgreSQL <= 18!).
+-- Statically requires BOTH `Writable access` (forbids replicas/read-only) AND `(190000 <= ver)` (compile-time error on PostgreSQL <= 18!).
 #[diverges]
 repack:
   forall (r: Region) (ver: Nat) access.

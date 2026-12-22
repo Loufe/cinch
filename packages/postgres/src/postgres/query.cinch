@@ -4,17 +4,17 @@
 --      over `ColSpec (n: Nullity) (w: WritePolicy) a`, automatically promoting
 --      `LEFT JOIN` / `FULL JOIN` tables to `Null` (`Option a` on decode) and
 --      forbidding writes to `GENERATED ALWAYS AS (...) VIRTUAL/STORED` columns.
---   2. Composable `Functor` + `Applicative` `PgProjection s a` and `Aggregator s a`
+--   2. Composable `Functor` + `Applicative` `Projection s a` and `Aggregator s a`
 --      performing automatic dead-column pruning (unreferenced table columns are
 --      omitted from both the rendered `SELECT` list and wire `RowDecoder`).
 --   3. Binary parameter binding (`pg-bind`, `pg-bind-null`) inside `Expr Postgres s n a`,
---      rendering deterministic `$1, $2, ...` placeholders + `List PgParam` payloads.
+--      rendering deterministic `$1, $2, ...` placeholders + `List Param` payloads.
 --   4. Joins (`INNER`, `LEFT`, `FULL`, `CROSS`, `LATERAL`), CTEs (`WITH [RECURSIVE]`),
 --      set-returning `TableFn`s, `DISTINCT ON`, `GROUP BY` / `HAVING`, window
 --      functions (including PostgreSQL 19 `IGNORE NULLS` / `RESPECT NULLS`),
 --      row locking (`FOR UPDATE SKIP LOCKED`), and DML (`INSERT ... ON CONFLICT`,
 --      `UPDATE`, `DELETE`, PG18/19 `RETURNING WITH (OLD AS ..., NEW AS ...)`).
---   5. Dependent `min_ver: Nat` version gating and `PgReadable` / `PgWritable`
+--   5. Dependent `min_ver: Nat` version gating and `PgReadable` / `Writable`
 --      connection capability enforcement on query execution.
 
 import data/bytes-builder as bytes-builder
@@ -343,7 +343,7 @@ over-window-nulls treatment win ag =
   }
 
 -- =========================================================================
--- 3. Composable Field-Subset Projection (`PgProjection`) & `Aggregator`
+-- 3. Composable Field-Subset Projection (`Projection`) & `Aggregator`
 --    with Automatic Dead-Column Pruning
 -- =========================================================================
 
@@ -391,21 +391,21 @@ instance Applicative (Projection s)
       in (end-idx, lift-a2 f dx dy),
   }
 
--- | Project one guaranteed `NotNull` expression into a `PgProjection s a`.
+-- | Project one guaranteed `NotNull` expression into a `Projection s a`.
 proj-col: forall a s. Codec Postgres a => Expr Postgres s NotNull a -> Projection s a
 proj-col e = Projection {
   targets = [(None, e.node)],
   build-decoder = \col-idx -> (wrapping-add-u64 col-idx 1, decode-col col-idx),
 }
 
--- | Project one `Null` expression into a `PgProjection s (Option a)`.
+-- | Project one `Null` expression into a `Projection s (Option a)`.
 proj-nullable: forall a s. Codec Postgres a => Expr Postgres s Null a -> Projection s (Option a)
 proj-nullable e = Projection {
   targets = [(None, e.node)],
   build-decoder = \col-idx -> (wrapping-add-u64 col-idx 1, decode-nullable-col col-idx),
 }
 
--- | Embed a pure Cinch constant into a `PgProjection s a` without emitting any SQL column.
+-- | Embed a pure Cinch constant into a `Projection s a` without emitting any SQL column.
 proj-const: forall a s. a -> Projection s a
 proj-const x = pure x
 
@@ -469,7 +469,7 @@ agg-nullable ag = Aggregator {
 }
 
 -- =========================================================================
--- 4. Relational Query Plan (`PgSelect s row`)
+-- 4. Relational Query Plan (`Select s row`)
 -- =========================================================================
 
 data LockStrength
@@ -542,7 +542,7 @@ empty-state = QueryState {
 }
 
 -- | Composable relational query builder in scope `s` yielding `a` (either scoped
--- `Expr` row record(s) before projection, or a `PgProjection s out` after `select-project`).
+-- `Expr` row record(s) before projection, or a `Projection s out` after `select-project`).
 data Select s a = {
   run-plan: QueryState -> (QueryState, a),
 }
@@ -769,7 +769,7 @@ lock-rows strength wait-pol q = Select {
     (QueryState { ..st1, locking = Some (LockClause { strength = strength, wait-policy = wait-pol }) }, row),
 }
 
--- | Apply a field-subset `PgProjection s out` (pruning all unreferenced columns!).
+-- | Apply a field-subset `Projection s out` (pruning all unreferenced columns!).
 select-project: forall s a out. (a -> Projection s out) -> Select s a -> Select s (Projection s out)
 select-project proj-fn q = proj-fn <$> q
 
@@ -1474,11 +1474,11 @@ compile-delete-returning tbl where-fn ret-fn =
   }
 
 -- =========================================================================
--- 7. Version-Proved & Access-Mode-Gated Execution over `PgConn`
+-- 7. Version-Proved & Access-Mode-Gated Execution over `Conn`
 -- =========================================================================
 
 -- | Execute a `CompiledQuery min_ver a` yielding `List a` on any `PgReadable` connection
--- (`PgReadWrite`, `PgReadOnly`, or `PgReplica`) whose proven `ver >= min_ver`.
+-- (`ReadWrite`, `ReadOnly`, or `Replica`) whose proven `ver >= min_ver`.
 #[diverges]
 run:
   forall (r: Region) (min_ver: Nat) (ver: Nat) access a.
@@ -1514,8 +1514,8 @@ run-one:
 run-one conn cq =
   query-one conn cq.sql cq.params cq.decoder
 
--- | Execute a `CompiledWrite min_ver Unit` on a `PgWritable` primary connection
--- (compile-time error on `PgReadOnly` or `PgReplica`, and when `ver < min_ver`!).
+-- | Execute a `CompiledWrite min_ver Unit` on a `Writable` primary connection
+-- (compile-time error on `ReadOnly` or `Replica`, and when `ver < min_ver`!).
 #[diverges]
 run-write:
   forall (r: Region) (min_ver: Nat) (ver: Nat) access.
@@ -1527,7 +1527,7 @@ run-write:
 run-write conn cw =
   exec conn cw.sql cw.params
 
--- | Execute a `CompiledWrite min_ver a` with `RETURNING` rows on a `PgReadable + PgWritable`
+-- | Execute a `CompiledWrite min_ver a` with `RETURNING` rows on a `PgReadable + Writable`
 -- primary connection (`180000 <= ver` automatically enforced for `RETURNING WITH (OLD, NEW)`!).
 #[diverges]
 run-write-returning:

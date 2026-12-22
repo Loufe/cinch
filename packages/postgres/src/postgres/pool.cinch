@@ -1,6 +1,6 @@
 -- | Dependently-versioned (`ver: Nat`) and access-mode-typed (`access`:
--- `PgReadWrite`, `PgReadOnly`, `PgReplica`) PostgreSQL 19 STM connection pool
--- (`PgPool (r: Region) (ver: Nat) access`) wired onto `effect/sql/backend.Pool`
+-- `ReadWrite`, `ReadOnly`, `Replica`) PostgreSQL 19 STM connection pool
+-- (`Pool (r: Region) (ver: Nat) access`) wired onto `effect/sql/backend.Pool`
 -- and `postgres/kernel.decide-pg-checkin`.
 --
 -- Safety highlights:
@@ -10,12 +10,12 @@
 --   * Read queries (`pg-pool-query*`) require `PgReadable access =>` (callable
 --     on primary, read-only, and replica pools), while writes (`pg-pool-exec*`,
 --     `pg-with-rw-tx`, `pg-with-serializable-retry`, `pg-pool-repack`) require
---     `PgWritable access =>` (compile-time error on `PgReadOnly` and `PgReplica`!).
+--     `Writable access =>` (compile-time error on `ReadOnly` and `Replica`!).
 --   * `pg-with-ro-tx` runs `BEGIN ... READ ONLY` on any `PgReadable` pool and
---     yields a `PgReadOnlyTx r ver` whose connection is typed `PgConn r ver PgReadOnly`,
+--     yields a `ReadOnlyTx r ver` whose connection is typed `Conn r ver ReadOnly`,
 --     statically preventing any write statement inside a read-only transaction!
 --   * Causal primary-to-replica routing (`pg-replica-read-after`): takes a
---     `PgPool r ver PgReplica` with `(190000 <= ver) =>` and a `CausalToken Postgres`
+--     `Pool r ver Replica` with `(190000 <= ver) =>` and a `CausalToken Postgres`
 --     from a primary write, runs `WAIT FOR LSN` on the checked-out replica slot,
 --     and executes the read callback on that exact synchronized replica connection!
 
@@ -34,10 +34,11 @@ import data/option hiding (or-else, map)
 import data/result (Result, Ok, Err)
 import data/sql/dialect (DoubleQuoteIdent, quote-ident)
 import data/string hiding (sb-is-empty, from-int, length, from-i64, concat)
+import effect/sql/backend as backend
 import effect/sql/backend (
   RowDecoder, CacheEntry, StmtCache, lookup-stmt, insert-stmt,
   Error, NoRows, BadConn, ProtocolError, ServerError, CausalToken,
-  Ops, PooledSlot, PoolStats, Pool,
+  Ops, PooledSlot, PoolStats,
   open-pool, pool-stats, bump-schema-epoch, close-pool,
   with-conn, with-tx, TxHandle, tx-conn, with-savepoint
 )
@@ -77,7 +78,7 @@ type Slot (r: Region) (ver: Nat) access =
 
 -- | Verified STM connection pool indexed by dependent server version `ver: Nat` and access capability `access`.
 type Pool (r: Region) (ver: Nat) access =
-  Pool {
+  backend/Pool {
     dialect = Postgres,
     region = r,
     conn = Conn r ver access,
@@ -90,7 +91,7 @@ type Pool (r: Region) (ver: Nat) access =
     cancel-token = CancelToken,
   }
 
--- | Active transaction handle on a `PgPool r ver access`.
+-- | Active transaction handle on a `Pool r ver access`.
 type Tx (r: Region) (ver: Nat) access =
   TxHandle {
     dialect = Postgres,
@@ -105,12 +106,12 @@ type Tx (r: Region) (ver: Nat) access =
     cancel-token = CancelToken,
   }
 
--- | Narrowed read-only transaction handle whose connection is statically typed `PgConn r ver PgReadOnly`!
+-- | Narrowed read-only transaction handle whose connection is statically typed `Conn r ver ReadOnly`!
 data ReadOnlyTx (r: Region) (ver: Nat) = {
   conn: Conn r ver ReadOnly,
 }
 
--- | Borrow the `PgConn r ver PgReadOnly` inside a `PgReadOnlyTx r ver`.
+-- | Borrow the `Conn r ver ReadOnly` inside a `ReadOnlyTx r ver`.
 ro-tx-conn: forall (r: Region) (ver: Nat). ReadOnlyTx r ver -> Conn r ver ReadOnly
 ro-tx-conn h = h.conn
 
@@ -236,7 +237,7 @@ make-pg-backend-ops connect-fn = Ops {
   conn-session-dirty = \conn -> raw-conn-is-dirty (conn/raw conn),
 }
 
--- | Open a verified **primary read-write** pool (`PgPool r min-ver PgReadWrite`) enforcing `server_version_num >= min-ver`
+-- | Open a verified **primary read-write** pool (`Pool r min-ver ReadWrite`) enforcing `server_version_num >= min-ver`
 -- and `in_hot_standby = off` on every physical connection!
 #[diverges]
 open-pg-rw:
@@ -250,7 +251,7 @@ open-pg-rw:
 open-pg-rw min-ver cfg max-open max-idle stmt-cache-cap =
   open-pool (make-pg-backend-ops (\c -> connect-pg-rw min-ver c None)) cfg max-open max-idle stmt-cache-cap
 
--- | Open a verified **read-only** pool (`PgPool r min-ver PgReadOnly`) enforcing `server_version_num >= min-ver`
+-- | Open a verified **read-only** pool (`Pool r min-ver ReadOnly`) enforcing `server_version_num >= min-ver`
 -- and `TRANSACTION READ ONLY` on every physical connection!
 #[diverges]
 open-pg-ro:
@@ -264,7 +265,7 @@ open-pg-ro:
 open-pg-ro min-ver cfg max-open max-idle stmt-cache-cap =
   open-pool (make-pg-backend-ops (\c -> connect-pg-ro min-ver c None)) cfg max-open max-idle stmt-cache-cap
 
--- | Open a verified **hot-standby replica** pool (`PgPool r min-ver PgReplica`) enforcing `server_version_num >= min-ver`
+-- | Open a verified **hot-standby replica** pool (`Pool r min-ver Replica`) enforcing `server_version_num >= min-ver`
 -- and `in_hot_standby = on` on every physical connection!
 #[diverges]
 open-pg-replica:
@@ -316,7 +317,7 @@ prepare-in-slot slot sql params = do
                 None -> ()
               (wname, True)
 
--- | Execute a cached read-only binary Extended Query on any `PgReadable` pool (`PgReadWrite`, `PgReadOnly`, or `PgReplica`).
+-- | Execute a cached read-only binary Extended Query on any `PgReadable` pool (`ReadWrite`, `ReadOnly`, or `Replica`).
 #[diverges]
 query:
   forall a (r: Region) (ver: Nat) access.
@@ -383,7 +384,7 @@ query-versioned:
 query-versioned _ pool sql params decoder =
   query pool sql params decoder
 
--- | Execute a cached mutating statement (`PgWritable access =>` - compile-time error on `PgReadOnly` and `PgReplica` pools!).
+-- | Execute a cached mutating statement (`Writable access =>` - compile-time error on `ReadOnly` and `Replica` pools!).
 #[diverges]
 exec:
   forall (r: Region) (ver: Nat) access.
@@ -397,7 +398,7 @@ exec pool sql params =
     case prepare-in-slot slot sql params of
       (wname, needs-parse) -> exec-prepared slot.conn wname sql needs-parse params)
 
--- | Version-gated cached mutating statement (`PgWritable access =>`, `(req-ver <= ver) =>`).
+-- | Version-gated cached mutating statement (`Writable access =>`, `(req-ver <= ver) =>`).
 #[diverges]
 exec-versioned:
   forall (r: Region) (ver: Nat) access.
@@ -411,7 +412,7 @@ exec-versioned:
 exec-versioned _ pool sql params =
   exec pool sql params
 
--- | Execute `body` inside a read-write database transaction (`PgWritable access =>` - rejected on `PgReadOnly` and `PgReplica`!).
+-- | Execute `body` inside a read-write database transaction (`Writable access =>` - rejected on `ReadOnly` and `Replica`!).
 #[diverges]
 with-rw-tx:
   forall a (r: Region) (ver: Nat) access.
@@ -424,8 +425,8 @@ with-rw-tx pool iso body =
   let cfg = TxConfig { isolation = iso, read-only = False, deferrable = False } in
   with-tx pool cfg False body
 
--- | Execute `body` inside a `BEGIN ... READ ONLY` transaction on any `PgReadable` pool (`PgReadWrite`, `PgReadOnly`, or `PgReplica`),
--- exposing ONLY a `PgReadOnlyTx r ver` (`PgConn r ver PgReadOnly`) so writes inside `body` fail at compile time!
+-- | Execute `body` inside a `BEGIN ... READ ONLY` transaction on any `PgReadable` pool (`ReadWrite`, `ReadOnly`, or `Replica`),
+-- exposing ONLY a `ReadOnlyTx r ver` (`Conn r ver ReadOnly`) so writes inside `body` fail at compile time!
 #[diverges]
 with-ro-tx:
   forall a (r: Region) (ver: Nat) access.
@@ -450,7 +451,7 @@ with-savepoint:
   [IO, STM] Result (Error wire/ServerError) a
 with-savepoint txh body = backend/with-savepoint txh body
 
--- | Execute `body` in a `SERIALIZABLE READ WRITE` transaction (`PgWritable access =>`), retrying up to `max-attempts` times
+-- | Execute `body` in a `SERIALIZABLE READ WRITE` transaction (`Writable access =>`), retrying up to `max-attempts` times
 -- on retryable SSI serialization failure (`40001`) or deadlock (`40P01`).
 #[diverges]
 with-serializable-retry:
@@ -469,9 +470,9 @@ with-serializable-retry pool max-attempts body =
       else Err (ServerError se)
     Err other -> Err other
 
--- | Causal read-your-writes standby routing (`PgStandby access =>`, `(190000 <= ver) =>`):
--- checks out a `PgReplica` connection on a PostgreSQL 19+ standby pool, runs `WAIT FOR LSN '<lsn>'`
--- against `causal-tok`, and runs `body` on that synchronized `PgConn r ver PgReadOnly`!
+-- | Causal read-your-writes standby routing (`Standby access =>`, `(190000 <= ver) =>`):
+-- checks out a `Replica` connection on a PostgreSQL 19+ standby pool, runs `WAIT FOR LSN '<lsn>'`
+-- against `causal-tok`, and runs `body` on that synchronized `Conn r ver ReadOnly`!
 #[diverges]
 replica-read-after:
   forall a (r: Region) (ver: Nat) access.
@@ -488,7 +489,7 @@ replica-read-after replica-pool causal-tok body =
       Err e -> Err e
       Ok _ -> body (as-readonly slot.conn))
 
--- | Run PostgreSQL 19 `REPACK` on a `PgWritable` primary pool (`(190000 <= ver) =>`)!
+-- | Run PostgreSQL 19 `REPACK` on a `Writable` primary pool (`(190000 <= ver) =>`)!
 #[diverges]
 repack:
   forall (r: Region) (ver: Nat) access.
