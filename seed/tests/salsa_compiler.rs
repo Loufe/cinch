@@ -238,6 +238,16 @@ fn salsa_compiler_persists_query_db_across_separate_os_processes() {
         "clean no-op build must NOT rewrite the on-disk query cache file"
     );
 
+    // A successful check still returns "checked" after an entry body edit.
+    // IR must track the entry itself, independently of that summary.
+    fs::write(
+        &file_b,
+        common::cinch_corpus::source("salsa_compiler", "salsa_compiler_persists_query_db_across_separate_os_processes_6"),
+    )
+    .unwrap();
+    assert_eq!(run_proc("entry_body_edit"), "checks=1,emits=1");
+    assert_eq!(run_proc("entry_warm"), "checks=0,emits=0");
+
     // Process 2 (fresh OS process): opaque body edit in ModA -> ModB stays 100% GREEN!
     std::fs::write(
         &file_a,
