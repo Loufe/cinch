@@ -703,6 +703,11 @@ fn pat_names(p: &ast::Pat, out: &mut Vec<String>) {
 #[crate::grows_stack]
 fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
     f(t);
+    for_each_child(t, &mut |child| for_each_subterm(child, f));
+}
+
+/// Visit the terms directly inside `t`.
+fn for_each_child(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
     match t {
         ast::Term::Var(_)
         | ast::Term::Con(_)
@@ -716,42 +721,42 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
         | ast::Term::MacroCall { .. }
         | ast::Term::SeqOp(_, _) => {}
         ast::Term::QuoteBlock { body, .. } => match body {
-            ast::QuoteBody::Value(inner) => for_each_subterm(inner, f),
+            ast::QuoteBody::Value(inner) => f(inner),
             _ => {}
         }
         ast::Term::Optic(segs, _) => {
             for seg in segs {
                 if let ast::OpticSeg::Ix(ix, _) = seg {
-                    for_each_subterm(ix, f);
+                    f(ix);
                 }
             }
         }
-        ast::Term::TypeApp(inner, _, _) => for_each_subterm(inner, f),
+        ast::Term::TypeApp(inner, _, _) => f(inner),
         ast::Term::TableQuery { kind, .. } => match kind {
             ast::TableQueryKind::Keyed(fields) => {
                 for field in fields {
                     match field {
-                        ast::RecordFieldInit::Field { value: Some(x), .. } => for_each_subterm(x, f),
-                        ast::RecordFieldInit::Splice(tm, _) => for_each_subterm(tm, f),
+                        ast::RecordFieldInit::Field { value: Some(x), .. } => f(x),
+                        ast::RecordFieldInit::Splice(tm, _) => f(tm),
                         ast::RecordFieldInit::Field { value: None, .. } => {}
                     }
                 }
             }
             ast::TableQueryKind::LatticeIndex(keys) => {
                 for k in keys {
-                    for_each_subterm(k, f);
+                    f(k);
                 }
             }
         }
-        ast::Term::Quote { body, .. } | ast::Term::Splice { body, .. } => for_each_subterm(body, f),
+        ast::Term::Quote { body, .. } | ast::Term::Splice { body, .. } => f(body),
         ast::Term::App(h, args, _) => {
-            for_each_subterm(h, f);
+            f(h);
             for a in args {
-                for_each_subterm(a, f);
+                f(a);
             }
         }
         ast::Term::Lam(_, b, _) | ast::Term::Neg(b, _) | ast::Term::CpsWrap(b, _) => {
-            for_each_subterm(b, f)
+            f(b)
         }
         ast::Term::Let(decls, b, _) | ast::Term::Letrec(decls, b, _) => {
             for d in decls {
@@ -759,84 +764,84 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
                     ast::LocalDecl::Sig { .. } => {}
                     ast::LocalDecl::Eq { body, .. }
                     | ast::LocalDecl::Bind { body, .. }
-                    | ast::LocalDecl::Lazy { body, .. } => for_each_subterm(body, f),
+                    | ast::LocalDecl::Lazy { body, .. } => f(body),
                 }
             }
-            for_each_subterm(b, f);
+            f(b);
         }
         ast::Term::If { cond: c, then: x, els: y, .. } => {
-            for_each_subterm(c, f);
-            for_each_subterm(x, f);
-            for_each_subterm(y, f);
+            f(c);
+            f(x);
+            f(y);
         }
         ast::Term::Case(s, alts, _) => {
-            for_each_subterm(s, f);
+            f(s);
             for a in alts {
                 match a {
                     ast::Alt::Arm(a) => {
                         if let Some(g) = &a.guard {
-                            for_each_subterm(g, f);
+                            f(g);
                         }
-                        for_each_subterm(&a.body, f);
+                        f(&a.body);
                     }
-                    ast::Alt::Splice(b, _) => for_each_subterm(b, f),
+                    ast::Alt::Splice(b, _) => f(b),
                 }
             }
         }
         ast::Term::TryCatch { body, arms, .. } => {
-            for_each_subterm(body, f);
+            f(body);
             for arm in arms {
                 if let Some(guard) = &arm.guard {
-                    for_each_subterm(guard, f);
+                    f(guard);
                 }
-                for_each_subterm(&arm.body, f);
+                f(&arm.body);
             }
         }
-        ast::Term::Ann(e, _, _) | ast::Term::Proj(e, _, _) => for_each_subterm(e, f),
+        ast::Term::Ann(e, _, _) | ast::Term::Proj(e, _, _) => f(e),
         ast::Term::ProjSplice { base, field_expr, .. } => {
-            for_each_subterm(base, f);
-            for_each_subterm(field_expr, f);
+            f(base);
+            f(field_expr);
         }
-        ast::Term::Forget { value, .. } => for_each_subterm(value, f),
+        ast::Term::Forget { value, .. } => f(value),
         ast::Term::Narrow { value, witness, .. } => {
-            for_each_subterm(value, f);
-            for_each_subterm(witness, f);
+            f(value);
+            f(witness);
         }
         ast::Term::Infix(items, _, _) | ast::Term::Tuple(items, _) | ast::Term::List(items, _) => {
             for x in items {
-                for_each_subterm(x, f);
+                f(x);
             }
         }
         ast::Term::Map(kvs, _) => {
             for (k, v) in kvs {
-                for_each_subterm(k, f);
-                for_each_subterm(v, f);
+                f(k);
+                f(v);
             }
         }
         ast::Term::Range(start, step, end, _) => {
-            for_each_subterm(start, f);
+            f(start);
             if let Some(x) = step {
-                for_each_subterm(x, f);
+                f(x);
             }
-            for_each_subterm(end, f);
+            f(end);
         }
         ast::Term::Record { spread, fields, .. } => {
             if let Some(s) = spread {
-                for_each_subterm(s, f);
+                f(s);
             }
             for field in fields {
                 match field {
                     ast::RecordFieldInit::Field { path, value, .. } => {
                         for seg in path {
                             if let ast::OpticSeg::Ix(ix, _) = seg {
-                                for_each_subterm(ix, f);
+                                f(ix);
                             }
                         }
                         if let Some(x) = value {
-                            for_each_subterm(x, f);
+                            f(x);
                         }
                     }
-                    ast::RecordFieldInit::Splice(tm, _) => for_each_subterm(tm, f),
+                    ast::RecordFieldInit::Splice(tm, _) => f(tm),
                 }
             }
         }
@@ -844,20 +849,20 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
             for s in stmts {
                 match s {
                     ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
-                        for_each_subterm(term, f)
+                        f(term)
                     }
                     ast::DoStmt::Using { term, close, .. } => {
-                        for_each_subterm(term, f);
-                        if let Some(close) = close { for_each_subterm(close, f); }
+                        f(term);
+                        if let Some(close) = close { f(close); }
                     }
-                    ast::DoStmt::Splice { body, .. } => for_each_subterm(body, f),
+                    ast::DoStmt::Splice { body, .. } => f(body),
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
                             match decl {
                                 ast::LocalDecl::Sig { .. } => {}
                                 ast::LocalDecl::Eq { body, .. }
                                 | ast::LocalDecl::Bind { body, .. }
-                                | ast::LocalDecl::Lazy { body, .. } => for_each_subterm(body, f),
+                                | ast::LocalDecl::Lazy { body, .. } => f(body),
                             }
                         }
                     }
@@ -865,35 +870,158 @@ fn for_each_subterm(t: &ast::Term, f: &mut dyn FnMut(&ast::Term)) {
             }
         }
         ast::Term::Handle(e, h, _) => {
-            for_each_subterm(e, f);
-            for_each_subterm(h, f);
+            f(e);
+            f(h);
         }
-        ast::Term::Handler(h) => for_each_handler(h, f),
+        ast::Term::Handler(h) => {
+            if let Some((_, ret_body)) = &h.ret_clause {
+                f(ret_body);
+            }
+            for c in &h.clauses {
+                f(&c.body);
+            }
+        },
         ast::Term::With { value, body, .. } => {
-            for_each_subterm(value, f);
-            for_each_subterm(body, f);
+            f(value);
+            f(body);
         }
         ast::Term::WithRepr { body, .. } => {
-            for_each_subterm(body, f);
+            f(body);
         }
         ast::Term::CapApply { head, supplies, .. } => {
-            for_each_subterm(head, f);
+            f(head);
             for (_, x) in supplies {
                 if let Some(t) = x.as_term() {
-                    for_each_subterm(t, f);
+                    f(t);
                 }
             }
         }
     }
 }
 
+/// Visit every unqualified name in `t` that no binder of `t` or of `bound`
+/// hides. Where a binding form leaves the scope of a name open to reading,
+/// the name is reported: a caller building a call graph may keep an edge that
+/// is not there, never lose one that is.
 #[crate::grows_stack]
-fn for_each_handler(h: &ast::HandlerExpr, f: &mut dyn FnMut(&ast::Term)) {
-    if let Some((_, ret_body)) = &h.ret_clause {
-        for_each_subterm(ret_body, f);
+fn for_each_free_name(t: &ast::Term, bound: &mut Vec<String>, f: &mut dyn FnMut(&str)) {
+    fn decls_in_order(decls: &[ast::LocalDecl], bound: &mut Vec<String>, f: &mut dyn FnMut(&str)) {
+        for d in decls {
+            match d {
+                ast::LocalDecl::Sig { .. } => {}
+                ast::LocalDecl::Eq { name, pats, body, .. } => {
+                    under(pats, body, bound, f);
+                    bound.push(name.text.clone());
+                }
+                ast::LocalDecl::Bind { pat, body, .. } | ast::LocalDecl::Lazy { pat, body, .. } => {
+                    for_each_free_name(body, bound, f);
+                    pat_names(pat, bound);
+                }
+            }
+        }
     }
-    for c in &h.clauses {
-        for_each_subterm(&c.body, f);
+    fn under(pats: &[ast::Pat], body: &ast::Term, bound: &mut Vec<String>, f: &mut dyn FnMut(&str)) {
+        let depth = bound.len();
+        for p in pats {
+            pat_names(p, bound);
+        }
+        for_each_free_name(body, bound, f);
+        bound.truncate(depth);
+    }
+    let depth = bound.len();
+    match t {
+        ast::Term::Var(path) => {
+            if path.quals.is_empty() && !bound.iter().any(|n| *n == path.name.text) {
+                f(&path.name.text);
+            }
+        }
+        ast::Term::Infix(items, operators, _) => {
+            for op in operators {
+                if !bound.iter().any(|n| *n == op.text) {
+                    f(&op.text);
+                }
+            }
+            for x in items {
+                for_each_free_name(x, bound, f);
+            }
+        }
+        ast::Term::Lam(pats, body, _) => under(pats, body, bound, f),
+        ast::Term::Let(decls, body, _) => {
+            decls_in_order(decls, bound, f);
+            for_each_free_name(body, bound, f);
+        }
+        ast::Term::Letrec(decls, body, _) => {
+            local_decl_names(decls, bound);
+            decls_in_order(decls, bound, f);
+            for_each_free_name(body, bound, f);
+        }
+        ast::Term::Case(scrutinee, alts, _) => {
+            for_each_free_name(scrutinee, bound, f);
+            for alt in alts {
+                match alt {
+                    ast::Alt::Arm(arm) => {
+                        pat_names(&arm.pat, bound);
+                        if let Some(guard) = &arm.guard {
+                            for_each_free_name(guard, bound, f);
+                        }
+                        for_each_free_name(&arm.body, bound, f);
+                        bound.truncate(depth);
+                    }
+                    ast::Alt::Splice(b, _) => for_each_free_name(b, bound, f),
+                }
+            }
+        }
+        ast::Term::TryCatch { body, arms, .. } => {
+            for_each_free_name(body, bound, f);
+            for arm in arms {
+                pat_names(&arm.pat, bound);
+                if let Some(guard) = &arm.guard {
+                    for_each_free_name(guard, bound, f);
+                }
+                for_each_free_name(&arm.body, bound, f);
+                bound.truncate(depth);
+            }
+        }
+        ast::Term::Do { stmts, .. } => {
+            for s in stmts {
+                match s {
+                    ast::DoStmt::Bind { pat, term, .. } => {
+                        for_each_free_name(term, bound, f);
+                        pat_names(pat, bound);
+                    }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        for_each_free_name(term, bound, f);
+                        if let Some(close) = close {
+                            for_each_free_name(close, bound, f);
+                        }
+                        pat_names(pat, bound);
+                    }
+                    ast::DoStmt::Let { decls, .. } => decls_in_order(decls, bound, f),
+                    ast::DoStmt::Expr { term, .. } => for_each_free_name(term, bound, f),
+                    ast::DoStmt::Splice { body, .. } => for_each_free_name(body, bound, f),
+                }
+            }
+        }
+        ast::Term::Handler(h) => {
+            if let Some((pat, ret_body)) = &h.ret_clause {
+                under(std::slice::from_ref(pat), ret_body, bound, f);
+            }
+            for c in &h.clauses {
+                under(&c.pats, &c.body, bound, f);
+            }
+        }
+        _ => for_each_child(t, &mut |child| for_each_free_name(child, bound, f)),
+    }
+    bound.truncate(depth);
+}
+
+fn local_decl_names(decls: &[ast::LocalDecl], out: &mut Vec<String>) {
+    for d in decls {
+        match d {
+            ast::LocalDecl::Sig { .. } => {}
+            ast::LocalDecl::Eq { name, .. } => out.push(name.text.clone()),
+            ast::LocalDecl::Bind { pat, .. } | ast::LocalDecl::Lazy { pat, .. } => pat_names(pat, out),
+        }
     }
 }
 
@@ -19368,8 +19496,8 @@ impl Checker {
         order
     }
 
-    /// Build the syntactic call graph once per module. The guard walk still
-    /// checks lexical binders and reports references in source order.
+    /// Build the call graph once per module, reading a name as a call only
+    /// where no local binding hides it.
     fn build_recursion_groups(&self, module: &str) -> RecursionGroups {
         let Some(equations) = self.top_eqs_by_module.get(module) else {
             return HashMap::new();
@@ -19382,22 +19510,29 @@ impl Checker {
         for (node, group) in equations.groups.iter().enumerate() {
             for &position in group {
                 let eq = &self.top_eqs[position].2;
-                let local_bodies = eq.locals.iter().filter_map(|l| match l {
-                    ast::LocalDecl::Eq { body, .. }
-                    | ast::LocalDecl::Bind { body, .. }
-                    | ast::LocalDecl::Lazy { body, .. } => Some(body),
-                    ast::LocalDecl::Sig { .. } => None,
-                });
-                for term in eq.terms().chain(local_bodies) {
-                    for_each_subterm(term, &mut |term| match term {
-                        ast::Term::Var(path) if path.quals.is_empty() => {
-                            adjacent[node].extend(index.get(path.name.text.as_str()).copied());
+                let mut bound = Vec::new();
+                for pat in &eq.pats {
+                    pat_names(pat, &mut bound);
+                }
+                local_decl_names(&eq.locals, &mut bound);
+                let mut edge = |name: &str| adjacent[node].extend(index.get(name).copied());
+                for term in eq.terms() {
+                    for_each_free_name(term, &mut bound, &mut edge);
+                }
+                for local in &eq.locals {
+                    let depth = bound.len();
+                    let body = match local {
+                        ast::LocalDecl::Sig { .. } => continue,
+                        ast::LocalDecl::Eq { pats, body, .. } => {
+                            for pat in pats {
+                                pat_names(pat, &mut bound);
+                            }
+                            body
                         }
-                        ast::Term::Infix(_, operators, _) => {
-                            adjacent[node].extend(operators.iter().filter_map(|op| index.get(op.text.as_str()).copied()));
-                        }
-                        _ => {}
-                    });
+                        ast::LocalDecl::Bind { body, .. } | ast::LocalDecl::Lazy { body, .. } => body,
+                    };
+                    for_each_free_name(body, &mut bound, &mut edge);
+                    bound.truncate(depth);
                 }
             }
         }

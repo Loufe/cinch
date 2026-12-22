@@ -8028,7 +8028,9 @@ impl<'a> Parser<'a> {
                 if self.at(&Tok::LParen) {
                     ty_arg = Some(self.parse_type_atom()?);
                 } else {
-                    while let Tok::VarId(s) = self.peek_tok().clone() {
+                    // `Throw fs/Error`: a qualifier is not a variable.
+                    while !self.starts_slash_con_path() {
+                        let Tok::VarId(s) = self.peek_tok().clone() else { break };
                         let span = self.peek().span;
                         self.bump();
                         args.push(Name::new(s, span));
