@@ -8,6 +8,7 @@
 import algebra/semigroup ((<>))
 import cinch/library
 import data/bool as bool
+import data/char as char
 import data/string as string
 import data/string (to-bytes)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-insert-nat, hash-map-lookup, hash-map-lookup-nat)
@@ -15,7 +16,7 @@ import data/list as list
 import data/machine (wrapping-add-u64)
 import text/lex/token (Span, span-col, span-end, span-start)
 import text/lex/token as token
-import text/scan (string-drop, string-take)
+import text/scan (string-contains, string-drop, string-take)
 import text/show (nat-to-string)
 
 export Site (..), SiteKind (..), SiteMap (..), NameTable, name-table, table-lookup, classify, binder-key, token-at, live-tokens, statement-span
@@ -209,14 +210,18 @@ resolved-use facts at written name = list/find-map (\use ->
 bound?: Facts -> Nat -> String -> Bool
 bound? facts chunk name = case hash-map-lookup (binder-key chunk name) facts.fa-binders of Some _ -> True; None -> False
 
-symbol-of: Facts -> Scan -> Span -> String -> String -> (String, Bool)
-symbol-of facts st chain qualifier name =
+symbol-of: Facts -> Scan -> Bool -> Span -> String -> String -> (String, Bool)
+symbol-of facts st at-margin chain qualifier name =
   let written = if qualifier == "" then name else qualifier <> "/" <> name
   in case resolved-use facts (span-offset chain) written name of
     Some symbol -> (symbol, True)
     None ->
-      if qualifier == "" && bound? facts st.sc-chunk name then ("", False)
+      -- A clause may bind the name it defines: `size box = case box of Box size -> size`.
+      if qualifier == "" && bool/not at-margin && bound? facts st.sc-chunk name then ("", False)
       else case table-lookup written facts.fa-layers of Some symbol -> (symbol, st.sc-head == "export"); None -> ("", False)
+
+lower-word?: String -> Bool
+lower-word? name = case string/unpack name of c : _ -> char/is-ascii-lower c; [] -> False
 
 site-of: Facts -> Scan -> Bool -> Bool -> TokenView -> list/List TokenView -> list/List Site
 site-of facts st at-margin line-first t rest =
@@ -235,11 +240,14 @@ site-of facts st at-margin line-first t rest =
      else case method of
        Some m -> make DeclSite m.method-symbol
        None ->
-         let (symbol, sure) = symbol-of facts st chain qualifier name
+         let (symbol, sure) = symbol-of facts st at-margin chain qualifier name
+             declared = qualifier == "" && (declares? facts st at-margin line-first symbol
+               || st.sc-quoted && line-first && defines-here? (token/line last) rest)
          in if symbol == "" then []
-            else make-with (if qualifier == "" && (declares? facts st at-margin line-first symbol
-                              || st.sc-quoted && line-first && defines-here? (token/line last) rest)
-                            then DeclSite else RefSite) symbol sure
+            -- Nested modules and `meta` rules are not resolved, so a plain word
+            -- there may be a parameter as well as a library name.
+            else if bool/not declared && bool/not sure && qualifier == "" && bool/not (string-contains "-" name) && lower-word? name then []
+            else make-with (if declared then DeclSite else RefSite) symbol sure
 
 relocate: U64 -> TokenView -> TokenView
 relocate base t =
