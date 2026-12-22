@@ -150,18 +150,12 @@ fn fnv128_kernels_compile_for_32_bit_arm_and_big_endian_targets() {
             profile.endian = endian.into();
             profile
         });
-        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_fnv128", "fnv128_kernels_compile_for_32_bit_arm_and_big_endian_targets"), &[("_p0", &(include_str!("../../packages/stdlib/data/bytes/word.cinch")).to_string()), ("_p1", &(include_str!("../../packages/stdlib/text/fnv.cinch")).to_string())]);
-        let (profile, program) = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                cinch::driver::check_sources_profile(&source, "fnv128-target.cinch", &profile)
-                    .map(|program| (profile, program))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
-            .unwrap();
-        let ir = cinch::codegen::emit_for(&profile, &program).unwrap();
+        let modules = [
+            ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("text/fnv.cinch", include_str!("../../packages/stdlib/text/fnv.cinch")),
+        ];
+        let main = common::cinch_corpus::source("lib_fnv128", "fnv128_kernels_compile_for_32_bit_arm_and_big_endian_targets");
+        let ir = common::project_ir("lib_fnv128", &modules, main, &profile).unwrap();
         assert!(ir.contains("mul i128"));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("consumer.ll");

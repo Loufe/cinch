@@ -185,7 +185,7 @@ fn declaration_quotation_index_helpers_keep_definition_site_authority() {
 fn declaration_quotation_field_telescopes_keep_local_binders() {
     let source = common::cinch_corpus::source("syntax_declarations", "declaration_quotation_field_telescopes_keep_local_binders");
     run(source);
-    refuses(&source.replace("bytes: Bytes\n        erased bound: bytes/len bytes == 3", "erased bound: bytes/len bytes == 3\n        bytes: Bytes"), &["bytes", "does not resolve where this template was defined"]);
+    refuses(&source.replace("bytes: Bytes,\n      erased bound: bytes2/len bytes == 3),", "erased bound: bytes2/len bytes == 3),\n      bytes: Bytes,"), &["bytes", "does not resolve where this template was defined"]);
 }
 
 #[test]

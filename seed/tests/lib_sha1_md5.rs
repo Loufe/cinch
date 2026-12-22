@@ -165,7 +165,7 @@ fn sha1_and_md5_kernels_compile_for_wasm_arm_and_big_endian_targets() {
             }
             std::fs::write(
                 project.join("Main.cinch"),
-                common::cinch_corpus::fill(&common::cinch_corpus::source("lib_sha1_md5", "sha1_and_md5_kernels_compile_for_wasm_arm_and_big_endian_targets"), &[("_p0", &(algorithm.stem).to_string()), ("_p1", &(algorithm.stem).to_string()), ("_p2", &(algorithm.size).to_string())]),
+                common::cinch_corpus::fill(&common::cinch_corpus::source("lib_sha1_md5", "sha1_and_md5_kernels_compile_for_wasm_arm_and_big_endian_targets"), &[("_p0", &(algorithm.stem).to_string()), ("_p2", &(algorithm.size).to_string())]),
             )
             .unwrap();
             let ir_path = project.join("program.ll");

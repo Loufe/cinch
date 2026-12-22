@@ -115,7 +115,7 @@ fn word_bit_operations_match_reference_widths_and_rotations() {
         }
         for rotate in row["rotates"].as_array().unwrap() {
             checks.push(format!(
-                "eq-u{w} (rotate-signed-u{w} {value} ({} :: I64)) {}",
+                "eq-u{w} (rotate-signed-u{w} {value} ({}: I64)) {}",
                 rotate["count"], rotate["value"]
             ));
         }
@@ -135,7 +135,7 @@ fn word_bit_operations_match_reference_widths_and_rotations() {
             ));
             for rotate in row["rotates"].as_array().unwrap() {
                 checks.push(format!(
-                    "eq-usize (rotate-signed-usize {native} ({} :: I64)) {}",
+                    "eq-usize (rotate-signed-usize {native} ({}: I64)) {}",
                     rotate["count"], rotate["value"]
                 ));
             }

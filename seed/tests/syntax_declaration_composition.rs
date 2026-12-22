@@ -81,7 +81,7 @@ fn combined_groups_can_be_reused_and_renamed_without_retargeting_other_instances
 fn captured_type_constructors_specialize_higher_kinded_slots_under_forall() {
     let source = common::cinch_corpus::source("syntax_declaration_composition", "captured_type_constructors_specialize_higher_kinded_slots_under_forall");
     run(source);
-    refuses(&source.replace("declare!((List))", "declare!((Bool))"), "unknown type Bool");
+    refuses(&source.replace("declare!((list/List))", "declare!((Bool))"), "unknown type Bool");
 }
 
 #[test]

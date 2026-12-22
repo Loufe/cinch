@@ -98,7 +98,7 @@ fn function_src_src() -> &'static str {
 #[test]
 fn a_generated_recursive_function_runs_and_checks_its_clauses() {
     assert_eq!(build_and_run("function", &[("Main.cinch", function_src_src())]), Ok(42));
-    refuses(&function_src_src().replace("total Nil = 0", "total Nil = True"), common::cinch_corpus::source("meta_quote_capabilities", "a_generated_recursive_function_runs_and_checks_its_clauses"));
+    refuses(&function_src_src().replace("total list/Nil = 0", "total list/Nil = True"), common::cinch_corpus::source("meta_quote_capabilities", "a_generated_recursive_function_runs_and_checks_its_clauses"));
 }
 
 fn tuple_src_src() -> &'static str {

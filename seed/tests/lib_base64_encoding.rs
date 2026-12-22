@@ -54,9 +54,9 @@ fn b64_configuration(fixture: &Value) -> String {
         ));
     }
     let mut lines = vec![
-        "  -- | Select each independent fixture's exact public encoding configuration.".to_owned(),
+        "-- | Select each independent fixture's exact public encoding configuration.".to_owned(),
         common::cinch_corpus::source("lib_base64_encoding", "b64_configuration").to_owned(),
-        "  configuration n =".to_owned(),
+        "configuration n =".to_owned(),
     ];
     for (i, entry) in entries[..entries.len() - 1].iter().enumerate() {
         let kw = if i == 0 { "if" } else { "else if" };
@@ -133,21 +133,21 @@ fn case_source(name: &str) -> String {
             let input_str = row["input"].as_str().unwrap();
             let alphabet = hex_decode_bytes(input_str);
             let pattern = if alphabet.len() != 64 {
-                format!("Base64AlphabetLength {}", alphabet.len())
+                format!("encoding/AlphabetLength {}", alphabet.len())
             } else if row["reference_failure"]
                 .as_str()
                 .unwrap()
                 .contains("newline")
             {
                 let offset = alphabet.iter().position(|&v| v == 10 || v == 13).unwrap();
-                format!("Base64AlphabetNewline {offset}")
+                format!("encoding/AlphabetNewline {offset}")
             } else {
                 let offset = alphabet
                     .iter()
                     .enumerate()
                     .position(|(i, v)| alphabet[..i].contains(v))
                     .unwrap();
-                format!("Base64AlphabetDuplicate {offset}")
+                format!("encoding/AlphabetDuplicate {offset}")
             };
             checks.push(format!(
                 "(case encoding/encoding (hex {}) of Err ({pattern}) -> True; other -> False)",

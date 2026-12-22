@@ -159,8 +159,8 @@ fn proof_structured_race_awaits_loser_cleanup_before_returning() {
     // Tamper sensitivity: returning as soon as `cancel-sent` without awaiting
     // `loser-cleaned` is caught by `cleanupBeforeReturn`!
     let buggy = model.replace(
-        "if not s.returned && s.loser-cleaned && is-stopped-or-won s.left && is-stopped-or-won s.right then",
-        "if not s.returned && s.cancel-sent then",
+        "if bool/not s.returned && s.loser-cleaned && is-stopped-or-won s.left && is-stopped-or-won s.right then",
+        "if bool/not s.returned && s.cancel-sent then",
     );
     expect_disproved(
         "structured_race_orphaned_loser",
