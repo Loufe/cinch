@@ -533,12 +533,12 @@ import data/machine
 import data/nat
 import data/option hiding (from-list)
 import data/ordering
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
-export KeywordCategory, UnreservedKeyword, ColNameKeyword, TypeFuncNameKeyword, ReservedKeyword
-export KeywordInfo (..), PgKeywordTable (..), build-keyword-table, lookup-keyword, ascii-char-sym
+export Category, UnreservedKeyword, ColNameKeyword, TypeFuncNameKeyword, ReservedKeyword
+export Info (..), PgKeywordTable (..), build-keyword-table, lookup-keyword, ascii-char-sym
 export decode-b64
 export kw-count
 export {kw_exports}
@@ -550,7 +550,7 @@ kw-count = {len(kws)}
 {kw_consts}
 
 -- | PostgreSQL 19 lexical keyword category (`src/include/parser/kwlist.h`).
-data KeywordCategory
+data Category
   -- | Unreserved keyword usable as any identifier.
   | UnreservedKeyword
   -- | Usable as column or type name, not function name.
@@ -560,8 +560,8 @@ data KeywordCategory
   -- | Reserved keyword not usable as a bare identifier.
   | ReservedKeyword
 
--- | Structural equality for `KeywordCategory`.
-instance Eq KeywordCategory
+-- | Structural equality for `Category`.
+instance Eq Category
   (==) a b = case (a, b) of
     (UnreservedKeyword, UnreservedKeyword) -> True
     (ColNameKeyword, ColNameKeyword) -> True
@@ -571,9 +571,9 @@ instance Eq KeywordCategory
   (/=) a b = not (a == b)
 
 -- | Resolved PostgreSQL 19 keyword metadata.
-data KeywordInfo = {{
+data Info = {{
   sym: U16,
-  category: KeywordCategory,
+  category: Category,
   is-bare-label: Bool,
 }}
 
@@ -700,8 +700,8 @@ cmp-kw-slice ident words woff wlen idx =
       else cmp-kw-slice ident words woff wlen (wrapping-add-i64 idx 1)
     else EQ
 
--- | Decode `KeywordCategory` from packed flags byte.
-decode-kw-cat: U8 -> KeywordCategory
+-- | Decode `Category` from packed flags byte.
+decode-kw-cat: U8 -> Category
 decode-kw-cat flags =
   let low = bit-and-u8 flags 3 in
   if low == 0 then UnreservedKeyword
@@ -711,7 +711,7 @@ decode-kw-cat flags =
 
 -- | Binary-search `[lo .. hi)` in `PgKeywordTable`.
 #[diverges]
-kw-bsearch: PgKeywordTable -> Bytes -> I64 -> I64 -> Option KeywordInfo
+kw-bsearch: PgKeywordTable -> Bytes -> I64 -> I64 -> Option Info
 kw-bsearch tbl ident lo hi =
   if lo >= hi then None
   else
@@ -730,7 +730,7 @@ kw-bsearch tbl ident lo hi =
         flags = get-u8-at mbytes off3
         sym = read-u16-le mbytes off4
       in case cmp-kw-slice ident tbl.words woff wlen 0 of
-        EQ -> Some (KeywordInfo {{
+        EQ -> Some (Info {{
           sym = sym,
           category = decode-kw-cat flags,
           is-bare-label = bit-and-u8 flags 16 /= 0,
@@ -740,7 +740,7 @@ kw-bsearch tbl ident lo hi =
     else None
 
 -- | Look up an already-lowercased identifier in PostgreSQL 19's keyword table (`O(log N)`).
-lookup-keyword: PgKeywordTable -> String -> Option KeywordInfo
+lookup-keyword: PgKeywordTable -> String -> Option Info
 lookup-keyword tbl lower-ident =
   let b = to-bytes lower-ident in
   if len-i64 b > 63 then None
@@ -754,15 +754,15 @@ lookup-keyword tbl lower-ident =
 
 import algebra/semigroup ((<>))
 import data/bytes
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import postgres/parser/keywords (decode-b64)
 
-export build-yytable-bytes
+export build-bytes
 
 {"".join(yytable_defs)}
 -- | Decode the PostgreSQL 19 `yytable` signed-16-bit displacement array.
-build-yytable-bytes: Unit -> Bytes
-build-yytable-bytes _ = {yytable_expr}
+build-bytes: Unit -> Bytes
+build-bytes _ = {yytable_expr}
 """
     (shards_dir / "yytable.cinch").write_text(yytable_cinch)
 
@@ -772,15 +772,15 @@ build-yytable-bytes _ = {yytable_expr}
 
 import algebra/semigroup ((<>))
 import data/bytes
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import postgres/parser/keywords (decode-b64)
 
-export build-yycheck-bytes
+export build-bytes
 
 {"".join(yycheck_defs)}
 -- | Decode the PostgreSQL 19 `yycheck` signed-16-bit guard array.
-build-yycheck-bytes: Unit -> Bytes
-build-yycheck-bytes _ = {yycheck_expr}
+build-bytes: Unit -> Bytes
+build-bytes _ = {yycheck_expr}
 """
     (shards_dir / "yycheck.cinch").write_text(yycheck_cinch)
 
@@ -803,17 +803,17 @@ import data/bytes hiding (len)
 import data/machine
 import data/nat
 import data/option hiding (from-list)
-import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/string hiding (find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import postgres/parser/keywords (PgKeywordTable, build-keyword-table, decode-b64)
-import postgres/parser/tables/yycheck (build-yycheck-bytes)
-import postgres/parser/tables/yytable (build-yytable-bytes)
+import postgres/parser/tables/yycheck as yycheck
+import postgres/parser/tables/yytable as yytable
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
-export LrStep, StepAccept, StepShift, StepReduce, StepError
+export LrStep, Accept, Shift, Reduce, Error
 export RuleInfo (..), PgParserTables (..)
 export yyfinal, yylast, yyntokens, yynnts, yynrules, yynstates, yypact-ninf, yytable-ninf
-export build-parser-tables, query-step, query-goto, query-rule, query-nt-name, state-needs-lookahead
+export build-parser, query-step, query-goto, query-rule, query-nt-name, state-needs-lookahead
 
 -- | Final accepting LALR(1) state ID (`yyfinal`).
 yyfinal: U16
@@ -850,21 +850,21 @@ yytable-ninf = {yytable_ninf}
 -- | O(1) LALR(1) step outcome at `(state, lookahead_sym)`.
 data LrStep
   -- | Automaton reached `YYFINAL` and accepted `stmtblock`.
-  | StepAccept
+  | Accept
   -- | Shift current lookahead token and enter target state.
-  | StepShift U16
+  | Shift U16
   -- | Reduce by 1-based Bison rule number `rule-id` without consuming lookahead.
-  | StepReduce U16
+  | Reduce U16
   -- | Syntax error at current state and lookahead token.
-  | StepError
+  | Error
 
 -- | Structural equality for `LrStep`.
 instance Eq LrStep
   (==) a b = case (a, b) of
-    (StepAccept, StepAccept) -> True
-    (StepShift x, StepShift y) -> x == y
-    (StepReduce x, StepReduce y) -> x == y
-    (StepError, StepError) -> True
+    (Accept, Accept) -> True
+    (Shift x, Shift y) -> x == y
+    (Reduce x, Reduce y) -> x == y
+    (Error, Error) -> True
     _ -> False
   (/=) a b = not (a == b)
 
@@ -899,15 +899,15 @@ data PgParserTables = {{
 {"".join(nt_blob_defs)}
 
 -- | Decode and construct the complete PostgreSQL 19 LALR(1) parser tables.
-build-parser-tables: Unit -> PgParserTables
-build-parser-tables _ = PgParserTables {{
+build-parser: Unit -> PgParserTables
+build-parser _ = PgParserTables {{
   keywords = build-keyword-table (),
   yypact = {yypact_expr},
   yydefact = {yydefact_expr},
   yypgoto = {yypgoto_expr},
   yydefgoto = {yydefgoto_expr},
-  yytable = build-yytable-bytes (),
-  yycheck = build-yycheck-bytes (),
+  yytable = yytable/build-bytes (),
+  yycheck = yycheck/build-bytes (),
   yyr1 = {yyr1_expr},
   yyr2 = {yyr2_expr},
   nt-str-offs = {nt_off_expr},
@@ -951,19 +951,19 @@ state-needs-lookahead tbl state =
     if s < 0 || s >= yynstates then False
     else get-i32-i64 tbl.yypact (wrapping-mul-i64 s 4) /= yypact-ninf
 
--- | Resolve default reduction for `s` (`StepError` if `yydefact[s] == 0`).
+-- | Resolve default reduction for `s` (`Error` if `yydefact[s] == 0`).
 default-step: PgParserTables -> I64 -> LrStep
 default-step tbl s =
   let def-rule = get-u16 tbl.yydefact (wrapping-mul-i64 s 2) in
-  if def-rule == 0 then StepError else StepReduce def-rule
+  if def-rule == 0 then Error else Reduce def-rule
 
 -- | Compute the O(1) Bison LALR(1) step for `(state, lookahead-sym)`.
 query-step: PgParserTables -> U16 -> U16 -> LrStep
 query-step tbl state lookahead-sym =
-  if state == yyfinal then StepAccept
+  if state == yyfinal then Accept
   else
     let s = u16-to-i64 state in
-    if s < 0 || s >= yynstates then StepError
+    if s < 0 || s >= yynstates then Error
     else
       let yyn = get-i32-i64 tbl.yypact (wrapping-mul-i64 s 4) in
       if yyn == yypact-ninf then default-step tbl s
@@ -977,9 +977,9 @@ query-step tbl state lookahead-sym =
           if chk /= tok then default-step tbl s
           else
             let t = get-i16-i64 tbl.yytable (wrapping-mul-i64 idx 2) in
-            if t > 0 then StepShift (wrapping-i64-to-u16 t)
-            else if t == 0 || t == yytable-ninf then StepError
-            else StepReduce (wrapping-i64-to-u16 (wrapping-sub-i64 0 t))
+            if t > 0 then Shift (wrapping-i64-to-u16 t)
+            else if t == 0 || t == yytable-ninf then Error
+            else Reduce (wrapping-i64-to-u16 (wrapping-sub-i64 0 t))
 
 -- | Compute the O(1) Bison `goto` state after reducing to `lhs-nt` (`0 <= lhs-nt < YYNNTS`) atop `top-state`.
 query-goto: PgParserTables -> U16 -> U16 -> U16

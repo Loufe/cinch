@@ -16,6 +16,7 @@ import glob
 import json
 import os
 import re
+import textwrap
 from pathlib import Path
 
 CINCH_KEYWORDS = {
@@ -74,6 +75,22 @@ def to_kebab(name: str) -> str:
 def module_file_name(name: str) -> str:
     # Kafka writes the acronym `KRaft`; its module path keeps it one word.
     return to_kebab(name.replace("KRaft", "Kraft"))
+
+
+# The message whose module is being generated.
+module_tag = ""
+
+
+def member(verb: str, struct: str) -> str:
+    """The name of a struct's `verb` function, without repeating its module.
+
+    The message itself gets the bare verb (`fetch-request/put`), and a nested
+    struct drops the module's own prefix (`fetch-request/put-replica-state`).
+    """
+    kebab = to_kebab(struct)
+    if kebab == module_tag:
+        return verb
+    return f"{verb}-{kebab.removeprefix(module_tag + '-')}"
 
 
 def to_type_name(name: str) -> str:
@@ -193,7 +210,7 @@ def cinch_type_of(ftype, nullable: bool) -> str:
             "float64": "F64",
             "string": "KafkaString",
             "bytes": "KafkaBytes",
-            "uuid": "KafkaUuid",
+            "uuid": "Uuid",
         }[p]
     if kind == "struct":
         sname = ftype[1]
@@ -273,15 +290,15 @@ def cinch_default_of(field: dict) -> str:
             return 'mk-kafka-string ""'
         if p == "bytes":
             if raw_def == "null" or nullable:
-                return "null-kafka-bytes"
-            return "mk-kafka-bytes (new 0)"
+                return "null-bytes"
+            return "mk-bytes (new 0)"
         if p == "uuid":
             return "null-uuid"
     if kind == "struct":
         sname = ftype[1]
         if nullable:
             return "Null"
-        return f"default-{to_kebab(sname)}"
+        return member("default", sname)
     if kind == "array":
         if raw_def == "null" or nullable:
             return "null-kafka-array"
@@ -347,16 +364,16 @@ def elem_put_expr(inner, flex_ver: int | None, force_compact: bool = False) -> s
                 return "put-compact-kafka-string"
             if flex_ver is not None:
                 return f"(put-versioned-string ver {flex_ver})"
-            return "put-kafka-string"
+            return "put-string"
         if p == "bytes":
             if force_compact:
                 return "put-compact-kafka-bytes"
             if flex_ver is not None:
                 return f"(put-versioned-bytes ver {flex_ver})"
-            return "put-kafka-bytes"
+            return "put-bytes"
     if kind == "struct":
         sname = inner[1]
-        return f"(put-{to_kebab(sname)} ver)"
+        return f"({member('put', sname)} ver)"
     raise ValueError(f"Unsupported array elem put: {inner}")
 
 
@@ -393,10 +410,10 @@ def elem_get_expr(inner, flex_ver: int | None, force_compact: bool = False) -> s
                 return "get-compact-kafka-bytes"
             if flex_ver is not None:
                 return f"(get-versioned-bytes ver {flex_ver})"
-            return "get-kafka-bytes"
+            return "get-bytes"
     if kind == "struct":
         sname = inner[1]
-        return f"(get-{to_kebab(sname)} ver)"
+        return f"({member('get', sname)} ver)"
     raise ValueError(f"Unsupported array elem get: {inner}")
 
 
@@ -430,16 +447,16 @@ def field_put_fn(f: dict, flex_ver: int | None, force_compact: bool = False) -> 
                 return "put-compact-kafka-string"
             if field_uses_compact(f, flex_ver):
                 return f"(put-versioned-string ver {flex_ver})"
-            return "put-kafka-string"
+            return "put-string"
         if p == "bytes":
             if force_compact:
                 return "put-compact-kafka-bytes"
             if field_uses_compact(f, flex_ver):
                 return f"(put-versioned-bytes ver {flex_ver})"
-            return "put-kafka-bytes"
+            return "put-bytes"
     if kind == "struct":
         sname = ftype[1]
-        fn = f"(put-{to_kebab(sname)} ver)"
+        fn = f"({member('put', sname)} ver)"
         if nullable:
             return f"(put-nullable-struct {fn})"
         return fn
@@ -449,7 +466,7 @@ def field_put_fn(f: dict, flex_ver: int | None, force_compact: bool = False) -> 
             return f"(put-compact-array {ep})"
         if field_uses_compact(f, flex_ver):
             return f"(put-versioned-array ver {flex_ver} {ep})"
-        return f"(put-kafka-array {ep})"
+        return f"(put-array {ep})"
     raise ValueError(f"Unsupported field put fn: {f}")
 
 
@@ -490,13 +507,13 @@ def field_get_expr(f: dict, pos_var: str, flex_ver: int | None, force_compact: b
             return f"get-kafka-string buf {pos_var} end"
         if p == "bytes":
             if force_compact:
-                return f"(case get-compact-bytes buf {pos_var} end of Err err -> Err err; Ok (cb, np) -> Ok (from-compact-bytes cb, np))"
+                return f"(case get-compact-bytes buf {pos_var} end of Err err -> Err err; Ok (cb, np) -> Ok (from-bytes cb, np))"
             if field_uses_compact(f, flex_ver):
                 return f"get-versioned-bytes ver {flex_ver} buf {pos_var} end"
-            return f"get-kafka-bytes buf {pos_var} end"
+            return f"get-bytes buf {pos_var} end"
     if kind == "struct":
         sname = ftype[1]
-        fn = f"get-{to_kebab(sname)} ver"
+        fn = f"{member('get', sname)} ver"
         if nullable:
             return f"get-nullable-struct ({fn}) buf {pos_var} end"
         return f"{fn} buf {pos_var} end"
@@ -506,13 +523,13 @@ def field_get_expr(f: dict, pos_var: str, flex_ver: int | None, force_compact: b
             return f"get-compact-array {eg} buf {pos_var} end"
         if field_uses_compact(f, flex_ver):
             return f"get-versioned-array ver {flex_ver} {eg} buf {pos_var} end"
-        return f"get-kafka-array {eg} buf {pos_var} end"
+        return f"get-array {eg} buf {pos_var} end"
     raise ValueError(f"Unsupported field get: {f}")
 
 
 def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str]:
     lines = []
-    sk = to_kebab(sname)
+    default, put, get = (member(verb, sname) for verb in ("default", "put", "get"))
     regular = [f for f in fields if not is_tagged(f)]
     tagged = [f for f in fields if is_tagged(f)]
 
@@ -521,8 +538,8 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
         lines.append(f"data {sname}")
         lines.append(f"  | {sname}: {sname}")
         lines.append("")
-        lines.append(f"default-{sk}: {sname}")
-        lines.append(f"default-{sk} = {sname}")
+        lines.append(f"{default}: {sname}")
+        lines.append(f"{default} = {sname}")
         lines.append("")
     else:
         lines.append(f"data {sname} = {{")
@@ -532,14 +549,14 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
             lines.append(f"  {fk}: {fty},")
         lines.append("")
         lines.append("}")
-        lines.append(f"default-{sk}: {sname}")
+        lines.append(f"{default}: {sname}")
         assigns = [f"{to_kebab(f['name'])} = {cinch_default_of(f)}" for f in fields]
-        lines.append(f"default-{sk} = {sname} {{ " + ", ".join(assigns) + " }")
+        lines.append(f"{default} = {sname} {{ " + ", ".join(assigns) + " }")
         lines.append("")
 
     # 2. Encoder: put-<sk>: I16 -> BytesBuilder %1 -> <SName> -> BytesBuilder
-    lines.append(f"put-{sk}: I16 -> BytesBuilder %1 -> {sname} -> BytesBuilder")
-    lines.append(f"put-{sk} ver bb0 msg =")
+    lines.append(f"{put}: I16 -> BytesBuilder %1 -> {sname} -> BytesBuilder")
+    lines.append(f"{put} ver bb0 msg =")
     cur_bb = "bb0"
     for idx, f in enumerate(regular):
         nxt_bb = f"bb{idx + 1}"
@@ -566,10 +583,10 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
             tnum = field_tag_num(tf)
             tguard = version_guard_expr(tf.get("taggedVersions", f"{flex_ver}+"), "ver")
             ftype = parse_field_type(tf)
-            # For uuid tagged fields, skip emitting if default null-uuid
+            # For uuid tagged fields, skip emitting if default null
             extra_cond = None
             if ftype == ("prim", "uuid"):
-                extra_cond = f"not (uuid-equal (un-kafka-uuid msg.{fk}) uuid-nil)"
+                extra_cond = f"not (equal (un-uuid msg.{fk}) nil)"
             if tguard is None and extra_cond is None:
                 cond = None
             elif tguard is None:
@@ -579,7 +596,7 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
             else:
                 cond = f"({tguard} && {extra_cond})"
             payload_fn = field_put_fn(tf, flex_ver, force_compact=True)
-            insert_e = f"insert-tagged-field {tnum} (run-wire-put-with {payload_fn} msg.{fk}) {cur_tf}"
+            insert_e = f"insert-tagged-field {tnum} (run-put-with {payload_fn} msg.{fk}) {cur_tf}"
             if cond is None:
                 lines.append(f"    let {nxt_tf} = {insert_e} in")
             else:
@@ -589,9 +606,9 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
         lines.append(f"  else {cur_bb}")
     lines.append("")
 
-    # 3. Decoder: get-<sk>: I16 -> Bytes -> I64 -> I64 -> Result WireError (<SName>, I64)
-    lines.append(f"get-{sk}: I16 -> Bytes -> I64 -> I64 -> Result WireError ({sname}, I64)")
-    lines.append(f"get-{sk} ver buf p0 end =")
+    # 3. Decoder: get-<sk>: I16 -> Bytes -> I64 -> I64 -> Result Error (<SName>, I64)
+    lines.append(f"{get}: I16 -> Bytes -> I64 -> I64 -> Result Error ({sname}, I64)")
+    lines.append(f"{get} ver buf p0 end =")
     indent = "  "
     cur_p = "p0"
     var_map = {}
@@ -635,7 +652,7 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
             def_e = cinch_default_of(tf)
             get_e = field_get_expr(tf, "0", flex_ver, force_compact=True)
             # Decode from raw tagged bytes (substituting buf/end with tb/bytes-len-i64 tb)
-            decode_body = f"run-wire-get (\\buf _p end -> {get_e}) tb"
+            decode_body = f"run-get (\\buf _p end -> {get_e}) tb"
             if tguard is None:
                 lookup_expr = (
                     f"case lookup-tagged-field {tnum} tmap of "
@@ -661,22 +678,60 @@ def emit_struct_code(sname: str, fields: list, flex_ver: int | None) -> list[str
     return lines
 
 
-MESSAGE_IMPORTS = [
-    "import data/bool",
-    "import data/bytes hiding (get-u8)",
-    "import data/bytes-builder",
-    "import data/core",
-    "import data/list hiding (Nil, Cons, List)",
-    "import data/machine",
-    "import data/option hiding (from-list, map)",
-    "import data/result hiding (from, map)",
-    "import data/string hiding (is-empty, len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)",
-    "import data/uuid",
-    "import kafka/protocol/primitives",
-    "import kafka/protocol/wire",
-    "import kafka/protocol/wire/primitives",
-    "import kafka/protocol/message",
+def emitted_names(*names: str) -> list[str]:
+    return [n for group in names for n in group.split()]
+
+
+# Imports every message module takes whole, and imports whose names it selects
+# only when its body uses them. `None` marks a whole import kept in its place.
+MESSAGE_IMPORTS: list[tuple[str, list[str] | None]] = [
+    ("import data/bool", None),
+    ("import data/bytes hiding (get-u8)", None),
+    ("import data/bytes-builder", ["BytesBuilder"]),
+    ("import data/core", None),
+    ("import data/list hiding (Nil, Cons, List)", None),
+    ("import data/machine", None),
+    ("import data/option hiding (from-list, map)", None),
+    ("import data/result hiding (from, map)", None),
+    ("import data/string hiding (find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)", None),
+    ("import data/uuid", ["nil", "equal"]),
+    ("import kafka/protocol/primitives", emitted_names(
+        "Nullable Null NotNull",
+        "KafkaString mk-kafka-string null-kafka-string from-compact-string",
+        "KafkaBytes mk-bytes null-bytes from-bytes",
+        "KafkaArray empty-kafka-array null-kafka-array",
+        "Uuid un-uuid null-uuid empty-tagged-fields lookup-tagged-field insert-tagged-field",
+    )),
+    ("import kafka/protocol/wire", emitted_names(
+        "Error UnsupportedVersion",
+        "put-bool put-i8 put-i16-be put-i32-be put-i64-be put-u16-be put-u32-be put-f64-be run-put-with",
+        "get-bool get-i8 get-i16-be get-i32-be get-i64-be get-u16-be get-u32-be get-f64-be run-get",
+    )),
+    ("import kafka/protocol/wire/primitives", None),
+    ("import kafka/protocol/message", ["Meta", "Message", "WireCodec"]),
 ]
+
+
+def message_imports(body: list[str]) -> list[str]:
+    """Import exactly the selected names the body uses."""
+    code = re.sub(r'"[^"]*"', '""', "\n".join(body))
+    used = set(re.findall(r"(?<![\w.-])[A-Za-z][\w-]*", code))
+    out = []
+    for statement, names in MESSAGE_IMPORTS:
+        if names is None:
+            out.append(statement)
+            continue
+        chosen = [n for n in names if n in used]
+        if not chosen:
+            continue
+        line = f"{statement} ({', '.join(chosen)})"
+        if len(line) <= 111:
+            out.append(line)
+        else:
+            wrapped = textwrap.wrap(", ".join(chosen) + ")", 101, break_on_hyphens=False)
+            out.extend([f"{statement} (", *(f"  {part}" for part in wrapped)])
+    return out
+
 
 REGISTRY_IMPORTS = [
     "import data/list as list",
@@ -685,7 +740,7 @@ REGISTRY_IMPORTS = [
     "import data/list hiding (Nil, Cons, List)",
     "import data/machine",
     "import data/option hiding (map)",
-    "import data/string hiding (is-empty, length, concat)",
+    "import data/string hiding (length, concat)",
     "import kafka/protocol/message",
 ]
 
@@ -693,6 +748,8 @@ REGISTRY_IMPORTS = [
 def generate_module(schema: dict, colliding_structs: set[str]) -> str:
     name = to_type_name(schema["name"])
     nk = to_kebab(name)
+    global module_tag
+    module_tag = nk
     api_key = schema.get("apiKey")
     valid_str = schema.get("validVersions", "none")
     flex_str = schema.get("flexibleVersions", "none")
@@ -740,12 +797,11 @@ def generate_module(schema: dict, colliding_structs: set[str]) -> str:
     # Collect exports
     exports = []
     for sname, sfields in structs:
-        sk = to_kebab(sname)
-        exports.extend([f"{sname} (..)", f"default-{sk}", f"put-{sk}", f"get-{sk}"])
+        exports.extend([f"{sname} (..)", *(member(verb, sname) for verb in ("default", "put", "get"))])
     exports.extend([
-        f"{name} (..)", f"default-{nk}", f"put-{nk}", f"get-{nk}",
-        f"encode-{nk}", f"decode-{nk}",
-        f"{nk}-meta", f"{nk}-min-version", f"{nk}-max-version",
+        f"{name} (..)", "default", "put", "get",
+        "encode", "decode",
+        f"{nk}-meta", "min-version", "max-version",
     ])
 
     lines = []
@@ -755,7 +811,7 @@ def generate_module(schema: dict, colliding_structs: set[str]) -> str:
     else:
         lines.append(f"-- Valid versions: {valid_str} | Flexible versions: {flex_str}")
     lines.append("")
-    lines.extend(MESSAGE_IMPORTS)
+    imports_at = len(lines)
     lines.append("")
     for chunk_i in range(0, len(exports), 6):
         lines.append("export " + ", ".join(exports[chunk_i:chunk_i + 6]))
@@ -774,47 +830,48 @@ def generate_module(schema: dict, colliding_structs: set[str]) -> str:
     api_k = api_key if api_key is not None else -1
     flex_opt = f"Some {flex_ver}" if flex_ver is not None else "None"
 
-    lines.append(f"{nk}-min-version: I16")
-    lines.append(f"{nk}-min-version = {min_v}")
+    lines.append(f"min-version: I16")
+    lines.append(f"min-version = {min_v}")
     lines.append("")
-    lines.append(f"{nk}-max-version: I16")
-    lines.append(f"{nk}-max-version = {max_v}")
+    lines.append(f"max-version: I16")
+    lines.append(f"max-version = {max_v}")
     lines.append("")
-    lines.append(f"{nk}-meta: MessageMeta")
-    lines.append(f"{nk}-meta = MessageMeta {{ api-key = {api_k}, min-version = {min_v}, max-version = {max_v}, flexible-version = {flex_opt} }}")
+    lines.append(f"{nk}-meta: Meta")
+    lines.append(f"{nk}-meta = Meta {{ api-key = {api_k}, min-version = {min_v}, max-version = {max_v}, flexible-version = {flex_opt} }}")
     lines.append("")
 
     # Top-level encode/decode with version range check
-    lines.append(f"encode-{nk}: I16 -> {name} -> Result WireError Bytes")
+    lines.append(f"encode: I16 -> {name} -> Result Error Bytes")
     if vbounds is None:
-        lines.append(f'encode-{nk} ver _ = Err (WireUnsupportedVersion "{name}" ver)')
+        lines.append(f'encode ver _ = Err (UnsupportedVersion "{name}" ver)')
     else:
-        lines.append(f"encode-{nk} ver msg =")
+        lines.append(f"encode ver msg =")
         lines.append(f"  if ge-i16 ver {min_v} && le-i16 ver {max_v} then")
-        lines.append(f"    Ok (run-wire-put-with (put-{nk} ver) msg)")
+        lines.append(f"    Ok (run-put-with (put ver) msg)")
         lines.append(f"  else")
-        lines.append(f'    Err (WireUnsupportedVersion "{name}" ver)')
+        lines.append(f'    Err (UnsupportedVersion "{name}" ver)')
     lines.append("")
 
-    lines.append(f"decode-{nk}: I16 -> Bytes -> Result WireError {name}")
+    lines.append(f"decode: I16 -> Bytes -> Result Error {name}")
     if vbounds is None:
-        lines.append(f'decode-{nk} ver _ = Err (WireUnsupportedVersion "{name}" ver)')
+        lines.append(f'decode ver _ = Err (UnsupportedVersion "{name}" ver)')
     else:
-        lines.append(f"decode-{nk} ver buf =")
+        lines.append(f"decode ver buf =")
         lines.append(f"  if ge-i16 ver {min_v} && le-i16 ver {max_v} then")
-        lines.append(f"    run-wire-get (get-{nk} ver) buf")
+        lines.append(f"    run-get (get ver) buf")
         lines.append(f"  else")
-        lines.append(f'    Err (WireUnsupportedVersion "{name}" ver)')
+        lines.append(f'    Err (UnsupportedVersion "{name}" ver)')
     lines.append("")
 
     # Type class instances
-    lines.append(f"instance KafkaMessage_{name}: KafkaMessage {name}")
+    lines.append(f"instance KafkaMessage_{name}: Message {name}")
     lines.append(f"  message-meta _ = {nk}-meta")
     lines.append("")
     lines.append(f"instance WireCodec_{name}: WireCodec {name}")
-    lines.append(f"  wire-encode ver msg = encode-{nk} ver msg")
-    lines.append(f"  wire-decode ver buf = decode-{nk} ver buf")
+    lines.append("  wire-encode ver msg = encode ver msg")
+    lines.append("  wire-decode ver buf = decode ver buf")
     lines.append("")
+    lines[imports_at:imports_at] = message_imports(lines[imports_at:])
 
     return "\n".join(lines)
 
@@ -832,69 +889,69 @@ def generate_api_registry(schemas: list[dict]) -> str:
     lines.append("")
     lines.extend(REGISTRY_IMPORTS)
     lines.append("")
-    lines.append("export ApiKeyInfo (..), all-api-keys, lookup-api-key, api-key-name")
-    lines.append("export api-key-produce, api-key-fetch, api-key-list-offsets, api-key-metadata")
-    lines.append("export api-key-offset-commit, api-key-offset-fetch, api-key-find-coordinator")
-    lines.append("export api-key-join-group, api-key-heartbeat, api-key-leave-group, api-key-sync-group")
-    lines.append("export api-key-describe-groups, api-key-list-groups, api-key-sasl-handshake")
-    lines.append("export api-key-api-versions, api-key-create-topics, api-key-delete-topics")
-    lines.append("export api-key-delete-records, api-key-init-producer-id, api-key-add-partitions-to-txn")
-    lines.append("export api-key-add-offsets-to-txn, api-key-end-txn, api-key-txn-offset-commit")
-    lines.append("export api-key-describe-acls, api-key-create-acls, api-key-delete-acls")
-    lines.append("export api-key-describe-configs, api-key-alter-configs, api-key-sasl-authenticate")
-    lines.append("export api-key-create-partitions, api-key-delete-groups, api-key-incremental-alter-configs")
-    lines.append("export api-key-describe-cluster, api-key-describe-producers")
-    lines.append("export api-key-consumer-group-heartbeat, api-key-consumer-group-describe")
-    lines.append("export api-key-share-group-heartbeat, api-key-share-group-describe")
-    lines.append("export api-key-share-fetch, api-key-share-acknowledge")
+    lines.append("export ApiKeyInfo (..), all-api-keys, lookup-api-key, key-name")
+    lines.append("export key-produce, key-fetch, key-list-offsets, key-metadata")
+    lines.append("export key-offset-commit, key-offset-fetch, key-find-coordinator")
+    lines.append("export key-join-group, key-heartbeat, key-leave-group, key-sync-group")
+    lines.append("export key-describe-groups, key-list-groups, key-sasl-handshake")
+    lines.append("export key-api-versions, key-create-topics, key-delete-topics")
+    lines.append("export key-delete-records, key-init-producer-id, key-add-partitions-to-txn")
+    lines.append("export key-add-offsets-to-txn, key-end-txn, key-txn-offset-commit")
+    lines.append("export key-describe-acls, key-create-acls, key-delete-acls")
+    lines.append("export key-describe-configs, key-alter-configs, key-sasl-authenticate")
+    lines.append("export key-create-partitions, key-delete-groups, key-incremental-alter-configs")
+    lines.append("export key-describe-cluster, key-describe-producers")
+    lines.append("export key-consumer-group-heartbeat, key-consumer-group-describe")
+    lines.append("export key-share-group-heartbeat, key-share-group-describe")
+    lines.append("export key-share-fetch, key-share-acknowledge")
     lines.append("")
     lines.append("data ApiKeyInfo = {")
     lines.append("  api-key: I16,")
     lines.append("  name: String,")
-    lines.append("  msg-meta: MessageMeta,")
+    lines.append("  msg-meta: Meta,")
     lines.append("")
     lines.append("}")
     constants = [
-        ("api-key-produce", 0),
-        ("api-key-fetch", 1),
-        ("api-key-list-offsets", 2),
-        ("api-key-metadata", 3),
-        ("api-key-offset-commit", 8),
-        ("api-key-offset-fetch", 9),
-        ("api-key-find-coordinator", 10),
-        ("api-key-join-group", 11),
-        ("api-key-heartbeat", 12),
-        ("api-key-leave-group", 13),
-        ("api-key-sync-group", 14),
-        ("api-key-describe-groups", 15),
-        ("api-key-list-groups", 16),
-        ("api-key-sasl-handshake", 17),
-        ("api-key-api-versions", 18),
-        ("api-key-create-topics", 19),
-        ("api-key-delete-topics", 20),
-        ("api-key-delete-records", 21),
-        ("api-key-init-producer-id", 22),
-        ("api-key-add-partitions-to-txn", 24),
-        ("api-key-add-offsets-to-txn", 25),
-        ("api-key-end-txn", 26),
-        ("api-key-txn-offset-commit", 28),
-        ("api-key-describe-acls", 29),
-        ("api-key-create-acls", 30),
-        ("api-key-delete-acls", 31),
-        ("api-key-describe-configs", 32),
-        ("api-key-alter-configs", 33),
-        ("api-key-sasl-authenticate", 36),
-        ("api-key-create-partitions", 37),
-        ("api-key-delete-groups", 42),
-        ("api-key-incremental-alter-configs", 44),
-        ("api-key-describe-cluster", 60),
-        ("api-key-describe-producers", 61),
-        ("api-key-consumer-group-heartbeat", 68),
-        ("api-key-consumer-group-describe", 69),
-        ("api-key-share-group-heartbeat", 76),
-        ("api-key-share-group-describe", 77),
-        ("api-key-share-fetch", 78),
-        ("api-key-share-acknowledge", 79),
+        ("key-produce", 0),
+        ("key-fetch", 1),
+        ("key-list-offsets", 2),
+        ("key-metadata", 3),
+        ("key-offset-commit", 8),
+        ("key-offset-fetch", 9),
+        ("key-find-coordinator", 10),
+        ("key-join-group", 11),
+        ("key-heartbeat", 12),
+        ("key-leave-group", 13),
+        ("key-sync-group", 14),
+        ("key-describe-groups", 15),
+        ("key-list-groups", 16),
+        ("key-sasl-handshake", 17),
+        ("key-api-versions", 18),
+        ("key-create-topics", 19),
+        ("key-delete-topics", 20),
+        ("key-delete-records", 21),
+        ("key-init-producer-id", 22),
+        ("key-add-partitions-to-txn", 24),
+        ("key-add-offsets-to-txn", 25),
+        ("key-end-txn", 26),
+        ("key-txn-offset-commit", 28),
+        ("key-describe-acls", 29),
+        ("key-create-acls", 30),
+        ("key-delete-acls", 31),
+        ("key-describe-configs", 32),
+        ("key-alter-configs", 33),
+        ("key-sasl-authenticate", 36),
+        ("key-create-partitions", 37),
+        ("key-delete-groups", 42),
+        ("key-incremental-alter-configs", 44),
+        ("key-describe-cluster", 60),
+        ("key-describe-producers", 61),
+        ("key-consumer-group-heartbeat", 68),
+        ("key-consumer-group-describe", 69),
+        ("key-share-group-heartbeat", 76),
+        ("key-share-group-describe", 77),
+        ("key-share-fetch", 78),
+        ("key-share-acknowledge", 79),
     ]
     for cname, cval in constants:
         lines.append(f"{cname}: I16")
@@ -915,7 +972,7 @@ def generate_api_registry(schemas: list[dict]) -> str:
         comma = "," if i + 1 < len(sorted_keys) else ""
         lines.append(
             f'  ApiKeyInfo {{ api-key = {k}, name = "{sname}", '
-            f'msg-meta = MessageMeta {{ api-key = {k}, min-version = {min_v}, max-version = {max_v}, flexible-version = {fv_s} }} }}{comma}'
+            f'msg-meta = Meta {{ api-key = {k}, min-version = {min_v}, max-version = {max_v}, flexible-version = {fv_s} }} }}{comma}'
         )
     lines.append("]")
     lines.append("")
@@ -927,8 +984,8 @@ def generate_api_registry(schemas: list[dict]) -> str:
     lines.append("lookup-api-key: I16 -> Option ApiKeyInfo")
     lines.append("lookup-api-key key = lookup-api-key-in key all-api-keys")
     lines.append("")
-    lines.append("api-key-name: I16 -> String")
-    lines.append("api-key-name key = case lookup-api-key key of")
+    lines.append("key-name: I16 -> String")
+    lines.append("key-name key = case lookup-api-key key of")
     lines.append('  None -> "Unknown"')
     lines.append("  Some info -> info.name")
     lines.append("")
