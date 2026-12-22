@@ -93,8 +93,8 @@ fn artifact_round_trips_and_carries_the_class() {
     let bool_iface = ifaces.iter().find(|i| i.module == "data/bool").expect("data/bool");
     let artifact = for_module(bool_iface, &program);
     assert!(
-        artifact.bodies.iter().any(|b| b.unit == "data/bool.prim-not-bool"),
-        "the artifact must carry `prim-not-bool`: {:?}",
+        artifact.bodies.iter().any(|b| b.unit == "data/bool.prim-not"),
+        "the artifact must carry `prim-not`: {:?}",
         artifact.bodies.iter().map(|b| &b.unit).collect::<Vec<_>>()
     );
     // The `prim` unit itself has an inline-IR body, never a Core one.
@@ -165,8 +165,8 @@ fn a_foreign_body_replaces_the_same_call_a_local_body_does() {
         program
             .inline
             .values()
-            .any(|facts| facts.callees.iter().any(|c| c == "data/bool.prim-not-bool")),
-        "some call site must be recorded as an unfolding of `prim-not-bool`"
+            .any(|facts| facts.callees.iter().any(|c| c == "data/bool.prim-not")),
+        "some call site must be recorded as an unfolding of `prim-not`"
     );
 }
 

@@ -244,7 +244,7 @@ fn flate_encoder_compresses_and_interops_with_go() {
     let levels: Vec<(&str, &str)> = vec![
         ("l0", "NoCompression"),
         ("l1", "BestSpeed"),
-        ("l3", "(flate/Level 3)"),
+        ("l3", "(Level 3)"),
         ("l6", "DefaultCompression"),
         ("l9", "BestCompression"),
         ("huff", "HuffmanOnly"),

@@ -1636,7 +1636,7 @@ fn m1_3c_fact_cannot_spell_type_expr_as_text() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "a string in a `TypeExpr` column must be refused");
     assert!(
-        err.contains("2:29: column `types` of") && err.contains("holds a `TypeExpr`, which a string cannot spell"),
+        err.contains("3:29: column `types` of") && err.contains("holds a `TypeExpr`, which a string cannot spell"),
         "expected the refusal at the column, got:\n{err}"
     );
     let _ = std::fs::remove_dir_all(&dir);

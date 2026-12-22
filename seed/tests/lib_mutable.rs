@@ -106,7 +106,7 @@ fn a_later_use_fixes_one_monomorphic_hash_key() {
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
     common::cleanup(&dir);
 
-    let mixed = source.replace("else if hash-table/member t (3: Nat)", "else if hash-table/member t True");
+    let mixed = source.replace("else if member t (3: Nat)", "else if member t True");
     let dir = project("mutable_conflicting_hash_keys", &mixed);
     let error = common::check(&dir, "Main.cinch").expect_err("all uses share one hash-key type");
     common::cleanup(&dir);
