@@ -16330,6 +16330,12 @@ impl Checker {
                 self.read(&p.quals, &p.name, p.span())
             }
 
+            /// Whether a head is a binder of this equation. A qualified name
+            /// never is.
+            fn is_local(self, p: &ast::VarPath) -> bool {
+                p.quals.is_empty() && self.locals.contains(p.name.text.as_str())
+            }
+
             /// The same for a bare name, such as an operator written infix.
             fn resolve(self, name: &ast::Name) -> Option<&'static str> {
                 self.read(&[], name, name.span)
@@ -16723,7 +16729,7 @@ impl Checker {
         #[crate::grows_stack]
         fn helper_step(
             rd: Rd<'_>,
-            name: &str,
+            head: &ast::VarPath,
             args: &[ITerm],
             sides: &mut Vec<PTerm>,
             depth: usize,
@@ -16732,9 +16738,10 @@ impl Checker {
                 return None;
             }
             let checker = rd.checker;
-            let (target_mod, target_name) = match checker.resolve_unqualified_head(rd.module, name) {
+            let (target_mod, target_name) = match checker.resolve_call_head(rd.module, &head.quals, &head.name) {
                 Some(v) if matches!(v.kind, crate::check::ValueKind::TopFn) => (v.module, v.name),
-                _ => (rd.module.to_string(), name.to_string()),
+                _ if head.quals.is_empty() => (rd.module.to_string(), head.name.text.clone()),
+                _ => return None,
             };
             let eqs = checker.top_eqs_by_module.get(&target_mod)?;
             let &group = eqs.by_name.get(&target_name)?;
@@ -16820,14 +16827,14 @@ impl Checker {
                         return Some(it);
                     }
                     let (head, args) = flatten_term_app(other)?;
-                    if !head.quals.is_empty() || rd.locals.contains(head.name.text.as_str()) {
+                    if rd.is_local(head) {
                         return None;
                     }
                     let mut actuals = Vec::with_capacity(args.len());
                     for a in &args {
                         actuals.push(term_to_iterm_with(a, sides, true, rd)?);
                     }
-                    helper_step(rd, head.name.text.as_str(), &actuals, sides, depth + 1)
+                    helper_step(rd, head, &actuals, sides, depth + 1)
                 }
             }
         }
@@ -16845,17 +16852,14 @@ impl Checker {
                 return Some(it);
             }
             let (head, args) = flatten_term_app(rhs)?;
-            if !head.quals.is_empty()
-                || rd.locals.contains(head.name.text.as_str())
-                || rd.vocab(head).is_some()
-            {
+            if rd.is_local(head) || rd.vocab(head).is_some() {
                 return None;
             }
             let mut actuals = Vec::with_capacity(args.len());
             for a in &args {
                 actuals.push(arg_to_iterm(a, sides, rd)?);
             }
-            helper_step(rd, head.name.text.as_str(), &actuals, sides, 0)
+            helper_step(rd, head, &actuals, sides, 0)
         }
 
         #[crate::grows_stack]
@@ -17769,7 +17773,7 @@ impl Checker {
                 };
                 let ast::Term::App(f, args, _) = call else { return };
                 let ast::Term::Var(p) = f.as_ref() else { return };
-                if !p.quals.is_empty() || env.bound_names.contains(p.name.text.as_str()) {
+                if p.quals.is_empty() && env.bound_names.contains(p.name.text.as_str()) {
                     return;
                 }
                 let mut its = Vec::with_capacity(args.len());
@@ -17777,7 +17781,7 @@ impl Checker {
                     let Some(t) = term_to_iterm(a, Rd { checker, module, locals: &env.bound_names, measure: false }) else { return };
                     its.push(t.subst(bound, outer));
                 }
-                if let Some(pred) = checker.call_result_refinement(module, &p.name.text, &its, bound) {
+                if let Some(pred) = checker.call_result_refinement(module, p, &its, bound) {
                     env.hyps.push(baked_lengths(&pred));
                 }
             }
@@ -17799,10 +17803,10 @@ impl Checker {
                 };
                 let ast::Term::App(f, args, _) = call else { return };
                 let ast::Term::Var(p) = f.as_ref() else { return };
-                if !p.quals.is_empty() || env.bound_names.contains(p.name.text.as_str()) {
+                if p.quals.is_empty() && env.bound_names.contains(p.name.text.as_str()) {
                     return;
                 }
-                let Some(result) = checker.call_result_type(module, &p.name.text, args.len()) else { return };
+                let Some(result) = checker.call_result_type(module, p, args.len()) else { return };
                 let sort = match &result {
                     Ty::Nat | Ty::Prim(Scalar::U8 | Scalar::U16 | Scalar::U32 | Scalar::U64 | Scalar::U128) => {
                         crate::types::IntSort::Nat
@@ -17873,8 +17877,8 @@ impl Checker {
                             x => x,
                         };
                         flatten_term_app(inner).and_then(|(f, args)| {
-                            if f.quals.is_empty() && !env.bound_names.contains(f.name.text.as_str()) {
-                                checker.call_result_type_raw(module, &f.name.text, args.len())
+                            if !(f.quals.is_empty() && env.bound_names.contains(f.name.text.as_str())) {
+                                checker.call_result_type_raw(module, f, args.len())
                             } else {
                                 None
                             }
@@ -18194,8 +18198,7 @@ impl Checker {
                             let mut helper_sides = Vec::new();
                             let helper_read = flatten_term_app(call_args[idx]).and_then(|(head, hargs)| {
                                 let arg_rd = Rd { checker, module, locals: &env.bound_names, measure: false };
-                                if !head.quals.is_empty()
-                                    || head.name.text.as_str() == self_name
+                                if head.quals.is_empty() && head.name.text.as_str() == self_name
                                     || arg_rd.vocab(head).is_some()
                                 {
                                     return None;
@@ -18205,14 +18208,14 @@ impl Checker {
                                 // so the helper that runs is the local one and
                                 // the top-level definition is not what to
                                 // inline.
-                                if env.bound_names.contains(head.name.text.as_str()) {
+                                if arg_rd.is_local(head) {
                                     return None;
                                 }
                                 let mut actuals = Vec::with_capacity(hargs.len());
                                 for a in &hargs {
                                     actuals.push(arg_to_iterm(a, &mut helper_sides, Rd { checker, module, locals: &env.bound_names, measure: false })?);
                                 }
-                                helper_step(Rd { checker, module, locals: &env.bound_names, measure: false }, head.name.text.as_str(), &actuals, &mut helper_sides, 0)
+                                helper_step(Rd { checker, module, locals: &env.bound_names, measure: false }, head, &actuals, &mut helper_sides, 0)
                             });
                             let mut direct_sides = Vec::new();
                             let direct_read = arg_to_iterm(call_args[idx], &mut direct_sides, Rd { checker, module, locals: &env.bound_names, measure: false });
@@ -18479,14 +18482,14 @@ impl Checker {
                     let scrut_ty = match scrut.as_ref() {
                         ast::Term::Var(p) if p.quals.is_empty() => env.var_tys.get(&p.name.text).cloned().or_else(|| {
                             (!env.bound_names.contains(p.name.text.as_str()))
-                                .then(|| checker.call_result_type_raw(module, &p.name.text, 0))
+                                .then(|| checker.call_result_type_raw(module, p, 0))
                                 .flatten()
                         }),
                         // The callee's promise is about the arguments it was
                         // handed. One the arithmetic cannot read becomes a
                         // value nothing else knows, fresh for this call.
                         other => flatten_term_app(other).and_then(|(f, args)| {
-                            if f.quals.is_empty() && !env.bound_names.contains(f.name.text.as_str()) {
+                            if !(f.quals.is_empty() && env.bound_names.contains(f.name.text.as_str())) {
                                 let actuals: Vec<ITerm> = args
                                     .iter()
                                     .map(|a| {
@@ -18496,7 +18499,7 @@ impl Checker {
                                         })
                                     })
                                     .collect();
-                                checker.call_result_type_at(module, &f.name.text, &actuals)
+                                checker.call_result_type_at(module, f, &actuals)
                             } else {
                                 None
                             }

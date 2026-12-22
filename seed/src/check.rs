@@ -22330,11 +22330,11 @@ impl Checker {
     pub(crate) fn call_result_refinement(
         &self,
         module: &str,
-        callee: &str,
+        callee: &ast::VarPath,
         args: &[ITerm],
         binder: &str,
     ) -> Option<PTerm> {
-        let value = self.resolve_unqualified_head(module, callee)?;
+        let value = self.resolve_call_head(module, &callee.quals, &callee.name)?;
         if !matches!(
             value.kind,
             ValueKind::TopFn | ValueKind::Prim(_) | ValueKind::Method { .. } | ValueKind::EffectOp { .. }
@@ -22989,21 +22989,21 @@ impl Checker {
         }
     }
 
-    /// The declared result type of an unqualified call with `nargs`
+    /// The declared result type of a call with `nargs`
     /// arguments, resolved in the current module's scope as the body
     /// resolves it, with a result refinement erased to its container. `None`
     /// when the name does not resolve or the call is partial or
     /// over-applied.
-    pub(crate) fn call_result_type(&self, module: &str, name: &str, nargs: usize) -> Option<Ty> {
-        let raw = self.call_result_type_raw(module, name, nargs)?;
+    pub(crate) fn call_result_type(&self, module: &str, head: &ast::VarPath, nargs: usize) -> Option<Ty> {
+        let raw = self.call_result_type_raw(module, head, nargs)?;
         Some(match self.refine_view(&raw) {
             Some(RefineView { base: Some(base), .. }) => base,
             _ => raw,
         })
     }
 
-    pub(crate) fn call_result_type_raw(&self, module: &str, name: &str, nargs: usize) -> Option<Ty> {
-        let value = self.resolve_unqualified_head(module, name)?;
+    pub(crate) fn call_result_type_raw(&self, module: &str, head: &ast::VarPath, nargs: usize) -> Option<Ty> {
+        let value = self.resolve_call_head(module, &head.quals, &head.name)?;
         let mut result = &value.scheme.ty;
         for _ in 0..nargs {
             match result {
@@ -23017,14 +23017,14 @@ impl Checker {
         Some(result.clone())
     }
 
-    /// The result type of `name` applied to `actuals`, with every dependent
+    /// The result type of `head` applied to `actuals`, with every dependent
     /// formal the type names replaced by the argument it was given. The raw
     /// result type speaks of the callee's own parameter names (`step: (b:
     /// Bytes) -> (i: Nat) -> { w: Nat | i + w <= bytes-len b }`), and a caller
     /// that happens to bind the same names to other values would otherwise
     /// read the callee's promise about its arguments as one about its own.
-    pub(crate) fn call_result_type_at(&self, module: &str, name: &str, actuals: &[ITerm]) -> Option<Ty> {
-        let value = self.resolve_unqualified_head(module, name)?;
+    pub(crate) fn call_result_type_at(&self, module: &str, head: &ast::VarPath, actuals: &[ITerm]) -> Option<Ty> {
+        let value = self.resolve_call_head(module, &head.quals, &head.name)?;
         let mut result = &value.scheme.ty;
         let mut formals: Vec<(&str, &ITerm)> = Vec::new();
         for actual in actuals {
