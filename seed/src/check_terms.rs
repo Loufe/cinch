@@ -24299,9 +24299,8 @@ impl Checker {
                 parts.as_slice(),
                 ["Stm"]
                     | ["STM"]
-                    | ["StmSequencing"]
-                    | ["effect", "stm", "StmSequencing"]
-                    | ["Effect", "Stm", "StmSequencing"]
+                    | ["stm", "Sequencing"]
+                    | ["effect", "stm", "Sequencing"]
             ) {
                 return Ok(DoMode::Class(ClassApp {
                     class: crate::known::STM_SEQUENCING.into(),

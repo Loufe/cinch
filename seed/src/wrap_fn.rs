@@ -1206,15 +1206,15 @@ fn check_static_meta(
 fn dyn_display(v: &crate::meta_tables::MetaValue) -> String {
     use crate::meta_tables::MetaValue;
     match v {
-        MetaValue::Unit => "DynUnit".to_string(),
+        MetaValue::Unit => "reflect/Unit".to_string(),
         MetaValue::Bool(b) => format!("DynBool {}", if *b { "True" } else { "False" }),
         MetaValue::Int(i) => format!("DynInt {i}"),
-        MetaValue::Nat(n) => format!("DynNat {n}"),
+        MetaValue::Nat(n) => format!("reflect/Nat {n}"),
         MetaValue::String(s) => format!("DynString {s:?}"),
-        MetaValue::Symbol(s) => format!("DynSymbol '{s}"),
-        MetaValue::Bytes(_) => "DynBytes ..".to_string(),
-        MetaValue::Record { .. } => format!("DynRecord {}", meta_spelling(v)),
-        _ => format!("DynList {}", meta_spelling(v)),
+        MetaValue::Symbol(s) => format!("reflect/Symbol '{s}"),
+        MetaValue::Bytes(_) => "reflect/Bytes ..".to_string(),
+        MetaValue::Record { .. } => format!("reflect/Record {}", meta_spelling(v)),
+        _ => format!("reflect/List {}", meta_spelling(v)),
     }
 }
 
