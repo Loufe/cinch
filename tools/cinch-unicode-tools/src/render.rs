@@ -8,10 +8,15 @@ pub fn suffix(mut index: usize) -> String {
     while index>0 {let digit=(index-1)%26;index=(index-1)/26;bytes.push(b'a'+digit as u8);}
     bytes.reverse();String::from_utf8(bytes).expect("ASCII suffix")
 }
+/// Word table for a consumer program, under a `unicode-data-` name of its own.
 pub fn render_words(name: &str, bits: usize, values: &[u64]) -> Result<String> {
+    word_table(&format!("unicode-data-{name}"),name,bits,values)
+}
+/// `reader` is the exported function; its route and page helpers stay private.
+fn word_table(reader: &str, name: &str, bits: usize, values: &[u64]) -> Result<String> {
     ensure(!values.is_empty(),&format!("empty generated word table: {name}"))?;
     let prefix=format!("unicode-data-{name}");
-    let mut out=format!("-- | Read one immutable {name} entry; an out-of-range index returns zero.\n{prefix}: U32 -> U{bits}\n{prefix} index = if lt-u32 index {} then\n  let page = wrapping-shr-u32 index 6 in\n  {prefix}-route page index\n  else 0\n\n-- | Route a bounded {name} index without constructing a runtime table.\n{prefix}-route: U32 -> U32 -> U{bits}\n{prefix}-route page index =\n",values.len());
+    let mut out=format!("-- | Read one immutable {name} entry; an out-of-range index returns zero.\n{reader}: U32 -> U{bits}\n{reader} index = if lt-u32 index {} then\n  let page = wrapping-shr-u32 index 6 in\n  {prefix}-route page index\n  else 0\n\n-- | Route a bounded {name} index without constructing a runtime table.\n{prefix}-route: U32 -> U32 -> U{bits}\n{prefix}-route page index =\n",values.len());
     fn route(out:&mut String,prefix:&str,start:usize,end:usize,indent:usize) {
         let pad=" ".repeat(indent);
         if end-start==1 {writeln!(out,"{pad}let local = wrapping-sub-u32 index {} in\n{pad}{prefix}-page-{} local",start*64,suffix(start)).unwrap();}
@@ -47,7 +52,7 @@ pub fn local_words(source: &str, class_only: bool) -> Result<String> {
         // `table-*` wrappers, and the search is proved total from them.
         if name==Some("class-search") {
             chunk=chunk.replace("bit-and-u32","table-and");
-        } else if !class_only || name.is_some_and(|n|n.starts_with("data-class")) {
+        } else if !class_only || name.is_some_and(|n|n.trim_start_matches("unicode-").starts_with("data-class")) {
             for (old,new) in [("wrapping-add-u32","table-add"),("wrapping-sub-u32","table-sub"),("wrapping-shr-u32","table-shr"),("bit-and-u32","table-and"),("lt-u32","table-lt"),("le-u32","table-le")] {chunk=chunk.replace(old,new);}
         }
         result.push_str(&chunk);
@@ -57,24 +62,24 @@ pub fn local_words(source: &str, class_only: bool) -> Result<String> {
     result.insert_str(at,&definitions); Ok(result)
 }
 pub fn generated_tables(database:&Database,inline_class_ops:bool) -> Result<String> {
-    let exports=database.words.chunks(4).map(|rows|format!("export {}",rows.iter().map(|(n,_,_)|format!("unicode-data-{n}")).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join("\n");
+    let exports=database.words.chunks(4).map(|rows|format!("export {}",rows.iter().map(|(n,_,_)|format!("data-{n}")).collect::<Vec<_>>().join(", "))).collect::<Vec<_>>().join("\n");
     let counts=field(&database.manifest,"counts")?;
     let mut source=include_str!("../templates/tables.cinch.in").replace("__EXPORTS__",&exports)
         .replace("__CASE_COUNT__",&uint(field(counts,"case_ranges")?)?.to_string())
         .replace("__FOLD_COUNT__",&uint(field(counts,"fold_orbit")?)?.to_string())
         .replace("__TABLE_COUNT__",&uint(field(counts,"tables")?)?.to_string());
     source.push('\n');
-    for (index,(name,bits,words)) in database.words.iter().enumerate() {if index>0 {source.push('\n');}source.push_str(&render_words(name,*bits,words)?);}
+    for (index,(name,bits,words)) in database.words.iter().enumerate() {if index>0 {source.push('\n');}source.push_str(&word_table(&format!("data-{name}"),name,*bits,words)?);}
     if inline_class_ops {local_words(&source,true)} else {Ok(source)}
 }
 fn lookup(name:&str,entries:&BTreeMap<String,String>) -> String {
-    let mut out=format!("-- | Resolve one exact immutable {name} name without normalizing punctuation or case.\n{name}: String -> Option range/Table\n{name} name =\n");
+    let mut out=format!("-- | Resolve one exact immutable unicode-{name} name without normalizing punctuation or case.\n{name}: String -> Option Table\n{name} name =\n");
     fn tree(out:&mut String,rows:&[(&String,&String)],indent:usize) {
         let pad=" ".repeat(indent);
         if rows.is_empty() {writeln!(out,"{pad}None").unwrap();return;}
         let mid=rows.len()/2;let (key,value)=rows[mid];
         writeln!(out,"{pad}let order = compare name {} in\n{pad}if lt-i64 order 0 then",jstr(key)).unwrap();tree(out,&rows[..mid],indent+2);
-        writeln!(out,"{pad}else if eq-i64 order 0 then unicode-builtin-range-table {value}\n{pad}else").unwrap();tree(out,&rows[mid+1..],indent+2);
+        writeln!(out,"{pad}else if eq-i64 order 0 then builtin-range-table {value}\n{pad}else").unwrap();tree(out,&rows[mid+1..],indent+2);
     }
     tree(&mut out,&entries.iter().collect::<Vec<_>>(),2);out
 }
@@ -88,30 +93,31 @@ fn literal_keys(name:&str,values:&[String]) -> String {
     }
     out
 }
+/// Exported functions are named after the catalog; private helpers add `unicode-`.
 fn names(name:&str,values:&[String]) -> String {
-    let n=values.len();
-    let mut out=format!("-- | Count the exact {name} catalog keys, including documented aliases.\n{name}-count: U64\n{name}-count = {n}\n\n-- | Read one sorted immutable {name} key; invalid indices return None.\n{name}-name: U64 -> Option String\n{name}-name index = if lt-u64 index {n} then Some ({name}-key (wrapping-u64-to-u32 index)) else None\n");
-    out.push_str(&literal_keys(name,values));
-    write!(out,"\n-- | Collect the catalog keys in sorted order with bounded traversal stack.\n{name}-names-from: U64 -> List String -> List String\n{name}-names-from count out = if gt-u64 count 0 && le-u64 count {n} then\n  let index = wrapping-sub-u64 count 1 in let key = {name}-key (wrapping-u64-to-u32 index) in\n  {name}-names-from index (Cons key out)\n  else out\n\n-- | Observe every {name} key without exposing or copying range-table storage.\n{name}-names: Unit -> List String\n{name}-names unit = {name}-names-from {n} Nil\n").unwrap();out
+    let n=values.len();let private=format!("unicode-{name}");
+    let mut out=format!("-- | Count the exact {private} catalog keys, including documented aliases.\n{name}-count: U64\n{name}-count = {n}\n\n-- | Read one sorted immutable {private} key; invalid indices return None.\n{name}-name: U64 -> Option String\n{name}-name index = if lt-u64 index {n} then Some ({private}-key (wrapping-u64-to-u32 index)) else None\n");
+    out.push_str(&literal_keys(&private,values));
+    write!(out,"\n-- | Collect the catalog keys in sorted order with bounded traversal stack.\n{private}-names-from: U64 -> List String -> List String\n{private}-names-from count out = if gt-u64 count 0 && le-u64 count {n} then\n  let index = wrapping-sub-u64 count 1 in let key = {private}-key (wrapping-u64-to-u32 index) in\n  {private}-names-from index (Cons key out)\n  else out\n\n-- | Observe every {private} key without exposing or copying range-table storage.\n{name}-names: Unit -> List String\n{name}-names unit = {private}-names-from {n} Nil\n").unwrap();out
 }
 pub fn generated_names(data:&Json,layout:&Json) -> Result<String> {
     let ids=field(layout,"table_ids")?;let catalogs=field(data,"catalogs")?;
-    let mut out=String::from("-- | Exact immutable Unicode 17.0.0 named table catalogs and aliases.\n-- Generated by tooling/generate_unicode_names.py. Original data provenance\n-- and licensing are preserved beside tooling/data/unicode17-tables.json.\n-- This String-facing catalog stays outside the numeric classification core.\nimport data/unicode as unicode\nimport data/unicode/range as range\nimport data/unicode/tables as tables\nimport effect/process as process\nimport data/unicode/range\nimport data/unicode/tables\nimport data/list\nimport data/machine\nimport data/option\nimport data/string hiding (is-empty, length, concat)\n\n");
+    let mut out=String::from("-- | Exact immutable Unicode 17.0.0 named table catalogs and aliases.\n-- Generated by tooling/generate_unicode_names.py. Original data provenance\n-- and licensing are preserved beside tooling/data/unicode17-tables.json.\n-- This String-facing catalog stays outside the numeric classification core.\nimport data/unicode/range\nimport data/unicode/tables\nimport data/list\nimport data/machine\nimport data/option hiding (map)\nimport data/string hiding (sb-is-empty, length, concat)\n\n");
     let catalogs=[("category",field(catalogs,"Categories")?),("script",field(catalogs,"Scripts")?),("property",field(catalogs,"Properties")?),("fold-category",field(catalogs,"FoldCategory")?),("fold-script",field(catalogs,"FoldScript")?),("table",field(data,"exported_aliases")?)];
     for (name,_) in &catalogs {writeln!(out,"export {name}, {name}-count, {name}-name, {name}-names").unwrap();}
-    out.push_str("export unicode-category-canonical, unicode-category-alias-count, unicode-category-alias-at\nexport unicode-category-of-code, unicode-script-of-code\n\n");
+    out.push_str("export category-canonical, category-alias-count, category-alias-at\nexport category-of-code, script-of-code\n\n");
     for (name,entries) in catalogs {
         let entries=object(entries)?;let mut mapped=BTreeMap::new();for (key,target) in entries {mapped.insert(key.clone(),uint(field(ids,string(target)?)?)?.to_string());}
         out.push_str(&lookup(name,&mapped));out.push('\n');out.push_str(&names(name,&entries.keys().cloned().collect::<Vec<_>>()));out.push('\n');
     }
     let aliases=object(field(data,"category_aliases")?)?;
-    out.push_str("-- | Resolve an exact standard category alias to its canonical abbreviated name.\nunicode-category-canonical: String -> Option String\nunicode-category-canonical name =\n");
+    out.push_str("-- | Resolve an exact standard category alias to its canonical abbreviated name.\ncategory-canonical: String -> Option String\ncategory-canonical name =\n");
     for (i,(key,value)) in aliases.iter().enumerate() {writeln!(out,"  {} name == {} then Some {}",if i==0 {"if"} else {"else if"},jstr(key),jstr(string(value)?)).unwrap();}
-    write!(out,"  else None\n\n-- | Number of immutable category-alias observations.\nunicode-category-alias-count: U64\nunicode-category-alias-count = {}\n\n-- | Observe one sorted alias and its canonical category name; invalid indices return None.\nunicode-category-alias-at: U64 -> Option (String, String)\nunicode-category-alias-at index =\n",aliases.len()).unwrap();
+    write!(out,"  else None\n\n-- | Number of immutable category-alias observations.\ncategory-alias-count: U64\ncategory-alias-count = {}\n\n-- | Observe one sorted alias and its canonical category name; invalid indices return None.\ncategory-alias-at: U64 -> Option (String, String)\ncategory-alias-at index =\n",aliases.len()).unwrap();
     for (i,(key,value)) in aliases.iter().enumerate() {writeln!(out,"  {} then Some ({}, {})",if i==0 {"if eq-u64 index 0".into()} else {format!("else if index == {i}")},jstr(key),jstr(string(value)?)).unwrap();}out.push_str("  else None\n");
     for (name,field_name,expression,comment) in [("category","categories","wrapping-u64-to-u32 (bit-and-u64 word 31)","Observe the primary category, including Cs and Cn; values outside the Unicode code-point domain return None."),("script","scripts","wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 word 5) 255)","Observe the primary script; values outside the code-point domain or without a named script return None.")] {
         let values=strings(field(layout,field_name)?)?;
-        write!(out,"\n-- | {comment}\nunicode-{name}-of-code: I32 -> Option String\nunicode-{name}-of-code cp = if ge-i32 cp 0 && le-i32 cp 1114111 then\n  let raw = wrapping-i32-to-u32 cp in let word = tables/data-class raw in\n  let index = {expression} in\n  if lt-u32 index {} then Some (primary-{name}-key index) else None\n  else None\n",values.len()).unwrap();
+        write!(out,"\n-- | {comment}\n{name}-of-code: I32 -> Option String\n{name}-of-code cp = if ge-i32 cp 0 && le-i32 cp 1114111 then\n  let raw = wrapping-i32-to-u32 cp in let word = data-class raw in\n  let index = {expression} in\n  if lt-u32 index {} then Some (primary-{name}-key index) else None\n  else None\n",values.len()).unwrap();
         out.push_str(&literal_keys(&format!("primary-{name}"),&values));
     }
     Ok(out)
