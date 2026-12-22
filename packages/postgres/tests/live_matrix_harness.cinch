@@ -41,6 +41,10 @@
 --       `WITHOUT OVERLAPS`, `PG 19` `IGNORE NULLS` / `NOT ENFORCED` / `WAIT FOR LSN`) +
 --       Primary-to-Hot-Standby Streaming Replication across all versions.
 
+import data/bytes as bytes
+import data/list as list
+import data/nat as nat
+import data/string as string
 import algebra/arithmetic ((+), (-), (*))
 import algebra/semigroup ((<>))
 import category/applicative ((<*>))
@@ -128,22 +132,22 @@ live-pass = "S3cr3t!PgMatrix#Cinch"
 #[diverges]
 parse-dec-nat: Bytes -> I64 -> Nat -> Nat
 parse-dec-nat bs pos acc =
-  let n = bytes-len-i64 bs in
+  let n = bytes/len-i64 bs in
   if pos >= n then acc
   else
-    let b = if 0 <= pos && pos < n then bytes-get-u8-at bs pos else 0 in
+    let b = if 0 <= pos && pos < n then bytes/get-u8-at bs pos else 0 in
     if b >= 48 && b <= 57 then
       parse-dec-nat bs (wrapping-add-i64 pos 1) (acc * 10 + u8-to-nat (wrapping-sub-u8 b 48))
     else acc
 
 str-to-nat-or: String -> Nat -> Nat
 str-to-nat-or s fallback =
-  let bs = string-to-bytes s in
-  if bytes-len-i64 bs == 0 then fallback else parse-dec-nat bs 0 0
+  let bs = string/to-bytes s in
+  if bytes/len-i64 bs == 0 then fallback else parse-dec-nat bs 0 0
 
 str-to-i64-or: String -> I64 -> I64
 str-to-i64-or s fallback =
-  case checked-nat-to-i64 (str-to-nat-or s 0) of
+  case nat/checked-to-i64 (str-to-nat-or s 0) of
     Some v -> if v > 0 then v else fallback
     None -> fallback
 
@@ -176,7 +180,7 @@ rep-cfg env pw =
 
 log-line: HarnessEnv -> String -> [IO] Unit
 log-line env msg = do
-  _ <- ignore (ioWrite (string-to-bytes ("  [PG " <> show env.expected-major <> "] " <> msg <> "\n")))
+  _ <- ignore (ioWrite (string/to-bytes ("  [PG " <> show env.expected-major <> "] " <> msg <> "\n")))
   ()
 
 -- =========================================================================
@@ -395,7 +399,7 @@ check-transports-and-version-matrix env = do
                 Err _ -> 13
                 Ok (actual-v, (any-c, ctok)) -> do
                   neg-minor <- conn-negotiated-minor any-c
-                  let key-len = bytes-len ctok.secret-key
+                  let key-len = bytes/len ctok.secret-key
                   let proto-ok =
                         if env.expected-major < 180000 then
                           -- PG 15, 16, 17 MUST downgrade v3.2 -> v3.0 (`minor == 0`) with 4-byte cancel key!
@@ -517,8 +521,8 @@ check-binary-codecs-torture env conn reg =
   let
     -- Scalar primitives + multi-byte UTF-8 + NUL-embedded bytea + UUID
     utf8-s = "café 🚀 東京 'single' \"double\" $$dollar$$"
-    raw-bs = bytes-from-u8s [0, 1, 2, 127, 128, 254, 255, 0]
-    u-val = case uuid-from-bytes (bytes-from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) of
+    raw-bs = bytes/from-u8s [0, 1, 2, 127, 128, 254, 255, 0]
+    u-val = case uuid-from-bytes (bytes/from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) of
       Ok u -> u
       Err _ -> pg-uuid-fallback ()
     q1-sql = "SELECT $1::bool, $2::int2, $3::int4, $4::int8, $5::float4, $6::float8, $7::text, $8::bytea, $9::uuid"
@@ -570,13 +574,13 @@ check-binary-codecs-torture env conn reg =
             else
               -- Network (IPv4 inet, IPv4 cidr, IPv6 16-byte inet) + Arrays (empty & nullable) + Ranges (empty, unbounded, int8range, daterange)
               let
-                ip4 = PgInet { family = InetV4, prefix-bits = 24, is-cidr = False, octets = bytes-from-u8s [10, 0, 1, 42] }
-                cidr4 = PgInet { family = InetV4, prefix-bits = 16, is-cidr = True, octets = bytes-from-u8s [172, 16, 0, 0] }
+                ip4 = PgInet { family = InetV4, prefix-bits = 24, is-cidr = False, octets = bytes/from-u8s [10, 0, 1, 42] }
+                cidr4 = PgInet { family = InetV4, prefix-bits = 16, is-cidr = True, octets = bytes/from-u8s [172, 16, 0, 0] }
                 ip6 = PgInet {
                   family = InetV6,
                   prefix-bits = 64,
                   is-cidr = False,
-                  octets = bytes-from-u8s [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                  octets = bytes/from-u8s [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
                 }
                 arr-empty = PgArray { elem-oid = oid-int4, elements = (array-empty: Array (Option I32)) }
                 arr-nulls = PgArray { elem-oid = oid-int4, elements = array-from-list [Some (7: I32), None, Some (-9: I32)] }
@@ -605,7 +609,7 @@ check-binary-codecs-torture env conn reg =
 
 #[diverges]
 pg-uuid-fallback: Unit -> Uuid
-pg-uuid-fallback _ = case uuid-from-bytes (bytes-new 16) of
+pg-uuid-fallback _ = case uuid-from-bytes (bytes/new 16) of
   Ok u -> u
   Err _ -> pg-uuid-fallback ()
 
@@ -772,7 +776,7 @@ check-pipeline-copy-notify-and-pool-lru env conn reg =
   in case raw-pipeline-batch (conn-raw conn) [mk-op 10 "pipe-10", mk-op 20 "pipe-20", mk-op 30 "pipe-30"] of
     Err _ -> 60
     Ok metas ->
-      if list-length metas /= 3 then 61
+      if list/length-nat metas /= 3 then 61
       else
         -- 2. Binary `COPY IN` + `COPY OUT` including SQL `NULL` cell (`None`)!
         let
@@ -1209,14 +1213,14 @@ check-version-ladder-and-replication env pri rep = do
                       case capture-pg-catalog-snapshot pri of
                         Err _ -> 101
                         Ok snap-json ->
-                          if bytes-len (string-to-bytes snap-json) < 100 then 102
+                          if bytes/len (string/to-bytes snap-json) < 100 then 102
                           else do
                             out-res <- env-get-or "PG_LIVE_SNAPSHOT_OUT" ""
                             let out-p = case out-res of { Ok s -> s; Err _ -> "" }
-                            write-ok <- if out-p == "" then True else is-ok (fs-write (path-from-string out-p) (string-to-bytes snap-json))
+                            write-ok <- if out-p == "" then True else is-ok (fs-write (path-from-string out-p) (string/to-bytes snap-json))
                             if not write-ok then 103
                               else do
-                                _ <- log-line env ("PASS 11: Captured live pg_catalog + information_schema snapshot (" <> show (bytes-len (string-to-bytes snap-json)) <> " bytes)")
+                                _ <- log-line env ("PASS 11: Captured live pg_catalog + information_schema snapshot (" <> show (bytes/len (string/to-bytes snap-json)) <> " bytes)")
                                 0
                   _ -> 100
 

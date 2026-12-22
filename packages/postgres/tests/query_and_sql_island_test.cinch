@@ -2,6 +2,9 @@
 -- query algebra with dead-column pruning + `postgres/sql` compile-time PG19
 -- `sql!{ ... ${expr} ... }` semantic analyzer).
 
+import data/bytes as bytes
+import data/list as list
+import data/string as string
 import algebra/semigroup ((<>))
 import category/applicative ((<*>))
 import category/functor ((<$>))
@@ -125,23 +128,23 @@ profiles-table = PgTable {
 contains-substr: String -> String -> Bool
 contains-substr hay needle =
   let
-    hb = string-to-bytes hay
-    nb = string-to-bytes needle
-  in if bytes-len nb == 0 then True
+    hb = string/to-bytes hay
+    nb = string/to-bytes needle
+  in if bytes/len nb == 0 then True
   else find-sub-at hb nb 0
 
 #[diverges]
 find-sub-at: Bytes -> Bytes -> Nat -> Bool
 find-sub-at hb nb pos =
-  if pos + bytes-len nb > bytes-len hb then False
+  if pos + bytes/len nb > bytes/len hb then False
   else if match-sub-bytes hb nb pos 0 then True
   else find-sub-at hb nb (pos + 1)
 
 match-sub-bytes: Bytes -> Bytes -> Nat -> Nat -> Bool
 match-sub-bytes hb nb hp np =
-  if np >= bytes-len nb then True
-  else if hp + np >= bytes-len hb then False
-  else bytes-get-u8 hb (hp + np) == bytes-get-u8 nb np && match-sub-bytes hb nb hp (np + 1)
+  if np >= bytes/len nb then True
+  else if hp + np >= bytes/len hb then False
+  else bytes/get-u8 hb (hp + np) == bytes/get-u8 nb np && match-sub-bytes hb nb hp (np + 1)
 
 #[diverges]
 check-relational-algebra: Unit -> Int
@@ -160,7 +163,7 @@ check-relational-algebra _ =
                  <*> proj-col u.email))
   in if not (contains-substr summary-q.sql "t0.\"id\", t0.\"email\"") then 10
   else if contains-substr summary-q.sql "heavy_bio" || contains-substr summary-q.sql "heavy_avatar" || contains-substr summary-q.sql "display_name" then 11
-  else if list-length summary-q.params /= 1 then 12
+  else if list/length-nat summary-q.params /= 1 then 12
   else
     let
       -- 2. `LEFT JOIN` promotes `ProfileRow.nickname` (`NotNull` in base table!) to `Null` (`Option String`)!
@@ -217,7 +220,7 @@ check-relational-algebra _ =
                     <*> proj-col new-u.display-name)
           in if upsert-v18.required-version /= 180000 then 17
           else if not (contains-substr upsert-v18.sql "RETURNING WITH (OLD AS \"old_u\", NEW AS \"new_u\")") then 18
-          else if list-length upsert-v18.params /= 3 then 19
+          else if list/length-nat upsert-v18.params /= 3 then 19
           else 0
 
 -- =========================================================================
@@ -266,7 +269,7 @@ check-sql-islands-and-analyzer tbl =
       WHERE id = ${uid-param}
       LIMIT 1
     }
-  in if list-length frag.params /= 1 || not (contains-substr frag.sql "$1") then 30
+  in if list/length-nat frag.params /= 1 || not (contains-substr frag.sql "$1") then 30
   else
     -- 2. `LIMIT 1` + outer `LEFT JOIN` nullability promotion + bidirectional `${hole}` type (`int4`, `NotNull`)
     case analyze-sql-island-with tbl sample-catalog [
@@ -348,10 +351,10 @@ srv-startup-and-one-summary-row: I32 -> String -> Bytes
 srv-startup-and-one-summary-row uid email-s =
   let
     -- AuthOk ('R', 8, 0) + server_version=19.1 + in_hot_standby=off + KeyData + RFQ('I')
-    sv-k = string-to-bytes "server_version"
-    sv-v = string-to-bytes "19.1"
-    hs-k = string-to-bytes "in_hot_standby"
-    hs-v = string-to-bytes "off"
+    sv-k = string/to-bytes "server_version"
+    sv-v = string/to-bytes "19.1"
+    hs-k = string/to-bytes "in_hot_standby"
+    hs-v = string/to-bytes "off"
     b0 = bb-push-u32-be (bb-push-u32-be (bb-push-u8 (bb-new ()) 82) 8) 0
     b1 = bb-push-u8 (bb-push-bytes (bb-push-u8 (bb-push-bytes (bb-push-u32-be (bb-push-u8 b0 83) 24) sv-k) 0) sv-v) 0
     b2 = bb-push-u8 (bb-push-bytes (bb-push-u8 (bb-push-bytes (bb-push-u32-be (bb-push-u8 b1 83) 23) hs-k) 0) hs-v) 0
@@ -360,16 +363,16 @@ srv-startup-and-one-summary-row uid email-s =
     -- ParseComplete('1', 4) + BindComplete('2', 4)
     b5 = bb-push-u32-be (bb-push-u8 (bb-push-u32-be (bb-push-u8 b4 49) 4) 50) 4
     -- RowDescription('T') for 2 pruned columns `(id int4, email text)`
-    c1 = string-to-bytes "id"
-    c2 = string-to-bytes "email"
+    c1 = string/to-bytes "id"
+    c2 = string/to-bytes "email"
     b6 = bb-push-u16-be (bb-push-u32-be (bb-push-u8 b5 84) 51) 2
     b7 = bb-push-u16-be (bb-push-u32-be (bb-push-u16-be (bb-push-u32-be (bb-push-u16-be (bb-push-u32-be (bb-push-u8 (bb-push-bytes b6 c1) 0) 0) 1) 23) 4) 0xFFFFFFFF) 1
     b8 = bb-push-u16-be (bb-push-u32-be (bb-push-u16-be (bb-push-u32-be (bb-push-u16-be (bb-push-u32-be (bb-push-u8 (bb-push-bytes b7 c2) 0) 0) 2) 25) 0xFFFF) 0xFFFFFFFF) 1
     -- DataRow('D') + CommandComplete('C', "SELECT 1\0") + RFQ('I')
-    eb = string-to-bytes email-s
-    dlen = wrapping-add-i64 (bytes-len-i64 eb) 18
-    b9 = bb-push-bytes (bb-push-u32-be (bb-push-u32-be (bb-push-u32-be (bb-push-u16-be (bb-push-u32-be (bb-push-u8 b8 68) (wrapping-i64-to-u32 dlen)) 2) 4) (wrapping-i32-to-u32 uid)) (wrapping-i64-to-u32 (bytes-len-i64 eb))) eb
-    cc = string-to-bytes "SELECT 1"
+    eb = string/to-bytes email-s
+    dlen = wrapping-add-i64 (bytes/len-i64 eb) 18
+    b9 = bb-push-bytes (bb-push-u32-be (bb-push-u32-be (bb-push-u32-be (bb-push-u16-be (bb-push-u32-be (bb-push-u8 b8 68) (wrapping-i64-to-u32 dlen)) 2) 4) (wrapping-i32-to-u32 uid)) (wrapping-i64-to-u32 (bytes/len-i64 eb))) eb
+    cc = string/to-bytes "SELECT 1"
     b10 = bb-push-u8 (bb-push-bytes (bb-push-u32-be (bb-push-u8 b9 67) 13) cc) 0
     b11 = bb-push-u8 (bb-push-u32-be (bb-push-u8 b10 90) 5) 73
   in bb-finish b11
