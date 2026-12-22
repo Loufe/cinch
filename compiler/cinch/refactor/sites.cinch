@@ -42,6 +42,9 @@ data Site = {
   site-name: String,
   site-symbol: String,
   site-chunk: Nat,
+  -- The resolver itself reported this use. Other sites are matched by the
+  -- file's scope and are only touched when their own name changed.
+  site-resolved: Bool,
 }
 
 data SiteMap = {
@@ -198,14 +201,14 @@ resolved-use facts at written name = list/find-map (\use ->
 bound?: Facts -> Nat -> String -> Bool
 bound? facts chunk name = case hash-map-lookup (binder-key chunk name) facts.fa-binders of Some _ -> True; None -> False
 
-symbol-of: Facts -> Scan -> Span -> String -> String -> String
+symbol-of: Facts -> Scan -> Span -> String -> String -> (String, Bool)
 symbol-of facts st chain qualifier name =
   let written = if qualifier == "" then name else qualifier <> "/" <> name
   in case resolved-use facts (span-offset chain) written name of
-    Some symbol -> symbol
+    Some symbol -> (symbol, True)
     None ->
-      if qualifier == "" && bound? facts st.sc-chunk name then ""
-      else case table-lookup written facts.fa-layers of Some symbol -> symbol; None -> ""
+      if qualifier == "" && bound? facts st.sc-chunk name then ("", False)
+      else case table-lookup written facts.fa-layers of Some symbol -> (symbol, st.sc-head == "export"); None -> ("", False)
 
 site-of: Facts -> Scan -> Bool -> Bool -> TokenView -> list/List TokenView -> list/List Site
 site-of facts st at-margin line-first t rest =
@@ -214,7 +217,8 @@ site-of facts st at-margin line-first t rest =
       (chain, qualifier) = case st.sc-chain of
         Some (start, q) -> (Span (span-start start) (span-end last) 1 1, q)
         None -> (last, "")
-      make = \kind symbol -> [Site kind chain last qualifier name symbol st.sc-chunk]
+      make-with = \kind symbol sure -> [Site kind chain last qualifier name symbol st.sc-chunk sure]
+      make = \kind symbol -> make-with kind symbol True
       method = if line-first then list/find (\m -> (m: MethodSite).method-label == name) st.sc-methods else None
   in if st.sc-export-module then make ExportModuleSite (if qualifier == "" then name else qualifier <> "/" <> name)
      else if st.sc-prev-kind == "projdot" || st.sc-prev-kind == "opticdot" then make FieldSite ""
@@ -222,9 +226,9 @@ site-of facts st at-margin line-first t rest =
      else case method of
        Some m -> make DeclSite m.method-symbol
        None ->
-         let symbol = symbol-of facts st chain qualifier name
+         let (symbol, sure) = symbol-of facts st chain qualifier name
          in if symbol == "" then []
-            else make (if qualifier == "" && declares? facts st at-margin line-first symbol then DeclSite else RefSite) symbol
+            else make-with (if qualifier == "" && declares? facts st at-margin line-first symbol then DeclSite else RefSite) symbol sure
 
 relocate: U64 -> TokenView -> TokenView
 relocate base t =
@@ -241,7 +245,7 @@ attribute-sites facts chunk t =
       tokens = list/map (relocate (wrapping-add-u64 (span-start t.token-view-span) 2)) (live-tokens (tokens-of-source (to-bytes interior)))
       quiet = Facts hash-map-empty facts.fa-binders facts.fa-layers facts.fa-home facts.fa-owners []
       found = scan quiet tokens (Scan chunk "" 0 [] "" "" None False [] [] [])
-  in list/map (\s -> Site AttributeSite (s: Site).site-chain s.site-last s.site-qualifier s.site-name s.site-symbol chunk) found
+  in list/map (\s -> Site AttributeSite (s: Site).site-chain s.site-last s.site-qualifier s.site-name s.site-symbol chunk False) found
 
 scan: Facts -> list/List TokenView -> Scan -> list/List Site
 scan facts tokens st = case tokens of

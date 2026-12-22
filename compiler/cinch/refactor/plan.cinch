@@ -54,11 +54,19 @@ at-line m sp = (m.mi-file).workspace-module-path <> ":" <> string/from-u64 (toke
 last-segment: String -> String
 last-segment path = case list/last (string-split-on "/" path) of Some s -> s; None -> path
 
+-- `http` for `text/http`, then `text-http` when `http` is taken.
+free-alias: String -> list/List String -> String
+free-alias path used = case list/reverse (string-split-on "/" path) of
+  base : rest -> longer-alias base rest 2 used
+  [] -> path
+
 #[diverges]
-free-alias: String -> Nat -> list/List String -> String
-free-alias base n used =
-  let candidate = if n == 1 then base else base <> nat-to-string n
-  in if list/elem candidate used then free-alias base (n + 1) used else candidate
+longer-alias: String -> list/List String -> Nat -> list/List String -> String
+longer-alias candidate outer n used =
+  if bool/not (list/elem candidate used) then candidate
+  else case outer of
+    parent : rest -> longer-alias (parent <> "-" <> candidate) rest n used
+    [] -> if list/elem (candidate <> nat-to-string n) used then longer-alias candidate [] (n + 1) used else candidate <> nat-to-string n
 
 -- The spelling `symbol` has on `path`'s new surface.
 surface-name: PlanContext -> String -> String -> Option String
@@ -81,6 +89,7 @@ through-import scope symbol p = list/find-map (\r ->
 mentions?: String -> ImportPlan -> Bool
 mentions? symbol p = list/any (\r -> (r: Row).row-symbol == symbol) (p.ip-rows <> p.ip-lost)
 
+-- A qualified name that reaches its symbol through a plain import.
 choose-qualified: PlanContext -> FileScope -> Aliases -> String -> Result String (Aliases, String)
 choose-qualified ctx scope aliases symbol =
   let (home, member) = home-of ctx.pc-renames symbol
@@ -107,7 +116,7 @@ alias-of scope path used =
   let base = last-segment path
       others = list/filter-map (\p -> if ((p: ImportPlan).ip-view).import-path == path then None else Some p.ip-qualifier) scope.fs-plans
       reused = list/any (\p -> ((p: ImportPlan).ip-view).import-path == path && p.ip-qualifier == base) scope.fs-plans
-  in if reused && bool/not (list/elem base others) then base else free-alias base 1 used
+  in if reused && bool/not (list/elem base others) then base else free-alias path used
 
 -- ---------------------------------------------------------------- references
 
@@ -134,11 +143,15 @@ reference ctx m sites scope s pr =
   let name = fresh-name ctx.pc-renames s.site-name s.site-symbol
       changed = name /= s.site-name
       ok = if s.site-qualifier == "" then keeps-bare? ctx.pc-renames sites scope s name else qualified-ok? ctx.pc-renames scope s name
-      settled = if s.site-qualifier == "" then keep-bare s.site-symbol pr else pr
+      -- Either form needs the import that supplies it to keep selecting it.
+      settled = keep-bare s.site-symbol pr
   in if ok then (if changed then replace s.site-last name settled else settled)
      else case choose-qualified ctx scope pr.pr-aliases s.site-symbol of
        Err why -> problem (at-line m s.site-chain <> ": " <> why) pr
-       Ok (aliases, written) -> replace s.site-chain written (Progress aliases pr.pr-edits pr.pr-errors pr.pr-bare)
+       Ok (aliases, written) ->
+         let through-plan = list/any (\p -> is-some (through-import scope s.site-symbol p)) scope.fs-plans
+             kept = if through-plan then keep-bare s.site-symbol pr else pr
+         in replace s.site-chain written (Progress aliases kept.pr-edits kept.pr-errors kept.pr-bare)
 
 site-edit: PlanContext -> ModuleIdentity -> SiteMap -> FileScope -> HashMap String Bool -> Progress -> Site -> Progress
 site-edit ctx m sites scope gone pr s =
@@ -151,7 +164,13 @@ site-edit ctx m sites scope gone pr s =
     AttributeSite -> if fresh == s.site-name then pr else reference ctx m sites scope s pr
     ExportModuleSite -> pr
     -- An export the surface dropped is removed with its list item.
-    RefSite -> if in-set? (nat-to-string (span-offset s.site-chain)) gone then pr else reference ctx m sites scope s pr
+    RefSite ->
+      if in-set? (nat-to-string (span-offset s.site-chain)) gone then pr
+      else if s.site-resolved || fresh /= s.site-name then reference ctx m sites scope s pr
+      -- Machine clauses name actions without a span the resolver could
+      -- report. An import narrowed later must still select them.
+      else if in-set? (binder-key s.site-chunk s.site-name) sites.sm-binders then pr
+      else keep-bare s.site-symbol pr
 
 -- ---------------------------------------------------------------- comma lists
 
@@ -276,7 +295,12 @@ import-edits ctx scope facade tokens bare aliases p =
          else (aliases, renamed <> delete-items gone? listed None)
     ([], []) -> (aliases, rename-hidden ctx v listed)
     ([], _) ->
-      if facade || v.import-hidden /= [] || v.import-alias /= "" then
+      -- Selecting a type by name brings its constructors along, so an import
+      -- that lost a constructor has to say so by hiding it.
+      let lost-constructor = list/any (\r -> case hash-map-lookup (r: Row).row-symbol (ctx.pc-renames).rn-bundles of
+            Some owner -> in-set? owner bare
+            None -> False) p.ip-lost
+      in if facade || lost-constructor || v.import-hidden /= [] || v.import-alias /= "" then
         (aliases, rename-hidden ctx v listed <> (case fresh-lost of
           [] -> []
           _ -> if v.import-hidden == [] then [InsertAt (span-end v.import-span) (" hiding (" <> join ", " (list/map render-name fresh-lost) <> ")")]
@@ -322,14 +346,31 @@ surviving-names ctx m path =
       rows = case module-identity ctx.pc-index path of Some source -> source.mi-surface; None -> []
       rn = ctx.pc-renames
       kept = list/filter (\n -> bool/not (in-set? (n: NamedSymbol).ns-symbol mine.sf-dropped)) rows
-      heads = list/foldl (\acc n -> case hash-map-lookup (n: NamedSymbol).ns-symbol rn.rn-bundles of
-        Some owner -> hash-map-insert owner True acc
-        None -> acc) hash-map-empty kept
+      full-types = fully-exported ctx path [] 
+      heads = list/foldl (\acc n -> if in-set? (n: NamedSymbol).ns-symbol full-types then hash-map-insert n.ns-symbol True acc else acc) hash-map-empty kept
   in list/filter-map (\n ->
     let symbol = (n: NamedSymbol).ns-symbol
         name = render-name (fresh-name rn n.ns-name symbol)
-        owned = case hash-map-lookup symbol rn.rn-bundles of Some owner -> list/any (\o -> (o: NamedSymbol).ns-symbol == owner) kept; None -> False
+        owned = case hash-map-lookup symbol rn.rn-bundles of Some owner -> in-set? owner heads; None -> False
     in if in-set? symbol heads then Some (name <> " (..)") else if owned then None else Some name) kept
+
+-- Types whose `T (..)` form reaches this module's surface.
+#[diverges]
+fully-exported: PlanContext -> String -> list/List String -> HashMap String Bool
+fully-exported ctx path visited = case module-identity ctx.pc-index path of
+  None -> hash-map-empty
+  Some m ->
+    if list/elem path visited then hash-map-empty
+    else
+      let items = module-export-items m.mi-parsed
+          symbol-named = \name -> list/find-map (\n -> if (n: NamedSymbol).ns-name == name then Some n.ns-symbol else None) m.mi-surface
+          listed = list/filter-map (\it -> if (it: ExportItemView).export-full then symbol-named it.export-name else None) items
+          types = if list/is-empty items then list/map (\(ctor, owner) -> owner) m.mi-bundles else listed
+          start = list/foldl (\acc symbol -> hash-map-insert symbol True acc) hash-map-empty types
+      in list/foldl (\acc it ->
+           if (it: ExportItemView).export-is-module
+           then list/foldl (\seen (symbol, full) -> hash-map-insert symbol True seen) acc (hash-map-to-list (fully-exported ctx it.export-module (path : visited)))
+           else acc) start items
 
 exports-dropped?: PlanContext -> ModuleIdentity -> String -> Bool
 exports-dropped? ctx m path =
@@ -347,8 +388,11 @@ item-path it = case it.item-tokens of
 export-edits: PlanContext -> ModuleIdentity -> SiteMap -> list/List TokenView -> (HashMap String Bool, list/List ExactEdit)
 export-edits ctx m sites tokens =
   let mine = surface-of ctx.pc-surfaces m.mi-name
+      listed = list/foldl (\acc chunk -> case (chunk: list/List TokenView) of
+        t : _ -> hash-map-insert (nat-to-string (token-at t)) True acc
+        [] -> acc) hash-map-empty (export-chunks tokens)
       doomed = list/foldl (\acc s ->
-        if in-set? (s: Site).site-symbol mine.sf-dropped then hash-map-insert (nat-to-string (span-offset s.site-chain)) True acc else acc) hash-map-empty sites.sm-sites
+        if in-set? (s: Site).site-symbol mine.sf-dropped && in-set? (nat-to-string s.site-chunk) listed then hash-map-insert (nat-to-string (span-offset s.site-chain)) True acc else acc) hash-map-empty sites.sm-sites
       gone? = \it -> in-set? (nat-to-string (span-offset (Span (it: Item).item-start it.item-end 1 1))) doomed
       narrowed = \it -> case item-path it of
         Some path | exports-dropped? ctx m path -> Some (path, surviving-names ctx m path)
@@ -382,7 +426,7 @@ literal-edits table tokens = list/filter-map (\t ->
 header-line?: String -> Bool
 header-line? line =
   let t = string-strip line
-  in t == "" || string-starts-with "--" t || string-starts-with "#![" t
+  in t == "" || string-starts-with "--" t || string-starts-with "#![" t || string-starts-with "module " t && line == t
 
 header-size: list/List String -> Nat -> Nat
 header-size lines offset = case lines of
@@ -395,7 +439,8 @@ inserted-imports: ModuleIdentity -> list/List TokenView -> Aliases -> list/List 
 inserted-imports m tokens aliases = case aliases.al-added of
   [] -> []
   added ->
-    let margin = case tokens of
+    let body-start = header-size (string-split-on "\n" (m.mi-file).workspace-module-text) 0
+        margin = case list/filter (\t -> token-at t >= body-start) tokens of
           t : _ -> string/repeat (saturating-sub (span-offset (Span (span-col t.token-view-span) 0 1 1)) 1) " "
           [] -> ""
         statements = list/map (\(path, alias) -> "import " <> path <> " as " <> alias <> "\n") (list/reverse added)
@@ -455,7 +500,8 @@ check-identities rn before after =
     in case hash-map-lookup path edited of
       None -> Some (path <> ": no longer parses")
       Some n -> case first-difference (expected-symbols rn m.mi-uses) (list/filter (\use -> (use: NameUse).use-symbol /= "") (n: ModuleIdentity).mi-uses) 0 of
-        Some (wanted, found, at) -> Some (path <> ":" <> line-at (n.mi-file).workspace-module-text at <> ": a reference to `" <> wanted <> "` now resolves to `" <> found <> "`")
+        Some (wanted, found, at) -> Some (path <> ":" <> line-at (n.mi-file).workspace-module-text at <> ": a reference to `" <> wanted <> "` now resolves to `" <> found <> "`"
+          <> (if list/length-nat (n: ModuleIdentity).mi-errors > list/length-nat m.mi-errors then " (" <> new-error m n <> ")" else ""))
         None -> if list/length-nat n.mi-errors > list/length-nat m.mi-errors then Some (path <> ": " <> new-error m n) else None) before.ii-modules
 
 new-error: ModuleIdentity -> ModuleIdentity -> String

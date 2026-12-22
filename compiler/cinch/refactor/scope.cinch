@@ -107,8 +107,8 @@ surface-of surfaces path = case hash-map-lookup path surfaces of
   Some s -> s
   None -> Surface hash-map-empty hash-map-empty
 
-module-surface: Renames -> HashMap String Surface -> ModuleIdentity -> Surface
-module-surface rn surfaces m =
+module-surface: Renames -> HashMap String Surface -> IdentityIndex -> ModuleIdentity -> Surface
+module-surface rn surfaces index m =
   let items = module-export-items m.mi-parsed
       named = set-of (list/filter-map (\it -> if (it: ExportItemView).export-is-module then None else Some it.export-name) items)
       facades = list/filter-map (\it -> if (it: ExportItemView).export-is-module then Some it.export-module else None) items
@@ -117,10 +117,17 @@ module-surface rn surfaces m =
       inherited = \r -> bool/not (in-set? (r: Row).row-old named)
         && list/any (\path -> in-set? r.row-symbol (surface-of surfaces path).sf-dropped) facades
       table = meanings rows
+      -- An earlier rename may already have hidden one side of a collision.
+      -- The hidden module still claims the name.
+      reachable = if list/is-empty facades then hash-map-empty
+        else meanings (list/concat-map (\v -> case module-identity index (v: ImportView).import-path of
+          Some source -> list/map (row-of rn) (list/filter (\n -> bool/not (in-set? (n: NamedSymbol).ns-symbol m.mi-alternates)) source.mi-surface)
+          None -> []) (module-imports m.mi-parsed))
+      newcomer-clashes = \r -> (r: Row).row-new /= r.row-old && contested? reachable r
       -- A type and its constructors leave a surface together, because
       -- `T (..)` exports them together.
       broken = set-of (list/filter-map (\r ->
-        if bool/not (local? r) && (contested? table r || inherited r) then Some (bundle-of rn (r: Row).row-symbol) else None) rows)
+        if bool/not (local? r) && (contested? table r || newcomer-clashes r || inherited r) then Some (bundle-of rn (r: Row).row-symbol) else None) rows)
       gone = \r -> bool/not (local? r) && in-set? (bundle-of rn (r: Row).row-symbol) broken
       kept = list/filter (\r -> bool/not (gone r)) rows
   in Surface (name-table (list/map (\r -> NamedSymbol (r: Row).row-new r.row-target) kept))
@@ -128,7 +135,7 @@ module-surface rn surfaces m =
 
 build-surfaces: Renames -> IdentityIndex -> HashMap String Surface
 build-surfaces rn index = list/foldl (\acc m ->
-  if (m: ModuleIdentity).mi-shared then hash-map-insert m.mi-name (module-surface rn acc m) acc else acc) hash-map-empty index.ii-modules
+  if (m: ModuleIdentity).mi-shared then hash-map-insert m.mi-name (module-surface rn acc index m) acc else acc) hash-map-empty index.ii-modules
 
 -- ---------------------------------------------------------------- file scopes
 
@@ -193,12 +200,21 @@ file-scope rn surfaces m =
       spoken = set-of (list/filter-map (\use -> if (use: NameUse).use-symbol == "" then Some use.use-name else None) m.mi-uses)
       -- Only a spelling the rename introduced can lose. Names that were
       -- already in the file keep their meaning.
-      clashes = \r -> (r: Row).row-new /= r.row-old
-        && (in-set? r.row-new spoken || contested? table r || differs? (hash-map-lookup r.row-new declared) r.row-target || differs? (hash-map-lookup r.row-new prelude) r.row-target
+      -- A facade hands its imports on, so only a collision among them costs
+      -- a name its bare spelling there.
+      facade = list/any (\it -> (it: ExportItemView).export-is-module) (module-export-items m.mi-parsed)
+      taken-here? = \r -> (in-set? (r: Row).row-new spoken || differs? (hash-map-lookup r.row-new prelude) r.row-target
           || differs? (hash-map-lookup r.row-new rn.rn-primitives) r.row-target)
+      clashes = \r -> (r: Row).row-new /= r.row-old
+        && (contested? table r || differs? (hash-map-lookup r.row-new declared) r.row-target || bool/not facade && taken-here? r)
       plans = list/map (plan-import rn surfaces clashes) pairs
       bare = rows-table (list/concat-map (\p -> if (p: ImportPlan).ip-only then [] else p.ip-rows) plans)
-      implicit-rows = list/map (row-of rn) m.mi-implicit
+      -- Constructors arrive with their type only while the type itself is
+      -- still selected by name.
+      selected-types = set-of (list/concat-map (\p ->
+        if (p: ImportPlan).ip-only || (p.ip-view).import-members == [] then []
+        else list/map (\r -> (r: Row).row-symbol) p.ip-rows) plans)
+      implicit-rows = list/filter (\r -> in-set? (bundle-of rn (r: Row).row-symbol) selected-types) (list/map (row-of rn) m.mi-implicit)
       implicit-table = meanings implicit-rows
       implicit = rows-table (list/filter (\r -> bool/not (contested? implicit-table r)) implicit-rows)
   in FileScope m.mi-name declared bare implicit (name-table (list/concat-map qualified-rows plans)) prelude plans

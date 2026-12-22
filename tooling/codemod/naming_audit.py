@@ -82,10 +82,21 @@ RESERVED_KEYWORDS = {
     "forall", "letrec", "handle", "export", "infixl", "infixr",
     "erased", "return", "resume", "foreign", "instance", "signature",
     "component",
+    # Not reserved by the lexer, but a declaration cannot start with them.
+    "resolve", "record", "when", "refines", "contract", "snapshot", "prop",
+    "refine", "macro", "stage", "rewrite", "upgrade", "using", "generate",
+    "handler", "target",
 }
 
-# Type names the language provides in every module. A module that spells one
-# of these cannot also declare it.
+# Type names the compiler owns for staging (`stage-type-name` in
+# compiler/cinch/resolve/scope.cinch). A declaration may not take one.
+STAGING_TYPES = {
+    "Code", "Syntax", "SyntaxBinding", "TypeSyntax", "PackedCode",
+    "Declarations", "Name",
+}
+
+# Type names the language provides in every module. They resolve before any
+# declaration, so nothing may take one.
 PRIMITIVE_TYPES = {
     "Int", "Nat", "Bool", "Unit", "String", "Char", "Bytes", "Symbol", "Array",
     "Isize", "Usize", "I8", "I16", "I32", "I64", "I128",
@@ -1287,6 +1298,7 @@ def separate_shared_namespace(
     ctors: List[Member],
     label: str,
     unchanged_collisions: List[str],
+    fully_exported: Optional[Set[str]],
 ) -> None:
     """Types and constructors of a module are bindings in one scope.
 
@@ -1296,13 +1308,21 @@ def separate_shared_namespace(
     constructor at its original name.
     """
     originals = {t.name for t in types}
+
+    def may_share(ctor: Member, owner: Member) -> bool:
+        if owner.name == ctor.name:
+            return True
+        return owner.name == ctor.owner and (
+            fully_exported is None or owner.name in fully_exported or not ctor.renameable
+        )
+
     for c in ctors:
         if c.name in originals and c.changed:
             c.candidate, c.changed = c.name, False
     while True:
         finals = {t.candidate: t for t in types}
         clash = next(
-            (c for c in ctors if c.candidate in finals and finals[c.candidate].name not in (c.name, c.owner)),
+            (c for c in ctors if c.candidate in finals and not may_share(c, finals[c.candidate])),
             None,
         )
         if clash is None:
@@ -1359,13 +1379,17 @@ def audit_modules(modules: List[Module]) -> AuditResult:
         # their names stay.
         meta_named = set(re.findall(r"(?m)^meta (?:table|rule|lattice|attr|lint|snapshot) ([\w-]+)", mod.masked))
 
+        # `conn: Type` makes `conn` a type variable of the signatures here. A
+        # value of that name would capture them.
+        type_params = set(re.findall(r"(?m)^\s+([a-z][\w-]*): Type\b", mod.masked))
+
         # ---- values namespace ----
         value_members: List[Member] = []
         for vname in mod.value_order:
             vd = mod.values[vname]
             if vname in special_handled[mod_name]:
                 continue
-            if vname in special_kept[mod_name] or vname in meta_named:
+            if vname in special_kept[mod_name] or vname in meta_named or value_candidate(vname, full_kebab) in type_params:
                 value_members.append(
                     Member("value", "value", vname, None, vname, vname, False, False)
                 )
@@ -1407,8 +1431,8 @@ def audit_modules(modules: List[Module]) -> AuditResult:
                 continue
             cand = type_candidate(tname, full_pascal)
             retry = type_candidate(tname, path_pascal_only)
-            if cand in PRIMITIVE_TYPES and re.search(rf"\b{cand}\b", mod.masked):
-                unchanged_collisions.append(f"{mod_name} types: {tname} would hide the primitive {cand}")
+            if cand in PRIMITIVE_TYPES or cand in STAGING_TYPES:
+                unchanged_collisions.append(f"{mod_name} types: {tname} would take the built-in name {cand}")
                 cand = retry = tname
             type_members.append(
                 Member(td.kind, "type", tname, None, cand, retry, True, cand != tname)
@@ -1433,6 +1457,9 @@ def audit_modules(modules: List[Module]) -> AuditResult:
                 continue
             cand = constructor_candidate(ctor, owner, path_pascal_only, include_owner=True)
             retry = constructor_candidate(ctor, owner, path_pascal_only, include_owner=False)
+            if cand in PRIMITIVE_TYPES:
+                unchanged_collisions.append(f"{mod_name} constructors: {ctor} would hide the primitive {cand}")
+                cand = retry = ctor
             ctor_members.append(
                 Member("constructor", "constructor", ctor, owner, cand, retry, True, cand != ctor)
             )
@@ -1443,7 +1470,10 @@ def audit_modules(modules: List[Module]) -> AuditResult:
             retry_resolved,
         )
 
-        separate_shared_namespace(type_members, ctor_members, mod_name, unchanged_collisions)
+        # `export T` names the type alone. A constructor that took the same
+        # name would be exported only as part of an abstract type.
+        full = {name for name, is_full in mod.export_items if is_full} if mod.has_export_list else None
+        separate_shared_namespace(type_members, ctor_members, mod_name, unchanged_collisions, full)
 
         # ---- fields, grouped per owner type ----
         field_members_by_owner: Dict[str, List[Member]] = defaultdict(list)

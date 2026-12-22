@@ -71,6 +71,9 @@ data ModuleIdentity = {
   mi-shared: Bool,
   -- Whether the prelude surface is implicitly in scope here.
   mi-prelude: Bool,
+  -- Symbols a later platform module declares under a name an earlier one
+  -- already supplies. They never meet in one build.
+  mi-alternates: HashMap String Bool,
 }
 
 data IdentityIndex = {
@@ -321,8 +324,9 @@ own-owners: String -> list/List Binding -> HashMap String (String, String) -> Ha
 own-owners home rows acc = list/foldl (\seen b -> hash-map-insert (binding-symbol b) (home, (b: Binding).name) seen) acc rows
 
 resolve-one: HashMap String Bool -> Bool -> Resolving -> (WorkspaceModule, ParseResult, Module) -> Resolving
-resolve-one sources shared st (file, parsed, m) =
-  let home = m.name
+resolve-one sources shared st (file, parsed, written) =
+  let m = Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (module-decls written) hash-map-empty))
+      home = m.name
       decls = module-decls m
       (scoped, homes, errors) = build-scope sources m st.rs-done [] [] []
       declared = own-bindings home decls []
@@ -339,6 +343,7 @@ resolve-one sources shared st (file, parsed, m) =
         errors
         shared
         (case hash-map-lookup "prelude" st.rs-done of Some _ -> True; None -> False)
+        (platform-alternates st.rs-done (module-decls written) hash-map-empty hash-map-empty)
   in Resolving (if shared then hash-map-insert home scoped st.rs-done else st.rs-done) owners (row : st.rs-out)
 
 data Parsed = {
@@ -362,8 +367,46 @@ parse-one root acc file = case parse-module file of
 module-of: (WorkspaceModule, ParseResult, Module) -> Module
 module-of (file, parsed, m) = m
 
+-- `import X when <target>` names a module on some targets. A rename has to
+-- reach it on all of them.
+unconditional: Decl -> Decl
+unconditional d = case d of
+  DConditional s guards (DImport at path mods alias members hidden args) -> DImport at path mods alias members hidden args
+  other -> other
+
+surface-bindings: HashMap String Scoped -> String -> list/List Binding
+surface-bindings done path = case hash-map-lookup path done of Some source -> source.surface; None -> []
+
+add-names: list/List String -> HashMap String Bool -> HashMap String Bool
+add-names names set = list/foldl (\acc n -> hash-map-insert n True acc) set names
+
+platform-alternates: HashMap String Scoped -> list/List Decl -> HashMap String Bool -> HashMap String Bool -> HashMap String Bool
+platform-alternates done decls seen acc = case decls of
+  [] -> acc
+  DConditional s guards (DImport at path mods alias members hidden args) : rest ->
+    let bindings = surface-bindings done path
+        later = list/filter (\b -> member? (b: Binding).name seen) bindings
+    in platform-alternates done rest (add-names (list/map (\b -> (b: Binding).name) bindings) seen) (add-names (list/map binding-symbol later) acc)
+  other : rest -> platform-alternates done rest seen acc
+
+-- Platform modules declare the same names behind exclusive conditions. Read
+-- together those names would be ambiguous, so the first platform supplies
+-- each one and later platforms add only what is new.
+first-platforms: HashMap String Scoped -> list/List Decl -> HashMap String Bool -> list/List Decl
+first-platforms done decls seen = case decls of
+  [] -> []
+  d : rest -> case d of
+    DConditional s guards (DImport at path mods alias members hidden args) ->
+      let names = list/map (\b -> (b: Binding).name) (surface-bindings done path)
+          repeated = list/filter (\n -> member? n seen) names
+          now = add-names names seen
+          fresh = if list/is-empty members then DImport at path mods alias members (hidden <> repeated) args
+            else unconditional d
+      in fresh : first-platforms done rest now
+    other -> d : first-platforms done rest seen
+
 import-paths: Module -> list/List String
-import-paths m = list/filter-map (\d -> case d of
+import-paths m = list/filter-map (\d -> case unconditional d of
   DImport s path mods alias members hidden args -> Some path
   other -> None) (module-decls m)
 
