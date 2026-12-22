@@ -50,7 +50,7 @@ import kafka/protocol/generated/api-versions-request as AvReq
 import kafka/protocol/generated/api-versions-response as AvResp
 import kafka/protocol/primitives
 import kafka/protocol/wire (error-message)
-import mock-control
+import mock-control as mock-control
 
 println: String -> [IO] Unit
 println value = do
@@ -241,7 +241,7 @@ rejoin-and-lost control raw lost = prepared raw (\foreground plan ->
         _ <- pause consumer [tp "keep" 0, tp "keep" 1]
         step (heartbeat-receipt service) (\_ ->
           -- One protocol response must reach the controller without opaque retries.
-          step (if lost then leave foreground old else mock-control-inject-fault control 12 27 1) (\_ ->
+          step (if lost then leave foreground old else mock-control/inject-fault control 12 27 1) (\_ ->
           step (expect-event service lost) (\_ ->
           step (ensure (case service-guard-generation service old of Err _ -> True; Ok _ -> False) "pending generation permitted a normal commit") (\_ ->
           step (if lost then error-code 25 (group/commit-offsets foreground (txn-metadata old) [(tp "keep" 0, 2)]) else Ok ()) (\_ ->
@@ -273,7 +273,7 @@ cooperative-release-case control raw = prepared raw (\foreground plan ->
         -- zero partitions for the removed topic and must release its old owner.
         step (delete-topics (admin-client/from-pool default-admin raw) ["drop"]) (\results ->
         step (ensure (eq-i64 (count results) 1) "DeleteTopics omitted cooperative topic") (\_ ->
-        step (mock-control-inject-fault control 12 27 1) (\_ ->
+        step (mock-control/inject-fault control 12 27 1) (\_ ->
         step (expect-event service False) (\_ ->
         step (poll-with-hooks hooks consumer 1) (\_ ->
         ensure (var/read revoked && eq-i64 (count (assignment consumer)) 2 && is-offset 1 (position consumer (tp "keep" 0)) && no-offset (position consumer (tp "drop" 0))) "cooperative release hook, retained position, or removed partition state failed"))))))))))
@@ -309,7 +309,7 @@ prefix-case control raw address gid mode auto restart = do
       _ <- if auto then ioSleep 2 else ()
       case restart && eq-i32 rec.partition 1 && eq-i64 rec.offset 0 && not (var/read moved) of
         True ->
-          step (mock-control-relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
+          step (mock-control/relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
             step (pool-refresh-metadata raw ["keep"]) (\_ -> do
               _ <- write moved True
               Ok ()))
@@ -354,7 +354,7 @@ configured-skip-case control raw = do
     else if eq-i32 rec.partition 1 then
       -- Exhaust a REAL subsequent Fetch RPC, rather than using a synthetic
       -- loop-stop counter or returning success from an unhandled record.
-      mock-control-inject-fault control 1 -1 4
+      mock-control/inject-fault control 1 -1 4
     else Ok ())
   outcome <- run-consumer raw connection-config
     (group-config-for "configured-skip" Sync False 1 ["keep"] "range") callback
@@ -425,7 +425,7 @@ resolution-case control raw address = prepared raw (\foreground plan -> do
     with-consumer foreground "resolution" (\consumer ->
       step (subscribe service consumer ["keep"]) (\_ ->
       step (heartbeat-receipt service) (\_ ->
-      step (mock-control-relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
+      step (mock-control/relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
       -- FindCoordinator is decoded by the real client. Its new hostname was
       -- not prepared, and no resolver is permitted inside this owned scope.
       step (join-and-sync foreground (group-config-for "unknown-coordinator" Sync False 500 ["keep"] "range") RangeAssignor [("keep", 2)]) (\_ -> Ok ()))))))
@@ -479,7 +479,7 @@ suspended-resolution-case control raw address = prepared raw (\foreground plan -
       step (subscribe service consumer ["keep"]) (\_ ->
       step (membership service) (\joined -> do
         _ <- write departed (Some joined)
-        step (mock-control-relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
+        step (mock-control/relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
           case subscribe service consumer ["keep"] of
             Ok _ -> ensure False "unprepared rejoin hostname was silently admitted"
             Err error ->
@@ -531,7 +531,7 @@ restart-pin-case control raw address = do
   let callback = (\_ -> do
     c <- var/read calls
     _ <- write calls (wrapping-add-i32 c 1)
-    step (mock-control-relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
+    step (mock-control/relocate control (BrokerAddress { host = "localhost", port = address.port })) (\_ ->
       step (pool-refresh-metadata raw ["keep"]) (\_ -> input-barrier "PIN MOVE")))
   outcome <- run-consumer raw connection-config (group-config-for "pin" Sync False 1 ["keep"] "range") callback
   case outcome of
@@ -670,15 +670,15 @@ run: forall (r: Region). String -> BrokerAddress -> [Async r, IO, Mut r, Cancel 
 run name address = case conn-connect address connection-config of
   Err error -> Err error
   Ok control -> do
-    outcome <- if same name "reset-only" then mock-control-reset control "changed-native" address
+    outcome <- if same name "reset-only" then mock-control/reset control "changed-native" address
       else if same name "observe-handler" then do
         observer <- pool-from-connection connection-config control
         observed <- check-committed observer "handler" (tp "keep" 0) None
         _ <- pool-close observer
         observed
-      else step (mock-control-reset control "managed-native" address) (\_ ->
-        step (mock-control-add-topic control "keep" 2) (\_ ->
-        step (mock-control-add-topic control "drop" 1) (\_ ->
+      else step (mock-control/reset control "managed-native" address) (\_ ->
+        step (mock-control/add-topic control "keep" 2) (\_ ->
+        step (mock-control/add-topic control "drop" 1) (\_ ->
         case conn-connect address long-connection-config of
           Err error -> Err error
           Ok conn -> do
@@ -694,7 +694,7 @@ main = do
   outcome <- step (case process/args of
     Err _ -> Err (mk-kafka-error UnknownError "cannot read scenario argument")
     Ok args -> case args of list/Cons name list/Nil -> Ok name; _ -> Err (mk-kafka-error UnknownError "expected one scenario argument")) (\name ->
-    step (mock-address-from-env) (\address ->
+    step (mock-control/address-from-env) (\address ->
     step (run name address) (\_ -> do
       _ <- println (string/concat "PASS " name)
       Ok ())))

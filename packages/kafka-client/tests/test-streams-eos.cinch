@@ -25,7 +25,7 @@ import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, fin
 import kafka hiding (BrokerPool, pool-from-connection, pool-with-connector, pool-bootstrap, pool-metadata, pool-refresh-metadata, pool-connection, pool-close, pool-rpc-controller, pool-rpc-any, pool-find-coordinator, pool-rpc-leader, pool-rpc-coordinator, pool-send-at, pool-rpc-at, PreparedBrokerPool, prepare-group-pools, pool-open-prepared, pool-validate-prepared, prepare-group-pools-for, pool-is-prepared, pool-with-deadline, pool-close-until, assignment-protocol, task-assigner, Error, from-code, from-list, to-list, add, lookup, bool, Async, name, append, is-empty, metadata, connection, assignment, committed, identity, Builder, read-output, eos-recover, eos-close)
 import effect/clock
 import effect/concurrent/mvar (MVar, new-empty, put)
-import mock-control
+import mock-control as mock-control
 import kafka/streams/assignor
 import kafka/network/cluster
 import kafka/streams/kernel
@@ -138,16 +138,16 @@ data Fixture (r: Region) = {
 
 }
 with-fixture: forall (r: Region). String -> U8 -> I64 -> (Fixture r -> [Async r, IO, Mut r, Cancel r, MVar] Result String Unit) %aff -> [Async r, IO, Mut r, Cancel r, MVar] Result String Unit
-with-fixture app mode interval body = case mock-address-from-env of
+with-fixture app mode interval body = case mock-control/address-from-env of
   Err e -> Err (message e)
   Ok address -> case conn-connect address default-config of
     Err e -> Err (message e)
     Ok control -> do
-      setup <- and-then (kafka (mock-control-reset control app address)) (\_ ->
-        and-then (kafka (mock-control-add-topic control "input" 2)) (\_ ->
-        and-then (kafka (mock-control-add-topic control "output" 1)) (\_ ->
-        and-then (kafka (mock-control-add-topic control "window-output" 1)) (\_ ->
-        kafka (mock-control-add-topic control "right" (if eq-u8 mode 3 then 2 else 1))))))
+      setup <- and-then (kafka (mock-control/reset control app address)) (\_ ->
+        and-then (kafka (mock-control/add-topic control "input" 2)) (\_ ->
+        and-then (kafka (mock-control/add-topic control "output" 1)) (\_ ->
+        and-then (kafka (mock-control/add-topic control "window-output" 1)) (\_ ->
+        kafka (mock-control/add-topic control "right" (if eq-u8 mode 3 then 2 else 1))))))
       outcome <- case setup of
         Err why -> Err why
         Ok _ -> case conn-connect address default-config of
@@ -429,7 +429,7 @@ test-failure-stage app mode api = with-fixture app mode 9223372036854775807 (\f 
   and-then (commit f) (\_ ->
   and-then (put-input f 0 (Some (to-bytes "second"))) (\_ ->
   and-then (cycle f 1) (\_ ->
-  and-then (and-then (kafka (mock-control-inject-fault f.control api 7 2)) (\_ -> failed-code "transaction stage error must propagate" 7 (eos-commit f.runtime))) (\_ ->
+  and-then (and-then (kafka (mock-control/inject-fault f.control api 7 2)) (\_ -> failed-code "transaction stage error must propagate" 7 (eos-commit f.runtime))) (\_ ->
   and-then (check "failed transaction resolves before new input" (eq-u8 (eos-control f.runtime).phase eos-running)) (\_ ->
   and-then (committed f 0 (Some 1)) (\_ ->
   and-then (output-count f (if eq-u8 mode 0 then 1 else 0)) (\_ ->
@@ -447,7 +447,7 @@ test-unknown-endtxn = with-fixture "eos-unknown-endtxn" 0 9223372036854775807 (\
   and-then (commit f) (\_ ->
   and-then (put-input f 0 (Some (to-bytes "second"))) (\_ ->
   and-then (cycle f 1) (\_ ->
-  and-then (and-then (kafka (mock-control-drop-end-txn-acks f.control 2)) (\_ -> rejected "lost EndTxn ACK must not be reported as success" (eos-commit f.runtime))) (\_ ->
+  and-then (and-then (kafka (mock-control/drop-end-txn-acks f.control 2)) (\_ -> rejected "lost EndTxn ACK must not be reported as success" (eos-commit f.runtime))) (\_ ->
   and-then (check "unknown outcome reconciled through broker barrier" (eq-u8 (eos-control f.runtime).phase eos-running)) (\_ ->
   and-then (committed f 0 (Some 2)) (\_ ->
   and-then (task-store f.runtime 0 2) (\_ ->
@@ -494,7 +494,7 @@ test-fencing: forall (r: Region). [Async r, IO, Mut r, Cancel r, MVar] Result St
 test-fencing = with-fixture "eos-fenced" 0 9223372036854775807 (\f ->
   and-then (put-input f 0 (Some (to-bytes "pending"))) (\_ ->
   and-then (cycle f 1) (\_ ->
-  and-then (and-then (kafka (mock-control-inject-fault f.control 0 90 1)) (\_ -> failed-code "producer fencing must propagate" 90 (eos-commit f.runtime))) (\_ ->
+  and-then (and-then (kafka (mock-control/inject-fault f.control 0 90 1)) (\_ -> failed-code "producer fencing must propagate" 90 (eos-commit f.runtime))) (\_ ->
   and-then (check "fencing is terminal for runtime" (eq-u8 (eos-control f.runtime).phase eos-fenced)) (\_ ->
   and-then (rejected "fenced runtime cannot consume" (eos-cycle f.runtime 1)) (\_ ->
   and-then (rejected "fenced runtime cannot regain ownership" (eos-join f.runtime 1)) (\_ ->
@@ -561,7 +561,7 @@ test-invalid-provisioning = with-fixture "eos-invalid-provision" 0 9223372036854
     and-then (rejected "source-backed window store must fail" (provision f.pool "eos-source-window-invalid" [TopologyTask { task-name = "invalid", source-topics = ["input"], task-stores = [StateStoreSpec { store-name = "window", store-kind = "window", changelog-topic = Some "input" }] }])) (\_ ->
     case find-task 0 (eos-tasks f.runtime) of
       None -> Err "expected task for policy validation"
-      Some task -> and-then (kafka (mock-control-set-topic-config f.control (checkpoint/topic f.app task.plan) "cleanup.policy" "delete")) (\_ ->
+      Some task -> and-then (kafka (mock-control/set-topic-config f.control (checkpoint/topic f.app task.plan) "cleanup.policy" "delete")) (\_ ->
         rejected "preexisting delete-policy checkpoint topic must fail" (with-runtime f.app 0 f.builder f.pool f.prepared "bad-policy" (\_ -> Ok ())))))))
 
 test-source-boundary: forall (r: Region). [Async r, IO, Mut r, Cancel r, MVar] Result String Unit
@@ -611,14 +611,14 @@ drive-owner-route: forall (r: Region). BrokerAddress -> BrokerConnection r -> Pr
 drive-owner-route address control producer offsets drop-acks =
   and-then (owner-input producer "first") (\_ ->
   and-then (await-owner-offset offsets 1 (owner-deadline)) (\_ ->
-  and-then (kafka (mock-control-relocate control (BrokerAddress { host = "localhost", port = address.port }))) (\_ ->
+  and-then (kafka (mock-control/relocate control (BrokerAddress { host = "localhost", port = address.port }))) (\_ ->
   -- Only the actor issues Fetch until offset 2 is observed. This fault cannot
   -- be accidentally consumed by a controller's output reader.
-  and-then (kafka (mock-control-inject-fault control 1 6 1)) (\_ ->
+  and-then (kafka (mock-control/inject-fault control 1 6 1)) (\_ ->
   and-then (owner-input producer "after-route") (\_ ->
   and-then (await-owner-offset offsets 2 (owner-deadline)) (\_ ->
   let transaction = default-transaction "eos-owned-route-runner" in
-  and-then (if drop-acks then kafka (mock-control-drop-end-txn-acks control (wrapping-add-i32 transaction.producer.retries 1)) else Ok ()) (\_ ->
+  and-then (if drop-acks then kafka (mock-control/drop-end-txn-acks control (wrapping-add-i32 transaction.producer.retries 1)) else Ok ()) (\_ ->
   and-then (owner-input producer "committed-before-cancel") (\_ ->
   await-owner-offset offsets 3 (owner-deadline)))))))))
 
@@ -645,7 +645,7 @@ run-owner-controller address control foreground prepared producer offsets observ
     case finished of Err why -> Err why; Ok _ -> case outcome of Err why -> Err why; Ok _ -> bounded
   case controlled of
     Err why -> Err why
-    Ok _ -> case kafka (mock-control-clear-faults control) of
+    Ok _ -> case kafka (mock-control/clear-faults control) of
       Err why -> Err why
       Ok _ -> do
         builder <- make-builder 0
@@ -662,15 +662,15 @@ test-owned-default: forall (r: Region). [Async r, IO, Mut r, Cancel r, MVar] Res
 test-owned-default = test-owned-default-mode True
 
 test-owned-default-mode: forall (r: Region). Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result String Unit
-test-owned-default-mode drop-acks = case mock-address-from-env of
+test-owned-default-mode drop-acks = case mock-control/address-from-env of
   Err error -> Err (message error)
   Ok address -> case conn-connect address default-config of
     Err error -> Err (message error)
     Ok control -> do
-      setup <- and-then (kafka (mock-control-reset control "owned-route-cluster" address)) (\_ ->
-        and-then (kafka (mock-control-add-topic control "input" 2)) (\_ ->
-        and-then (kafka (mock-control-add-topic control "output" 1)) (\_ ->
-        kafka (mock-control-add-topic control "window-output" 1))))
+      setup <- and-then (kafka (mock-control/reset control "owned-route-cluster" address)) (\_ ->
+        and-then (kafka (mock-control/add-topic control "input" 2)) (\_ ->
+        and-then (kafka (mock-control/add-topic control "output" 1)) (\_ ->
+        kafka (mock-control/add-topic control "window-output" 1))))
       outcome <- case setup of
         Err why -> Err why
         Ok _ -> case conn-connect address default-config of
@@ -731,7 +731,7 @@ test-background-rejoin = with-fixture "eos-background-rejoin" 0 9223372036854775
       _ <- ioWrite (to-bytes "[eos-background] input\n")
       and-then (cycle f 1) (\_ -> do
         _ <- ioWrite (to-bytes "[eos-background] processed\n")
-        and-then (kafka (mock-control-inject-fault f.control 12 27 1)) (\_ -> do
+        and-then (kafka (mock-control/inject-fault f.control 12 27 1)) (\_ -> do
           _ <- ioWrite (to-bytes "[eos-background] injected\n")
           and-then (check "real heartbeat publishes rejoin event" (case eos-await-event f.runtime of Some (RejoinPending e) -> eq-i16 e.error-code 27; _ -> False)) (\_ -> do
             _ <- ioWrite (to-bytes "[eos-background] rejoin-event\n")
@@ -764,12 +764,12 @@ test-background-lost-mode lost-code =
   and-then (commit f) (\_ ->
   and-then (put-input f 0 (Some (to-bytes "lost before commit"))) (\_ ->
   and-then (cycle f 1) (\_ ->
-  and-then (kafka (mock-control-inject-fault f.control 12 lost-code 1)) (\_ ->
+  and-then (kafka (mock-control/inject-fault f.control 12 lost-code 1)) (\_ ->
   and-then (check "actual heartbeat reports membership loss" (case eos-await-event f.runtime of Some (MembershipLost e) -> eq-i16 e.error-code lost-code; _ -> False)) (\_ ->
   and-then (failed-code "lost generation cannot commit even if broker would still accept it" lost-code (eos-commit f.runtime)) (\_ ->
   and-then (committed f 0 (Some 1)) (\_ ->
   and-then (output-count f 1) (\_ ->
-  and-then (if eq-i16 lost-code 25 then kafka (mock-control-inject-fault f.control 11 25 1) else Ok ()) (\_ ->
+  and-then (if eq-i16 lost-code 25 then kafka (mock-control/inject-fault f.control 11 25 1) else Ok ()) (\_ ->
   and-then (cycle f 1) (\_ ->
   and-then (check "member identity changes only after actual unknown-member Join" (case eos-membership f.runtime of Some joined -> if eq-i16 lost-code 25 then not (same joined.member-id f.membership.member-id) else same joined.member-id f.membership.member-id; None -> False)) (\_ ->
   and-then (task-store f.runtime 0 2) (\_ ->

@@ -88,9 +88,6 @@ build a tree first.
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/nat
-import data/int
-
 with-fee: forall r. Nat -> (Nat -> r) -> r
 with-fee price done = done (price + 3)
 
@@ -141,11 +138,13 @@ When underflow is a valid runtime outcome rather than a bug, use `checked-sub li
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/map as map
+
 prices: Map Nat Nat
 prices = {1 => 7, 2 => 12}
 
 main: Int
-main = case map-lookup 2 prices of
+main = case map/lookup 2 prices of
   None -> 1
   Some price -> if price == 12 then 0 else 2
 ```
@@ -156,6 +155,7 @@ Unlike a record's fixed fields, `{1 => 7, 2 => 12}` builds an ordered `Map` whos
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/list as list
 import category/foldable
 
 total: List Nat -> Nat
@@ -195,11 +195,11 @@ main =
     && total-acc sample == 12
     && total-fold sample == 12
     && total-generic sample == 12
-    && sum-list 0 (doubled [1, 2]) == 6
-    && sum-list 0 (case partition (\x -> 3 < x) sample of
+    && list/sum 0 (doubled [1, 2]) == 6
+    && list/sum 0 (case partition (\x -> 3 < x) sample of
       (yes, _) -> yes) == 9
-    && sum-list 0 (sort [3, 1, 2]) == 6
-    && list-length sample == 3
+    && list/sum 0 (sort [3, 1, 2]) == 6
+    && list/length sample == 3
     then case top sample of
       None -> 1
       Some largest -> case margin largest 0 of
@@ -250,7 +250,7 @@ all-over bound xs = case xs of
   Cons y rest -> if bound < y then all-over bound rest else False
 ```
 
-In the standard library, `list-length` computes `count` and `all (\y -> bound < y) xs` computes `all-over`.
+In the standard library, `list/length` computes `count` and `all (\y -> bound < y) xs` computes `all-over`.
 
 </details>
 

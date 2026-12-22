@@ -59,11 +59,12 @@ main = case small-or-none 3 of
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/nat
 
 quotient: Nat -> Nat -> Option Nat
 quotient n d = case decide (NonZero d) of
-  Yes witness -> Some (nat-div n (NonZero d witness))
+  Yes witness -> Some (nat/div n (NonZero d witness))
   No _ -> None
 
 main: Int
@@ -76,11 +77,12 @@ Numeral divisors need no extra annotation because the compiler checks `NonZero 2
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/nat
 import algebra/arithmetic
 
 halve: Nat -> Nat
-halve n = nat-div n 2
+halve n = nat/div n 2
 
 tenth: Nat -> Nat
 tenth n = n / 10
@@ -109,10 +111,11 @@ Calling `nat-div` with an unvalidated `Nat` fails with a diagnostic naming the m
 
 <!-- cinch:reject contains="the obligation `NonZero d` needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
+import data/nat as nat
 import data/nat
 
 quotient: Nat -> Nat -> Nat
-quotient n d = nat-div n d
+quotient n d = nat/div n d
 
 main: Int
 main = 0
@@ -206,14 +209,13 @@ Each total constructor returns `Option` so you can validate untrusted input once
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/nat
-import data/non-zero
-import algebra/arithmetic
+import data/nat as nat
+import data/non-zero as non-zero
 
 ratio: Nat -> Nat -> Option Nat
 ratio n d = case non-zero/nat d of
   None -> None
-  Some divisor -> Some (nat-div n divisor)
+  Some divisor -> Some (nat/div n divisor)
 
 main: Int
 main = case ratio 100 4 of

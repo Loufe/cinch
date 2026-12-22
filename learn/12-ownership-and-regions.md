@@ -269,6 +269,8 @@ cinch: exhausted: heap (100010 bytes)
 
 <!-- cinch:run exit=0 stdout="42 7\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 

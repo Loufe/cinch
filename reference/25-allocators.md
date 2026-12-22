@@ -121,6 +121,7 @@ The program below allocates a 1 MiB buffer per step and keeps every buffer in a 
 
 <!-- cinch:run exit=73 -->
 ```cinch
+import data/bytes as bytes
 import data/list
 
 grow: Int -> List Bytes -> Int
@@ -177,6 +178,7 @@ Allocations inside the pure callback run in a dedicated bump arena scoped to the
 
 <!-- cinch:run exit=42 -->
 ```cinch
+import effect/arena as arena
 import data/result
 import effect/arena
 
@@ -194,7 +196,7 @@ alloc-many n acc =
 
 deep-abort: forall (r: Region). arena/Token r Int -> Int -> Int
 deep-abort tok depth =
-  if depth <= 0 then arena-abort tok 40
+  if depth <= 0 then arena/abort tok 40
   else deep-abort tok (depth - 1) + 1
 
 main: Int

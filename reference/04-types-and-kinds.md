@@ -171,6 +171,8 @@ Placing `forall` inside a parameter type, constructor field, or return type give
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/string as string
+
 both: (forall a. a -> a) -> (I64, String) -> (I64, String)
 both f p = case p of (n, s) -> (f n, f s)
 
@@ -200,6 +202,8 @@ Passing a monomorphic function where a polymorphic argument is expected is rejec
 
 <!-- cinch:reject contains="type mismatch: expected I64, got a" -->
 ```cinch
+import data/int as int
+
 run: (forall a. a -> a) -> I64
 run f = f 1
 

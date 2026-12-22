@@ -65,6 +65,8 @@ These standard functions convert and measure text:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/string as string
+
 answer: Int
 answer = 6 * 7
 

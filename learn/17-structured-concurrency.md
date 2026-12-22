@@ -81,6 +81,7 @@ Functions in Cinch are total by default, so finite tasks need no cancellation bo
 
 <!-- cinch:run exit=0 stdout="C" -->
 ```cinch
+import data/bytes as bytes
 import effect/concurrent
 
 one-byte: InRange 0 255 Nat -> Bytes
@@ -146,6 +147,7 @@ Capturing an unshared mutable `Bytes` buffer or a local `~` memo cell is rejecte
 
 <!-- cinch:reject contains="shared across tasks without shareable evidence" -->
 ```cinch
+import data/bytes as bytes
 import effect/concurrent
 
 bad: Bytes -> [Async r, Cancel r] Result LoadError Nat
@@ -159,6 +161,7 @@ main = 0
 
 <!-- cinch:reject contains="thread-shared memo cell cannot cross a task boundary" -->
 ```cinch
+import data/bytes as bytes
 import effect/concurrent
 
 bad: [Async r, Cancel r] Result LoadError Nat

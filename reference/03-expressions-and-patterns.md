@@ -330,11 +330,13 @@ signature too, including a polymorphic callback.
 
 <!-- cinch:run exit=42 -->
 ```cinch
+import data/list as list
+
 data User = { name: String, ident: Int }
 get-id: { ident: a } -> a
 get-id u = u.ident
 main: Int
-main = case map get-id [User { name = "test", ident = 42 }] of
+main = case list/map get-id [User { name = "test", ident = 42 }] of
   n : _ -> n
   [] -> 0
 ```
@@ -500,9 +502,6 @@ The following program combines as-patterns, literal, unit, constructor, tuple, a
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/list
-import data/option
-
 as-zero: Option Int -> Int
 as-zero o = case o of
   Some (v @ 0) -> v
@@ -543,9 +542,6 @@ This module combines records, functional updates, constructors, guards, nested `
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/list
-import data/option
-
 data Point = { x: Int, y: Int }
 
 add: Int -> Int -> Int

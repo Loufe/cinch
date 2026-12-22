@@ -32,12 +32,12 @@ main = case nth 1 prices of
   Some price -> if price == 12 && is-some (nth 0 prices) then 0 else 2
 ```
 
-`nth` returns `Option a` rather than panicking on an out-of-bounds index. Match the result with `case` or supply a fallback with `from-option` from `data/option`:
+`nth` returns `Option a` rather than panicking on an out-of-bounds index. Match the result with `case` or supply a fallback with `option/from` from `data/option`:
 
 | Name | Signature | Result |
 | --- | --- | --- |
 | `maybe` | `b -> (a -> b) -> Option a -> b` | default, or apply a function |
-| `from-option` | `a -> Option a -> a` | default, or the present value |
+| `option/from` | `a -> Option a -> a` | default, or the present value |
 | `is-some`, `is-none` | `Option a -> Bool` | tag test |
 | `option/map` | `(a -> b) -> Option a -> Option b` | transform the present value |
 | `or-else` | `Option a -> Option a -> Option a` | first present value |
@@ -125,6 +125,7 @@ Rejected input, missing files, and parse failures belong in `Option` or `Result`
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/non-zero
 import data/non-empty
 

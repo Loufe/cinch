@@ -26,6 +26,8 @@ Because the effect row sits on the computation type, deferred effects remain vis
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 expensive: Nat -> Nat
 expensive n = nat/mul n n
 
@@ -41,6 +43,8 @@ An unannotated deferred computation (`[] a`) or `Thunk` defaults to **affine (`%
 
 <!-- cinch:reject contains="at most once" -->
 ```cinch
+import data/nat as nat
+
 main: Int
 main =
   let t = delay (nat/add 1 1)
@@ -83,6 +87,8 @@ A `~name = term` binding inside a `let` or `where` block creates a **memoized ce
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 tally: Nat -> Nat -> Nat -> Nat
 tally a b c = nat/add a (nat/add k k)
   where ~k = nat/add b c
@@ -95,6 +101,9 @@ Referring to `k` directly elaborates to `copyOut (demand k)`: forcing performs `
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+import data/bytes as bytes
+
 main: Int
 main =
   let log = bytes/new 1
@@ -108,6 +117,8 @@ You can also invoke `demand` and `copyOut` explicitly:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 main: Int
 main =
   let ~v = nat/add 20 1

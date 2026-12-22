@@ -71,6 +71,8 @@ Below, `spin` notices cancellation at `poll-cancel`, writes 'C' (byte 67), and r
 
 <!-- cinch:run stdout="C" exit=0 -->
 ```cinch
+import data/bytes as bytes
+
 fill: InRange 0 255 Nat -> Bytes
 fill v =
   let b = bytes/new 1
@@ -327,6 +329,7 @@ STM uses versioned write locks with a global version clock (TL2) integrated with
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/bytes as bytes
 import effect/stm
 
 loud: TVar Nat -> [IO r] STM Nat
@@ -342,6 +345,7 @@ main = 0
 
 <!-- cinch:reject contains="multiplicity %1" -->
 ```cinch
+import data/bytes as bytes
 import effect/stm
 
 bad: TVar Nat -> Bytes %1 -> STM Nat
@@ -357,6 +361,7 @@ main = 0
 
 <!-- cinch:reject contains="shareable evidence" -->
 ```cinch
+import data/bytes as bytes
 import effect/stm
 
 size: TVar Bytes -> [STM] Nat

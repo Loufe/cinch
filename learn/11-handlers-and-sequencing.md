@@ -64,6 +64,8 @@ Because `handle ... with Ask` discharges `Ask`, `handled` has type `Int` with an
 
 <!-- cinch:run exit=0 stdout="42 7\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
@@ -114,6 +116,8 @@ Handler clauses can perform outer effects such as `IO r`:
 
 <!-- cinch:run exit=41 stdout="served\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 

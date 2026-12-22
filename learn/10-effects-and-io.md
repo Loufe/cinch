@@ -30,6 +30,8 @@ Only program boundaries such as `main: [IO r] Int`, `#[test]` functions, and for
 
 <!-- cinch:run exit=0 stdout="total 12\n" -->
 ```cinch
+import data/string as string
+
 total: List Int -> Int
 total xs = case xs of
   Nil -> 0
@@ -77,6 +79,8 @@ Calling an effectful operation under a pure signature fails because the empty ef
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/string as string
+
 shout: String -> Unit
 shout text = ioWrite (string/to-bytes text)
 
@@ -94,6 +98,8 @@ Calling an `[IO r]` helper from a pure `main: Int` fails for the exact same reas
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/string as string
+
 shout: String -> [IO r] Unit
 shout text = ioWrite (string/to-bytes text)
 

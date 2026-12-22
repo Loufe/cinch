@@ -182,6 +182,8 @@ For runtime divisors, pass a `NonZero` value, use a branch fact (`if d /= 0`), o
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 safeDiv: Nat -> Nat -> Option Nat
 safeDiv n d = case decide (NonZero d) of
   Yes w -> Some (nat/div n (NonZero d w))
@@ -232,15 +234,17 @@ Decimal floating-point literals (such as `1.5` or `42.0`) check against `F32`, `
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/string as string
+
 zero: F64
-zero = f64-from-decimal (string-to-bytes "0")
+zero = f64-from-decimal (string/to-bytes "0")
 
 main: Int
 main =
-  let a = f64-from-decimal (string-to-bytes "1.5")
-      b = f64-from-decimal (string-to-bytes "2.25")
+  let a = f64-from-decimal (string/to-bytes "1.5")
+      b = f64-from-decimal (string/to-bytes "2.25")
       s = add-f64 a b
-  in if feq-f64 s (f64-from-decimal (string-to-bytes "3.75")) then
+  in if feq-f64 s (f64-from-decimal (string/to-bytes "3.75")) then
        if is-na-nf64 (div-f64 zero zero) then
          if is-infinite-f64 (div-f64 a zero) then 0 else 1
        else 2
@@ -264,6 +268,8 @@ Zero-overhead float refinements (such as `Finite` and `InRange`), `InRange`-guar
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/char as char
+
 main: Int
 main = case char/from-code 55296 of
   None -> case char/from-u32 55296 of
@@ -283,11 +289,14 @@ main = case char/from-code 55296 of
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/char as char
+import data/string as string
+
 main: Int
 main =
   let s = "h\u{00e9}llo"
-  in if string-length s == 5 then
-       case string-from-bytes (string-to-bytes s) of
+  in if string/length s == 5 then
+       case string/from-bytes (string/to-bytes s) of
          Some t -> if t == s then
                      case string/char-at s 1 of
                        Some c -> if char/code c == 233 then 0 else 1
@@ -317,6 +326,8 @@ Calling `bytes/get` or `bytes/set` without proving `i < bytes/len b` fails with 
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
+
 main: Int
 main =
   let b = bytes/from-u8s (Cons 65 (Cons 66 (Cons 67 Nil)))

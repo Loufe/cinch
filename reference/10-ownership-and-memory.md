@@ -277,6 +277,8 @@ Spawning a structured task transfers a `%1` value once into the child task:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
+
 consume: Bytes %1 -> [IO r] Nat
 consume b = bytes/len b
 
@@ -295,6 +297,8 @@ Every capture crossing a task boundary must be a `Copy` value, a shared `Ref`, o
 
 <!-- cinch:reject contains="used 2 time(s)" -->
 ```cinch
+import data/bytes as bytes
+
 consume: Bytes %1 -> [IO r] Nat
 consume b = bytes/len b
 
@@ -318,6 +322,8 @@ bad m = withScope (\s -> do
 
 <!-- cinch:reject contains="without shareable evidence" -->
 ```cinch
+import data/bytes as bytes
+
 bad: Bytes -> [Async r, Cancel r] Result LoadError Nat
 bad b = withScope (\s -> do
   h <- spawn s (Ok (bytes/len b))
