@@ -1,0 +1,113 @@
+-- | RFC 2104 HMAC with SHA-256 and SHA-512. A prepared key owns its pads.
+-- Persistent states snapshot written chunks; finalization traverses the entire
+-- retained message. Whole-tag verification uses public-length constant-time equality.
+import text/sha256 as sha256
+import algebra/bits
+import crypto/constant-time
+import data/bytes hiding (set)
+import data/bytes/build as build
+import data/bytes/word
+import data/list
+import data/machine
+import data/nat
+import text/sha256 (sum-after-block, short-mac)
+import text/sha512 as sha512
+
+export Algorithm, Sha256, Sha512, Key, key, tag, verify
+export State, state, update, sum, append, reset
+export size, block-size
+export sha256-once
+
+-- | Hash algorithm used for both inner and outer digests.
+data Algorithm
+  | Sha256: Algorithm
+  | Sha512: Algorithm
+
+-- | An owned pair of block-sized inner and outer key pads.
+data Key
+  | Key: Algorithm -> Bytes -> Bytes -> Key
+
+-- | A prepared key and privately owned message fragments, newest first.
+data State
+  | State: Key -> List Bytes -> State
+
+-- | Full authentication tag length in bytes.
+size: Algorithm -> Nat
+size algorithm = case algorithm of Sha256 -> 32; Sha512 -> 64
+
+-- | Digest compression block length in bytes.
+block-size: Algorithm -> Nat
+block-size algorithm = case algorithm of Sha256 -> 64; Sha512 -> 128
+
+digest: Algorithm -> Bytes -> Bytes
+digest algorithm input = case algorithm of
+  Sha256 -> sha256/sum input
+  Sha512 -> sha512/sum input
+
+-- | Normalize an arbitrary key and precompute its two pads. The caller
+-- can mutate the original key after preparation.
+key: Algorithm -> Bytes -> Key
+key algorithm key = do
+  let
+    size = block-size algorithm
+    short = if len key > size then digest algorithm key else key
+    block = new size
+    inner = new size
+    outer = new size
+  if len short <= len block then copy-range block short 0 0 (len short) else ()
+  prepare-pads block inner outer 0
+  Key algorithm inner outer
+
+-- The zero-padded key block XORed with 0x36 and 0x5c, sixteen bytes at a time
+-- (block sizes are multiples of sixteen).
+#[decreases(len block - at)]
+prepare-pads: Bytes -> Bytes -> Bytes -> Nat -> Unit
+prepare-pads block inner outer at =
+  if at + 16 <= len block && at + 16 <= len inner && at + 16 <= len outer then do
+    let word = load-u128 block at
+    store-u128 inner at (word ^ 72059795347963439321655799220845033014)
+    store-u128 outer at (word ^ 122768540222456229955413583857735982172)
+    prepare-pads block inner outer (at + 16)
+  else ()
+
+-- | One-shot SHA-256 tag without preparing a reusable key for short inputs.
+sha256-once: Bytes -> Bytes -> Bytes
+sha256-once key message =
+  if len key <= 64 && len message <= 55 then short-mac key message
+  else tag (crypto/hmac/key Sha256 key) message
+-- | Compute an independent full-width tag with a reusable prepared key.
+tag: Key -> Bytes -> Bytes
+tag key input = case key of
+  Key Sha256 inner outer -> sum-after-block outer (sum-after-block inner input)
+  _ -> tag-chunks key (Cons input Nil)
+
+tag-chunks: Key -> List Bytes -> Bytes
+tag-chunks key pieces = case key of
+  Key algorithm inner outer ->
+    let inside = digest algorithm (build/concat (Cons inner pieces)) in
+    digest algorithm (build/concat [outer, inside])
+
+-- | Verify a full tag. Unequal lengths fail; equal-length comparisons visit every byte.
+verify: Key -> Bytes -> Bytes -> Bool
+verify key input tag = bytes-equal (crypto/hmac/tag key input) tag
+
+-- | Begin a persistent message under a prepared key.
+state: Key -> State
+state key = State key Nil
+
+-- | Append a snapshot of one message chunk without changing earlier states.
+update: State -> Bytes -> State
+update state input = if len input == 0 then state else case state of
+  State key pieces -> State key (Cons (build/clone input) pieces)
+
+-- | Return the full tag without consuming the state.
+sum: State -> Bytes
+sum state = case state of State key pieces -> tag-chunks key (reverse pieces)
+
+-- | Append the tag to a copied prefix.
+append: Bytes -> State -> Bytes
+append prefix state = build/concat [prefix, sum state]
+
+-- | Start a new empty message while retaining the prepared key.
+reset: State -> State
+reset state = case state of State key pieces -> State key Nil

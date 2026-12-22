@@ -1,0 +1,1869 @@
+-- | Zero-allocation (`#[no-alloc]`) reliable NAK-based UDP term-buffer
+-- transport and lock-free local-host Disruptor IPC bridge (`Net.Aeron.Transport`).
+--
+-- Architecture:
+--   * **3-Partition Term Buffer Ring (`active`, `dirty`, `clean`)**: backed by
+--     4 KiB-aligned DMA slabs allocated via `Engine.Types.engine-dma-alloc` with
+--     configurable power-of-two `term-length >= 4096` (e.g., 64 KiB or 1 MiB).
+--     Producers claim or offer directly into the active partition, UDP TX reads
+--     `DATA` frames straight from the term buffer without extra copies, and
+--     `NAK` retransmissions serve missing byte ranges directly from the active
+--     or dirty partition.
+--   * **Flow Control & Pacing**: `AeronPublication` enforces the subscriber's
+--     advertised `receiver-window` from `SM` frames (`pub-limit`) and paces
+--     outbound bursts via `Net.Quic.Pacer` (`SO_TXTIME` release timestamps +
+--     burst coalescing).
+--   * **NAK-Driven Loss Recovery & In-Order Reassembly**: `AeronSubscription`
+--     tracks contiguous `rebuild-position` vs. `hwm-position`, detects gaps on
+--     out-of-order `DATA` or tail heartbeat arrival, emits targeted
+--     `NAK(term-id, gap-offset, gap-length)` frames with delay/suppression
+--     timers, reassembles multi-frame (`BEGIN`/`END`) messages, and delivers
+--     messages strictly in order.
+--   * **Disruptor IPC Local Bridge**: lock-free same-machine IPC mode over
+--     `Engine.Ring.Disruptor` sharing the 3-partition DMA term buffer directly.
+
+import data/bool
+import data/core
+import data/machine
+import data/option
+import engine/ring/disruptor
+import engine/types
+import net/aeron/protocol
+import net/quic/pacer (
+  State, default-burst-packets, default-max-ahead-ns, init-with-burst, can-send-now, burst-budget,
+  next-send-time-ns, on-packet-sent)
+import prim/atomic
+
+-- Offer / RX / Control result codes
+export offer-back-pressured, offer-not-connected, offer-closed, offer-bad-length
+export ctrl-ignored, ctrl-sm, ctrl-nak, ctrl-error
+export rx-ok, rx-setup, rx-heartbeat, rx-duplicate
+export rx-out-of-window, rx-ignored, rx-bad-crc, rx-error
+
+-- Unboxed POD handles & steady-state result records
+export Publication (..), Subscription (..)
+export BufferClaim (..), TxResult (..), TxBurstResult (..), CtrlResult (..), PollResult (..)
+
+-- Publication lifecycle, configuration & telemetry
+export pub-new, pub-destroy, pub-is-valid
+export pub-set-pacing-rate, pub-set-limit, pub-set-heartbeat-interval
+export pub-position, pub-tx-position, pub-limit, pub-cons-position
+export pub-active-term-id, pub-term-rotations, pub-connected
+export pub-frames-tx, pub-retransmits, pub-naks-received
+export pub-sms-received, pub-msgs-offered, pub-bytes-offered
+export pub-burst-budget, pub-next-send-time-ns
+
+-- Publication #[no-alloc] hot path: zero-copy claim/commit, offer, TX, burst, control
+export pub-try-claim, pub-commit, pub-offer
+export pub-poll-tx, pub-poll-tx-burst, pub-on-control
+
+-- Subscription lifecycle, configuration & telemetry
+export sub-new, sub-destroy, sub-is-valid
+export sub-set-nak-timers, sub-set-sm-interval, sub-set-window
+export sub-rebuild-position, sub-hwm-position, sub-cons-position
+export sub-connected, sub-has-gap, sub-term-rotations
+export sub-frames-rx, sub-dups-dropped, sub-bad-crc
+export sub-naks-sent, sub-sms-sent, sub-msgs-delivered
+export sub-bytes-delivered, sub-gaps-detected
+
+-- Subscription #[no-alloc] hot path: datagram ingest, control poll, ordered message poll
+export sub-on-datagram, sub-poll-control, sub-poll
+
+-- Lock-free local-host Disruptor IPC bridge
+export IpcSub (..), ipc-sub-new, ipc-sub-destroy
+export ipc-publish, ipc-poll
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] boolean helpers & return status codes
+-- =========================================================================
+
+-- | Internal `#[no-alloc]` boolean true avoiding heap constructor allocation.
+#[inline(always)]
+#[no-alloc]
+na-true: Bool
+na-true = eq-u32 0 0
+
+-- | Internal `#[no-alloc]` boolean false avoiding heap constructor allocation.
+#[inline(always)]
+#[no-alloc]
+na-false: Bool
+na-false = eq-u32 0 1
+
+-- | Internal `#[no-alloc]` boolean negation.
+#[inline(always)]
+#[no-alloc]
+na-not: Bool -> Bool
+na-not a = if a then na-false else na-true
+
+-- | Internal `#[no-alloc]` short-circuiting boolean conjunction.
+#[inline(always)]
+#[no-alloc]
+na-and: Bool -> Bool -> Bool
+na-and a b = if a then b else na-false
+
+-- | Internal `#[no-alloc]` short-circuiting boolean disjunction.
+#[inline(always)]
+#[no-alloc]
+na-or: Bool -> Bool -> Bool
+na-or a b = if a then na-true else b
+
+-- | Offer error: publication hit receiver flow-control `pub-limit` (`-1`).
+#[inline(always)]
+#[no-alloc]
+offer-back-pressured: I64
+offer-back-pressured = -1
+
+-- | Offer error: publication has no connected subscriber (`-2`).
+#[inline(always)]
+#[no-alloc]
+offer-not-connected: I64
+offer-not-connected = -2
+
+-- | Offer error: publication is closed or invalid (`-3`).
+#[inline(always)]
+#[no-alloc]
+offer-closed: I64
+offer-closed = -3
+
+-- | Offer error: message payload length exceeds supported limit (`-4`).
+#[inline(always)]
+#[no-alloc]
+offer-bad-length: I64
+offer-bad-length = -4
+
+-- | Control ingest outcome: frame ignored (session/stream mismatch or unknown) (`0`).
+#[inline(always)]
+#[no-alloc]
+ctrl-ignored: U8
+ctrl-ignored = 0
+
+-- | Control ingest outcome: processed `SM` flow-control status update (`1`).
+#[inline(always)]
+#[no-alloc]
+ctrl-sm: U8
+ctrl-sm = 1
+
+-- | Control ingest outcome: queued `NAK` retransmission request (`2`).
+#[inline(always)]
+#[no-alloc]
+ctrl-nak: U8
+ctrl-nak = 2
+
+-- | Control ingest outcome: malformed control frame (`255`).
+#[inline(always)]
+#[no-alloc]
+ctrl-error: U8
+ctrl-error = 255
+
+-- | Subscriber datagram ingest outcome: accepted `DATA` or `PAD` frame (`1`).
+#[inline(always)]
+#[no-alloc]
+rx-ok: U8
+rx-ok = 1
+
+-- | Subscriber datagram ingest outcome: accepted `SETUP` announcement (`2`).
+#[inline(always)]
+#[no-alloc]
+rx-setup: U8
+rx-setup = 2
+
+-- | Subscriber datagram ingest outcome: processed tail-loss heartbeat (`3`).
+#[inline(always)]
+#[no-alloc]
+rx-heartbeat: U8
+rx-heartbeat = 3
+
+-- | Subscriber datagram ingest outcome: dropped duplicate frame (`4`).
+#[inline(always)]
+#[no-alloc]
+rx-duplicate: U8
+rx-duplicate = 4
+
+-- | Subscriber datagram ingest outcome: dropped frame beyond receive window (`5`).
+#[inline(always)]
+#[no-alloc]
+rx-out-of-window: U8
+rx-out-of-window = 5
+
+-- | Subscriber datagram ingest outcome: ignored (session/stream mismatch) (`0`).
+#[inline(always)]
+#[no-alloc]
+rx-ignored: U8
+rx-ignored = 0
+
+-- | Subscriber datagram ingest outcome: rejected due to CRC32C tamper (`254`).
+#[inline(always)]
+#[no-alloc]
+rx-bad-crc: U8
+rx-bad-crc = 254
+
+-- | Subscriber datagram ingest outcome: rejected malformed frame (`255`).
+#[inline(always)]
+#[no-alloc]
+rx-error: U8
+rx-error = 255
+
+-- =========================================================================
+-- 1. Unboxed POD Handles & Result Records (`#[repr(C, value)]`)
+-- =========================================================================
+
+-- | Unboxed handle to a DMA-backed 3-partition Aeron publication.
+#[repr(C, value)]
+data Publication = {
+  -- | Base address of the 4 KiB-aligned publication DMA header slab.
+  hdr-addr: I64,
+  -- | Base address of the 3 contiguous term-buffer partitions (`3 * term-length`).
+  terms-addr: I64,
+  -- | Total allocated DMA slab size in bytes (for `engine-dma-free`).
+  slab-bytes: U64,
+  -- | Power-of-two term buffer length in bytes (`>= 4096`).
+  term-length: U32,
+  -- | `log2(pub-term-length)` shift for stream position arithmetic.
+  pos-bits: U32,
+
+}
+-- | Unboxed handle to a DMA-backed 3-partition Aeron reassembly subscription.
+#[repr(C, value)]
+data Subscription = {
+  -- | Base address of the 4 KiB-aligned subscription DMA header slab.
+  hdr-addr: I64,
+  -- | Base address of the 3 contiguous receive term-buffer partitions.
+  terms-addr: I64,
+  -- | Base address of the fragmentation reassembly buffer (`term-length` bytes).
+  frag-addr: I64,
+  -- | Total allocated DMA slab size in bytes (for `engine-dma-free`).
+  slab-bytes: U64,
+  -- | Power-of-two term buffer length in bytes (`>= 4096`).
+  term-length: U32,
+  -- | `log2(sub-term-length)` shift for stream position arithmetic.
+  pos-bits: U32,
+
+}
+-- | Zero-copy producer claim inside the publisher's active term buffer.
+#[repr(C, value)]
+data BufferClaim = {
+  -- | Claimed new stream position (`>= 0`), or negative offer error code.
+  claim-status: I64,
+  -- | Raw DMA address of the 32-byte `AeronDataHeader` in the term buffer.
+  claim-frame-addr: I64,
+  -- | Raw DMA address where the producer writes payload bytes (`claim-frame-addr + 32`).
+  claim-payload-addr: I64,
+  -- | Claimed payload length in bytes.
+  claim-payload-len: U32,
+  -- | Term ID containing the claimed frame.
+  claim-term-id: I32,
+  -- | 32-byte aligned offset of the claimed frame within `claim-term-id`.
+  claim-term-offset: U32,
+  -- | Reserved alignment padding.
+  claim-pad: U32,
+
+}
+-- | Result of polling one outbound UDP datagram from `AeronPublication`.
+#[repr(C, value)]
+data TxResult = {
+  -- | Wire datagram length in bytes (`0` if idle or deferred by pacer).
+  tx-len: U32,
+  -- | Emitted wire frame type (`DATA`, `PAD`, `SETUP`, or `0xFFFF`).
+  tx-frame-type: U16,
+  -- | `1` if this frame was served from the NAK retransmission queue, else `0`.
+  tx-is-retransmit: U8,
+  -- | `1` if ready data was deferred by `Net.Quic.Pacer` until `tx-release-ns`.
+  tx-paced: U8,
+  -- | `SO_TXTIME` pacing release timestamp in nanoseconds.
+  tx-release-ns: U64,
+  -- | Term ID of the emitted frame (`0` for `SETUP`).
+  tx-term-id: I32,
+  -- | Term offset of the emitted frame (`0` for `SETUP`).
+  tx-term-offset: U32,
+  -- | Direct zero-copy DMA address of the encoded frame inside the publication slab.
+  tx-frame-addr: I64,
+
+}
+-- | Result of coalescing an outbound paced burst via `Net.Quic.Pacer`.
+#[repr(C, value)]
+data TxBurstResult = {
+  -- | Number of frames coalesced into the output buffer.
+  burst-frames: U32,
+  -- | Total wire bytes written across all coalesced frames.
+  burst-bytes: U32,
+  -- | `SO_TXTIME` pacing release timestamp in nanoseconds.
+  burst-release-ns: U64,
+  -- | `1` if further ready frames were deferred by the pacer, else `0`.
+  burst-paced: U8,
+  -- | Reserved alignment padding.
+  burst-pad0: U8,
+  -- | Reserved alignment padding.
+  burst-pad1: U16,
+  -- | Reserved alignment padding.
+  burst-pad2: U32,
+
+}
+-- | Result of polling one outbound control frame (`NAK` or `SM`) from `AeronSubscription`.
+#[repr(C, value)]
+data CtrlResult = {
+  -- | Wire length (`28` for `NAK`, `36` for `SM`, `0` if none due).
+  ctrl-len: U32,
+  -- | Frame type (`aeron-frame-type-nak`, `aeron-frame-type-sm`, or `0xFFFF`).
+  ctrl-frame-type: U16,
+  -- | Reserved alignment padding.
+  ctrl-pad: U16,
+  -- | Term ID referenced by the control frame.
+  ctrl-term-id: I32,
+  -- | Term offset referenced by the control frame.
+  ctrl-term-offset: U32,
+  -- | Missing gap length (`NAK`) or receiver window length (`SM`).
+  ctrl-aux-len: U32,
+  -- | Reserved alignment padding.
+  ctrl-pad2: U32,
+
+}
+-- | Result of polling one strictly ordered message from `AeronSubscription` or `AeronIpcSub`.
+#[repr(C, value)]
+data PollResult = {
+  -- | Delivered message payload length in bytes.
+  poll-len: U32,
+  -- | `1` if a complete message was delivered, `0` if none ready.
+  poll-ok: U8,
+  -- | Flags from the message's final frame (`BEGIN`/`END`/`EOS`/`CRC`).
+  poll-flags: U8,
+  -- | Reserved alignment padding.
+  poll-pad: U16,
+  -- | Term ID of the message's final frame.
+  poll-term-id: I32,
+  -- | Term offset of the message's final frame.
+  poll-term-offset: U32,
+  -- | Monotonic stream position immediately following this message.
+  poll-position: U64,
+  -- | Direct DMA payload pointer (zero-copy for unfragmented frames or reassembly buffer).
+  poll-payload-addr: I64,
+
+}
+-- | Local-host Disruptor IPC consumer cursor backed by an 8-byte DMA slot.
+#[repr(C, value)]
+data IpcSub = {
+  -- | DMA header address storing the next expected Disruptor sequence (`I64`) and stats.
+  ipc-hdr-addr: I64,
+  -- | Total DMA bytes allocated (`4096`).
+  ipc-slab-bytes: U64,
+
+}
+-- =========================================================================
+-- 2. Publication DMA Header Offsets & PacerState Helpers
+-- =========================================================================
+
+-- | Byte offset of `session-id` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-session-id: I64
+pub-off-session-id = 0
+-- | Byte offset of `stream-id` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-stream-id: I64
+pub-off-stream-id = 4
+-- | Byte offset of `initial-term-id` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-init-term: I64
+pub-off-init-term = 8
+-- | Byte offset of `active-term-id` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-active-term: I64
+pub-off-active-term = 12
+-- | Byte offset of `term-length` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-term-len: I64
+pub-off-term-len = 16
+-- | Byte offset of `pos-bits` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-pos-bits: I64
+pub-off-pos-bits = 20
+-- | Byte offset of `mtu` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-mtu: I64
+pub-off-mtu = 24
+-- | Byte offset of `tail-offset` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-tail-off: I64
+pub-off-tail-off = 28
+-- | Byte offset of `pub-pos` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-pub-pos: I64
+pub-off-pub-pos = 32
+-- | Byte offset of `tx-pos` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-tx-pos: I64
+pub-off-tx-pos = 40
+-- | Byte offset of `pub-limit` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-pub-limit: I64
+pub-off-pub-limit = 48
+-- | Byte offset of `cons-pos` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-cons-pos: I64
+pub-off-cons-pos = 56
+-- | Byte offset of `pacing-rate-bps` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-pacing-rate: I64
+pub-off-pacing-rate = 64
+-- | Byte offset of `hb-last-ns` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-hb-last-ns: I64
+pub-off-hb-last-ns = 72
+-- | Byte offset of `hb-interval-ns` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-hb-interval-ns: I64
+pub-off-hb-interval-ns = 80
+-- | Byte offset of `use-crc` flag in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-use-crc: I64
+pub-off-use-crc = 88
+-- | Byte offset of `connected` flag in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-connected: I64
+pub-off-connected = 92
+-- | Byte offset of `setup-pending` flag in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-setup-pending: I64
+pub-off-setup-pending = 96
+-- | Byte offset of `closed` flag in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-closed: I64
+pub-off-closed = 100
+-- | Byte offset of NAK ring head index in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-nak-head: I64
+pub-off-nak-head = 104
+-- | Byte offset of NAK ring tail index in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-nak-tail: I64
+pub-off-nak-tail = 108
+-- | Byte offset of default receiver window in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-def-win: I64
+pub-off-def-win = 112
+-- | Byte offset of term rotation counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-rotations: I64
+pub-off-rotations = 116
+-- | Byte offset of fresh TX frame counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-frames-tx: I64
+pub-off-frames-tx = 120
+-- | Byte offset of NAK retransmit counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-retransmits: I64
+pub-off-retransmits = 128
+-- | Byte offset of received NAK counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-naks-rx: I64
+pub-off-naks-rx = 136
+-- | Byte offset of received SM counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-sms-rx: I64
+pub-off-sms-rx = 144
+-- | Byte offset of offered message counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-msgs-offered: I64
+pub-off-msgs-offered = 152
+-- | Byte offset of offered byte counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-bytes-offered: I64
+pub-off-bytes-offered = 160
+-- | Byte offset of heartbeat TX counter in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-hb-tx: I64
+pub-off-hb-tx = 168
+-- | Byte offset of inline 48-byte `PacerState` in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-pacer: I64
+pub-off-pacer = 192
+-- | Byte offset of 32-byte `SETUP` scratch slot in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-setup-buf: I64
+pub-off-setup-buf = 256
+-- | Byte offset of 32-byte heartbeat scratch slot in the publication DMA header.
+#[inline(always)] #[no-alloc] pub-off-hb-buf: I64
+pub-off-hb-buf = 320
+-- | Byte offset of the 256-entry NAK retransmission ring buffer.
+#[inline(always)] #[no-alloc] pub-off-nak-ring: I64
+pub-off-nak-ring = 4096
+-- | Byte offset of the 3-partition term buffer ring inside the publication slab.
+#[inline(always)] #[no-alloc] pub-off-terms: I64
+pub-off-terms = 8192
+
+-- | Store `PacerState` into the publication DMA header slab.
+#[inline(always)]
+#[no-alloc]
+pub-store-pacer: I64 -> State -> [MVar] Unit
+pub-store-pacer hdr p = do
+  let pb = wrapping-add-i64 hdr pub-off-pacer
+  _0 <- raw-store-u64 pb p.pacer-next-release
+  _1 <- raw-store-u64 (wrapping-add-i64 pb 8) p.pacer-tokens
+  _2 <- raw-store-u64 (wrapping-add-i64 pb 16) p.pacer-frac-num
+  _3 <- raw-store-u64 (wrapping-add-i64 pb 24) p.pacer-last-update-ns
+  _4 <- raw-store-u64 (wrapping-add-i64 pb 32) p.pacer-max-ahead
+  _5 <- raw-store-u32 (wrapping-add-i64 pb 40) p.pacer-mtu-val
+  raw-store-u32 (wrapping-add-i64 pb 44) p.pacer-max-burst
+
+-- | Load `PacerState` from the publication DMA header slab.
+#[inline(always)]
+#[no-alloc]
+pub-load-pacer: I64 -> [MVar] State
+pub-load-pacer hdr =
+  let pb = wrapping-add-i64 hdr pub-off-pacer in
+  State
+    (raw-load-u64 pb)
+    (raw-load-u64 (wrapping-add-i64 pb 8))
+    (raw-load-u64 (wrapping-add-i64 pb 16))
+    (raw-load-u64 (wrapping-add-i64 pb 24))
+    (raw-load-u64 (wrapping-add-i64 pb 32))
+    (raw-load-u32 (wrapping-add-i64 pb 40))
+    (raw-load-u32 (wrapping-add-i64 pb 44))
+
+-- | Compute the base DMA address of term partition `part` (`0`, `1`, `2`).
+#[inline(always)]
+#[no-alloc]
+pub-part-addr: Publication -> U32 -> I64
+pub-part-addr pub part =
+  wrapping-add-i64 pub.terms-addr (wrapping-mul-i64 (u32-to-i64 part) (u32-to-i64 pub.term-length))
+
+-- | Compute the base DMA address of the partition holding `term-id`.
+#[inline(always)]
+#[no-alloc]
+pub-term-addr: Publication -> I32 -> [MVar] I64
+pub-term-addr pub term-id = do
+  init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 pub.hdr-addr pub-off-init-term))
+  let part = partition-index term-id init-t
+  pub-part-addr pub part
+
+-- | Compute the address of NAK ring slot `idx & 255`.
+#[inline(always)]
+#[no-alloc]
+pub-nak-slot: I64 -> U32 -> I64
+pub-nak-slot hdr idx =
+  let slot = bit-and-u32 idx 255 in
+  wrapping-add-i64 (wrapping-add-i64 hdr pub-off-nak-ring) (wrapping-shl-i64 (u32-to-i64 slot) 4)
+
+-- | Construct an empty `AeronTxResult` carrying pacing flag and release timestamp.
+#[inline(always)]
+#[no-alloc]
+tx-result-empty: U8 -> U64 -> TxResult
+tx-result-empty paced rel-ns =
+  TxResult 0 frame-type-invalid 0 paced rel-ns 0 0 0
+
+-- =========================================================================
+-- 3. Publication Lifecycle, Configuration, and Telemetry
+-- =========================================================================
+
+-- | Allocate and initialize a 3-partition DMA-backed `AeronPublication`.
+--
+-- Parameters:
+--   * `session-id`, `stream-id`, `initial-term-id`: session identity
+--   * `term-length`: power of two `>= 4096` (e.g. `65536` or `1048576`)
+--   * `mtu`: 32-byte aligned max UDP frame size (`64 <= mtu <= term-length`)
+--   * `initial-window`: initial flow-control budget (`0` defaults to `term-length / 2`)
+--   * `use-crc`: `1` to compute/attach LRAT-verified Castagnoli CRC32C on every frame
+--   * `pacing-rate-bps`: initial `Net.Quic.Pacer` rate in bytes/sec (`0` = unpaced)
+--   * `now-ns`: initial monotonic timestamp in nanoseconds
+pub-new: I32 -> I32 -> I32 -> U32 -> U32 -> U32 -> U8 -> U64 -> U64 -> [IO, MVar] Publication
+pub-new session-id stream-id initial-term-id term-length mtu initial-window use-crc pacing-rate-bps now-ns =
+  let valid-tl = na-and (is-power-of-two-u32 term-length) (ge-u32 term-length 4096) in
+  let valid-mtu = na-and (ge-u32 mtu 64) (na-and (le-u32 mtu term-length) (eq-u32 (bit-and-u32 mtu 31) 0)) in
+  if na-not (na-and valid-tl valid-mtu) then
+    Publication 0 0 0 0 0
+  else do
+    let terms-bytes = wrapping-mul-u64 (u32-to-u64 term-length) 3
+    let slab-bytes = wrapping-add-u64 8192 terms-bytes
+    raw <- engine-dma-alloc slab-bytes 4096
+    if eq-u64 raw 0 then
+        Publication 0 0 0 0 0
+      else do
+        let hdr = wrapping-u64-to-i64 raw
+        let terms = wrapping-add-i64 hdr pub-off-terms
+        let pos-bits = position-bits-to-shift term-length
+        let half-term = wrapping-shr-u32 term-length 1
+        let win = if eq-u32 initial-window 0 then half-term else if gt-u32 initial-window half-term then half-term else initial-window
+        _0 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-session-id) (wrapping-i32-to-u32 session-id)
+        _1 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-stream-id) (wrapping-i32-to-u32 stream-id)
+        _2 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-init-term) (wrapping-i32-to-u32 initial-term-id)
+        _3 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-active-term) (wrapping-i32-to-u32 initial-term-id)
+        _4 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-term-len) term-length
+        _5 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-pos-bits) pos-bits
+        _6 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-mtu) mtu
+        _7 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-tail-off) 0
+        _8 <- raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-pos) 0
+        _9 <- raw-store-u64 (wrapping-add-i64 hdr pub-off-tx-pos) 0
+        _a <- raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-limit) (u32-to-u64 win)
+        _b <- raw-store-u64 (wrapping-add-i64 hdr pub-off-cons-pos) 0
+        _c <- raw-store-u64 (wrapping-add-i64 hdr pub-off-pacing-rate) pacing-rate-bps
+        _d <- raw-store-u64 (wrapping-add-i64 hdr pub-off-hb-last-ns) now-ns
+        _e <- raw-store-u64 (wrapping-add-i64 hdr pub-off-hb-interval-ns) 2000000
+        _f <- raw-store-u32 (wrapping-add-i64 hdr pub-off-use-crc) (u8-to-u32 use-crc)
+        _g <- raw-store-u32 (wrapping-add-i64 hdr pub-off-connected) 0
+        _h <- raw-store-u32 (wrapping-add-i64 hdr pub-off-setup-pending) 1
+        _i <- raw-store-u32 (wrapping-add-i64 hdr pub-off-closed) 0
+        _j <- raw-store-u32 (wrapping-add-i64 hdr pub-off-def-win) win
+        let max-burst = saturating-mul-u32 mtu default-burst-packets
+        _p <- pub-store-pacer hdr (init-with-burst mtu max-burst default-max-ahead-ns now-ns)
+        Publication hdr terms slab-bytes term-length pos-bits
+
+-- | Return `True` iff `pub` refers to a valid allocated publication slab.
+#[inline(always)]
+#[no-alloc]
+pub-is-valid: Publication -> Bool
+pub-is-valid pub = na-and (ne-i64 pub.hdr-addr 0) (gt-u32 pub.term-length 0)
+
+-- | Unmap the DMA slab owned by `pub`. Idempotent.
+pub-destroy: Publication -> [IO, MVar] Unit
+pub-destroy pub =
+  let hdr = pub.hdr-addr in
+  if eq-i64 hdr 0 then ()
+  else do
+    closed <- raw-load-u32 (wrapping-add-i64 hdr pub-off-closed)
+    if ne-u32 closed 0 then ()
+      else do
+        _c <- raw-store-u32 (wrapping-add-i64 hdr pub-off-closed) 1
+        _f <- engine-dma-free (wrapping-i64-to-u64 hdr) pub.slab-bytes
+        ()
+
+-- | Update the publication's `Net.Quic.Pacer` rate in bytes/sec (`0` = unpaced).
+#[inline(always)]
+#[no-alloc]
+pub-set-pacing-rate: Publication -> U64 -> [MVar] Unit
+pub-set-pacing-rate pub rate-bps =
+  if pub-is-valid pub then raw-store-u64 (wrapping-add-i64 pub.hdr-addr pub-off-pacing-rate) rate-bps
+  else ()
+
+-- | Override the publication's flow-control `pub-limit` position directly.
+#[inline(always)]
+#[no-alloc]
+pub-set-limit: Publication -> U64 -> [MVar] Unit
+pub-set-limit pub limit-pos =
+  if pub-is-valid pub then raw-store-u64 (wrapping-add-i64 pub.hdr-addr pub-off-pub-limit) limit-pos
+  else ()
+
+-- | Configure the idle tail-loss heartbeat interval in nanoseconds.
+#[inline(always)]
+#[no-alloc]
+pub-set-heartbeat-interval: Publication -> U64 -> [MVar] Unit
+pub-set-heartbeat-interval pub interval-ns =
+  if pub-is-valid pub then raw-store-u64 (wrapping-add-i64 pub.hdr-addr pub-off-hb-interval-ns) interval-ns
+  else ()
+
+-- | Current offered stream position in bytes.
+#[inline(always)] #[no-alloc]
+pub-position: Publication -> [MVar] U64
+pub-position pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-pub-pos) else 0
+
+-- | Current transmitted stream position in bytes.
+#[inline(always)] #[no-alloc]
+pub-tx-position: Publication -> [MVar] U64
+pub-tx-position pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-tx-pos) else 0
+
+-- | Current flow-control publication ceiling (`pub-limit`).
+#[inline(always)] #[no-alloc]
+pub-limit: Publication -> [MVar] U64
+pub-limit pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-pub-limit) else 0
+
+-- | Highest subscriber consumption position acknowledged via `SM`.
+#[inline(always)] #[no-alloc]
+pub-cons-position: Publication -> [MVar] U64
+pub-cons-position pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-cons-pos) else 0
+
+-- | Currently active term ID on the publication.
+#[inline(always)] #[no-alloc]
+pub-active-term-id: Publication -> [MVar] I32
+pub-active-term-id pub = if pub-is-valid pub then wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 pub.hdr-addr pub-off-active-term)) else 0
+
+-- | Total number of term rotations completed on the publication.
+#[inline(always)] #[no-alloc]
+pub-term-rotations: Publication -> [MVar] U32
+pub-term-rotations pub = if pub-is-valid pub then raw-load-u32 (wrapping-add-i64 pub.hdr-addr pub-off-rotations) else 0
+
+-- | Return `True` once at least one subscriber `SM` has been received.
+#[inline(always)] #[no-alloc]
+pub-connected: Publication -> [MVar] Bool
+pub-connected pub = if pub-is-valid pub then ne-u32 (raw-load-u32 (wrapping-add-i64 pub.hdr-addr pub-off-connected)) 0 else na-false
+
+-- | Total fresh `DATA`/`PAD` frames transmitted.
+#[inline(always)] #[no-alloc]
+pub-frames-tx: Publication -> [MVar] U64
+pub-frames-tx pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-frames-tx) else 0
+
+-- | Total frames retransmitted in response to `NAK`s.
+#[inline(always)] #[no-alloc]
+pub-retransmits: Publication -> [MVar] U64
+pub-retransmits pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-retransmits) else 0
+
+-- | Total `NAK` control frames received.
+#[inline(always)] #[no-alloc]
+pub-naks-received: Publication -> [MVar] U64
+pub-naks-received pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-naks-rx) else 0
+
+-- | Total `SM` control frames received.
+#[inline(always)] #[no-alloc]
+pub-sms-received: Publication -> [MVar] U64
+pub-sms-received pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-sms-rx) else 0
+
+-- | Total application messages offered.
+#[inline(always)] #[no-alloc]
+pub-msgs-offered: Publication -> [MVar] U64
+pub-msgs-offered pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-msgs-offered) else 0
+
+-- | Total application payload bytes offered.
+#[inline(always)] #[no-alloc]
+pub-bytes-offered: Publication -> [MVar] U64
+pub-bytes-offered pub = if pub-is-valid pub then raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-bytes-offered) else 0
+
+-- | Current byte burst budget immediately available from `Net.Quic.Pacer` at `now-ns`.
+#[inline(always)]
+#[no-alloc]
+pub-burst-budget: Publication -> U64 -> [MVar] U32
+pub-burst-budget pub now-ns =
+  if na-not (pub-is-valid pub) then 0
+  else do
+    rate <- raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-pacing-rate)
+    pacer <- pub-load-pacer pub.hdr-addr
+    burst-budget pacer now-ns rate
+
+-- | Earliest `SO_TXTIME` release timestamp (nanoseconds) from `Net.Quic.Pacer` at `now-ns`.
+#[inline(always)]
+#[no-alloc]
+pub-next-send-time-ns: Publication -> U64 -> [MVar] U64
+pub-next-send-time-ns pub now-ns =
+  if na-not (pub-is-valid pub) then now-ns
+  else do
+    rate <- raw-load-u64 (wrapping-add-i64 pub.hdr-addr pub-off-pacing-rate)
+    pacer <- pub-load-pacer pub.hdr-addr
+    next-send-time-ns pacer now-ns rate
+
+-- =========================================================================
+-- 4. Publication Hot Path: 3-Partition Term Rotation, Claim, Offer, TX, NAK
+-- =========================================================================
+
+-- | Rotate `active-term-id` from `T` to `T + 1`, preserving `T` in the `dirty`
+-- partition for NAK retransmissions and cleaning `(T + 2) % 3` (`T - 1`) for
+-- future reuse.
+#[no-alloc]
+pub-rotate-term: Publication -> [MVar] Unit
+pub-rotate-term pub = do
+  let hdr = pub.hdr-addr
+  init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-init-term))
+  cur-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+  let next-t = wrapping-add-i32 cur-t 1
+  let clean-t = wrapping-add-i32 cur-t 2
+  let clean-part = partition-index clean-t init-t
+  _z <- zero-dma (pub-part-addr pub clean-part) pub.term-length
+  _t <- raw-store-u32 (wrapping-add-i64 hdr pub-off-active-term) (wrapping-i32-to-u32 next-t)
+  _o <- raw-store-u32 (wrapping-add-i64 hdr pub-off-tail-off) 0
+  rots <- raw-load-u32 (wrapping-add-i64 hdr pub-off-rotations)
+  raw-store-u32 (wrapping-add-i64 hdr pub-off-rotations) (wrapping-add-u32 rots 1)
+
+-- | Write an end-of-term `PAD` frame covering `[tail-off .. term-length)` and
+-- rotate into the next term partition.
+#[no-alloc]
+pub-pad-and-rotate: Publication -> [MVar] Unit
+pub-pad-and-rotate pub = do
+  let hdr = pub.hdr-addr
+  tail-off <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+  let pad-len = wrapping-sub-u32 pub.term-length tail-off
+  _w <- (if ge-u32 pad-len data-header-len then do
+      sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id))
+      stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id))
+      tid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+      dst <- wrapping-add-i64 (pub-term-addr pub tid) (u32-to-i64 tail-off)
+      let phdr = pad-header-make pad-len tail-off sid stid tid
+      encode-data-header dst phdr
+    else ())
+  cur-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)
+  _p <- raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-pos) (wrapping-add-u64 cur-pos (u32-to-u64 pad-len))
+  pub-rotate-term pub
+
+-- | Claim a zero-copy single-frame buffer of `payload-len` bytes (`<= mtu - 32`)
+-- directly inside the publisher's active term partition. Caller writes payload
+-- bytes to `claim.claim-payload-addr` and finishes with `aeron-pub-commit`.
+#[no-alloc]
+pub-try-claim: Publication -> U32 -> [MVar] BufferClaim
+pub-try-claim pub payload-len =
+  if na-not (pub-is-valid pub) then BufferClaim offer-closed 0 0 0 0 0 0
+  else
+    let hdr = pub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-closed)) 0 then
+      BufferClaim offer-closed 0 0 0 0 0 0
+    else do
+      mtu <- raw-load-u32 (wrapping-add-i64 hdr pub-off-mtu)
+      let max-pl = wrapping-sub-u32 mtu data-header-len
+      if gt-u32 payload-len max-pl then BufferClaim offer-bad-length 0 0 0 0 0 0
+        else do
+          let wire-len = wrapping-add-u32 data-header-len payload-len
+          let aligned = align32 wire-len
+          tail-off <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+          let rem = wrapping-sub-u32 pub.term-length tail-off
+          let need-pad = if gt-u32 aligned rem then rem else 0
+          let total-need = wrapping-add-u64 (u32-to-u64 need-pad) (u32-to-u64 aligned)
+          cur-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)
+          limit <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-limit)
+          if gt-u64 (wrapping-add-u64 cur-pos total-need) limit then
+              BufferClaim offer-back-pressured 0 0 0 0 0 0
+            else do
+              _rot <- if gt-u32 need-pad 0 then pub-pad-and-rotate pub else ()
+              tid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+              off <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+              frame-addr <- wrapping-add-i64 (pub-term-addr pub tid) (u32-to-i64 off)
+              -- Store negative frame-length until `aeron-pub-commit` marks it ready for TX.
+              _neg <- raw-store-u32 frame-addr (wrapping-i32-to-u32 (wrapping-sub-i32 0 (wrapping-u32-to-i32 wire-len)))
+              let next-off = wrapping-add-u32 off aligned
+              new-pos <- wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)) (u32-to-u64 aligned)
+              _up <- raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-pos) new-pos
+              _uo <- (if ge-u32 next-off pub.term-length then pub-rotate-term pub
+                else raw-store-u32 (wrapping-add-i64 hdr pub-off-tail-off) next-off)
+              mo <- raw-load-u64 (wrapping-add-i64 hdr pub-off-msgs-offered)
+              _m <- raw-store-u64 (wrapping-add-i64 hdr pub-off-msgs-offered) (wrapping-add-u64 mo 1)
+              bo <- raw-load-u64 (wrapping-add-i64 hdr pub-off-bytes-offered)
+              _b <- raw-store-u64 (wrapping-add-i64 hdr pub-off-bytes-offered) (wrapping-add-u64 bo (u32-to-u64 payload-len))
+              BufferClaim (wrapping-u64-to-i64 new-pos) frame-addr (wrapping-add-i64 frame-addr 32) payload-len tid off 0
+
+-- | Finalize a zero-copy `AeronBufferClaim` in place inside the term buffer,
+-- zeroing 32-byte alignment tail bytes, computing optional Castagnoli CRC32C,
+-- and writing the positive `frame-length` so `aeron-pub-poll-tx` can emit it.
+#[no-alloc]
+pub-commit: Publication -> BufferClaim -> [MVar] Unit
+pub-commit pub claim =
+  if na-or (na-not (pub-is-valid pub)) (lt-i64 claim.claim-status 0) then ()
+  else do
+    let hdr = pub.hdr-addr
+    sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id))
+    stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id))
+    use-crc <- ne-u32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-use-crc)) 0
+    let plen = claim.claim-payload-len
+    let wire-len = wrapping-add-u32 data-header-len plen
+    let aligned = align32 wire-len
+    let tail-pad = wrapping-sub-u32 aligned wire-len
+    _zp <- if gt-u32 tail-pad 0 then zero-dma (wrapping-add-i64 claim.claim-frame-addr (u32-to-i64 wire-len)) tail-pad else ()
+    let flags = if use-crc then bit-or-u8 flag-unfragmented flag-crc else flag-unfragmented
+    let base-h = data-header-make plen flags claim.claim-term-offset sid stid claim.claim-term-id 0
+    crc <- if use-crc then data-compute-crc base-h claim.claim-payload-addr plen else 0
+    let final-h = data-header-make plen flags claim.claim-term-offset sid stid claim.claim-term-id crc
+    encode-data-header claim.claim-frame-addr final-h
+
+-- | Compute exact stream bytes required (including fragmentation headers and
+-- any end-of-term padding) to offer `rem-len` payload bytes starting at
+-- `cur-off` within `term-length`.
+#[no-alloc]
+#[diverges]
+offer-calc-need: U32 -> U32 -> U32 -> U32 -> U64 -> U64
+offer-calc-need cur-off term-len max-pl rem-len acc =
+  let chunk = if gt-u32 rem-len max-pl then max-pl else rem-len in
+  let aligned = align32 (wrapping-add-u32 data-header-len chunk) in
+  let room = wrapping-sub-u32 term-len cur-off in
+  let pad = if gt-u32 aligned room then room else 0 in
+  let start-off = if gt-u32 pad 0 then 0 else cur-off in
+  let next-off0 = wrapping-add-u32 start-off aligned in
+  let next-off = if ge-u32 next-off0 term-len then 0 else next-off0 in
+  let next-acc = wrapping-add-u64 acc (wrapping-add-u64 (u32-to-u64 pad) (u32-to-u64 aligned)) in
+  let next-rem = wrapping-sub-u32 rem-len chunk in
+  if eq-u32 next-rem 0 then next-acc
+  else offer-calc-need next-off term-len max-pl next-rem next-acc
+
+-- | Write one or more fragments (`BEGIN` / middle / `END`) of a message directly
+-- into the publisher's 3-partition term buffer ring.
+#[no-alloc]
+#[diverges]
+offer-write-frags: Publication -> I64 -> U32 -> U32 -> U32 -> U8 -> [MVar] Unit
+offer-write-frags pub src-addr off rem-len max-pl is-first = do
+  let hdr = pub.hdr-addr
+  let chunk = if gt-u32 rem-len max-pl then max-pl else rem-len
+  let is-last = eq-u32 chunk rem-len
+  let wire-len = wrapping-add-u32 data-header-len chunk
+  let aligned = align32 wire-len
+  tail-off <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+  let room = wrapping-sub-u32 pub.term-length tail-off
+  _rot <- if gt-u32 aligned room then pub-pad-and-rotate pub else ()
+  tid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+  foff <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+  sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id))
+  stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id))
+  use-crc <- ne-u32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-use-crc)) 0
+  let f0 = if ne-u8 is-first 0 then flag-begin else 0
+  let f1 = if is-last then bit-or-u8 f0 flag-end else f0
+  frame-addr <- wrapping-add-i64 (pub-term-addr pub tid) (u32-to-i64 foff)
+  let payload-dst = wrapping-add-i64 frame-addr 32
+  _cp <- if gt-u32 chunk 0 then copy-dma payload-dst (wrapping-add-i64 src-addr (u32-to-i64 off)) chunk else ()
+  let tail-pad = wrapping-sub-u32 aligned wire-len
+  _zp <- if gt-u32 tail-pad 0 then zero-dma (wrapping-add-i64 frame-addr (u32-to-i64 wire-len)) tail-pad else ()
+  let flags = if use-crc then bit-or-u8 f1 flag-crc else f1
+  let base-h = data-header-make chunk flags foff sid stid tid 0
+  crc <- if use-crc then data-compute-crc base-h payload-dst chunk else 0
+  let final-h = data-header-make chunk flags foff sid stid tid crc
+  _eh <- encode-data-header frame-addr final-h
+  new-pos <- wrapping-add-u64 (raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)) (u32-to-u64 aligned)
+  _up <- raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-pos) new-pos
+  let next-off = wrapping-add-u32 foff aligned
+  _uo <- (if ge-u32 next-off pub.term-length then pub-rotate-term pub
+    else raw-store-u32 (wrapping-add-i64 hdr pub-off-tail-off) next-off)
+  if is-last then ()
+    else offer-write-frags pub src-addr (wrapping-add-u32 off chunk) (wrapping-sub-u32 rem-len chunk) max-pl 0
+
+-- | Atomically offer a variable-size message (`payload-len` bytes at `src-addr`)
+-- into the publication's 3-partition term buffer ring, automatically
+-- fragmenting messages exceeding `mtu - 32` with `BEGIN`/`END` flags and
+-- inserting term-end `PAD` frames upon rotation.
+--
+-- Returns the new monotonic stream position (`>= 0`) on success, or
+-- `aeron-offer-back-pressured` (`-1`) if the message exceeds `pub-limit`.
+#[no-alloc]
+pub-offer: Publication -> I64 -> U32 -> [MVar] I64
+pub-offer pub src-addr payload-len =
+  if na-not (pub-is-valid pub) then offer-closed
+  else
+    let hdr = pub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-closed)) 0 then offer-closed
+    else
+      let max-msg = wrapping-shr-u32 pub.term-length 2 in
+      if gt-u32 payload-len max-msg then offer-bad-length
+      else do
+        mtu <- raw-load-u32 (wrapping-add-i64 hdr pub-off-mtu)
+        let max-pl = wrapping-sub-u32 mtu data-header-len
+        tail-off <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+        let needed = offer-calc-need tail-off pub.term-length max-pl payload-len 0
+        cur-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)
+        limit <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-limit)
+        if gt-u64 (wrapping-add-u64 cur-pos needed) limit then offer-back-pressured
+          else do
+            _w <- offer-write-frags pub src-addr 0 payload-len max-pl 1
+            mo <- raw-load-u64 (wrapping-add-i64 hdr pub-off-msgs-offered)
+            _m <- raw-store-u64 (wrapping-add-i64 hdr pub-off-msgs-offered) (wrapping-add-u64 mo 1)
+            bo <- raw-load-u64 (wrapping-add-i64 hdr pub-off-bytes-offered)
+            _b <- raw-store-u64 (wrapping-add-i64 hdr pub-off-bytes-offered) (wrapping-add-u64 bo (u32-to-u64 payload-len))
+            wrapping-u64-to-i64 (raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos))
+
+-- | Try to emit the next frame from the publisher's NAK retransmission ring,
+-- reading directly from the `active` or `dirty` term partition.
+#[no-alloc]
+#[diverges]
+pub-poll-nak-tx: Publication -> I64 -> U32 -> U64 -> [MVar] TxResult
+pub-poll-nak-tx pub out-buf out-cap now-ns = do
+  let hdr = pub.hdr-addr
+  nhead <- raw-load-u32 (wrapping-add-i64 hdr pub-off-nak-head)
+  ntail <- raw-load-u32 (wrapping-add-i64 hdr pub-off-nak-tail)
+  if eq-u32 nhead ntail then tx-result-empty 0 now-ns
+    else do
+      let slot = pub-nak-slot hdr nhead
+      n-tid <- wrapping-u32-to-i32 (raw-load-u32 slot)
+      n-off <- bit-and-u32 (raw-load-u32 (wrapping-add-i64 slot 4)) (bit-not-u32 31)
+      n-rem <- raw-load-u32 (wrapping-add-i64 slot 8)
+      active-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+      let term-age = wrapping-i32-to-u32 (wrapping-sub-i32 active-t n-tid)
+      -- Only `active` (age 0) and `dirty` (age 1) partitions are retained in the 3-partition ring.
+      if na-or (gt-u32 term-age 1) (na-or (ge-u32 n-off pub.term-length) (eq-u32 n-rem 0)) then do
+          _pop <- raw-store-u32 (wrapping-add-i64 hdr pub-off-nak-head) (wrapping-add-u32 nhead 1)
+          pub-poll-nak-tx pub out-buf out-cap now-ns
+        else do
+          frame-addr <- wrapping-add-i64 (pub-term-addr pub n-tid) (u32-to-i64 n-off)
+          flen <- wrapping-u32-to-i32 (raw-load-u32 frame-addr)
+          if le-i32 flen 0 then do
+              _pop <- raw-store-u32 (wrapping-add-i64 hdr pub-off-nak-head) (wrapping-add-u32 nhead 1)
+              pub-poll-nak-tx pub out-buf out-cap now-ns
+            else do
+              ftype <- peek-frame-type frame-addr data-header-len
+              let wire-len = if eq-u16 ftype frame-type-pad then data-header-len else wrapping-i32-to-u32 flen
+              let aligned = align32 (wrapping-i32-to-u32 flen)
+              rate <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pacing-rate)
+              pacer <- pub-load-pacer hdr
+              if na-and (gt-u64 rate 0) (na-not (can-send-now pacer now-ns rate wire-len)) then
+                  let rel = next-send-time-ns pacer now-ns rate in
+                  tx-result-empty 1 rel
+                else do
+                  let rel = if gt-u64 rate 0 then next-send-time-ns pacer now-ns rate else now-ns
+                  _sp <- if gt-u64 rate 0 then pub-store-pacer hdr (on-packet-sent pacer now-ns rate wire-len) else ()
+                  let next-off = wrapping-add-u32 n-off aligned
+                  let next-rem = saturating-sub-u32 n-rem aligned
+                  _adv <- (if na-or (eq-u32 next-rem 0) (ge-u32 next-off pub.term-length) then
+                      raw-store-u32 (wrapping-add-i64 hdr pub-off-nak-head) (wrapping-add-u32 nhead 1)
+                    else do
+                      _s1 <- raw-store-u32 (wrapping-add-i64 slot 4) next-off
+                      raw-store-u32 (wrapping-add-i64 slot 8) next-rem)
+                  _cp <- if na-and (ne-i64 out-buf 0) (le-u32 wire-len out-cap) then copy-dma out-buf frame-addr wire-len else ()
+                  rt <- raw-load-u64 (wrapping-add-i64 hdr pub-off-retransmits)
+                  _r <- raw-store-u64 (wrapping-add-i64 hdr pub-off-retransmits) (wrapping-add-u64 rt 1)
+                  TxResult wire-len ftype 1 0 rel n-tid n-off frame-addr
+
+-- | Poll the next outbound UDP datagram (`SETUP`, `NAK` retransmission, fresh
+-- `DATA`/`PAD`, or tail-loss heartbeat) from `pub` at timestamp `now-ns`.
+--
+-- When `out-buf != 0`, copies the wire frame into `out-buf` (up to `out-cap`);
+-- `tx-frame-addr` always points directly to the zero-copy frame in the DMA slab.
+#[no-alloc]
+#[diverges]
+pub-poll-tx: Publication -> I64 -> U32 -> U64 -> [MVar] TxResult
+pub-poll-tx pub out-buf out-cap now-ns =
+  if na-not (pub-is-valid pub) then tx-result-empty 0 now-ns
+  else
+    let hdr = pub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-closed)) 0 then tx-result-empty 0 now-ns
+    else do
+      -- 1. Pending initial SETUP announcement
+      setup-pend <- raw-load-u32 (wrapping-add-i64 hdr pub-off-setup-pending)
+      if ne-u32 setup-pend 0 then do
+          sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id))
+          stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id))
+          itid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-init-term))
+          atid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+          mtu <- raw-load-u32 (wrapping-add-i64 hdr pub-off-mtu)
+          let setup-addr = wrapping-add-i64 hdr pub-off-setup-buf
+          let sh = setup-header-make sid stid itid atid pub.term-length mtu
+          _e1 <- encode-setup setup-addr 32 sh
+          _e2 <- if na-and (ne-i64 out-buf 0) (ge-u32 out-cap 32) then copy-dma out-buf setup-addr 32 else ()
+          _cl <- raw-store-u32 (wrapping-add-i64 hdr pub-off-setup-pending) 0
+          _hb <- raw-store-u64 (wrapping-add-i64 hdr pub-off-hb-last-ns) now-ns
+          TxResult 32 frame-type-setup 0 0 now-ns atid 0 setup-addr
+        else do
+          -- 2. Priority NAK retransmission directly from active/dirty term partition
+          nak-res <- pub-poll-nak-tx pub out-buf out-cap now-ns
+          if na-or (gt-u32 nak-res.tx-len 0) (ne-u8 nak-res.tx-paced 0) then nak-res
+            else do
+              -- 3. Fresh DATA / PAD frames from `tx-pos .. pub-pos`
+              tx-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-tx-pos)
+              pub-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)
+              if lt-u64 tx-pos pub-pos then do
+                  init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-init-term))
+                  let tid = term-id-from-position tx-pos pub.pos-bits init-t
+                  let toff = term-offset-from-position tx-pos pub.term-length
+                  frame-addr <- wrapping-add-i64 (pub-term-addr pub tid) (u32-to-i64 toff)
+                  flen <- wrapping-u32-to-i32 (raw-load-u32 frame-addr)
+                  if le-i32 flen 0 then tx-result-empty 0 now-ns
+                    else do
+                      ftype <- peek-frame-type frame-addr data-header-len
+                      let wire-len = if eq-u16 ftype frame-type-pad then data-header-len else wrapping-i32-to-u32 flen
+                      let aligned = align32 (wrapping-i32-to-u32 flen)
+                      rate <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pacing-rate)
+                      pacer <- pub-load-pacer hdr
+                      if na-and (gt-u64 rate 0) (na-not (can-send-now pacer now-ns rate wire-len)) then
+                          let rel = next-send-time-ns pacer now-ns rate in
+                          tx-result-empty 1 rel
+                        else do
+                          let rel = if gt-u64 rate 0 then next-send-time-ns pacer now-ns rate else now-ns
+                          _sp <- if gt-u64 rate 0 then pub-store-pacer hdr (on-packet-sent pacer now-ns rate wire-len) else ()
+                          _at <- raw-store-u64 (wrapping-add-i64 hdr pub-off-tx-pos) (wrapping-add-u64 tx-pos (u32-to-u64 aligned))
+                          _cp <- if na-and (ne-i64 out-buf 0) (le-u32 wire-len out-cap) then copy-dma out-buf frame-addr wire-len else ()
+                          ftx <- raw-load-u64 (wrapping-add-i64 hdr pub-off-frames-tx)
+                          _ft <- raw-store-u64 (wrapping-add-i64 hdr pub-off-frames-tx) (wrapping-add-u64 ftx 1)
+                          _hb <- raw-store-u64 (wrapping-add-i64 hdr pub-off-hb-last-ns) now-ns
+                          TxResult wire-len ftype 0 0 rel tid toff frame-addr
+                else do
+                  -- 4. Periodic idle SETUP (before connection) or tail-loss heartbeat
+                  hb-last <- raw-load-u64 (wrapping-add-i64 hdr pub-off-hb-last-ns)
+                  hb-int <- raw-load-u64 (wrapping-add-i64 hdr pub-off-hb-interval-ns)
+                  cons-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-cons-pos)
+                  conn <- raw-load-u32 (wrapping-add-i64 hdr pub-off-connected)
+                  let due = na-and (gt-u64 hb-int 0) (ge-u64 (saturating-sub-u64 now-ns hb-last) hb-int)
+                  if na-not due then tx-result-empty 0 now-ns
+                    else if eq-u32 conn 0 then do
+                      _sp <- raw-store-u32 (wrapping-add-i64 hdr pub-off-setup-pending) 1
+                      pub-poll-tx pub out-buf out-cap now-ns
+                    else if gt-u64 pub-pos cons-pos then do
+                      sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id))
+                      stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id))
+                      atid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-active-term))
+                      toff <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+                      let hb-addr = wrapping-add-i64 hdr pub-off-hb-buf
+                      let hbh = DataHeader 0 version 0 frame-type-data toff sid stid atid 0 0
+                      _eh <- encode-data-header hb-addr hbh
+                      _cp <- if na-and (ne-i64 out-buf 0) (ge-u32 out-cap 32) then copy-dma out-buf hb-addr 32 else ()
+                      _hl <- raw-store-u64 (wrapping-add-i64 hdr pub-off-hb-last-ns) now-ns
+                      hbc <- raw-load-u64 (wrapping-add-i64 hdr pub-off-hb-tx)
+                      _hc <- raw-store-u64 (wrapping-add-i64 hdr pub-off-hb-tx) (wrapping-add-u64 hbc 1)
+                      TxResult 32 frame-type-data 0 0 now-ns atid toff hb-addr
+                    else tx-result-empty 0 now-ns
+
+-- | Internal burst-coalescing loop for `aeron-pub-poll-tx-burst`.
+#[no-alloc]
+#[diverges]
+pub-burst-loop: Publication -> I64 -> U32 -> U32 -> U64 -> U32 -> U32 -> U64 -> [MVar] TxBurstResult
+pub-burst-loop pub out-buf out-cap max-frames now-ns count used rel-ns =
+  if na-or (ge-u32 count max-frames) (ge-u32 used out-cap) then
+    TxBurstResult count used rel-ns 0 0 0 0
+  else do
+    let rem = wrapping-sub-u32 out-cap used
+    let dst = if ne-i64 out-buf 0 then wrapping-add-i64 out-buf (u32-to-i64 used) else 0
+    r <- pub-poll-tx pub dst rem now-ns
+    if gt-u32 r.tx-len 0 then
+        let next-rel = if eq-u32 count 0 then r.tx-release-ns else rel-ns in
+        pub-burst-loop pub out-buf out-cap max-frames now-ns (wrapping-add-u32 count 1) (wrapping-add-u32 used r.tx-len) next-rel
+      else
+        TxBurstResult count used (if eq-u32 count 0 then r.tx-release-ns else rel-ns) r.tx-paced 0 0 0
+
+-- | Coalesce up to `max-frames` paced outbound frames into `out-buf` (`out-cap`
+-- bytes) using `Net.Quic.Pacer` burst budgeting and `SO_TXTIME` release timestamps.
+#[no-alloc]
+pub-poll-tx-burst: Publication -> I64 -> U32 -> U32 -> U64 -> [MVar] TxBurstResult
+pub-poll-tx-burst pub out-buf out-cap max-frames now-ns =
+  if na-or (na-not (pub-is-valid pub)) (eq-u32 max-frames 0) then
+    TxBurstResult 0 0 now-ns 0 0 0 0
+  else
+    pub-burst-loop pub out-buf out-cap max-frames now-ns 0 0 now-ns
+
+-- | Process an incoming control datagram (`SM` flow-control window update or
+-- `NAK` retransmission request) at `buf-addr` (`buf-len` bytes).
+#[no-alloc]
+pub-on-control: Publication -> I64 -> U32 -> [MVar] U8
+pub-on-control pub buf-addr buf-len =
+  if na-not (pub-is-valid pub) then ctrl-error
+  else do
+    let hdr = pub.hdr-addr
+    sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id))
+    stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id))
+    init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-init-term))
+    ftype <- peek-frame-type buf-addr buf-len
+    if eq-u16 ftype frame-type-sm then
+        if ne-u32 (validate-sm buf-addr buf-len) status-ok then ctrl-error
+        else do
+          sm <- decode-sm buf-addr
+          if na-or (ne-i32 sm.sm-session-id sid) (ne-i32 sm.sm-stream-id stid) then ctrl-ignored
+            else if lt-i32 sm.sm-consumption-term-id init-t then ctrl-ignored
+            else if gt-u32 sm.sm-consumption-term-offset pub.term-length then ctrl-error
+            else do
+              let cpos = compute-position sm.sm-consumption-term-id sm.sm-consumption-term-offset pub.pos-bits init-t
+              let max-win = wrapping-shr-u32 pub.term-length 1
+              let eff-win = if gt-u32 sm.sm-receiver-window-length max-win then max-win else sm.sm-receiver-window-length
+              let cand-lim = wrapping-add-u64 cpos (u32-to-u64 eff-win)
+              old-lim <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-limit)
+              old-cons <- raw-load-u64 (wrapping-add-i64 hdr pub-off-cons-pos)
+              _uc <- if gt-u64 cpos old-cons then raw-store-u64 (wrapping-add-i64 hdr pub-off-cons-pos) cpos else ()
+              _ul <- if gt-u64 cand-lim old-lim then raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-limit) cand-lim else ()
+              _cn <- raw-store-u32 (wrapping-add-i64 hdr pub-off-connected) 1
+              smc <- raw-load-u64 (wrapping-add-i64 hdr pub-off-sms-rx)
+              _sc <- raw-store-u64 (wrapping-add-i64 hdr pub-off-sms-rx) (wrapping-add-u64 smc 1)
+              ctrl-sm
+      else if eq-u16 ftype frame-type-nak then
+        if ne-u32 (validate-nak buf-addr buf-len) status-ok then ctrl-error
+        else do
+          nak <- decode-nak buf-addr
+          if na-or (ne-i32 nak.nak-session-id sid) (ne-i32 nak.nak-stream-id stid) then ctrl-ignored
+            else if ge-u32 nak.nak-term-offset pub.term-length then ctrl-ignored
+            else do
+              let max-len = wrapping-sub-u32 pub.term-length nak.nak-term-offset
+              let req-len = if gt-u32 nak.nak-length max-len then max-len else nak.nak-length
+              nhead <- raw-load-u32 (wrapping-add-i64 hdr pub-off-nak-head)
+              ntail <- raw-load-u32 (wrapping-add-i64 hdr pub-off-nak-tail)
+              let qlen = wrapping-sub-u32 ntail nhead
+              nc <- raw-load-u64 (wrapping-add-i64 hdr pub-off-naks-rx)
+              _nc <- raw-store-u64 (wrapping-add-i64 hdr pub-off-naks-rx) (wrapping-add-u64 nc 1)
+              if ge-u32 qlen 256 then ctrl-nak
+                else do
+                  -- Deduplicate identical back-to-back NAK entries
+                  is-dup <- (if gt-u32 qlen 0 then do
+                      let prev = pub-nak-slot hdr (wrapping-sub-u32 ntail 1)
+                      pt <- wrapping-u32-to-i32 (raw-load-u32 prev)
+                      po <- raw-load-u32 (wrapping-add-i64 prev 4)
+                      pl <- raw-load-u32 (wrapping-add-i64 prev 8)
+                      na-and (eq-i32 pt nak.nak-term-id) (na-and (eq-u32 po nak.nak-term-offset) (eq-u32 pl req-len))
+                    else na-false)
+                  _enq <- (if is-dup then ()
+                    else do
+                      let slot = pub-nak-slot hdr ntail
+                      _0 <- raw-store-u32 slot (wrapping-i32-to-u32 nak.nak-term-id)
+                      _1 <- raw-store-u32 (wrapping-add-i64 slot 4) nak.nak-term-offset
+                      _2 <- raw-store-u32 (wrapping-add-i64 slot 8) req-len
+                      _3 <- raw-store-u32 (wrapping-add-i64 slot 12) 0
+                      raw-store-u32 (wrapping-add-i64 hdr pub-off-nak-tail) (wrapping-add-u32 ntail 1))
+                  ctrl-nak
+      else ctrl-ignored
+
+-- =========================================================================
+-- 5. Subscription DMA Header Offsets & Lifecycle
+-- =========================================================================
+
+-- | Byte offset of `session-id` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-session-id: I64
+sub-off-session-id = 0
+-- | Byte offset of `stream-id` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-stream-id: I64
+sub-off-stream-id = 4
+-- | Byte offset of `initial-term-id` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-init-term: I64
+sub-off-init-term = 8
+-- | Byte offset of `term-length` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-term-len: I64
+sub-off-term-len = 12
+-- | Byte offset of `pos-bits` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-pos-bits: I64
+sub-off-pos-bits = 16
+-- | Byte offset of `mtu` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-mtu: I64
+sub-off-mtu = 20
+-- | Byte offset of `receiver-window` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-recv-win: I64
+sub-off-recv-win = 24
+-- | Byte offset of `require-crc` flag in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-use-crc: I64
+sub-off-use-crc = 28
+-- | Byte offset of 64-bit `receiver-id` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-recv-id: I64
+sub-off-recv-id = 32
+-- | Byte offset of contiguous `rebuild-pos` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-rebuild-pos: I64
+sub-off-rebuild-pos = 40
+-- | Byte offset of `hwm-pos` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-hwm-pos: I64
+sub-off-hwm-pos = 48
+-- | Byte offset of `cons-pos` in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-cons-pos: I64
+sub-off-cons-pos = 56
+-- | Byte offset of last SM send timestamp in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-sm-last-ns: I64
+sub-off-sm-last-ns = 64
+-- | Byte offset of last SM consumption position in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-sm-last-cons: I64
+sub-off-sm-last-cons = 72
+-- | Byte offset of periodic SM interval in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-sm-interval-ns: I64
+sub-off-sm-interval-ns = 80
+-- | Byte offset of next allowed NAK send timestamp in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-nak-next-ns: I64
+sub-off-nak-next-ns = 88
+-- | Byte offset of initial NAK delay timer in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-nak-delay-ns: I64
+sub-off-nak-delay-ns = 96
+-- | Byte offset of NAK retry suppression timer in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-nak-retry-ns: I64
+sub-off-nak-retry-ns = 104
+-- | Byte offset of active gap term ID in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-gap-term: I64
+sub-off-gap-term = 112
+-- | Byte offset of active gap byte offset in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-gap-off: I64
+sub-off-gap-off = 116
+-- | Byte offset of active gap length in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-gap-len: I64
+sub-off-gap-len = 120
+-- | Byte offset of active gap flag in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-gap-active: I64
+sub-off-gap-active = 124
+-- | Byte offset of `connected` flag in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-connected: I64
+sub-off-connected = 128
+-- | Byte offset of immediate SM trigger flag in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-sm-force: I64
+sub-off-sm-force = 132
+-- | Byte offset of `closed` flag in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-closed: I64
+sub-off-closed = 136
+-- | Byte offset of deferred partition-zero index in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-pend-zero: I64
+sub-off-pend-zero = 140
+-- | Byte offset of active fragmentation reassembly flag in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-frag-active: I64
+sub-off-frag-active = 144
+-- | Byte offset of accumulated fragment byte length in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-frag-len: I64
+sub-off-frag-len = 148
+-- | Byte offset of receive term rotation counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-rotations: I64
+sub-off-rotations = 152
+-- | Byte offset of accepted frame counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-frames-rx: I64
+sub-off-frames-rx = 160
+-- | Byte offset of dropped duplicate counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-dups-dropped: I64
+sub-off-dups-dropped = 168
+-- | Byte offset of CRC rejection counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-bad-crc: I64
+sub-off-bad-crc = 176
+-- | Byte offset of emitted NAK counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-naks-sent: I64
+sub-off-naks-sent = 184
+-- | Byte offset of emitted SM counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-sms-sent: I64
+sub-off-sms-sent = 192
+-- | Byte offset of delivered message counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-msgs-deliv: I64
+sub-off-msgs-deliv = 200
+-- | Byte offset of delivered byte counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-bytes-deliv: I64
+sub-off-bytes-deliv = 208
+-- | Byte offset of detected loss gap counter in the subscription DMA header.
+#[inline(always)] #[no-alloc] sub-off-gaps-det: I64
+sub-off-gaps-det = 216
+-- | Byte offset of the 3-partition receive term buffer ring inside the subscription slab.
+#[inline(always)] #[no-alloc] sub-off-terms: I64
+sub-off-terms = 4096
+
+-- | Compute the base DMA address of receive term partition `part` (`0`, `1`, `2`).
+#[inline(always)]
+#[no-alloc]
+sub-part-addr: Subscription -> U32 -> I64
+sub-part-addr sub part =
+  wrapping-add-i64 sub.terms-addr (wrapping-mul-i64 (u32-to-i64 part) (u32-to-i64 sub.term-length))
+
+-- | Compute the base DMA address of the receive partition holding `term-id`.
+#[inline(always)]
+#[no-alloc]
+sub-term-addr: Subscription -> I32 -> [MVar] I64
+sub-term-addr sub term-id = do
+  init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 sub.hdr-addr sub-off-init-term))
+  sub-part-addr sub (partition-index term-id init-t)
+
+-- | Zero any deferred retired receive partition before reuse.
+#[inline(always)]
+#[no-alloc]
+sub-flush-pending-zero: Subscription -> [MVar] Unit
+sub-flush-pending-zero sub = do
+  let hdr = sub.hdr-addr
+  pz <- raw-load-u32 (wrapping-add-i64 hdr sub-off-pend-zero)
+  if lt-u32 pz 3 then do
+      _z <- zero-dma (sub-part-addr sub pz) sub.term-length
+      raw-store-u32 (wrapping-add-i64 hdr sub-off-pend-zero) 255
+    else ()
+
+-- | Allocate and initialize a 3-partition DMA-backed `AeronSubscription`.
+sub-new: I32 -> I32 -> I32 -> U32 -> U32 -> I64 -> U8 -> U64 -> [IO, MVar] Subscription
+sub-new session-id stream-id initial-term-id term-length recv-window receiver-id require-crc now-ns =
+  let valid-tl = na-and (is-power-of-two-u32 term-length) (ge-u32 term-length 4096) in
+  if na-not valid-tl then Subscription 0 0 0 0 0 0
+  else do
+    -- 4 KiB header + 3 term partitions + 1 fragmentation reassembly buffer
+    let slab-bytes = wrapping-add-u64 4096 (wrapping-mul-u64 (u32-to-u64 term-length) 4)
+    raw <- engine-dma-alloc slab-bytes 4096
+    if eq-u64 raw 0 then Subscription 0 0 0 0 0 0
+      else do
+        let hdr = wrapping-u64-to-i64 raw
+        let terms = wrapping-add-i64 hdr sub-off-terms
+        let frag = wrapping-add-i64 terms (wrapping-mul-i64 (u32-to-i64 term-length) 3)
+        let pos-bits = position-bits-to-shift term-length
+        let half-term = wrapping-shr-u32 term-length 1
+        let win = if eq-u32 recv-window 0 then half-term else if gt-u32 recv-window half-term then half-term else recv-window
+        _0 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-session-id) (wrapping-i32-to-u32 session-id)
+        _1 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-stream-id) (wrapping-i32-to-u32 stream-id)
+        _2 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-init-term) (wrapping-i32-to-u32 initial-term-id)
+        _3 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-term-len) term-length
+        _4 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-pos-bits) pos-bits
+        _5 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-mtu) 1408
+        _6 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-recv-win) win
+        _7 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-use-crc) (u8-to-u32 require-crc)
+        _8 <- raw-store-i64 (wrapping-add-i64 hdr sub-off-recv-id) receiver-id
+        _9 <- raw-store-u64 (wrapping-add-i64 hdr sub-off-sm-last-ns) now-ns
+        _a <- raw-store-u64 (wrapping-add-i64 hdr sub-off-sm-interval-ns) 5000000
+        _b <- raw-store-u64 (wrapping-add-i64 hdr sub-off-nak-delay-ns) 200000
+        _c <- raw-store-u64 (wrapping-add-i64 hdr sub-off-nak-retry-ns) 5000000
+        _d <- raw-store-u32 (wrapping-add-i64 hdr sub-off-pend-zero) 255
+        Subscription hdr terms frag slab-bytes term-length pos-bits
+
+-- | Return `True` iff `sub` refers to a valid allocated subscription slab.
+#[inline(always)]
+#[no-alloc]
+sub-is-valid: Subscription -> Bool
+sub-is-valid sub = na-and (ne-i64 sub.hdr-addr 0) (gt-u32 sub.term-length 0)
+
+-- | Unmap the DMA slab owned by `sub`. Idempotent.
+sub-destroy: Subscription -> [IO, MVar] Unit
+sub-destroy sub =
+  let hdr = sub.hdr-addr in
+  if eq-i64 hdr 0 then ()
+  else do
+    closed <- raw-load-u32 (wrapping-add-i64 hdr sub-off-closed)
+    if ne-u32 closed 0 then ()
+      else do
+        _c <- raw-store-u32 (wrapping-add-i64 hdr sub-off-closed) 1
+        _f <- engine-dma-free (wrapping-i64-to-u64 hdr) sub.slab-bytes
+        ()
+
+-- | Configure NAK initial delay and retry suppression timer in nanoseconds.
+#[inline(always)]
+#[no-alloc]
+sub-set-nak-timers: Subscription -> U64 -> U64 -> [MVar] Unit
+sub-set-nak-timers sub delay-ns retry-ns =
+  if sub-is-valid sub then do
+    _0 <- raw-store-u64 (wrapping-add-i64 sub.hdr-addr sub-off-nak-delay-ns) delay-ns
+    raw-store-u64 (wrapping-add-i64 sub.hdr-addr sub-off-nak-retry-ns) retry-ns
+  else ()
+
+-- | Configure periodic `SM` flow-control keepalive interval in nanoseconds.
+#[inline(always)]
+#[no-alloc]
+sub-set-sm-interval: Subscription -> U64 -> [MVar] Unit
+sub-set-sm-interval sub interval-ns =
+  if sub-is-valid sub then raw-store-u64 (wrapping-add-i64 sub.hdr-addr sub-off-sm-interval-ns) interval-ns
+  else ()
+
+-- | Configure advertised receiver window length (clamped to `term-length / 2`).
+#[inline(always)]
+#[no-alloc]
+sub-set-window: Subscription -> U32 -> [MVar] Unit
+sub-set-window sub win =
+  if sub-is-valid sub then do
+    let max-w = wrapping-shr-u32 sub.term-length 1
+    let eff = if gt-u32 win max-w then max-w else win
+    _w <- raw-store-u32 (wrapping-add-i64 sub.hdr-addr sub-off-recv-win) eff
+    raw-store-u32 (wrapping-add-i64 sub.hdr-addr sub-off-sm-force) 1
+  else ()
+
+-- | Contiguous reassembled stream position (`rebuild-position`).
+#[inline(always)] #[no-alloc]
+sub-rebuild-position: Subscription -> [MVar] U64
+sub-rebuild-position sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-rebuild-pos) else 0
+
+-- | Highest water mark stream position received (`hwm-position`).
+#[inline(always)] #[no-alloc]
+sub-hwm-position: Subscription -> [MVar] U64
+sub-hwm-position sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-hwm-pos) else 0
+
+-- | Application consumer position (`cons-position <= rebuild-position`).
+#[inline(always)] #[no-alloc]
+sub-cons-position: Subscription -> [MVar] U64
+sub-cons-position sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-cons-pos) else 0
+
+-- | Return `True` once the subscription has received `SETUP` or valid `DATA`.
+#[inline(always)] #[no-alloc]
+sub-connected: Subscription -> [MVar] Bool
+sub-connected sub = if sub-is-valid sub then ne-u32 (raw-load-u32 (wrapping-add-i64 sub.hdr-addr sub-off-connected)) 0 else na-false
+
+-- | Return `True` iff a loss gap is currently active (`rebuild-pos < hwm-pos`).
+#[inline(always)] #[no-alloc]
+sub-has-gap: Subscription -> [MVar] Bool
+sub-has-gap sub = if sub-is-valid sub then ne-u32 (raw-load-u32 (wrapping-add-i64 sub.hdr-addr sub-off-gap-active)) 0 else na-false
+
+-- | Total receive term rotations completed.
+#[inline(always)] #[no-alloc]
+sub-term-rotations: Subscription -> [MVar] U32
+sub-term-rotations sub = if sub-is-valid sub then raw-load-u32 (wrapping-add-i64 sub.hdr-addr sub-off-rotations) else 0
+
+-- | Total valid `DATA`/`PAD` frames accepted.
+#[inline(always)] #[no-alloc]
+sub-frames-rx: Subscription -> [MVar] U64
+sub-frames-rx sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-frames-rx) else 0
+
+-- | Total duplicate frames dropped.
+#[inline(always)] #[no-alloc]
+sub-dups-dropped: Subscription -> [MVar] U64
+sub-dups-dropped sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-dups-dropped) else 0
+
+-- | Total frames rejected due to Castagnoli CRC32C tamper.
+#[inline(always)] #[no-alloc]
+sub-bad-crc: Subscription -> [MVar] U64
+sub-bad-crc sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-bad-crc) else 0
+
+-- | Total `NAK` frames emitted.
+#[inline(always)] #[no-alloc]
+sub-naks-sent: Subscription -> [MVar] U64
+sub-naks-sent sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-naks-sent) else 0
+
+-- | Total `SM` flow-control frames emitted.
+#[inline(always)] #[no-alloc]
+sub-sms-sent: Subscription -> [MVar] U64
+sub-sms-sent sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-sms-sent) else 0
+
+-- | Total complete messages delivered strictly in order via `aeron-sub-poll`.
+#[inline(always)] #[no-alloc]
+sub-msgs-delivered: Subscription -> [MVar] U64
+sub-msgs-delivered sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-msgs-deliv) else 0
+
+-- | Total payload bytes delivered via `aeron-sub-poll`.
+#[inline(always)] #[no-alloc]
+sub-bytes-delivered: Subscription -> [MVar] U64
+sub-bytes-delivered sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-bytes-deliv) else 0
+
+-- | Total distinct loss gaps detected.
+#[inline(always)] #[no-alloc]
+sub-gaps-detected: Subscription -> [MVar] U64
+sub-gaps-detected sub = if sub-is-valid sub then raw-load-u64 (wrapping-add-i64 sub.hdr-addr sub-off-gaps-det) else 0
+
+-- =========================================================================
+-- 6. Subscription Hot Path: Ingest, Gap Scan / NAK, SM, In-Order Poll
+-- =========================================================================
+
+-- | Scan contiguous received frames forward from `cur-pos` up to `hwm-pos`,
+-- advancing `rebuild-pos`.
+#[no-alloc]
+#[diverges]
+sub-advance-rebuild: Subscription -> U64 -> U64 -> I32 -> [MVar] U64
+sub-advance-rebuild sub cur-pos hwm-pos init-t =
+  if ge-u64 cur-pos hwm-pos then cur-pos
+  else do
+    let tid = term-id-from-position cur-pos sub.pos-bits init-t
+    let toff = term-offset-from-position cur-pos sub.term-length
+    slot <- wrapping-add-i64 (sub-term-addr sub tid) (u32-to-i64 toff)
+    flen <- wrapping-u32-to-i32 (raw-load-u32 slot)
+    if le-i32 flen 0 then cur-pos
+      else
+        let aligned = align32 (wrapping-i32-to-u32 flen) in
+        sub-advance-rebuild sub (wrapping-add-u64 cur-pos (u32-to-u64 aligned)) hwm-pos init-t
+
+-- | Scan forward in 32-byte steps inside `term-base` from `cur-off` up to
+-- `limit-off` to measure the exact contiguous missing gap length.
+#[no-alloc]
+#[diverges]
+sub-scan-gap-len: I64 -> U32 -> U32 -> U32 -> [MVar] U32
+sub-scan-gap-len term-base start-off cur-off limit-off =
+  if ge-u32 cur-off limit-off then wrapping-sub-u32 limit-off start-off
+  else do
+    flen <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 term-base (u32-to-i64 cur-off)))
+    if gt-i32 flen 0 then wrapping-sub-u32 cur-off start-off
+      else sub-scan-gap-len term-base start-off (wrapping-add-u32 cur-off 32) limit-off
+
+-- | Refresh the subscription's gap descriptor (`gap-term`, `gap-off`, `gap-len`)
+-- and arm/preserve the NAK suppression timer whenever `rebuild-pos < hwm-pos`.
+#[no-alloc]
+sub-refresh-gap: Subscription -> U64 -> [MVar] Unit
+sub-refresh-gap sub now-ns = do
+  let hdr = sub.hdr-addr
+  reb <- raw-load-u64 (wrapping-add-i64 hdr sub-off-rebuild-pos)
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr sub-off-hwm-pos)
+  if ge-u64 reb hwm then
+      raw-store-u32 (wrapping-add-i64 hdr sub-off-gap-active) 0
+    else do
+      init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-init-term))
+      let g-tid = term-id-from-position reb sub.pos-bits init-t
+      let g-off = term-offset-from-position reb sub.term-length
+      let h-tid = term-id-from-position hwm sub.pos-bits init-t
+      let h-off = term-offset-from-position hwm sub.term-length
+      let limit-off = if eq-i32 h-tid g-tid then h-off else sub.term-length
+      tbase <- sub-term-addr sub g-tid
+      raw-glen <- sub-scan-gap-len tbase g-off g-off limit-off
+      let glen = if eq-u32 raw-glen 0 then 32 else raw-glen
+      old-act <- raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-active)
+      old-tid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-term))
+      old-off <- raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-off)
+      let is-new-gap = na-or (eq-u32 old-act 0) (na-or (ne-i32 old-tid g-tid) (ne-u32 old-off g-off))
+      _0 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-gap-term) (wrapping-i32-to-u32 g-tid)
+      _1 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-gap-off) g-off
+      _2 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-gap-len) glen
+      _3 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-gap-active) 1
+      if is-new-gap then do
+          delay <- raw-load-u64 (wrapping-add-i64 hdr sub-off-nak-delay-ns)
+          _t <- raw-store-u64 (wrapping-add-i64 hdr sub-off-nak-next-ns) (saturating-add-u64 now-ns delay)
+          gd <- raw-load-u64 (wrapping-add-i64 hdr sub-off-gaps-det)
+          raw-store-u64 (wrapping-add-i64 hdr sub-off-gaps-det) (wrapping-add-u64 gd 1)
+        else ()
+
+-- | Process an incoming UDP datagram (`SETUP`, `DATA`, `PAD`, or heartbeat)
+-- at `buf-addr` (`buf-len` bytes) at monotonic timestamp `now-ns`.
+#[no-alloc]
+sub-on-datagram: Subscription -> I64 -> U32 -> U64 -> [MVar] U8
+sub-on-datagram sub buf-addr buf-len now-ns =
+  if na-not (sub-is-valid sub) then rx-error
+  else
+    let hdr = sub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-closed)) 0 then rx-error
+    else do
+      sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-session-id))
+      stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-stream-id))
+      init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-init-term))
+      ftype <- peek-frame-type buf-addr buf-len
+      if eq-u16 ftype frame-type-setup then
+          if ne-u32 (validate-setup buf-addr buf-len) status-ok then rx-error
+          else do
+            sh <- decode-setup buf-addr
+            if na-or (ne-i32 sh.setup-session-id sid) (ne-i32 sh.setup-stream-id stid) then rx-ignored
+              else if ne-u32 sh.setup-term-length sub.term-length then rx-error
+              else do
+                _m <- raw-store-u32 (wrapping-add-i64 hdr sub-off-mtu) sh.setup-mtu
+                _c <- raw-store-u32 (wrapping-add-i64 hdr sub-off-connected) 1
+                _f <- raw-store-u32 (wrapping-add-i64 hdr sub-off-sm-force) 1
+                rx-setup
+        else if na-or (eq-u16 ftype frame-type-data) (eq-u16 ftype frame-type-pad) then do
+          req-crc <- ne-u32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-use-crc)) 0
+          vst <- validate-data-frame buf-addr buf-len req-crc
+          if eq-u32 vst status-bad-crc then do
+              bc <- raw-load-u64 (wrapping-add-i64 hdr sub-off-bad-crc)
+              _bc <- raw-store-u64 (wrapping-add-i64 hdr sub-off-bad-crc) (wrapping-add-u64 bc 1)
+              rx-bad-crc
+            else if ne-u32 vst status-ok then rx-error
+            else do
+              dh <- decode-data-header buf-addr
+              if na-or (ne-i32 dh.data-session-id sid) (ne-i32 dh.data-stream-id stid) then rx-ignored
+                else if lt-i32 dh.data-term-id init-t then rx-duplicate
+                else do
+                  was-conn <- raw-load-u32 (wrapping-add-i64 hdr sub-off-connected)
+                  _cn <- (if eq-u32 was-conn 0 then do
+                      _0 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-connected) 1
+                      raw-store-u32 (wrapping-add-i64 hdr sub-off-sm-force) 1
+                    else ())
+                  -- Heartbeat (`DATA` with `frame-length == 0`) advances HWM to trigger tail-loss NAKs
+                  if eq-i32 dh.data-frame-length 0 then
+                      if gt-u32 dh.data-term-offset sub.term-length then rx-error
+                      else do
+                        let hb-pos = compute-position dh.data-term-id dh.data-term-offset sub.pos-bits init-t
+                        hwm <- raw-load-u64 (wrapping-add-i64 hdr sub-off-hwm-pos)
+                        cpos <- raw-load-u64 (wrapping-add-i64 hdr sub-off-cons-pos)
+                        let max-pos = wrapping-add-u64 cpos (u32-to-u64 sub.term-length)
+                        _uh <- if na-and (gt-u64 hb-pos hwm) (le-u64 hb-pos max-pos) then raw-store-u64 (wrapping-add-i64 hdr sub-off-hwm-pos) hb-pos else ()
+                        _rg <- sub-refresh-gap sub now-ns
+                        rx-heartbeat
+                    else
+                      let flen-u = wrapping-i32-to-u32 dh.data-frame-length in
+                      let aligned = align32 flen-u in
+                      if na-or (ge-u32 dh.data-term-offset sub.term-length) (gt-u32 (wrapping-add-u32 dh.data-term-offset aligned) sub.term-length) then
+                        rx-error
+                      else do
+                        let start-pos = compute-position dh.data-term-id dh.data-term-offset sub.pos-bits init-t
+                        let end-pos = wrapping-add-u64 start-pos (u32-to-u64 aligned)
+                        reb <- raw-load-u64 (wrapping-add-i64 hdr sub-off-rebuild-pos)
+                        cpos <- raw-load-u64 (wrapping-add-i64 hdr sub-off-cons-pos)
+                        if na-or (le-u64 end-pos reb) (lt-u64 start-pos reb) then do
+                            dd <- raw-load-u64 (wrapping-add-i64 hdr sub-off-dups-dropped)
+                            _dd <- raw-store-u64 (wrapping-add-i64 hdr sub-off-dups-dropped) (wrapping-add-u64 dd 1)
+                            rx-duplicate
+                          else if gt-u64 end-pos (wrapping-add-u64 cpos (u32-to-u64 sub.term-length)) then
+                            rx-out-of-window
+                          else do
+                            _fz <- sub-flush-pending-zero sub
+                            slot <- wrapping-add-i64 (sub-term-addr sub dh.data-term-id) (u32-to-i64 dh.data-term-offset)
+                            if ne-u32 (raw-load-u32 slot) 0 then do
+                                dd <- raw-load-u64 (wrapping-add-i64 hdr sub-off-dups-dropped)
+                                _dd <- raw-store-u64 (wrapping-add-i64 hdr sub-off-dups-dropped) (wrapping-add-u64 dd 1)
+                                rx-duplicate
+                              else do
+                                -- Copy frame into the receive term partition
+                                let wire-len = if eq-u16 ftype frame-type-pad then data-header-len else flen-u
+                                _cp <- copy-dma slot buf-addr wire-len
+                                let tail-pad = if eq-u16 ftype frame-type-pad then 0 else wrapping-sub-u32 aligned wire-len
+                                _zp <- if gt-u32 tail-pad 0 then zero-dma (wrapping-add-i64 slot (u32-to-i64 wire-len)) tail-pad else ()
+                                frx <- raw-load-u64 (wrapping-add-i64 hdr sub-off-frames-rx)
+                                _fr <- raw-store-u64 (wrapping-add-i64 hdr sub-off-frames-rx) (wrapping-add-u64 frx 1)
+                                old-hwm <- raw-load-u64 (wrapping-add-i64 hdr sub-off-hwm-pos)
+                                let new-hwm = if gt-u64 end-pos old-hwm then end-pos else old-hwm
+                                _uh <- raw-store-u64 (wrapping-add-i64 hdr sub-off-hwm-pos) new-hwm
+                                new-reb <- sub-advance-rebuild sub reb new-hwm init-t
+                                _ur <- raw-store-u64 (wrapping-add-i64 hdr sub-off-rebuild-pos) new-reb
+                                _rg <- sub-refresh-gap sub now-ns
+                                rx-ok
+        else rx-ignored
+
+-- | Poll the next outbound control frame (`NAK` for active gap after delay /
+-- suppression timer, or `SM` flow-control window update) into `out-buf`
+-- (`out-cap` bytes) at timestamp `now-ns`.
+#[no-alloc]
+sub-poll-control: Subscription -> I64 -> U32 -> U64 -> [MVar] CtrlResult
+sub-poll-control sub out-buf out-cap now-ns =
+  if na-not (sub-is-valid sub) then CtrlResult 0 frame-type-invalid 0 0 0 0 0
+  else
+    let hdr = sub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-closed)) 0 then
+      CtrlResult 0 frame-type-invalid 0 0 0 0 0
+    else do
+      sid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-session-id))
+      stid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-stream-id))
+      init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-init-term))
+      -- 1. Emit targeted NAK if a gap is active and delay/suppression timer expired
+      gap-act <- raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-active)
+      nak-due-ns <- raw-load-u64 (wrapping-add-i64 hdr sub-off-nak-next-ns)
+      if na-and (ne-u32 gap-act 0) (na-and (ge-u64 now-ns nak-due-ns) (ge-u32 out-cap nak-header-len)) then do
+          _rf <- sub-refresh-gap sub now-ns
+          still-act <- raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-active)
+          if eq-u32 still-act 0 then CtrlResult 0 frame-type-invalid 0 0 0 0 0
+            else do
+              g-tid <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-term))
+              g-off <- raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-off)
+              g-len <- raw-load-u32 (wrapping-add-i64 hdr sub-off-gap-len)
+              let nh = nak-header-make sid stid g-tid g-off g-len
+              _enc <- if ne-i64 out-buf 0 then encode-nak out-buf out-cap nh else nak-header-len
+              retry <- raw-load-u64 (wrapping-add-i64 hdr sub-off-nak-retry-ns)
+              _nt <- raw-store-u64 (wrapping-add-i64 hdr sub-off-nak-next-ns) (saturating-add-u64 now-ns retry)
+              ns <- raw-load-u64 (wrapping-add-i64 hdr sub-off-naks-sent)
+              _ns <- raw-store-u64 (wrapping-add-i64 hdr sub-off-naks-sent) (wrapping-add-u64 ns 1)
+              CtrlResult nak-header-len frame-type-nak 0 g-tid g-off g-len 0
+        else do
+          -- 2. Emit SM flow-control status message on window advance or keepalive interval
+          conn <- raw-load-u32 (wrapping-add-i64 hdr sub-off-connected)
+          if na-or (eq-u32 conn 0) (lt-u32 out-cap sm-header-len) then
+              CtrlResult 0 frame-type-invalid 0 0 0 0 0
+            else do
+              cpos <- raw-load-u64 (wrapping-add-i64 hdr sub-off-cons-pos)
+              last-cpos <- raw-load-u64 (wrapping-add-i64 hdr sub-off-sm-last-cons)
+              last-ns <- raw-load-u64 (wrapping-add-i64 hdr sub-off-sm-last-ns)
+              sm-int <- raw-load-u64 (wrapping-add-i64 hdr sub-off-sm-interval-ns)
+              win <- raw-load-u32 (wrapping-add-i64 hdr sub-off-recv-win)
+              force <- raw-load-u32 (wrapping-add-i64 hdr sub-off-sm-force)
+              let quarter-win = wrapping-shr-u32 win 2
+              let win-thresh = if eq-u32 quarter-win 0 then 32 else quarter-win
+              let moved-enough = ge-u64 (saturating-sub-u64 cpos last-cpos) (u32-to-u64 win-thresh)
+              let timer-due = na-and (gt-u64 sm-int 0) (ge-u64 (saturating-sub-u64 now-ns last-ns) sm-int)
+              if na-or (ne-u32 force 0) (na-or moved-enough timer-due) then do
+                  let c-tid = term-id-from-position cpos sub.pos-bits init-t
+                  let c-off = term-offset-from-position cpos sub.term-length
+                  rid <- raw-load-i64 (wrapping-add-i64 hdr sub-off-recv-id)
+                  let smh = sm-header-make sid stid c-tid c-off win rid
+                  _enc <- if ne-i64 out-buf 0 then encode-sm out-buf out-cap smh else sm-header-len
+                  _0 <- raw-store-u64 (wrapping-add-i64 hdr sub-off-sm-last-ns) now-ns
+                  _1 <- raw-store-u64 (wrapping-add-i64 hdr sub-off-sm-last-cons) cpos
+                  _2 <- raw-store-u32 (wrapping-add-i64 hdr sub-off-sm-force) 0
+                  sc <- raw-load-u64 (wrapping-add-i64 hdr sub-off-sms-sent)
+                  _3 <- raw-store-u64 (wrapping-add-i64 hdr sub-off-sms-sent) (wrapping-add-u64 sc 1)
+                  CtrlResult sm-header-len frame-type-sm 0 c-tid c-off win 0
+                else
+                  CtrlResult 0 frame-type-invalid 0 0 0 0 0
+
+-- | Advance `cons-pos` across one consumed frame; when crossing a term
+-- boundary, schedule the finished receive partition for zeroing.
+#[no-alloc]
+sub-advance-cons: Subscription -> U64 -> I32 -> I32 -> Bool -> [MVar] Unit
+sub-advance-cons sub next-cpos old-tid init-t zero-now = do
+  let hdr = sub.hdr-addr
+  _uc <- raw-store-u64 (wrapping-add-i64 hdr sub-off-cons-pos) next-cpos
+  let new-tid = term-id-from-position next-cpos sub.pos-bits init-t
+  if ne-i32 new-tid old-tid then do
+      let old-part = partition-index old-tid init-t
+      rots <- raw-load-u32 (wrapping-add-i64 hdr sub-off-rotations)
+      _rt <- raw-store-u32 (wrapping-add-i64 hdr sub-off-rotations) (wrapping-add-u32 rots 1)
+      if zero-now then zero-dma (sub-part-addr sub old-part) sub.term-length
+        else raw-store-u32 (wrapping-add-i64 hdr sub-off-pend-zero) old-part
+    else ()
+
+-- | Internal in-order message delivery loop over `[cons-pos .. rebuild-pos)`.
+#[no-alloc]
+#[diverges]
+sub-poll-loop: Subscription -> I64 -> U32 -> I32 -> [MVar] PollResult
+sub-poll-loop sub out-buf out-cap init-t = do
+  let hdr = sub.hdr-addr
+  cpos <- raw-load-u64 (wrapping-add-i64 hdr sub-off-cons-pos)
+  reb <- raw-load-u64 (wrapping-add-i64 hdr sub-off-rebuild-pos)
+  if ge-u64 cpos reb then PollResult 0 0 0 0 0 0 cpos 0
+    else do
+      let c-tid = term-id-from-position cpos sub.pos-bits init-t
+      let c-off = term-offset-from-position cpos sub.term-length
+      slot <- wrapping-add-i64 (sub-term-addr sub c-tid) (u32-to-i64 c-off)
+      dh <- decode-data-header slot
+      if le-i32 dh.data-frame-length 0 then PollResult 0 0 0 0 0 0 cpos 0
+        else
+          let flen-u = wrapping-i32-to-u32 dh.data-frame-length in
+          let aligned = align32 flen-u in
+          let next-cpos = wrapping-add-u64 cpos (u32-to-u64 aligned) in
+          if eq-u16 dh.data-frame-type frame-type-pad then do
+            _adv <- sub-advance-cons sub next-cpos c-tid init-t na-true
+            sub-poll-loop sub out-buf out-cap init-t
+          else
+            let plen = saturating-sub-u32 flen-u data-header-len in
+            let payload-ptr = wrapping-add-i64 slot 32 in
+            let is-begin = ne-u8 (bit-and-u8 dh.data-flags flag-begin) 0 in
+            let is-end = ne-u8 (bit-and-u8 dh.data-flags flag-end) 0 in
+            if na-and is-begin is-end then do
+              -- Fast unfragmented message delivery
+              let copy-n = if lt-u32 plen out-cap then plen else out-cap
+              _cp <- if na-and (ne-i64 out-buf 0) (gt-u32 copy-n 0) then copy-dma out-buf payload-ptr copy-n else ()
+              _adv <- sub-advance-cons sub next-cpos c-tid init-t (ne-i64 out-buf 0)
+              md <- raw-load-u64 (wrapping-add-i64 hdr sub-off-msgs-deliv)
+              _m <- raw-store-u64 (wrapping-add-i64 hdr sub-off-msgs-deliv) (wrapping-add-u64 md 1)
+              bd <- raw-load-u64 (wrapping-add-i64 hdr sub-off-bytes-deliv)
+              _b <- raw-store-u64 (wrapping-add-i64 hdr sub-off-bytes-deliv) (wrapping-add-u64 bd (u32-to-u64 plen))
+              PollResult plen 1 dh.data-flags 0 c-tid c-off next-cpos payload-ptr
+            else if is-begin then do
+              -- First fragment of a multi-frame message
+              let copy-n = if le-u32 plen sub.term-length then plen else sub.term-length
+              _cp <- if gt-u32 copy-n 0 then copy-dma sub.frag-addr payload-ptr copy-n else ()
+              _fa <- raw-store-u32 (wrapping-add-i64 hdr sub-off-frag-active) 1
+              _fl <- raw-store-u32 (wrapping-add-i64 hdr sub-off-frag-len) copy-n
+              _adv <- sub-advance-cons sub next-cpos c-tid init-t na-true
+              sub-poll-loop sub out-buf out-cap init-t
+            else do
+              cur-fl <- raw-load-u32 (wrapping-add-i64 hdr sub-off-frag-len)
+              let room = saturating-sub-u32 sub.term-length cur-fl
+              let copy-n = if le-u32 plen room then plen else room
+              _cp <- if gt-u32 copy-n 0 then copy-dma (wrapping-add-i64 sub.frag-addr (u32-to-i64 cur-fl)) payload-ptr copy-n else ()
+              let new-fl = wrapping-add-u32 cur-fl copy-n
+              _fl <- raw-store-u32 (wrapping-add-i64 hdr sub-off-frag-len) new-fl
+              _adv <- sub-advance-cons sub next-cpos c-tid init-t na-true
+              if is-end then do
+                  let out-n = if lt-u32 new-fl out-cap then new-fl else out-cap
+                  _oc <- if na-and (ne-i64 out-buf 0) (gt-u32 out-n 0) then copy-dma out-buf sub.frag-addr out-n else ()
+                  _fa <- raw-store-u32 (wrapping-add-i64 hdr sub-off-frag-active) 0
+                  _fz <- raw-store-u32 (wrapping-add-i64 hdr sub-off-frag-len) 0
+                  md <- raw-load-u64 (wrapping-add-i64 hdr sub-off-msgs-deliv)
+                  _m <- raw-store-u64 (wrapping-add-i64 hdr sub-off-msgs-deliv) (wrapping-add-u64 md 1)
+                  bd <- raw-load-u64 (wrapping-add-i64 hdr sub-off-bytes-deliv)
+                  _b <- raw-store-u64 (wrapping-add-i64 hdr sub-off-bytes-deliv) (wrapping-add-u64 bd (u32-to-u64 new-fl))
+                  PollResult new-fl 1 dh.data-flags 0 c-tid c-off next-cpos sub.frag-addr
+                else
+                  sub-poll-loop sub out-buf out-cap init-t
+
+-- | Poll the next strictly ordered, completely reassembled application message
+-- from `sub` into `out-buf` (`out-cap` bytes). Returns `poll-ok == 1` when a
+-- complete message was delivered, or `poll-ok == 0` when no contiguous message
+-- is available yet.
+#[no-alloc]
+sub-poll: Subscription -> I64 -> U32 -> [MVar] PollResult
+sub-poll sub out-buf out-cap =
+  if na-not (sub-is-valid sub) then PollResult 0 0 0 0 0 0 0 0
+  else
+    let hdr = sub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-closed)) 0 then
+      PollResult 0 0 0 0 0 0 0 0
+    else do
+      _fz <- sub-flush-pending-zero sub
+      init-t <- wrapping-u32-to-i32 (raw-load-u32 (wrapping-add-i64 hdr sub-off-init-term))
+      sub-poll-loop sub out-buf out-cap init-t
+
+-- =========================================================================
+-- 7. Lock-Free Local-Host Disruptor IPC Bridge (`Engine.Ring.Disruptor`)
+-- =========================================================================
+
+-- | Allocate a local-host Disruptor IPC consumer cursor handle (`AeronIpcSub`).
+ipc-sub-new: [IO, MVar] IpcSub
+ipc-sub-new = do
+  raw <- engine-dma-alloc 4096 4096
+  if eq-u64 raw 0 then IpcSub 0 0
+    else do
+      let hdr = wrapping-u64-to-i64 raw
+      _0 <- raw-store-i64 hdr 0
+      IpcSub hdr 4096
+
+-- | Release the DMA cursor page owned by `ipc-sub`.
+ipc-sub-destroy: IpcSub -> [IO, MVar] Unit
+ipc-sub-destroy ipc-sub =
+  if eq-i64 ipc-sub.ipc-hdr-addr 0 then ()
+  else do
+    _f <- engine-dma-free (wrapping-i64-to-u64 ipc-sub.ipc-hdr-addr) ipc-sub.ipc-slab-bytes
+    ()
+
+-- | Publish a single-frame message (`<= mtu - 32`) directly into `pub`'s
+-- 3-partition DMA term buffer and notify a co-located consumer lock-free over
+-- `Engine.Ring.Disruptor` with zero UDP overhead.
+ipc-publish: Publication -> Disruptor -> I64 -> U32 -> [MVar] I64
+ipc-publish pub ring src-addr payload-len =
+  if na-not (pub-is-valid pub) then offer-closed
+  else
+    let hdr = pub.hdr-addr in
+    if ne-u32 (raw-load-u32 (wrapping-add-i64 hdr pub-off-closed)) 0 then offer-closed
+    else do
+      mtu <- raw-load-u32 (wrapping-add-i64 hdr pub-off-mtu)
+      let max-pl = wrapping-sub-u32 mtu data-header-len
+      if gt-u32 payload-len max-pl then offer-bad-length
+        else do
+          -- Pre-check term flow-control limit before claiming a Disruptor slot
+          -- so we never leave an unpublished sequence or orphaned term claim.
+          let wire-len = wrapping-add-u32 data-header-len payload-len
+          let aligned = align32 wire-len
+          tail-off <- raw-load-u32 (wrapping-add-i64 hdr pub-off-tail-off)
+          let rem = wrapping-sub-u32 pub.term-length tail-off
+          let need-pad = if gt-u32 aligned rem then rem else 0
+          let total-need = wrapping-add-u64 (u32-to-u64 need-pad) (u32-to-u64 aligned)
+          cur-pos <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-pos)
+          limit <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-limit)
+          if gt-u64 (wrapping-add-u64 cur-pos total-need) limit then offer-back-pressured
+            else do
+              seq <- try-claim-seq ring
+              if lt-i64 seq 0 then offer-back-pressured
+                else do
+                  claim <- pub-try-claim pub payload-len
+                  _cp <- if gt-u32 payload-len 0 then copy-dma claim.claim-payload-addr src-addr payload-len else ()
+                  _cm <- pub-commit pub claim
+                  let slot = slot-addr ring seq
+                  sid <- raw-load-u32 (wrapping-add-i64 hdr pub-off-session-id)
+                  stid <- raw-load-u32 (wrapping-add-i64 hdr pub-off-stream-id)
+                  -- Pack 64-byte MsgEnvelope directly in the Disruptor slot (zero heap alloc):
+                  --   +0  kind = DATA (0x01), +8 seq = new-pos, +16 w0 = term-id, +24 w1 = term-off,
+                  --   +32 w2 = payload-len, +40 w3 = frame-addr, +48 w4 = session-id, +56 w5 = stream-id
+                  _0 <- raw-store-u32 slot (u16-to-u32 frame-type-data)
+                  _1 <- raw-store-u32 (wrapping-add-i64 slot 4) 0
+                  _2 <- raw-store-u64 (wrapping-add-i64 slot 8) (wrapping-i64-to-u64 claim.claim-status)
+                  _3 <- raw-store-u64 (wrapping-add-i64 slot 16) (u32-to-u64 (wrapping-i32-to-u32 claim.claim-term-id))
+                  _4 <- raw-store-u64 (wrapping-add-i64 slot 24) (u32-to-u64 claim.claim-term-offset)
+                  _5 <- raw-store-u64 (wrapping-add-i64 slot 32) (u32-to-u64 payload-len)
+                  _6 <- raw-store-u64 (wrapping-add-i64 slot 40) (wrapping-i64-to-u64 claim.claim-frame-addr)
+                  _7 <- raw-store-u64 (wrapping-add-i64 slot 48) (u32-to-u64 sid)
+                  _8 <- raw-store-u64 (wrapping-add-i64 slot 56) (u32-to-u64 stid)
+                  _p <- publish-seq ring seq
+                  claim.claim-status
+
+-- | Poll the next zero-copy message published through `aeron-ipc-publish`
+-- over `Engine.Ring.Disruptor`, verifying CRC32C when enabled and advancing
+-- the publication's flow-control window directly in shared memory.
+ipc-poll: Publication -> Disruptor -> IpcSub -> I64 -> U32 -> [MVar] PollResult
+ipc-poll pub ring ipc-sub out-buf out-cap =
+  if eq-i64 ipc-sub.ipc-hdr-addr 0 then PollResult 0 0 0 0 0 0 0 0
+  else do
+    next-seq <- raw-load-i64 ipc-sub.ipc-hdr-addr
+    if not (is-available ring next-seq) then PollResult 0 0 0 0 0 0 0 0
+      else do
+        let slot = slot-addr ring next-seq
+        new-pos <- raw-load-u64 (wrapping-add-i64 slot 8)
+        tid <- wrapping-u32-to-i32 (wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 slot 16)))
+        toff <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 slot 24))
+        plen <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 slot 32))
+        frame-addr <- wrapping-u64-to-i64 (raw-load-u64 (wrapping-add-i64 slot 40))
+        let wire-len = wrapping-add-u32 data-header-len plen
+        crc-ok <- data-verify-crc frame-addr wire-len
+        let payload-ptr = wrapping-add-i64 frame-addr 32
+        let copy-n = if lt-u32 plen out-cap then plen else out-cap
+        _cp <- if crc-ok && ne-i64 out-buf 0 && gt-u32 copy-n 0 then copy-dma out-buf payload-ptr copy-n else ()
+        dh <- decode-data-header frame-addr
+        _cc <- commit-consumer ring next-seq
+        _ns <- raw-store-i64 ipc-sub.ipc-hdr-addr (wrapping-add-i64 next-seq 1)
+        -- Advance shared publication flow-control window directly
+        _fc <- (if pub-is-valid pub then do
+            let hdr = pub.hdr-addr
+            win <- raw-load-u32 (wrapping-add-i64 hdr pub-off-def-win)
+            let cand-lim = wrapping-add-u64 new-pos (u32-to-u64 win)
+            old-lim <- raw-load-u64 (wrapping-add-i64 hdr pub-off-pub-limit)
+            _0 <- raw-store-u64 (wrapping-add-i64 hdr pub-off-cons-pos) new-pos
+            _1 <- raw-store-u32 (wrapping-add-i64 hdr pub-off-connected) 1
+            if gt-u64 cand-lim old-lim then raw-store-u64 (wrapping-add-i64 hdr pub-off-pub-limit) cand-lim else ()
+          else ())
+        if crc-ok then PollResult plen 1 dh.data-flags 0 tid toff new-pos payload-ptr
+          else PollResult 0 0 0 0 tid toff new-pos 0

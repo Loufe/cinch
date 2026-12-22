@@ -1,0 +1,267 @@
+-- | Encoded-word decoding with explicit, inspectable charset reader capabilities.
+-- Callbacks preserve arbitrary caller error values and may return converted
+-- bytes with EOF or failure simultaneously. Header conversion failure discards
+-- the returned header output. Borrowed readers and writers are never closed.
+import effect/stream (ByteReader, ByteWriter, StreamError, read, reader-from-bytes, write-all)
+import text/mime
+import data/bool
+import data/bytes
+import data/bytes/utf8 (first-invalid)
+import data/list hiding (concat)
+import data/machine (max-bound-u64, u32-to-nat, wrapping-add-u64, wrapping-i64-to-u64, wrapping-shr-u64, wrapping-u64-to-u32)
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string (String, empty, concat, to-bytes, from-bytes)
+
+export CharsetStatus, CharsetMore, CharsetEnd, CharsetFailure
+export CharsetReader, charset-reader, charset-reader-read
+export charset-reader-with-copy, charset-reader-copy
+export charset-reader-from-bytes, charset-reader-from-stream
+export WordDecoder, word-decoder, default-word-decoder
+export word-decoder-charset-reader, word-decoder-with-charset-reader
+export DecodeFailure, WordSyntaxFailure, CharsetCallbackFailure, CharsetReadFailure, CharsetInvalidCount, OutputWriteFailure
+export word-decode, header-decode, word-decode-text, header-decode-text
+export word-write, header-write
+
+-- | Status delivered alongside one converted byte prefix.
+data CharsetStatus e
+  -- | The source can produce more bytes; an empty prefix does not imply EOF.
+  | CharsetMore: CharsetStatus e
+  -- | Genuine EOF follows this prefix, including a positive final prefix.
+  | CharsetEnd: CharsetStatus e
+  -- | An arbitrary caller failure follows this same prefix.
+  | CharsetFailure: e -> CharsetStatus e
+
+-- | Explicit converted-reader continuation with arbitrary caller error values.
+data CharsetReader e
+  -- | Private read capability returning a prefix, simultaneous status and advanced handle.
+  | CharsetStep: (Nat -> [IO] ((Bytes, CharsetStatus e), CharsetReader e)) -> CharsetReader e
+  -- | Private optional whole-reader copy capability, preserving optimized reader behavior explicitly.
+  | CharsetCopy: CharsetReader e -> ( [IO] Result e Bytes) -> CharsetReader e
+
+-- | Wrap a caller reader capability. Positive reads must not exceed the request;
+-- prefixes may accompany EOF/failure, and zero reads remain inert.
+charset-reader: forall e. (Nat -> [IO] ((Bytes, CharsetStatus e), CharsetReader e)) -> CharsetReader e
+charset-reader step = CharsetStep step
+
+-- | Read one converted prefix; always continue with the returned handle.
+charset-reader-read: forall e. CharsetReader e -> Nat -> [IO] ((Bytes, CharsetStatus e), CharsetReader e)
+charset-reader-read reader count = if count == 0 then ((new 0, CharsetMore), reader)
+  else case reader of
+    CharsetStep step -> step count
+    CharsetCopy source copy -> charset-reader-read source count
+
+-- | Attach an optional complete-copy capability, used once before pull reads.
+-- This models readers that expose a direct complete-copy operation in addition to Read.
+charset-reader-with-copy: forall e. ( [IO] Result e Bytes) -> CharsetReader e -> CharsetReader e
+charset-reader-with-copy copy reader = CharsetCopy reader copy
+
+-- | Observe the optional complete-copy capability without advancing the reader.
+charset-reader-copy: forall e. CharsetReader e -> Option ( [IO] Result e Bytes)
+charset-reader-copy reader = case reader of CharsetStep step -> None; CharsetCopy source copy -> Some copy
+
+-- | Snapshot a checked byte span into fresh independently mutable storage.
+part: Bytes -> Nat -> Nat -> Bytes
+part input at count = if at + count <= len input then
+  let out = new count in let copied = copy-range out input 0 at count in out
+  else new 0
+
+-- | Own a complete input snap-bytes before invoking external conversion callbacks.
+snap-bytes: Bytes -> Bytes
+snap-bytes input = part input 0 (len input)
+
+-- | Construct a reader over privately copied bytes; positive reads deliver
+-- data with More and a later empty read delivers End.
+charset-reader-from-bytes: forall e. Bytes -> CharsetReader e
+charset-reader-from-bytes input = converted-bytes (snap-bytes input) 0
+
+-- | Advance one private byte reader while preserving original snapshots.
+#[diverges]
+converted-bytes: forall e. Bytes -> Nat -> CharsetReader e
+converted-bytes input at = CharsetStep (\request ->
+  if at < len input then
+    let remaining = len input - at in
+    let count = if request < remaining then request else remaining in
+    ((part input at count, CharsetMore), converted-bytes input (at + count))
+  else ((new 0, CharsetEnd), converted-bytes input at))
+
+-- | Convert a Nat to U64, clamping above max-bound-u64.
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case checked-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None ->
+    let trimmed = saturating-sub n 9223372036854775808 in
+    case checked-to-i64 trimmed of
+      Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
+      None -> max-bound-u64
+
+-- | Convert U64 to Nat exactly.
+u64-to-nat-exact: U64 -> Nat
+u64-to-nat-exact w = case checked-u64-to-i64 w of
+  Some i -> if 0 <= i then from-i64 i else 0
+  None ->
+    let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
+    let lo = u32-to-nat (wrapping-u64-to-u32 w) in
+    add (mul hi 4294967296) lo
+
+-- | Bridge ordinary streams by explicitly mapping their error vocabulary into
+-- the caller's error type. Empty positive stream reads mean EOF.
+#[diverges]
+charset-reader-from-stream: forall e. (StreamError -> e) -> ByteReader -> CharsetReader e
+charset-reader-from-stream inject source = CharsetStep (\request -> case read source (nat-to-u64-clamped request) of
+  (Err error, next) -> ((new 0, CharsetFailure (inject error)), charset-reader-from-stream inject next)
+  (Ok bytes, next) -> ((bytes, if len bytes == 0 then CharsetEnd else CharsetMore), charset-reader-from-stream inject next))
+
+-- | Decoder configuration retaining the exact optional callback capability.
+data WordDecoder e
+  -- | Private readable and replaceable callback; no process-global conversion state.
+  | WordDecoder: Option (String -> ByteReader -> [IO] Result e (CharsetReader e)) -> WordDecoder e
+
+-- | Construct a decoder with an explicit optional charset reader callback.
+word-decoder: forall e. Option (String -> ByteReader -> [IO] Result e (CharsetReader e)) -> WordDecoder e
+word-decoder reader = WordDecoder reader
+
+-- | Select only the built-in UTF-8, Latin-1 and US-ASCII conversions.
+default-word-decoder: Unit -> WordDecoder Unit
+default-word-decoder unit = WordDecoder None
+
+-- | Observe the exact optional callback, preserving its arbitrary caller error type.
+word-decoder-charset-reader: forall e. WordDecoder e -> Option (String -> ByteReader -> [IO] Result e (CharsetReader e))
+word-decoder-charset-reader decoder = case decoder of WordDecoder reader -> reader
+
+-- | Replace or clear a callback explicitly; the decoder has no hidden mutable fields.
+word-decoder-with-charset-reader: forall old fresh. Option (String -> ByteReader -> [IO] Result fresh (CharsetReader fresh)) -> WordDecoder old -> WordDecoder fresh
+word-decoder-with-charset-reader reader decoder = WordDecoder reader
+
+-- | Decoding distinguishes syntax, callback creation and converted-reader failures.
+data DecodeFailure e
+  -- | A precise transfer-body, unsupported-charset or checked text failure.
+  | WordSyntaxFailure: Error -> DecodeFailure e
+  -- | The caller's original error value from creating a converted reader.
+  | CharsetCallbackFailure: e -> DecodeFailure e
+  -- | The caller's original converted-reader error, including one after positive bytes.
+  | CharsetReadFailure: e -> DecodeFailure e
+  -- | A callback reader violated its requested-count contract; no out-of-bounds copy occurs.
+  | CharsetInvalidCount: Nat -> Nat -> DecodeFailure e
+  -- | The original stream error after every confirmed output byte was retained by the advanced sink.
+  | OutputWriteFailure: StreamError -> DecodeFailure e
+
+-- | Total the lengths of complete independent output pieces.
+pieces-size: List Bytes -> Nat -> Nat
+pieces-size pieces count = case pieces of Nil -> count; Cons bytes rest -> pieces-size rest (count + len bytes)
+
+-- | Copy aggregate spans only after their destination bounds are established.
+copy-pieces: Bytes -> Nat -> List Bytes -> Unit
+copy-pieces out at pieces = case pieces of
+  Nil -> ()
+  Cons bytes rest -> if at + len bytes <= len out then
+    let copied = copy-range out bytes at 0 (len bytes) in
+    copy-pieces out (at + len bytes) rest
+    else ()
+
+-- | Flatten reversed independent spans once, rather than repeatedly copying an accumulated prefix.
+finish-pieces: List Bytes -> Bytes
+finish-pieces reversed = let pieces = reverse reversed in
+  let out = new (pieces-size pieces 0) in let copied = copy-pieces out 0 pieces in out
+
+-- | Drain a converted reader with the conventional 32768-byte request size.
+-- Prefixes accompanying failure are consumed but no decoded output is returned on error.
+#[diverges]
+drain-converted: forall e. CharsetReader e -> List Bytes -> [IO] Result (DecodeFailure e) Bytes
+drain-converted reader pieces = case charset-reader-read reader 32768 of
+  (pair, next) -> case pair of
+    (bytes, status) ->
+      if len bytes <= 32768 then
+        case status of
+          CharsetFailure error -> Err (CharsetReadFailure error)
+          CharsetEnd -> Ok (finish-pieces (Cons (snap-bytes bytes) pieces))
+          CharsetMore -> drain-converted next (Cons (snap-bytes bytes) pieces)
+      else Err (CharsetInvalidCount 32768 (len bytes))
+
+-- | Use a complete-copy capability once when supplied; otherwise preserve
+-- every ordered pull-read observation. Caller-owned output is always copied.
+collect-converted: forall e. CharsetReader e -> [IO] Result (DecodeFailure e) Bytes
+collect-converted reader = case charset-reader-copy reader of
+  None -> drain-converted reader Nil
+  Some copy -> case copy of
+    Err error -> Err (CharsetReadFailure error)
+    Ok bytes -> Ok (snap-bytes bytes)
+
+-- | Convert one transfer-decoded token. Built-ins bypass callbacks; custom
+-- callbacks receive a lowercase label and an independent input byte reader.
+convert-token: forall e. WordDecoder e -> WordToken -> [IO] Result (DecodeFailure e) Bytes
+convert-token decoder token =
+  let charset = word-token-charset token in
+  let content = word-token-content token in
+  case convert-known-charset charset content of
+    Some bytes -> Ok bytes
+    None -> case word-decoder-charset-reader decoder of
+      None -> Err (WordSyntaxFailure (UnhandledCharset (quote-bytes charset)))
+      Some reader -> case reader (charset-name charset) (reader-from-bytes content) of
+        Err error -> Err (CharsetCallbackFailure error)
+        Ok converted -> collect-converted converted
+
+-- | Decode one complete encoded word to fresh arbitrary bytes, preserving typed
+-- caller errors. Any failure discards the returned decoded output completely.
+word-decode: forall e. WordDecoder e -> Bytes -> [IO] Result (DecodeFailure e) Bytes
+word-decode decoder input = case word-token (snap-bytes input) of
+  Err error -> Err (WordSyntaxFailure error)
+  Ok token -> convert-token decoder token
+
+-- | Recognize only linear header whitespace for deletion between successful words.
+linear-space: Bytes -> Nat -> Bool
+linear-space input at = if at < len input then
+  let byte = get input at in
+  (byte == 32 || byte == 9 || byte == 13 || byte == 10) && linear-space input (at + 1)
+  else True
+
+-- | Decode header candidates in order. Structurally incomplete syntax stops
+-- scanning; malformed transfer bodies remain literal and reset adjacency.
+#[diverges]
+header-pieces: forall e. WordDecoder e -> Bytes -> Nat -> Bool -> List Bytes -> [IO] Result (DecodeFailure e) Bytes
+header-pieces decoder input at between pieces = case header-step input at of
+  HeaderEnd suffix -> Ok (finish-pieces (Cons suffix pieces))
+  HeaderWord prefix spelling next result -> case result of
+    Err error -> header-pieces decoder input next False (Cons spelling (Cons prefix pieces))
+    Ok token -> case convert-token decoder token of
+      Err error -> Err error
+      Ok bytes -> let before = if between && linear-space prefix 0 then pieces else Cons prefix pieces in
+        header-pieces decoder input next True (Cons bytes before)
+
+-- | Decode all header words from one retained input snap-bytes. Linear whitespace
+-- between successful words is removed. Callback/read failure discards all output.
+header-decode: forall e. WordDecoder e -> Bytes -> [IO] Result (DecodeFailure e) Bytes
+header-decode decoder input = header-pieces decoder (snap-bytes input) 0 False Nil
+
+-- | Validate a complete decoded byte result before exposing an immutable String.
+decoded-text: forall e. Result (DecodeFailure e) Bytes -> Result (DecodeFailure e) String
+decoded-text result = case result of
+  Err error -> Err error
+  Ok bytes -> case from-bytes bytes of
+    Some text -> Ok text
+    None -> case first-invalid bytes of Some at -> Err (WordSyntaxFailure (InvalidUtf8 at)); None -> Err (WordSyntaxFailure (InvalidUtf8 0))
+
+-- | Checked String convenience; raw UTF-8-labelled payloads are never silently repaired.
+word-decode-text: forall e. WordDecoder e -> String -> [IO] Result (DecodeFailure e) String
+word-decode-text decoder input = decoded-text (word-decode decoder (to-bytes input))
+
+-- | Checked header String convenience preserving callback and converted-reader errors.
+header-decode-text: forall e. WordDecoder e -> String -> [IO] Result (DecodeFailure e) String
+header-decode-text decoder input = decoded-text (header-decode decoder (to-bytes input))
+
+-- | Encode complete bytes, drain short writes through the shared stream helper,
+-- and return the exact advanced borrowed sink on either outcome.
+word-write: WordEncoder -> Bytes -> Bytes -> ByteWriter -> [IO] (Result StreamError Nat, ByteWriter)
+word-write encoder charset input sink = case write-all sink (word-encode-bytes encoder charset input) of
+  (Ok count, next) -> (Ok (u64-to-nat-exact count), next)
+  (Err error, next) -> (Err error, next)
+
+-- | Decode the complete header before touching the borrowed sink; callback
+-- failure leaves it untouched. Successful output uses ordinary exact stream progress.
+header-write: forall e. WordDecoder e -> Bytes -> ByteWriter -> [IO] (Result (DecodeFailure e) Nat, ByteWriter)
+header-write decoder input sink = case header-decode decoder input of
+  Err error -> (Err error, sink)
+  Ok bytes -> case write-all sink bytes of
+    (Ok count, next) -> (Ok (u64-to-nat-exact count), next)
+    (Err error, next) -> (Err (OutputWriteFailure error), next)

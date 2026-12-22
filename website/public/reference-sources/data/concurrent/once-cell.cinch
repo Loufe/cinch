@@ -1,0 +1,74 @@
+-- | Data.Concurrent.OnceCell: a thread-safe, write-once cell with single-compute
+-- deduplication across concurrent tasks.
+--
+-- State transitions (`Empty -> Computing -> Ready`) are governed by
+-- `Data.Concurrent.OnceCell.Kernel` (proved via `by bv_decide`). When multiple
+-- tasks race on `once-cell-get-or-init`, exactly one wins the atomic CAS from
+-- `once-empty` to `once-computing`, evaluates the initializer, and publishes
+-- the value into the backing `MVar` (waking every parked waiter via `park.rs`).
+
+import effect/concurrent/mvar as mvar
+import data/bool
+import data/option
+import data/concurrent/once-cell/kernel
+import effect/concurrent/atomic (AtomicU64, MemoryOrder, Acquire, Release, AcqRel, u64-new, u64-load, u64-store, u64-cas)
+import effect/concurrent/mvar (MVar, new-empty, put, read, try-read)
+
+export OnceCell
+export new, new-full
+export is-initialized, get, set, get-or-init
+
+-- | A shared write-once cell. Constructors are private; sharing across tasks
+-- requires `a` to be `Share`.
+data OnceCell a
+  | MkOnceCell: AtomicU64 -> MVar a -> OnceCell a
+
+-- | Allocate an empty `OnceCell`.
+new: forall a. [MVar] OnceCell a
+new = do
+  st <- u64-new once-empty
+  slot <- new-empty
+  MkOnceCell st slot
+
+-- | Allocate an already-initialized `OnceCell` holding `value`.
+new-full: forall a. a -> [MVar] OnceCell a
+new-full value = do
+  st <- u64-new once-ready
+  slot <- mvar/new value
+  MkOnceCell st slot
+
+-- | Non-blocking check whether the cell has finished initializing.
+is-initialized: forall a. OnceCell a -> [MVar] Bool
+is-initialized (MkOnceCell st slot) =
+  once-is-ready (u64-load st Acquire)
+
+-- | Non-blocking read: returns `Some value` if initialized, else `None`.
+get: forall a. OnceCell a -> [MVar] Option a
+get (MkOnceCell st slot) =
+  if once-is-ready (u64-load st Acquire) then try-read slot
+  else None
+
+-- | Attempt to initialize the cell with `value`. Returns `True` if this call
+-- won initialization, or `False` if another task already claimed or filled it.
+set: forall a. OnceCell a -> a -> [MVar] Bool
+set (MkOnceCell st slot) value = do
+  claimed <- u64-cas st once-empty once-computing AcqRel Acquire
+  if claimed then
+    case put slot value of
+      _ -> case u64-store st once-ready Release of
+        _ -> True
+    else False
+
+-- | Return the initialized value, computing `init ()` at most once across all
+-- concurrent callers. Racing callers park via `MVar` until initialization
+-- completes and receive the same shared value.
+get-or-init: forall a. (Nonempty a) => OnceCell a -> ( [MVar] a) -> [MVar] a
+get-or-init (MkOnceCell st slot) init = do
+  cur <- u64-load st Acquire
+  if once-is-ready cur then read slot
+    else if u64-cas st once-empty once-computing AcqRel Acquire then do
+      value <- init
+      put slot value
+      u64-store st once-ready Release
+      value
+    else read slot

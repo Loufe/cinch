@@ -1,0 +1,171 @@
+-- | Unicode 17.0.0 classification, simple casing, fold cycles and immutable named range tables.
+-- Character APIs accept only Unicode scalars. Numeric table membership includes
+-- all Unicode code points, including surrogates; UTF-8 validity is a separate
+-- operation. Case/fold numeric helpers retain invalid values, and checked custom
+-- tables report malformed bounds, strides, ordering and metadata explicitly.
+-- Built-in classification never materializes or copies the complete tables.
+import data/unicode/kernel as kernel
+import data/unicode/names as names
+import data/string as string
+import data/unicode/kernel (
+  version-major, version-minor, version-patch, max-codepoint, max-ascii, max-latin1, replacement,
+  upper-lower, UnicodeCase, Upper, Lower, Title, case-count, case-index, to-code, to-lower, to-upper,
+  to-title, to-lower-code, to-upper-code, to-title-code, simple-fold, simple-fold-code, equal-fold,
+  equal-fold-code, is-scalar-code, is-control, is-control-code, is-digit, is-digit-code, is-letter,
+  is-letter-code, is-lower, is-lower-code, is-upper, is-upper-code, is-title, is-title-code, is-mark,
+  is-mark-code, is-number, is-number-code, is-punct, is-punct-code, is-symbol, is-symbol-code,
+  is-graphic, is-graphic-code, is-print, is-print-code, is-space, is-space-code, special-affects-ascii,
+  CaseRange, MkUnicodeCaseRange, case-range-low, case-range-high, case-range-upper, case-range-lower,
+  case-range-title, CaseError, CaseInvalidBounds, CaseInvalidOrder, CaseInvalidMapping,
+  CaseInvalidAlternating, CaseTooManyRules, case-error-index, SpecialCase, turkish-case, azeri-case,
+  special-case, special-to, special-case-count, special-case-range-at, case-range-at, case-range-count,
+  special-to-upper, special-to-upper-code, special-to-lower, special-to-lower-code, special-to-title,
+  special-to-title-code)
+import data/unicode/range
+import data/unicode/names (
+  category, category-count, category-name, category-names, script, script-count, script-name,
+  script-names, property, property-count, property-name, property-names, fold-category,
+  fold-category-count, fold-category-name, fold-category-names, fold-script, fold-script-count,
+  fold-script-name, fold-script-names, table-count, table-name, table-names, category-canonical,
+  category-alias-count, category-alias-at, category-of-code, script-of-code)
+import data/char
+import data/list
+import data/machine
+import data/option hiding (map)
+import data/string hiding (sb-is-empty, length, concat)
+
+export version-major, version-minor, version-patch, max-codepoint, max-ascii, max-latin1
+export replacement, upper-lower, UnicodeCase, Upper, Lower, Title
+export case-count, case-index, kernel/to, to-code, to-lower, to-upper
+export to-title, to-lower-code, to-upper-code, to-title-code, simple-fold, simple-fold-code
+export equal-fold, equal-fold-code, is-scalar-code, is-control, is-control-code, is-digit
+export is-digit-code, is-letter, is-letter-code, is-lower, is-lower-code, is-upper
+export is-upper-code, is-title, is-title-code, is-mark, is-mark-code, is-number
+export is-number-code, is-punct, is-punct-code, is-symbol, is-symbol-code, is-graphic
+export is-graphic-code, is-print, is-print-code, is-space, is-space-code
+export special-affects-ascii
+export CaseRange, MkUnicodeCaseRange, case-range-low, case-range-high, case-range-upper, case-range-lower
+export case-range-title, CaseError, CaseInvalidBounds, CaseInvalidOrder, CaseInvalidMapping, CaseInvalidAlternating
+export CaseTooManyRules, case-error-index, SpecialCase, turkish-case, azeri-case, special-case
+export special-to, special-case-count, special-case-range-at, case-range-at, case-range-count, special-to-upper
+export special-to-upper-code, special-to-lower, special-to-lower-code, special-to-title, special-to-title-code
+export UnicodeRange16, MkUnicodeRange16, range16-low, range16-high, range16-stride
+export UnicodeRange32, MkUnicodeRange32, range32-low, range32-high, range32-stride
+export Table, range-table, table-with-offset, table-clone
+export range16-count, range32-count, latin-offset, range16-at, range32-at
+export range-contains, range-contains-code, unicode-in, in-code, is-one-of, is-one-of-code
+export Error, RangeInvalidBounds, RangeZeroStride, RangeInvalidOrder, RangeInvalidLatinOffset, RangeTooManyRecords
+export error-index, error-is-wide
+export category, category-count, category-name, category-names
+export script, script-count, script-name, script-names
+export property, property-count, property-name, property-names
+export fold-category, fold-category-count, fold-category-name, fold-category-names
+export fold-script, fold-script-count, fold-script-name, fold-script-names
+export names/table, table-count, table-name, table-names
+export category-canonical, category-alias-count, category-alias-at
+export category-of-code, script-of-code
+export version, max-rune, category-resolve
+export case-ranges, special-case-ranges, graphic-ranges, print-ranges
+export range16-ranges, range32-ranges, category-aliases
+export case-error-message, range-error-message
+
+-- | Exact edition of every built-in classification, script, property and simple mapping.
+version: String
+version = "17.0.0"
+
+-- | The greatest valid Unicode scalar value, including its noncharacter status.
+max-rune: Char
+max-rune = '\u{10FFFF}'
+
+-- | Resolve a canonical category name first, then an exact standard category alias.
+category-resolve: String -> Option Table
+category-resolve name = case category name of
+  Some table -> Some table
+  None -> case category-canonical name of None -> None; Some canonical -> category canonical
+
+-- | Collect standard case observations in source order with bounded traversal stack.
+case-ranges-from: U64 -> List CaseRange -> List CaseRange
+case-ranges-from count out = if gt-u64 count 0 then
+  let index = wrapping-sub-u64 count 1 in case case-range-at index of
+    None -> out
+    Some rule -> case-ranges-from index (Cons rule out)
+  else out
+
+-- | Observe every exact immutable standard case range without exposing backing storage.
+case-ranges: Unit -> List CaseRange
+case-ranges unit = case-ranges-from case-range-count Nil
+
+-- | Collect an immutable override set's observations in original order.
+special-ranges-from: SpecialCase -> U64 -> List CaseRange -> List CaseRange
+special-ranges-from special count out = if gt-u64 count 0 then
+  let index = wrapping-sub-u64 count 1 in case special-case-range-at special index of
+    None -> out
+    Some rule -> special-ranges-from special index (Cons rule out)
+  else out
+
+-- | Observe every immutable override rule without exposing its private byte storage.
+special-case-ranges: SpecialCase -> List CaseRange
+special-case-ranges special = special-ranges-from special (special-case-count special) Nil
+
+-- | Collect one table's 16-bit observations using its indexed copied view.
+small-ranges-from: Table -> U64 -> List UnicodeRange16 -> List UnicodeRange16
+small-ranges-from table count out = if gt-u64 count 0 then
+  let index = wrapping-sub-u64 count 1 in case range16-at table index of
+    None -> out
+    Some span -> small-ranges-from table index (Cons span out)
+  else out
+
+-- | Observe every exact 16-bit range record in its original order.
+range16-ranges: Table -> List UnicodeRange16
+range16-ranges table = small-ranges-from table (range16-count table) Nil
+
+-- | Collect one table's supplementary-plane observations with bounded traversal stack.
+wide-ranges-from: Table -> U64 -> List UnicodeRange32 -> List UnicodeRange32
+wide-ranges-from table count out = if gt-u64 count 0 then
+  let index = wrapping-sub-u64 count 1 in case range32-at table index of
+    None -> out
+    Some span -> wide-ranges-from table index (Cons span out)
+  else out
+
+-- | Observe every exact supplementary-plane range record in its original order.
+range32-ranges: Table -> List UnicodeRange32
+range32-ranges table = wide-ranges-from table (range32-count table) Nil
+
+-- | Resolve a small fixed category union, retaining original table order.
+category-tables: List String -> List Table
+category-tables names = case names of
+  Nil -> Nil
+  Cons name rest -> case category name of None -> category-tables rest; Some table -> Cons table (category-tables rest)
+
+-- | Immutable category tables defining graphic characters: letters, marks, numbers, punctuation, symbols and space separators.
+graphic-ranges: List Table
+graphic-ranges = category-tables ["L", "M", "N", "P", "S", "Zs"]
+
+-- | Immutable category tables used by print classification; the separate ASCII-space rule remains observable.
+print-ranges: List Table
+print-ranges = category-tables ["L", "M", "N", "P", "S"]
+
+-- | Collect all exact category aliases in sorted key order without a constant constructor chain.
+aliases-from: U64 -> List (String, String) -> List (String, String)
+aliases-from count out = if gt-u64 count 0 then
+  let index = wrapping-sub-u64 count 1 in case category-alias-at index of
+    None -> out
+    Some pair -> aliases-from index (Cons pair out)
+  else out
+
+-- | Observe the complete immutable category-alias map as sorted key/value pairs.
+category-aliases: Unit -> List (String, String)
+category-aliases unit = aliases-from category-alias-count Nil
+
+-- | Format a precise checked custom-case construction failure with its rule index.
+case-error-message: CaseError -> String
+case-error-message error =
+  let reason = case error of CaseInvalidBounds index -> "invalid scalar source bounds"; CaseInvalidOrder index -> "overlapping or unordered case ranges"; CaseInvalidMapping index -> "case delta leaves scalar domain"; CaseInvalidAlternating index -> "invalid alternating case mapping"; CaseTooManyRules index -> "too many case rules" in
+  string/concat reason (string/concat " at rule " (from-u64 (case-error-index error)))
+
+-- | Format a precise checked custom-range construction failure without reading invalid backing storage.
+range-error-message: Error -> String
+range-error-message error = case error of
+  RangeInvalidLatinOffset supplied -> "invalid Latin-1 prefix count"
+  other -> let reason = case other of RangeInvalidBounds wide index -> "invalid Unicode range bounds"; RangeZeroStride wide index -> "zero Unicode range stride"; RangeInvalidOrder wide index -> "overlapping or unordered Unicode ranges"; RangeTooManyRecords wide index -> "too many Unicode range records"; RangeInvalidLatinOffset supplied -> "invalid Latin-1 prefix count" in
+    string/concat reason (string/concat " at interval " (from-u64 (error-index other)))

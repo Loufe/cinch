@@ -1,0 +1,104 @@
+-- | Explicit absent-map adapters without hidden null handles.
+-- Empty and absent inputs compare equally and yield no entries. Cloning
+-- preserves absence; assigning an actual binding to an absent destination
+-- returns MapMissingDestination instead of allocating it implicitly.
+import data/mutable/map as map
+import data/mutable/var as var
+import data/core
+import data/hash (Hash)
+import relation/eq (Eq)
+import data/mutable/map (
+  KeyPolicy, Error, IdentityViolation, MissingDestination, collect, collect-with, delete-if, equal-by)
+import data/mutable/var (Var, read, write)
+
+export map-all, map-keys, map-values, map-source
+export map-insert, map-copy, map-clone
+export map-collect, map-collect-with, map-delete-if
+export map-equal, map-equal-by
+
+-- | A private absent-destination session distinguishing empty input from a refused binding.
+data MissingStatus
+  -- | No binding has been supplied during this source invocation.
+  | MissingReady: MissingStatus
+  -- | A binding was attempted and the yield callback requested immediate stop.
+  | MissingAttempted: MissingStatus
+  -- | The source returned and a retained yield callback must remain inert.
+  | MissingClosed: MissingStatus
+
+-- | Visit no entries for an absent input, or apply ordinary live pair traversal.
+map-all: forall r k v ef. Option (map/Map r k v) -> (k -> v -> [..ef] Bool) -> [Mut r, ..ef] Bool
+map-all input action = case input of None -> True; Some map -> map/all map action
+
+-- | Visit current keys, with an absent input exhausting without any callback.
+map-keys: forall r k v ef. Option (map/Map r k v) -> (k -> [..ef] Bool) -> [Mut r, ..ef] Bool
+map-keys input action = case input of None -> True; Some map -> map/keys map action
+
+-- | Visit current values, preserving duplicates and treating absence as empty.
+map-values: forall r k v ef. Option (map/Map r k v) -> (v -> [..ef] Bool) -> [Mut r, ..ef] Bool
+map-values input action = case input of None -> True; Some map -> map/values map action
+
+-- | Supply live pairs to a stop-obeying consumer; absence supplies none.
+map-source: forall r k v ef. Option (map/Map r k v) -> (k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit
+map-source input yield = do
+  _ <- map-all input yield
+  ()
+
+-- | Record that an absent destination received a binding, then refuse further yields.
+missing-yield: forall r k v ef. Var r MissingStatus -> k -> v -> [Mut r, ..ef] Bool
+missing-yield status key value = case read status of
+  MissingAttempted -> False
+  MissingClosed -> False
+  MissingReady -> do
+    write status MissingAttempted
+    False
+
+-- | Consume an empty source successfully for an absent destination; refuse its first actual binding.
+map-insert: forall r k v ef. Option (map/Map r k v) -> ((k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit) -> [Mut r, ..ef] Result Error Unit
+map-insert destination source = case destination of
+  Some map -> map/insert map source
+  None -> do
+    status <- var/new MissingReady
+    source (missing-yield status)
+    final <- read status
+    write status MissingClosed
+    case final of MissingReady -> Ok (); MissingAttempted -> Err MissingDestination; MissingClosed -> Err IdentityViolation
+
+-- | Copy into the supplied destination; absence is unchanged for an empty source.
+map-copy: forall r s k v. Option (map/Map r k v) -> Option (map/Map s k v) -> [Mut r, Mut s] Result Error Unit
+map-copy destination source = case source of
+  None -> Ok ()
+  Some map -> case destination of
+    Some destination-map -> map/copy destination-map map
+    None -> if map/is-empty map then Ok () else Err MissingDestination
+
+-- | Preserve absence, or shallowly clone into independent present container cells.
+map-clone: forall r k v. Option (map/Map r k v) -> [Mut r] Result Error (Option (map/Map r k v))
+map-clone source = case source of
+  None -> Ok None
+  Some map -> case map/clone map of Err error -> Err error; Ok copy -> Ok (Some copy)
+
+-- | Collect with an explicit policy, returning a present map even for an empty source.
+map-collect-with: forall r k v ef. KeyPolicy k -> ((k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit) -> [Mut r, ..ef] Result Error (Option (map/Map r k v))
+map-collect-with policy source = case collect-with policy source of
+  Err error -> Err error
+  Ok map -> Ok (Some map)
+
+-- | Collect with captured default key methods, returning an allocated present empty map when needed.
+map-collect: forall r k v ef. (h: Hash k, eq: Eq k) => ((k -> v -> [Mut r, ..ef] Bool) -> [Mut r, ..ef] Unit) -> [Mut r, ..ef] Result Error (Option (map/Map r k v))
+map-collect source = case collect source of Err error -> Err error; Ok map -> Ok (Some map)
+
+-- | Apply the deletion predicate only to present live entries; absence is successful and inert.
+map-delete-if: forall r k v ef. Option (map/Map r k v) -> (k -> v -> [..ef] Bool) -> [Mut r, ..ef] Result Error Unit
+map-delete-if input predicate = case input of None -> Ok (); Some map -> delete-if map predicate
+
+-- | Compare absence as empty and use an explicit predicate for corresponding present values.
+map-equal-by: forall r s k a b ef. (a -> b -> [..ef] Bool) -> Option (map/Map r k a) -> Option (map/Map s k b) -> [Mut r, Mut s, ..ef] Bool
+map-equal-by equal first second = case first of
+  None -> case second of None -> True; Some map -> map/is-empty map
+  Some map -> case second of None -> map/is-empty map; Some other -> equal-by equal map other
+
+-- | Compare bindings with value equality, identifying absence with a present empty map.
+map-equal: forall r s k v. (values: Eq v) => Option (map/Map r k v) -> Option (map/Map s k v) -> [Mut r, Mut s] Bool
+map-equal first second = case first of
+  None -> case second of None -> True; Some map -> map/is-empty map
+  Some map -> case second of None -> map/is-empty map; Some other -> map/equal map other

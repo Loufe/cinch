@@ -1,0 +1,49 @@
+-- Effect.Stm.TSem: a counting semaphore of transactions.
+--
+-- A semaphore holds a number of permits. `tsem-wait` takes one and
+-- waits while there are none; `tsem-signal` returns one. Because both
+-- are transactions, taking a permit composes with whatever else the
+-- transaction does: it takes the permit and does the rest, or neither.
+--
+-- There is no fairness: a returned permit goes to whichever waiter
+-- commits first.
+--
+-- Module scheme (design/base-library.md): a concrete type over
+-- `Effect.Stm`, shipped beside it.
+
+import effect/stm as stm
+import data/machine (saturating-add-u64, wrapping-sub-u64)
+import effect/stm (STM, check, stm-pure, stm-bind, tvar-new, tvar-read, tvar-write, tvar-modify, tvar-new-io)
+
+export TSem, new, new-io, wait, try-wait, signal, signal-n, available
+
+data TSem
+  | MkTSem: TVar U64 -> TSem
+
+-- A semaphore with `permits` permits.
+new: U64 -> STM TSem
+new permits = stm/map (\t -> MkTSem t) (tvar-new permits)
+
+new-io: U64 -> [STM] TSem
+new-io permits = MkTSem (tvar-new-io permits)
+
+-- Take a permit, or answer False when there is none.
+try-wait: TSem -> STM Bool
+try-wait (MkTSem t) = stm-bind (tvar-read t) (\n ->
+  if 0 < n then stm/map (\_ -> True) (tvar-write t (wrapping-sub-u64 n 1)) else stm-pure False)
+
+-- Take a permit. Waits while there is none.
+wait: TSem -> STM Unit
+wait s = stm-bind (try-wait s) (\ok -> check ok)
+
+-- Return a permit.
+signal: TSem -> STM Unit
+signal (MkTSem t) = tvar-modify t (\n -> saturating-add-u64 n 1)
+
+-- Return `k` permits at once.
+signal-n: TSem -> U64 -> STM Unit
+signal-n (MkTSem t) k = tvar-modify t (\n -> saturating-add-u64 n k)
+
+-- The permits available at the transaction's instant.
+available: TSem -> STM U64
+available (MkTSem t) = tvar-read t
