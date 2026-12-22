@@ -15,7 +15,7 @@
 //!                      carrier is deferred rather than refused;
 //!   integer comparisons two integer sorts name exact integers, so a
 //!                      proposition may compare `Nat` against `I64` (the
-//!                      `nat-from-i64`/`bytes-len-i64` contract shape).
+//!                      `nat/from-i64`/`bytes/len-i64` contract shape).
 //!
 //! These are `#[ignore]`d while the base family still stops on an earlier
 //! module: `data/char.cinch` fails its own header conversion, so no test
@@ -83,8 +83,8 @@ fn a_named_refinement_predicate_takes_its_index_arguments_and_one_value() {
 fn a_proposition_compares_integer_values_across_carriers() {
     // `Nat` and `I64` are distinct carriers whose values are both exact
     // integers. The prelude's conversion and measure contracts state that
-    // the result's value equals the argument's (`nat-from-i64`,
-    // `bytes-len-i64`), so the proposition must accept the comparison while
+    // the result's value equals the argument's (`nat/from-i64`,
+    // `bytes/len-i64`), so the proposition must accept the comparison while
     // the term keeps its own sort.
     accepts(
         "cross-carrier-comparison",

@@ -13,7 +13,7 @@
 //! are top-level `check-*` functions returning `Bool`; `main` sums their
 //! bits so a nonzero exit code names the failed check (check k
 //! contributes bit 2^(k-1)). The non-ASCII scalars are built with
-//! `char-from-code` (there is no ASCII-only way to spell them);
+//! `char/from-code` (there is no ASCII-only way to spell them);
 //! `233` is LATIN SMALL LETTER E WITH ACUTE, `160` is NO-BREAK SPACE.
 
 mod common;
@@ -24,7 +24,7 @@ use common::source_frontend::run_source;
 /// scalar helpers. A `case` in a `let` binder's right-hand side must
 /// indent past the binder's column under the layout rules, so the
 /// helpers are top-level.
-const HEADER: &str = "non-ascii-lower: Char\nnon-ascii-lower = case char-from-code 233 of\n  Some c -> c\n  None -> '?'\nnon-ascii-nbsp: Char\nnon-ascii-nbsp = case char-from-code 160 of\n  Some c -> c\n  None -> '?'\n";
+const HEADER: &str = "non-ascii-lower: Char\nnon-ascii-lower = case char/from-code 233 of\n  Some c -> c\n  None -> '?'\nnon-ascii-nbsp: Char\nnon-ascii-nbsp = case char/from-code 160 of\n  Some c -> c\n  None -> '?'\n";
 
 fn main_module(body: &str) -> String {
     let mut src = String::from(HEADER);

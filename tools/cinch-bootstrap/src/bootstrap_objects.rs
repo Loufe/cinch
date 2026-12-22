@@ -789,13 +789,7 @@ fn admit_artifact(
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|r| r.get_str("symbol")).collect())
         .unwrap_or_default();
-    let has_new = (units_set.contains("data/string.repeat")
-            || units_set.contains("data/string.string-repeat"))
-        && (units_set.contains("data/string.concat-all")
-            || units_set.contains("data/string.string-concat-all"));
-    let has_old = units_set.contains("Data.String.string-repeat")
-        && units_set.contains("Data.String.string-concat-all");
-    if !has_new && !has_old {
+    if !["data/string.repeat", "data/string.concat-all"].iter().all(|unit| units_set.contains(unit)) {
         return refuse("String construction bodies are absent from the object");
     }
     for module in modules {

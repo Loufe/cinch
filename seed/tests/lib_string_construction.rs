@@ -249,10 +249,10 @@ fn rust_string_construction_changed_declarations_have_canonical_docs() {
     let mut declarations = Vec::new();
     common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in [
-        "string-concat-all",
+        "concat-all",
         "concat-size",
         "concat-copy",
-        "string-repeat",
+        "repeat",
         "repeat-double",
     ] {
         let declaration = declarations.iter().find(|d| d.name == name).unwrap();

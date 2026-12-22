@@ -87,7 +87,7 @@ fn cancellable_network_calls_require_the_cancel_effect() {
     for call in [
         "net-connect-until \"127.0.0.1\" 80 0",
         "net-read-until (Socket 0) 1 0",
-        "net-write-until (Socket 0) (string-to-bytes \"x\") 0",
+        "net-write-until (Socket 0) (string/to-bytes \"x\") 0",
     ] {
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("net_deadline", "cancellable_network_calls_require_the_cancel_effect"), &[("_n_call", &(call).to_string())]);
         let error = common::source_frontend::check_project_source(&source)
@@ -102,10 +102,10 @@ fn bounded_network_calls_refuse_freestanding_wasm() {
     for call in [
         "net-connect-until \"127.0.0.1\" 80 0",
         "net-read-until (Socket 0) 1 0",
-        "net-write-until (Socket 0) (string-to-bytes \"x\") 0",
+        "net-write-until (Socket 0) (string/to-bytes \"x\") 0",
         "net-connect-deadline \"127.0.0.1\" 80 0",
         "net-read-deadline (Socket 0) 1 0",
-        "net-write-deadline (Socket 0) (string-to-bytes \"x\") 0",
+        "net-write-deadline (Socket 0) (string/to-bytes \"x\") 0",
     ] {
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("net_deadline", "bounded_network_calls_refuse_freestanding_wasm"), &[("_n_call", &(call).to_string())]);
         let error = common::source_frontend::emit_project_source_ir_profile(&source, &profile)
@@ -120,10 +120,10 @@ fn raw_network_intrinsics_cannot_run_during_staging() {
     // Raw imports have pure boundary signatures. That must not grant compile-time
     // permission to perform I/O or silently produce a made-up Result value.
     for (symbol, signature, call) in [
-        ("netTcpConnect", "Bytes -> I64 -> Result I64 I64", "raw (bytes-new 0) 80"),
-        ("netTcpConnectUntil", "Bytes -> I64 -> I64 -> I64 -> Result I64 I64", "raw (bytes-new 0) 80 0 1"),
+        ("netTcpConnect", "Bytes -> I64 -> Result I64 I64", "raw (bytes/new 0) 80"),
+        ("netTcpConnectUntil", "Bytes -> I64 -> I64 -> I64 -> Result I64 I64", "raw (bytes/new 0) 80 0 1"),
         ("netReadUntil", "I64 -> Nat -> I64 -> I64 -> Result I64 Bytes", "raw 0 1 0 1"),
-        ("netWriteUntil", "I64 -> Bytes -> I64 -> I64 -> Result I64 Nat", "raw 0 (bytes-new 0) 0 1"),
+        ("netWriteUntil", "I64 -> Bytes -> I64 -> I64 -> Result I64 Nat", "raw 0 (bytes/new 0) 0 1"),
     ] {
         let source = common::cinch_corpus::fill(&common::cinch_corpus::source("net_deadline", "raw_network_intrinsics_cannot_run_during_staging"), &[("_n_symbol", &(symbol).to_string()), ("_n_signature", &(signature).to_string()), ("_n_call", &(call).to_string())]);
         let error = common::source_frontend::check_project_source(&source)

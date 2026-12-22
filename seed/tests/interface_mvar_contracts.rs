@@ -696,7 +696,7 @@ fn source_absent_mvar_handles_do_not_invent_payload_sharing() {
         ("Cells.MVar", "Cells.mvar-read", "Bytes", 4),
     ] {
         let observe = if payload == "Bytes" {
-            format!("bytes-len ({read} cell)")
+            format!("bytes/len ({read} cell)")
         } else {
             format!("{read} cell")
         };
@@ -727,7 +727,7 @@ fn source_absent_mvar_handles_do_not_invent_payload_sharing() {
             "Cells.mvar-is-empty cell",
             0,
         ),
-        ("owned Bytes", "Bytes", "bytes-len cell == 0", 0),
+        ("owned Bytes", "Bytes", "bytes/len cell == 0", 0),
     ] {
         let declaration = common::cinch_corpus::fill(&common::cinch_corpus::source("interface_mvar_contracts", "source_absent_mvar_handles_do_not_invent_payload_sharing_2"), &[("_n_domain", &(domain).to_string()), ("_n_observation", &(observation).to_string())]);
         let (status, report) = consumer(
@@ -966,7 +966,7 @@ fn source_known_mvar_sharing_uses_real_private_fields() {
     let (directory, _) = producer();
     for (payload, accepted) in [("Nat", true), ("Bytes", false)] {
         let observe = if payload == "Bytes" {
-            "bytes-len (mvar-read cell)"
+            "bytes/len (mvar-read cell)"
         } else {
             "mvar-read cell"
         };

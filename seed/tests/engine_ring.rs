@@ -380,7 +380,7 @@ fn spsc_batch_core_mesh_and_disruptor_unit_suite_leak_free() {
 //    - 2 pinned OS workers exchanging 1,000,000 MsgEnvelopes over SpscRing
 //      (both single-item AND batched push/pop!)
 //    - 2 pinned Multi-Producer Disruptor workers -> 1 pinned Consumer
-//      using atomic-fetch-add-acqrel-i64 + SequenceBarrier + WaitAdaptivePark
+//      using atomic/fetch-add-acqrel-i64 + SequenceBarrier + WaitAdaptivePark
 //    - Verifying exact FIFO/sequence integrity, 0 heap allocs, 0 atomic RC ops,
 //      and CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1 (leaked=0)!
 // =========================================================================

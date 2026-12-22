@@ -97,7 +97,7 @@ fn private_calls_and_slots_remain_associated_without_leaking_source_names() {
     assert!(class.methods.iter().find(|method| method.name == "observe").unwrap().exports.contains(&"observe".to_string()));
     verify_chain(&interfaces).unwrap();
     assert!(common::source_frontend::check_sources(&common::cinch_corpus::fill(&common::cinch_corpus::source("interface_method_bodies", "private_calls_and_slots_remain_associated_without_leaking_source_names"), &[("_n_OWNER", &(owner_src()).to_string())]), "private-method.cinch").is_err());
-    let changed = self::interfaces(&owner_src().replace("nat-add n 1", "nat-add n 2"));
+    let changed = self::interfaces(&owner_src().replace("nat/add n 1", "nat/add n 2"));
     assert_ne!(original.iface_hash(), owner(&changed).iface_hash());
 }
 #[test]

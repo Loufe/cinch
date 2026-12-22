@@ -22,7 +22,7 @@ fn base_dir() -> PathBuf {
 }
 
 /// A program that uses base instances and a class, a meta rule that builds
-/// a declaration through `data/reflect`'s `module-path`, and runs.
+/// a declaration through `data/reflect`'s `reflect/path`, and runs.
 fn rich_src() -> &'static str { common::cinch_corpus::source("base_artifact", "rich") }
 
 /// Generic base list functions at a program type, strings, and a refined

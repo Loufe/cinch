@@ -1,5 +1,5 @@
 //! Division is total by construction (`design/no-faults.md` section 3):
-//! `nat-div`/`nat-rem`/`int-div`/`int-rem` and the `Div`/`Rem` operators
+//! `nat/div`/`nat/rem`/`int/div`/`int/rem` and the `Div`/`Rem` operators
 //! take a `NonZero` divisor. A numeral divisor decides its predicate at
 //! compile time with nothing written, a variable divisor needs evidence
 //! (a `decide` or a threaded `NonZero`), and `checked-div`/`checked-rem`

@@ -2,7 +2,7 @@
 //! Covers:
 //!   1. Data.Bytes / Data.String: wyhash/rapidhash determinism, single-byte avalanche,
 //!      length classes 0..129 & 64KB, String/Bytes hash agreement, and O(1)-stack
-//!      `%1`-linear `bytes-from-list` / `bytes-from-u8s`.
+//!      `%1`-linear `bytes/from-list` / `bytes/from-u8s`.
 //!   2. Text.Scan: SIMD Muła substring filter (`string-index-of` / `string-contains`),
 //!      SIMD `string-char-index-of`, O(1)-alloc `string-starts-with` / `string-ends-with`,
 //!      scalar-index UTF-8 parity, direct slicing (`split-on`, `lines`, `words`, `take`,

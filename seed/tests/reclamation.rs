@@ -362,7 +362,7 @@ fn result_and_option_chains_are_freed() {
     expect_leaked("results", results_src(), 0, 0);
 }
 
-/// Units whose `Raw` parameter is unused, with `string-concat` unfolded
+/// Units whose `Raw` parameter is unused, with `string/concat` unfolded
 /// into the body: the unfolded binders must get ids past every parameter.
 /// A binder that reused the unused parameter's id took over its class,
 /// so the parameter was dropped as an object (a segfault).
@@ -441,7 +441,7 @@ fn zero_cost_keep_alive_holds_ffi_buffers_and_allows_unused_len_dce() {
     let src = common::cinch_corpus::source("reclamation", "keep_alive_zero_cost");
     let ir = common::source_frontend::emit_optimized_ir(src)
         .unwrap_or_else(|e| panic!("emit optimized IR for keep_alive_zero_cost failed:\n{e}"));
-    // `measure-cstr` has an unused `bytes-len b` plus `with-alive b (c-strlen (bytes-data b))`:
+    // `measure-cstr` has an unused `bytes/len b` plus `with-alive b (c-strlen (bytes-data b))`:
     // neither a `cinch_bytes_len` / `bytesLen` call nor a `cinch_finalized_*` call should remain in `measure-cstr`.
     let measure_body = ir
         .split("\ndefine ")
@@ -456,7 +456,7 @@ fn zero_cost_keep_alive_holds_ffi_buffers_and_allows_unused_len_dce() {
         .unwrap();
     assert!(
         !measure_body.contains("bytes_len") && !measure_body.contains("bytesLen"),
-        "unused bytes-len and zero-cost keep-alive must emit no bytes-len read in measure-cstr:\n{measure_body}"
+        "unused bytes/len and zero-cost keep-alive must emit no bytes/len read in measure-cstr:\n{measure_body}"
     );
     assert!(
         !measure_body.contains("@cinch_finalized_"),

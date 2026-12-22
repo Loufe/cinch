@@ -1,4 +1,6 @@
   -- | A concrete application record whose wire view has arithmetic fields, blank padding and an array.
+  import data/bytes as bytes
+  import data/nat as nat
   data Packet
     -- | Exact typed application fields; padding is deliberately absent from this application value.
     | Packet: Bool -> U16 -> I32 -> F32 -> F64 -> (F64, F64) -> List U16 -> Packet
@@ -29,10 +31,10 @@
     same (B.binary-encode-uvarint bits) u && same (B.binary-encode-varint value) s
       && same (B.binary-append-uvarint (input "aa") bits) (joined (input "aa") u)
       && same (B.binary-append-varint (input "aa") value) (joined (input "aa") s)
-      && (case B.binary-decode-uvarint (joined (input "aabb") u) 2 of Ok (actual, used) -> eq-u64 actual bits && used == bytes-len u; Err error -> False)
-      && (case B.binary-decode-varint (joined (input "aabb") s) 2 of Ok (actual, used) -> eq-i64 actual value && used == bytes-len s; Err error -> False)
-      && (let destination = bytes-new (bytes-len u + 2) in case B.binary-put-uvarint destination 1 bits of Ok used -> used == bytes-len u && same (part destination 1 (used + 1)) u; Err error -> False)
-      && (let destination = bytes-new (bytes-len s + 2) in case B.binary-put-varint destination 1 value of Ok used -> used == bytes-len s && same (part destination 1 (used + 1)) s; Err error -> False)
+      && (case B.binary-decode-uvarint (joined (input "aabb") u) 2 of Ok (actual, used) -> eq-u64 actual bits && used == bytes/len u; Err error -> False)
+      && (case B.binary-decode-varint (joined (input "aabb") s) 2 of Ok (actual, used) -> eq-i64 actual value && used == bytes/len s; Err error -> False)
+      && (let destination = bytes/new (bytes/len u + 2) in case B.binary-put-uvarint destination 1 bits of Ok used -> used == bytes/len u && same (part destination 1 (used + 1)) u; Err error -> False)
+      && (let destination = bytes/new (bytes/len s + 2) in case B.binary-put-varint destination 1 value of Ok used -> used == bytes/len s && same (part destination 1 (used + 1)) s; Err error -> False)
   -- | Compare exact prefix failures without inventing partial numeric values on failure.
   prefix-buffer: Bytes -> U8 -> Nat -> U64 -> Bool
   prefix-buffer raw kind count value = case B.binary-decode-uvarint raw 0 of
@@ -59,7 +61,7 @@
     let source = input "11223344" in
     case B.binary-decode (B.binary-bytes 4) B.BinaryBigEndian source of
       Err error -> False
-      Ok (decoded, used) -> let changed = if 0 < bytes-len source then bytes-set source 0 255 else () in
+      Ok (decoded, used) -> let changed = if 0 < bytes/len source then bytes/set source 0 255 else () in
         same decoded (input "11223344")
           && (case B.binary-encode-into (B.binary-bytes 4) B.BinaryBigEndian source 0 source of
             Err error -> False
@@ -87,7 +89,7 @@
     && (case B.binary-decode B.binary-bool B.BinaryBigEndian (input "ff") of Ok (value, used) -> value && used == 1; Err error -> False)
     && (case B.binary-encode (B.binary-padding 3) B.BinaryBigEndian () of Ok bytes -> same bytes (input "000000"); Err error -> False)
     && (case B.binary-decode (B.binary-padding 3) B.BinaryBigEndian (input "ff12aa") of Ok (value, used) -> used == 3; Err error -> False)
-    && (case B.binary-encode B.binary-unit B.BinaryBigEndian () of Ok bytes -> bytes-len bytes == 0; Err error -> False)
+    && (case B.binary-encode B.binary-unit B.BinaryBigEndian () of Ok bytes -> bytes/len bytes == 0; Err error -> False)
     && (case B.binary-encode B.binary-complex-value B.BinaryBigEndian (Complex.complex (B.binary-f64-from-bits 9223372036854775808) (B.binary-f64-from-bits 9221120237041090561)) of Ok bytes -> same bytes (input "80000000000000007ff8000000000001"); Err error -> False)
     && same (B.binary-append-u16 B.BinaryBigEndian (input "aa") 4660) (input "aa1234")
     && same (B.binary-append-u32 B.BinaryLittleEndian (input "aa") 305419896) (input "aa78563412")
@@ -98,10 +100,10 @@
   -- | Return one byte per callback while reusing the same mutable allocation.
   reused-reader: forall r. (io: Io r) => Bytes -> Bytes -> Nat -> ByteReader r
   reused-reader raw scratch offset = stream-reader (\requested ->
-    if offset < bytes-len raw && 0 < bytes-len scratch then
-      let changed = bytes-set scratch 0 (bytes-get raw offset) in let next = offset + 1 in
+    if offset < bytes/len raw && 0 < bytes/len scratch then
+      let changed = bytes/set scratch 0 (bytes/get raw offset) in let next = offset + 1 in
       (Ok scratch, reused-reader raw scratch next)
-    else (Ok (bytes-new 0), reused-reader raw scratch offset))
+    else (Ok (bytes/new 0), reused-reader raw scratch offset))
   -- | A callback source that advances to a distinguishable continuation on failure.
   failing-reader: forall r. (io: Io r) => ByteReader r
   failing-reader = stream-reader (\requested -> (Err (StreamClosed "test"), reader-from-bytes (input "ab")))
@@ -109,10 +111,10 @@
   -- An independent empty buffer marks the final advanced continuation.
   tiny-writer: forall r. (io: Io r) => Bytes -> Nat -> ByteWriter r
   tiny-writer expected offset = stream-writer (\offered ->
-    if offset < bytes-len expected && 0 < bytes-len offered then
-      if bytes-get offered 0 == bytes-get expected offset then
-        let mutated = bytes-set offered (bytes-len offered - 1) 255 in let next = offset + 1 in
-        (Ok 1, if next == bytes-len expected then writer-buffer else tiny-writer expected next)
+    if offset < bytes/len expected && 0 < bytes/len offered then
+      if bytes/get offered 0 == bytes/get expected offset then
+        let mutated = bytes/set offered (bytes/len offered - 1) 255 in let next = offset + 1 in
+        (Ok 1, if next == bytes/len expected then writer-buffer else tiny-writer expected next)
       else (Err (StreamClosed "test"), writer-buffer)
     else (Err (StreamClosed "test"), writer-buffer))
   -- | Refuse output after a known first byte, returning a distinguishable advanced sink.
@@ -122,12 +124,12 @@
   fixed-stream-contract: forall r. (io: Io r) => [IO r] Bool
   fixed-stream-contract unit =
     let expected = input "12345678aa" in
-    case E.binary-read B.binary-u32 B.BinaryBigEndian (reused-reader expected (bytes-new 1) 0) of
+    case E.binary-read B.binary-u32 B.BinaryBigEndian (reused-reader expected (bytes/new 1) 0) of
       (Err error, source) -> False
       (Ok value, source) ->
         let first = eq-u32 value 305419896 in
         let rest = case stream-read source 1 of (Ok bytes, next) -> same bytes (input "aa"); other -> False in
-        let empty = case E.binary-read B.binary-u16 B.BinaryBigEndian (reader-from-bytes (bytes-new 0)) of (Err E.BinaryEndOfInput, next) -> True; other -> False in
+        let empty = case E.binary-read B.binary-u16 B.BinaryBigEndian (reader-from-bytes (bytes/new 0)) of (Err E.BinaryEndOfInput, next) -> True; other -> False in
         let short = case E.binary-read B.binary-u32 B.BinaryBigEndian (reader-from-bytes (input "1234")) of
                 (Err (E.BinaryInputFailure used (StreamUnexpectedEnd required got)), next) -> used == 2 && required == 4 && got == 2
                 other -> False in
@@ -139,7 +141,7 @@
             (Err (E.BinaryInputFailure count (StreamClosed name)), advanced) -> case stream-read advanced 1 of (Ok bytes, next) -> count == 0 && same bytes (input "ab"); other -> False
             other -> False in
     let write-ok = case E.binary-write B.binary-u32 B.BinaryBigEndian (failing-writer 0) 305419896 of
-            (Err (E.BinaryOutputFailure count (StreamClosed name)), advanced) -> case writer-bytes advanced of Some bytes -> count == 1 && bytes-len bytes == 0; None -> False
+            (Err (E.BinaryOutputFailure count (StreamClosed name)), advanced) -> case writer-bytes advanced of Some bytes -> count == 1 && bytes/len bytes == 0; None -> False
             other -> False in
     let empty-read = case E.binary-read B.binary-unit B.BinaryBigEndian failing-reader of
             (Ok value, advanced) -> case stream-read advanced 1 of (Err (StreamClosed name), next) -> True; other -> False
@@ -186,16 +188,16 @@
     let invalid-read = case E.binary-read B.binary-u16 B.BinaryBigEndian source of (Err (E.BinaryInputFailure used (StreamInvalidCount required actual)), advanced) -> (case stream-read advanced 1 of (Ok bytes, next) -> used == 0 && required == 2 && actual == 3 && same bytes (input "ab"); other -> False); other -> False in
     let stalled = stream-writer (\bytes -> (Ok 0, writer-buffer)) in
     let zero-write = case E.binary-write B.binary-u16 B.BinaryBigEndian stalled 4660 of (Err (E.BinaryOutputFailure used (StreamShortWrite required actual)), advanced) -> used == 0 && required == 2 && actual == 0; other -> False in
-    let invalid = stream-writer (\bytes -> (Ok (wrapping-add-u64 (wrapping-i64-to-u64 (bytes-len-i64 bytes)) 1), writer-buffer)) in
+    let invalid = stream-writer (\bytes -> (Ok (wrapping-add-u64 (wrapping-i64-to-u64 (bytes/len-i64 bytes)) 1), writer-buffer)) in
     let invalid-write = case E.binary-write B.binary-u16 B.BinaryBigEndian invalid 4660 of (Err (E.BinaryOutputFailure used (StreamInvalidCount required actual)), advanced) -> used == 0 && required == 2 && actual == 3; other -> False in
     let value-error = case E.binary-write (B.binary-array 2 B.binary-u16) B.BinaryBigEndian (failing-writer 1) [1] of (Err (E.BinaryFormatFailure (B.BinaryLengthMismatch expected actual)), sink) -> (case writer-bytes sink of None -> expected == 2 && actual == 1; Some bytes -> False); other -> False in
     invalid-read && zero-write && invalid-write && value-error
   -- | Fill a deterministic large frame with checked byte values in a bounded-stack tail loop.
   fill-frame: Bytes -> Nat -> Unit
-  fill-frame frame i = if i < bytes-len frame then let written = bytes-set frame i (nat-rem i 256) in let next = i + 1 in fill-frame frame next else ()
+  fill-frame frame i = if i < bytes/len frame then let written = bytes/set frame i (nat/rem i 256) in let next = i + 1 in fill-frame frame next else ()
   -- | Exercise a full sixty-four-kibibyte frame through mutating single-byte short writes.
   stream-stress-case: forall r. (io: Io r) => [IO r] Bool
-  stream-stress-case unit = let size = runtime-count 65536 in let expected = bytes-new size in let initialized = fill-frame expected 0 in
+  stream-stress-case unit = let size = runtime-count 65536 in let expected = bytes/new size in let initialized = fill-frame expected 0 in
     case E.binary-write (B.binary-bytes size) B.BinaryBigEndian (tiny-writer expected 0) expected of
       (Ok count, advanced) -> count == size && protocol-stream-contract ()
       other -> False

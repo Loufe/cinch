@@ -166,7 +166,7 @@ fn fnv_stream_writers_and_copies_preserve_counts_failures_and_continuations() {
 /// One-byte reads keep a large input bounded in live heap and stack, under both reclamation modes.
 #[test]
 fn fnv_single_byte_stream_copy_releases_previous_continuations() {
-    run("case fnv-copy 1 (reader-from-bytes (bytes-new 65536)) (fnv-writer fnv128a-state) of (Ok count, (source, writer)) -> count == 65536 && same (fnv-state-sum (fnv-writer-state writer)) (fnv-state-sum (fnv-state-update fnv128a-state (bytes-new 65536))); other -> False");
+    run("case fnv-copy 1 (reader-from-bytes (bytes/new 65536)) (fnv-writer fnv128a-state) of (Ok count, (source, writer)) -> count == 65536 && same (fnv-state-sum (fnv-writer-state writer)) (fnv-state-sum (fnv-state-update fnv128a-state (bytes/new 65536))); other -> False");
 }
 
 /// Every new library declaration uses canonical documentation and public prose names Cinch's contracts.

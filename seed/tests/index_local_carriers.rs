@@ -18,7 +18,7 @@ fn ordinary_index_annotations_resolve_locals_and_check_their_carriers() {
         .replace("(payload :: Int)", "(payload :: Bytes)")
         .replace(
             "main = use 7 (Tag 42)",
-            "main = let buffer = bytes-new 1 in use buffer (Tag 42)",
+            "main = let buffer = bytes/new 1 in use buffer (Tag 42)",
         );
     let error = check_sources(&wrong, "wrong-ordinary-index-carrier.cinch")
         .err()

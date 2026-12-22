@@ -31,7 +31,7 @@ fn bug3_bytes_load_u128_direct_and_partial_application() {
     let ir = std::fs::read_to_string(&ir_path).expect("read emitted IR");
     assert!(
         !ir.contains("bytesLoadU128.app"),
-        "direct bytes-load-u128 call must not emit bytesLoadU128.app closure"
+        "direct bytes/load-u128 call must not emit bytesLoadU128.app closure"
     );
     assert_eq!(common::run(&dir, "Main.cinch"), 42);
     common::cleanup(&dir);

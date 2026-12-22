@@ -16,7 +16,7 @@ fn bytes(hex: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("(bytes-from-u8s [{values}])")
+    format!("(bytes/from-u8s [{values}])")
 }
 
 /// Compile source-distributed modules and validate every consumer allocation and free.
@@ -102,7 +102,7 @@ fn hexadecimal_prefix_and_append_match_reference_progress() {
             bytes(&encoded)
         ));
         checks.push(format!(
-            "bytes-equal (hex-encode-append (bytes-from-u8s [17,34,51]) {}) {}",
+            "bytes-equal (hex-encode-append (bytes/from-u8s [17,34,51]) {}) {}",
             bytes(raw),
             bytes(&format!("112233{encoded}"))
         ));
@@ -181,7 +181,7 @@ fn hexadecimal_dumps_match_reference_columns_and_offset_wrap() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     checks.push(format!(
-        "bytes-equal (hex-dump-bytes 4294967280 (bytes-new 32)) {}",
+        "bytes-equal (hex-dump-bytes 4294967280 (bytes/new 32)) {}",
         bytes(&expected)
     ));
     run(checks);

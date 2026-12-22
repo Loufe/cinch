@@ -235,7 +235,7 @@ fn crc64_streams_preserve_hashes_and_source_continuations() {
 /// One-byte stream chunks run with bounded live memory and constant stack usage.
 #[test]
 fn crc64_single_byte_stream_copy_is_bounded_and_releases_buffers() {
-    run("case crc64-copy 1 (reader-from-bytes (bytes-new 65536)) initial of (Ok count, (source, state)) -> count == 65536 && eq-u64 (crc64-state-word state) (crc64-sum crc64-ecma (bytes-new 65536)); other -> False");
+    run("case crc64-copy 1 (reader-from-bytes (bytes/new 65536)) initial of (Ok count, (source, state)) -> count == 65536 && eq-u64 (crc64-state-word state) (crc64-sum crc64-ecma (bytes/new 65536)); other -> False");
 }
 
 /// Raw block/tail reads retain ephemeral table and input owners under optimized poisoned-free execution.

@@ -52,7 +52,7 @@ fn ed25519_matches_rfc_and_independent_signatures_and_rejects_forgeries() {
         .map(|r| format!("sign-case {:?} {:?} {:?} {:?}", r["seed"].as_str().unwrap(), r["message"].as_str().unwrap(), r["public"].as_str().unwrap(), r["signature"].as_str().unwrap()))
         .collect::<Vec<_>>();
     checks.extend(f["rejects"].as_array().unwrap().iter().map(|r| format!("not (ed25519-verify (input {:?}) (input {:?}) (input {:?}))", r["public"].as_str().unwrap(), r["message"].as_str().unwrap(), r["signature"].as_str().unwrap())));
-    checks.push("(case ed25519-private-key (bytes-new 31) of Err (InvalidEd25519SeedSize 31) -> True; other -> False)".into());
+    checks.push("(case ed25519-private-key (bytes/new 31) of Err (InvalidEd25519SeedSize 31) -> True; other -> False)".into());
     run(&checks);
 }
 

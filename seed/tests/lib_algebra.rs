@@ -283,11 +283,11 @@ fn sconcat_and_stimes_combine_a_carrier() {
 
 #[test]
 fn string_concat_all_still_concatenates_in_order() {
-    // `string-concat-all` (Data.String) is now `mconcat`; the same
+    // `string/concat-all` (Data.String) is now `mconcat`; the same
     // output as before, since String's `<>` is concatenation and its
     // identity is the empty string.
     expect_exit(
-        "string-concat-all",
+        "concat-all",
         common::cinch_corpus::source("lib_algebra", "string_concat_all_still_concatenates_in_order"),
         0,
     );

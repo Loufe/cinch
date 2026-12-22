@@ -26,7 +26,7 @@ fn expect_refused(name: &str, source: &str, needles: &[&str]) {
     }
 }
 
-/// The `text/regex` encoder: the byte written is `nat-rem` of a call, and
+/// The `text/regex` encoder: the byte written is `nat/rem` of a call, and
 /// the opcode reader is defined after its caller, as in the library.
 #[test]
 fn a_remainder_of_a_call_is_bounded_by_its_divisor() {
@@ -140,7 +140,7 @@ fn a_result_fact_admitted_by_stale_evidence_is_refused() {
 fn readers_src() -> &'static str { common::cinch_corpus::source("refinement_call_arguments", "readers") }
 
 /// The write the reader tests cross.
-const BUFFER_WRITE: &str = "(if 0 < bytes-len b then bytes-set b 0 200 else ())";
+const BUFFER_WRITE: &str = "(if 0 < bytes/len b then bytes/set b 0 200 else ())";
 
 /// A field of a call's result and a forced thunk a call returns are read
 /// through the call, and each observation of a codata value runs a
@@ -176,13 +176,13 @@ fn buffer_proof_src() -> &'static str { common::cinch_corpus::source("refinement
 /// buffer as a comparison does. After a write it proves nothing (`by
 /// grind` applies the implication to the antecedent `p`, or instantiates
 /// the quantifier) and cannot be passed on; without the write it can. The
-/// antecedent is a proof parameter because a branch on `0 < bytes-len b`
+/// antecedent is a proof parameter because a branch on `0 < bytes/len b`
 /// would itself be a call, which already ends any byte-content fact.
 #[test]
 fn a_compound_hypothesis_about_a_buffer_does_not_survive_a_write() {
     for (name, hypothesis, using) in [
-        ("implication-applied", "0 < bytes-len b ==> rd0 b <= 3", "need-rd-proof b (by grind)"),
-        ("implication-passed", "0 < bytes-len b ==> rd0 b <= 3", "pass-on b h"),
+        ("implication-applied", "0 < bytes/len b ==> rd0 b <= 3", "need-rd-proof b (by grind)"),
+        ("implication-passed", "0 < bytes/len b ==> rd0 b <= 3", "pass-on b h"),
         ("equivalence-passed", "rd0 b <= 3 <-> True", "pass-on b h"),
         ("quantified-applied", "forall (i: Nat). rd0 b <= 3", "need-rd-proof b (by grind)"),
         ("defined-passed", "Small b", "pass-on b h"),
@@ -253,18 +253,18 @@ fn a_field_of_a_local_record_survives_a_write() {
 }
 
 /// The `text/digest` allocation. A call's result refinement is a fact on
-/// the path that evaluated the call: the first arm's `bytes-len out ==
-/// nat-from-i64 total` is not demanded of the second arm, where
-/// `nat-from-i64 total` never ran (its precondition fails there), and the
+/// the path that evaluated the call: the first arm's `bytes/len out ==
+/// nat/from-i64 total` is not demanded of the second arm, where
+/// `nat/from-i64 total` never ran (its precondition fails there), and the
 /// `if` is a `Bytes`. In either arm order, and with a converter that
 /// states no result relation, so that no fact about the unevaluated call
 /// could make the second arm's facts contradictory.
 #[test]
 fn a_result_refinement_is_not_demanded_of_the_other_arm() {
     for (name, choice) in [
-        ("allocate-first", "if 0 <= total then bytes-new (nat-from-i64 total) else bytes-new 0"),
-        ("allocate-second", "if total < 0 then bytes-new 0 else bytes-new (nat-from-i64 total)"),
-        ("allocate-unrelated", "if 0 <= total then bytes-new (to-nat total) else bytes-new 0"),
+        ("allocate-first", "if 0 <= total then bytes/new (nat/from-i64 total) else bytes/new 0"),
+        ("allocate-second", "if total < 0 then bytes/new 0 else bytes/new (nat/from-i64 total)"),
+        ("allocate-unrelated", "if 0 <= total then bytes/new (to-nat total) else bytes/new 0"),
     ] {
         expect_checks(name, &common::cinch_corpus::fill(&common::cinch_corpus::source("refinement_call_arguments", "a_result_refinement_is_not_demanded_of_the_other_arm"), &[("_n_choice", &(choice).to_string())]));
     }
@@ -280,18 +280,18 @@ fn a_result_refinement_is_not_demanded_of_the_other_arm() {
 fn an_if_keeps_the_refinement_both_arms_satisfy() {
     let source = |body: &str| common::cinch_corpus::fill(&common::cinch_corpus::source("refinement_call_arguments", "an_if_keeps_the_refinement_both_arms_satisfy"), &[("_n_body", &(body).to_string())]);
     expect_checks("both-arms-state-it",
-        &source("let out = if 0 <= total then bytes-new k else (let z = bytes-new k in z) in need-len out k"));
+        &source("let out = if 0 <= total then bytes/new k else (let z = bytes/new k in z) in need-len out k"));
     expect_checks("branch-facts-prove-it",
-        &source("if k == 0 then (let out = if 0 <= total then bytes-new k else bytes-new 0 in need-len out k) else 0"));
+        &source("if k == 0 then (let out = if 0 <= total then bytes/new k else bytes/new 0 in need-len out k) else 0"));
     for (name, body) in [
-        ("one-arm-states-it", "let out = if 0 <= total then bytes-new k else bytes-new 0 in need-len out k"),
-        ("branch-facts-refute-it", "if k == 1 then (let out = if 0 <= total then bytes-new k else bytes-new 0 in need-len out k) else 0"),
+        ("one-arm-states-it", "let out = if 0 <= total then bytes/new k else bytes/new 0 in need-len out k"),
+        ("branch-facts-refute-it", "if k == 1 then (let out = if 0 <= total then bytes/new k else bytes/new 0 in need-len out k) else 0"),
     ] {
-        expect_refused(name, &source(body), &["the obligation `(data/bytes.bytes-len out) == k`", "needs `Dec` evidence"]);
+        expect_refused(name, &source(body), &["the obligation `(data/bytes.len out) == k`", "needs `Dec` evidence"]);
     }
-    expect_refused("annotated-binding", &source("let out: { o: Bytes | bytes-len o == k }
-      out = if 0 <= total then bytes-new k else bytes-new 0
-  in need-len out k"), &["the obligation `(data/bytes.bytes-len (data/bytes.bytes-new 0)) == k`", "needs `Dec` evidence"]);
+    expect_refused("annotated-binding", &source("let out: { o: Bytes | bytes/len o == k }
+      out = if 0 <= total then bytes/new k else bytes/new 0
+  in need-len out k"), &["the obligation `(data/bytes.len (data/bytes.new 0)) == k`", "needs `Dec` evidence"]);
 }
 
 /// The facts that carry a first arm's conjunct over to the second arm are
@@ -304,7 +304,7 @@ fn an_if_keeps_no_refinement_by_stale_facts() {
     let source = |write: &str| common::cinch_corpus::fill(&common::cinch_corpus::source("refinement_call_arguments", "an_if_keeps_no_refinement_by_stale_facts"), &[("_n_write", &(write).to_string())]);
     expect_checks("cell-unwritten", &source("()"));
     expect_refused("cell-written", &source("refSet m q"),
-        &["the obligation `(data/bytes.bytes-len out) == m`", "needs `Dec` evidence"]);
+        &["the obligation `(data/bytes.len out) == m`", "needs `Dec` evidence"]);
 }
 
 /// The proof a proposition-polymorphic relay hands back: inside `relay`,
@@ -447,7 +447,7 @@ fn a_handler_writes_where_its_operations_run() {
 }
 
 /// A list literal at a type with a `FromList` instance calls that
-/// instance's `from-list` where the literal is. One that runs the closures
+/// instance's `from-list/list` where the literal is. One that runs the closures
 /// it is given writes what they write (and is a write whatever they do,
 /// since a closure's body is not known there). An instance already
 /// checked, as an imported one is, that touches no buffer ends nothing.
@@ -571,7 +571,7 @@ fn expect_stale_only_across_the_write(name: &str, body: &str) {
 #[test]
 fn a_perform_is_cleared_only_by_the_handler_of_its_whole_label() {
     let body = |performed: &str| common::cinch_corpus::fill(&common::cinch_corpus::source("refinement_call_arguments", "a_perform_is_cleared_only_by_the_handler_of_its_whole_label"), &[("_n_performed", &(performed).to_string())]);
-    expect_stale_only_across_the_write("outer-label-answers", &body("put (bytes-len b)"));
+    expect_stale_only_across_the_write("outer-label-answers", &body("put (bytes/len b)"));
     expect_checks("inner-label-answers", &probe_source(&body("put True"), BUFFER_WRITE));
 }
 
@@ -742,7 +742,7 @@ fn a_mut_region_decision_does_not_survive_a_write() {
 fn a_type_variable_argument_used_after_the_callees_write_is_stale() {
     let head = common::cinch_corpus::source("refinement_call_arguments", "a_type_variable_argument_used_after_the_callees_write_is_stale");
     let probe = common::cinch_corpus::source("refinement_call_arguments", "a_type_variable_argument_used_after_the_callees_write_is_stale_2");
-    let writing = "(let u = (if 0 < bytes-len b then bytes-set b 0 200 else ()) in f x)";
+    let writing = "(let u = (if 0 < bytes/len b then bytes/set b 0 200 else ()) in f x)";
     let clean = "f x";
     // Direct: the callee writes then applies the argument.
     let direct = format!("{head}\n{probe}").replace("{body}", writing).replace("{call}", "pass2 b (Yes w) (use-dec b)");
@@ -755,13 +755,13 @@ fn a_type_variable_argument_used_after_the_callees_write_is_stale() {
     expect_refused("typevar-arg-forwarded", &probe_source(&fwd, ""), &["stale evidence", "`$byte-content`"]);
     // A formal the callee drops is not used after the write, so the same
     // call stays fresh even though the callee writes.
-    let dropped = format!("{head}\n{probe}").replace("{body}", "(let u = (if 0 < bytes-len b then bytes-set b 0 200 else ()) in 0)")
+    let dropped = format!("{head}\n{probe}").replace("{body}", "(let u = (if 0 < bytes/len b then bytes/set b 0 200 else ()) in 0)")
         .replace("{call}", "pass2 b (Yes w) (use-dec b)");
     expect_checks("typevar-arg-dropped", &probe_source(&dropped, ""));
     // A forwarding definition whose callee writes but drops the forwarded
     // formal leaves the call fresh too.
     let fwd_dropped = common::cinch_corpus::fill(&common::cinch_corpus::source("refinement_call_arguments", "a_type_variable_argument_used_after_the_callees_write_is_stale_4"), &[("_n_head", &(head).to_string()), ("_n_probe", &(probe).to_string())])
-        .replace("{body}", "(let u = (if 0 < bytes-len b then bytes-set b 0 200 else ()) in 0)")
+        .replace("{body}", "(let u = (if 0 < bytes/len b then bytes/set b 0 200 else ()) in 0)")
         .replace("{call}", "forward b (Yes w) (use-dec b)");
     expect_checks("typevar-arg-forwarded-dropped", &probe_source(&fwd_dropped, ""));
 }

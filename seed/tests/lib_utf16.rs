@@ -126,14 +126,14 @@ fn utf16_byte_codecs_match_text_and_reject_odd_lengths() {
         let values = units(&row["units"]);
         let expected = row["decoded_hex"].as_str().unwrap();
         checks.push(format!(
-            "hex-encode (string-to-bytes (pack (utf16-decode {values}))) == \"{expected}\""
+            "hex-encode (string/to-bytes (pack (utf16-decode {values}))) == \"{expected}\""
         ));
         for order in ["LittleEndian", "BigEndian"] {
             checks.push(format!(
                 "decode-hex {order} (wire {order} {values}) == \"{expected}\""
             ));
             checks.push(format!("roundtrip {order} (pack (utf16-decode {values}))"));
-            checks.push(format!("eq-i64 (bytes-compare (utf16-encode-bytes {order} (pack (utf16-decode {values}))) (wire {order} {})) 0", units(&row["normalized_units"])));
+            checks.push(format!("eq-i64 (bytes/compare (utf16-encode-bytes {order} (pack (utf16-decode {values}))) (wire {order} {})) 0", units(&row["normalized_units"])));
         }
     }
     checks.push("ascii-lengths 0".into());

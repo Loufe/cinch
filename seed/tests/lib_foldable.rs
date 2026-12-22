@@ -14,15 +14,15 @@
 //!   Traversable: identity (`traverse Ok == Ok` / `traverse Some ==
 //!                Some`), and first-error short-circuit order for both
 //!                `traverse` and `sequence`.
-//!   Combinators: the free folds (`fold-map`, `sum`, `product`,
+//!   Combinators: the free folds (`foldable/map`, `sum`, `product`,
 //!                `concat`) at the identity an empty container gives and
 //!                over a populated one, the partial family
-//!                (`fold-right1`/`fold-left1`, `maximum`/`minimum`,
+//!                (`foldable/right1`/`foldable/left1`, `maximum`/`minimum`,
 //!                `maximum-by`/`minimum-by`) as `Option` values, the
 //!                search family (`elem`/`not-elem`, `find`,
 //!                `any`/`all` with the vacuous cases), and the
-//!                traversals' left-to-right order (`for`, `map-m`,
-//!                `for-m`, `sequence-a`) observed in the result.
+//!                traversals' left-to-right order (`for`, `traversable/traverse`,
+//!                `traversable/for`, `traversable/sequence`) observed in the result.
 //!
 //! Each check is a top-level `check-*` function returning 0 or its bit;
 //! `main` sums them, so a nonzero exit code is a bitmask naming the
@@ -156,7 +156,7 @@ fn expect_combinators(name: &str, body: &str) {
     expect_ok(name, &format!("{}\n{top_level}\n", combinators_src()));
 }
 
-/// The Foldable free combinators over `List`: `fold-map`, `sum` and
+/// The Foldable free combinators over `List`: `foldable/map`, `sum` and
 /// `product` (with the identity the empty container must give),
 /// `concat` at two carriers, and `maximum` on a container whose maximum
 /// is not its last element.
@@ -169,7 +169,7 @@ fn foldable_free_combinators_over_list() {
 }
 
 /// The same combinators at a second instance (`Option`), and the
-/// partial folds: `fold-right1`/`fold-left1` report an empty container
+/// partial folds: `foldable/right1`/`foldable/left1` report an empty container
 /// as `None` and a one-element one as that element (the seed is never
 /// combined with anything).
 #[test]

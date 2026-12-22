@@ -10,10 +10,10 @@ use serde_json::Value;
 use std::process::Command;
 use std::time::Instant;
 
-/// Encode a byte slice as a Cinch `Bytes` literal via `bytes-from-u8s [...]`.
+/// Encode a byte slice as a Cinch `Bytes` literal via `bytes/from-u8s [...]`.
 fn bytes_expr(bytes: &[u8]) -> String {
     let items: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
-    format!("(bytes-from-u8s [{}])", items.join(", "))
+    format!("(bytes/from-u8s [{}])", items.join(", "))
 }
 
 /// Decode a hex string into bytes.

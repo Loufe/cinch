@@ -188,7 +188,7 @@ fn string_join_added_declarations_have_canonical_documentation() {
             .unwrap();
     let mut declarations = Vec::new();
     common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
-    for name in ["string-clone", "join-size", "join-copy", "string-join"] {
+    for name in ["clone", "join-size", "join-copy", "join"] {
         let declaration = declarations.iter().find(|d| d.name == name).unwrap();
         let doc = declaration.doc.as_ref().unwrap();
         assert!(!doc.legacy);

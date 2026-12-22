@@ -98,7 +98,7 @@ fn artifact_round_trips_and_carries_the_class() {
         artifact.bodies.iter().map(|b| &b.unit).collect::<Vec<_>>()
     );
     // The `prim` unit itself has an inline-IR body, never a Core one.
-    assert!(!artifact.bodies.iter().any(|b| b.unit.ends_with("prim-not-bool")));
+    assert!(!artifact.bodies.iter().any(|b| b.unit.ends_with("prim-not")));
     assert_eq!(artifact.iface_hash, bool_iface.iface_hash());
 
     let text = artifact.to_json();
@@ -285,7 +285,7 @@ fn cross_object_census_and_unfolding() {
     }
     let named = [
         "Data.Machine.Eq_I64.==",
-        "Data.String.string-compare",
+        "data/string.compare",
         "Data.Nat.Eq_Nat.==",
         "Data.Bool.not",
         "Data.Nat.Add_Nat.+",

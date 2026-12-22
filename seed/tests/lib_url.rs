@@ -170,7 +170,7 @@ fn url_consumer() -> (String, Vec<String>) {
                 .iter()
                 .map(|value| format!("{value}\0"))
                 .collect::<String>();
-            declarations.push(format!("  -- | Check independent bounded capability observations.\n  {name} :: Unit -> Nat\n  {name} unit = {runner} (string-to-bytes {}) (u32-to-nat (runtime-size 0))",literal(&stream)));
+            declarations.push(format!("  -- | Check independent bounded capability observations.\n  {name} :: Unit -> Nat\n  {name} unit = {runner} (string/to-bytes {}) (u32-to-nat (runtime-size 0))",literal(&stream)));
             selection.push(format!("    else if name == \"{name}\" then {name} ()"));
             calls.push(name.clone());
             groups.push(name);

@@ -7,10 +7,10 @@
 //!   Data.Map       the empty name, delete of a present and an absent
 //!                  key, both unions (left side wins a shared key; the
 //!                  combining union sees left first), the ascending
-//!                  views (`map-to-list`/`map-keys`/`map-values`), the
+//!                  views (`map/to-list`/`map/keys`/`map/values`), the
 //!                  size and emptiness, the value map, the key-visible
 //!                  filter, and the right fold (folding with `Cons`
-//!                  rebuilds `map-to-list`; the empty map is the
+//!                  rebuilds `map/to-list`; the empty map is the
 //!                  identity).
 //!   Data.HashMap   the same families in the buckets' order: keys,
 //!                  values and entries are checked through a Set (the
@@ -73,7 +73,7 @@ fn eq_entries_src() -> &'static str {
 }
 
 /// The keys of an entry list, in the list's own order: this is how a
-/// program observes `map-to-list`'s order without pinning a whole
+/// program observes `map/to-list`'s order without pinning a whole
 /// (key, value) listing.
 fn entry_keys_src() -> &'static str {
     common::cinch_corpus::source("lib_map_set_ops", "entry_keys")

@@ -77,7 +77,7 @@ fn loop_index_advances_under_its_bound() {
         ),
         0,
     );
-    // The bound is a measure: `list-length xs` is one opaque `Nat` value
+    // The bound is a measure: `list/length-nat xs` is one opaque `Nat` value
     // (a pure global applied to its argument), here in both the
     // obligation and the fact.
     expect_run(
@@ -88,7 +88,7 @@ fn loop_index_advances_under_its_bound() {
         ),
         0,
     );
-    // A polymorphic global's `Nat` result (`list-length :: List a ->
+    // A polymorphic global's `Nat` result (`list/length-nat :: List a ->
     // Nat`) is a fact term in a subtraction too.
     expect_run(
         "polymorphic-measure",

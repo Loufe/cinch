@@ -73,7 +73,7 @@ fn collection_of_records_with_closed_callbacks_keeps_runtime_construction() {
 #[test]
 fn list_literal_folds_to_a_constant_and_a_runtime_call_stays() {
     // All-constant elements fold (the boundary records it); an element
-    // that is a runtime value keeps its `from-list` call.
+    // that is a runtime value keeps its `from-list/list` call.
     let dir = write_project(&[(
         "Main.cinch",
         common::cinch_corpus::source("surface", "list_literal_folds_to_a_constant_and_a_runtime_call_stays"),

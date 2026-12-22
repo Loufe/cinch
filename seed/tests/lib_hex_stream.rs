@@ -15,7 +15,7 @@ fn bytes(hex: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("(bytes-from-u8s [{values}])")
+    format!("(bytes/from-u8s [{values}])")
 }
 
 /// Check ordinary live-memory bounds separately from the debug runtime’s freed-block quarantine.

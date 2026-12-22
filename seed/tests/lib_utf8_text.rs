@@ -85,7 +85,7 @@ fn utf8_text_matches_804_independent_observations_without_sdk() {
     assert_eq!(
         source
             .lines()
-            .filter(|line| line.contains(" unit = let text = string-repeat "))
+            .filter(|line| line.contains(" unit = let text = string/repeat "))
             .count(),
         52
     );

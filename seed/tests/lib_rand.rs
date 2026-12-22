@@ -25,7 +25,7 @@ fn rand_matches_reference() {
         let outs = s["outputs"].as_array().unwrap().iter().map(|o| format!("{:?}", o.as_str().unwrap())).collect::<Vec<_>>().join(", ");
         if s["kind"] == "pcg" {
             let seed = s["seed"].as_array().unwrap();
-            rows.push(format!("run-pcg (pcg-new {} {}) [{ops}] [{outs}] (bytes-new 0)", seed[0], seed[1]));
+            rows.push(format!("run-pcg (pcg-new {} {}) [{ops}] [{outs}] (bytes/new 0)", seed[0], seed[1]));
         } else {
             rows.push(format!("chacha-script {:?} [{ops}] [{outs}]", s["chacha"].as_str().unwrap()));
         }

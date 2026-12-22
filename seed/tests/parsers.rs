@@ -27,7 +27,7 @@ use std::path::PathBuf;
 
 /// A self-contained `(chunk-bytes ...)` expression over the source's
 /// bytes (string literals are runtime `String` values,
-/// Data.String). The bytes are chunked into small `bytes-from-list`
+/// Data.String). The bytes are chunked into small `bytes/from-list`
 /// literals: the checker recurses per literal element, so one giant
 /// literal overflows it.
 fn bytes_lit(s: &str) -> String {
@@ -36,14 +36,14 @@ fn bytes_lit(s: &str) -> String {
         .chunks(100)
         .map(|c| {
             let nums: Vec<String> = c.iter().map(|b| b.to_string()).collect();
-            format!("bytes-from-list [{}]", nums.join(", "))
+            format!("bytes/from-list [{}]", nums.join(", "))
         })
         .collect();
     format!("(chunk-bytes [{}])", chunks.join(", "))
 }
 
 fn string_lit(s: &str) -> String {
-    format!("(case string-from-bytes {} of Some s -> s; None -> empty-string)", bytes_lit(s))
+    format!("(case string/from-bytes {} of Some s -> s; None -> string/empty)", bytes_lit(s))
 }
 
 /// The shared program header: the imports and the byte helpers the
@@ -65,18 +65,18 @@ fn program_header() -> String {
         "",
         common::cinch_corpus::source("parsers", "program_header_10"),
         "  cat-bytes a b =",
-        "    let out = bytes-new (bytes-len a + bytes-len b) in",
-        "    let u = copy-bytes-into out a 0 0 (bytes-len a) in",
-        "    let v = copy-bytes-into out b (bytes-len a) 0 (bytes-len b) in",
+        "    let out = bytes/new (bytes/len a + bytes/len b) in",
+        "    let u = copy-bytes-into out a 0 0 (bytes/len a) in",
+        "    let v = copy-bytes-into out b (bytes/len a) 0 (bytes/len b) in",
         "    out",
         "",
         common::cinch_corpus::source("parsers", "program_header_11"),
         "  chunk-bytes cs = case cs of",
-        "    Nil -> bytes-new 0",
+        "    Nil -> bytes/new 0",
         "    Cons c rest -> cat-bytes c (chunk-bytes rest)",
         "",
         common::cinch_corpus::source("parsers", "program_header_12"),
-        "  int-of n = nat-to-int n",
+        "  int-of n = nat/to-int n",
         "",
     ] {
         s.push_str(line);
@@ -277,7 +277,7 @@ fn drift_corpus() -> Vec<(&'static str, String)> {
     // Identifiers, dashes and minus (amendment section 8).
     push(
         "dashes-and-minus",
-        "x-y x-1 1-2 -42 f -42 f ()-1 x.y-1 nat-div x' foo'bar\n".to_string(),
+        "x-y x-1 1-2 -42 f -42 f ()-1 x.y-1 nat/div x' foo'bar\n".to_string(),
     );
     // Number forms: canonical decimal, hex/binary/octal folds, floats, signs.
     push(
@@ -401,15 +401,15 @@ fn lex_errors_are_named() {
     for line in [
         common::cinch_corpus::source("parsers", "lex_errors_are_named"),
         "  has-sub hay needle i =",
-        "    if i + bytes-len needle > bytes-len hay then False",
+        "    if i + bytes/len needle > bytes/len hay then False",
         "    else if eq-bytes-at hay needle i 0 then True",
         "    else has-sub hay needle (i + 1)",
         "",
         common::cinch_corpus::source("parsers", "lex_errors_are_named_2"),
         "  eq-bytes-at hay needle i j =",
-        "    if j < bytes-len needle then",
-        "      if i + j < bytes-len hay then",
-        "        if nat-cmp (bytes-get hay (i + j)) (bytes-get needle j) == 0 then eq-bytes-at hay needle i (j + 1)",
+        "    if j < bytes/len needle then",
+        "      if i + j < bytes/len hay then",
+        "        if nat/cmp (bytes/get hay (i + j)) (bytes/get needle j) == 0 then eq-bytes-at hay needle i (j + 1)",
         "        else False",
         "      else False",
         "    else True",
@@ -418,7 +418,7 @@ fn lex_errors_are_named() {
         "  check-msg src needle i = case lex-source src of",
         "    LexedTokens _ -> int-of i",
         "    LexedFail sp k ->",
-        "      if has-sub (string-to-bytes (lex-error-message k)) (string-to-bytes needle) 0",
+        "      if has-sub (string/to-bytes (lex-error-message k)) (string/to-bytes needle) 0",
         "      then 0 else int-of i",
         "",
     ] {
@@ -515,25 +515,25 @@ fn parse_bundle_rendering() {
     let mut program = program_header();
     for line in [
         common::cinch_corpus::source("parsers", "parse_bundle_rendering"),
-        "  check-sub hay needle = has-sub (string-to-bytes hay) (string-to-bytes needle) 0",
+        "  check-sub hay needle = has-sub (string/to-bytes hay) (string/to-bytes needle) 0",
         "",
         common::cinch_corpus::source("parsers", "parse_bundle_rendering_2"),
         "  has-sub hay needle i =",
-        "    if i + bytes-len needle > bytes-len hay then False",
+        "    if i + bytes/len needle > bytes/len hay then False",
         "    else if eq-bytes-at hay needle i 0 then True",
         "    else has-sub hay needle (i + 1)",
         "",
         common::cinch_corpus::source("parsers", "parse_bundle_rendering_3"),
         "  eq-bytes-at hay needle i j =",
-        "    if j < bytes-len needle then",
-        "      if i + j < bytes-len hay then",
-        "        if nat-cmp (bytes-get hay (i + j)) (bytes-get needle j) == 0 then eq-bytes-at hay needle i (j + 1)",
+        "    if j < bytes/len needle then",
+        "      if i + j < bytes/len hay then",
+        "        if nat/cmp (bytes/get hay (i + j)) (bytes/get needle j) == 0 then eq-bytes-at hay needle i (j + 1)",
         "        else False",
         "      else False",
         "    else True",
         "",
         common::cinch_corpus::source("parsers", "parse_bundle_rendering_4"),
-        "  main = case run-parser (\x22test\x22) (bytes-from-list [119, 111, 114, 108, 100]) (expect-word (\x22hello\x22)) of",
+        "  main = case run-parser (\x22test\x22) (bytes/from-list [119, 111, 114, 108, 100]) (expect-word (\x22hello\x22)) of",
         "    Parsed x soft -> 1",
         "    Failed b ->",
         "      let rendered = render-bundle b in",
@@ -555,7 +555,7 @@ fn parse_recovery_handlers() {
     for line in [
         common::cinch_corpus::source("parsers", "parse_recovery_handlers"),
         "  main =",
-        "    case run-parser-with (\"test\") (bytes-from-list [119, 111, 114, 108, 100]) (\\e -> e) (expect-word (\"hello\")) of",
+        "    case run-parser-with (\"test\") (bytes/from-list [119, 111, 114, 108, 100]) (\\e -> e) (expect-word (\"hello\")) of",
         "      Parsed x soft -> 1",
         "      Failed b -> 0",
     ] {
@@ -570,7 +570,7 @@ fn parse_refusals_named() {
     let mut program = program_header();
     for line in [
         common::cinch_corpus::source("parsers", "parse_refusals_named"),
-        "  main = case run-parser (\"test\") (bytes-from-list [102, 111, 114, 101, 105, 103, 110]) (expect-word (\"hello\")) of",
+        "  main = case run-parser (\"test\") (bytes/from-list [102, 111, 114, 101, 105, 103, 110]) (expect-word (\"hello\")) of",
         "    Parsed x soft -> 1",
         "    Failed b -> 0",
     ] {
@@ -599,19 +599,19 @@ fn expect_eof_is_a_non_consuming_guard() {
     let mut program = program_header();
     for line in [
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard"),
-        "  check-sub hay needle = has-sub (string-to-bytes hay) (string-to-bytes needle) 0",
+        "  check-sub hay needle = has-sub (string/to-bytes hay) (string/to-bytes needle) 0",
         "",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_2"),
         "  has-sub hay needle i =",
-        "    if i + bytes-len needle > bytes-len hay then False",
+        "    if i + bytes/len needle > bytes/len hay then False",
         "    else if eq-bytes-at hay needle i 0 then True",
         "    else has-sub hay needle (i + 1)",
         "",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_3"),
         "  eq-bytes-at hay needle i j =",
-        "    if j < bytes-len needle then",
-        "      if i + j < bytes-len hay then",
-        "        if nat-cmp (bytes-get hay (i + j)) (bytes-get needle j) == 0 then eq-bytes-at hay needle i (j + 1)",
+        "    if j < bytes/len needle then",
+        "      if i + j < bytes/len hay then",
+        "        if nat/cmp (bytes/get hay (i + j)) (bytes/get needle j) == 0 then eq-bytes-at hay needle i (j + 1)",
         "        else False",
         "      else False",
         "    else True",
@@ -624,7 +624,7 @@ fn expect_eof_is_a_non_consuming_guard() {
         "  -- second time.",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_5"),
         "  standalone-eof =",
-        "    case run-parser (\"standalone\") (bytes-from-list [120]) (parse-bind satisfy-var (\\w -> parse-bind expect-eof (\\_ -> parse-pure w))) of",
+        "    case run-parser (\"standalone\") (bytes/from-list [120]) (parse-bind satisfy-var (\\w -> parse-bind expect-eof (\\_ -> parse-pure w))) of",
         "      Parsed x soft -> guard-twice",
         "      Failed b -> 1",
         "",
@@ -632,7 +632,7 @@ fn expect_eof_is_a_non_consuming_guard() {
         "  -- same position still sees the end of input and succeeds.",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_6"),
         "  guard-twice =",
-        "    case run-parser (\"guard-twice\") (bytes-new 0) (parse-bind expect-eof (\\_ -> parse-bind expect-eof (\\_ -> parse-pure ()))) of",
+        "    case run-parser (\"guard-twice\") (bytes/new 0) (parse-bind expect-eof (\\_ -> parse-bind expect-eof (\\_ -> parse-pure ()))) of",
         "      Parsed x soft -> backtrack-guard",
         "      Failed b -> 2",
         "",
@@ -640,14 +640,14 @@ fn expect_eof_is_a_non_consuming_guard() {
         "  -- `or-else` backtracks past it to the alternative.",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_7"),
         "  backtrack-guard =",
-        "    case run-parser (\"backtrack\") (bytes-from-list [120]) (or-else (parse-bind expect-eof (\\_ -> fail-p (\"guarded\"))) (parse-fmap (\\w -> w) satisfy-var)) of",
+        "    case run-parser (\"backtrack\") (bytes/from-list [120]) (or-else (parse-bind expect-eof (\\_ -> fail-p (\"guarded\"))) (parse-fmap (\\w -> w) satisfy-var)) of",
         "      Parsed x soft -> eof-named",
         "      Failed b -> 3",
         "",
         "  -- (4) The guard failing names the end of input in the bundle.",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_8"),
         "  eof-named =",
-        "    case run-parser (\"named\") (bytes-from-list [120, 32, 121]) (parse-bind satisfy-var (\\_ -> expect-eof)) of",
+        "    case run-parser (\"named\") (bytes/from-list [120, 32, 121]) (parse-bind satisfy-var (\\_ -> expect-eof)) of",
         "      Parsed x soft -> 4",
         "      Failed b -> if check-sub (render-bundle b) (\"end of input\") then whole-input else 5",
         "",
@@ -655,7 +655,7 @@ fn expect_eof_is_a_non_consuming_guard() {
         "  -- no `expect-eof` of its own still refuses trailing input.",
         common::cinch_corpus::source("parsers", "expect_eof_is_a_non_consuming_guard_9"),
         "  whole-input =",
-        "    case run-parser (\"whole\") (bytes-from-list [120, 32, 121]) satisfy-var of",
+        "    case run-parser (\"whole\") (bytes/from-list [120, 32, 121]) satisfy-var of",
         "      Parsed x soft -> 6",
         "      Failed b -> 0",
     ] {

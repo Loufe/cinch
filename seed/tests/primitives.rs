@@ -169,7 +169,7 @@ fn char_values_and_ordering() {
 #[test]
 fn u32_to_char_rejects_non_scalars() {
     run_ok(
-        "u32-to-char",
+        "from-u32",
         common::cinch_corpus::source("primitives", "u32_to_char_rejects_non_scalars"),
         0,
     );
@@ -446,7 +446,7 @@ fn nat_subtraction_requires_its_operands_in_order() {
     // time, so an in-order pair runs and a reversed one is refused
     // before anything runs.
     run_ok(
-        "nat-sub",
+        "sub",
         common::cinch_corpus::source("primitives", "nat_subtraction_requires_its_operands_in_order"),
         0,
     );
@@ -561,12 +561,12 @@ fn bytes_faults_are_refused_at_compile_time() {
     expect_err(
         "bytes-get-oob",
         common::cinch_corpus::source("primitives", "bytes_faults_are_refused_at_compile_time"),
-        "the obligation `2 < (Data.Bytes.bytes-len b)`",
+        "the obligation `2 < (data/bytes.len b)`",
     );
     expect_err(
         "bytes-set-oob",
         common::cinch_corpus::source("primitives", "bytes_faults_are_refused_at_compile_time_2"),
-        "the obligation `2 < (Data.Bytes.bytes-len b)`",
+        "the obligation `2 < (data/bytes.len b)`",
     );
     expect_err(
         "bytes-set-bad-value",

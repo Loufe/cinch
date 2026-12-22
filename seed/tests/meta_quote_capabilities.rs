@@ -195,7 +195,7 @@ fn a_quoted_instance_is_named_by_a_splice() {
         .replace(common::cinch_corpus::source("meta_quote_capabilities", "a_quoted_instance_is_named_by_a_splice"), common::cinch_corpus::source("meta_quote_capabilities", "a_quoted_instance_is_named_by_a_splice_2"))
         .replace(
             "    instance $(#constraints ctx) => Same $(ty.applied_type)",
-            "    instance $(intern (string-concat \"Same_\" ty.name)): $(#constraints ctx) => Same $(ty.applied_type)",
+            "    instance $(intern (string/concat \"Same_\" ty.name)): $(#constraints ctx) => Same $(ty.applied_type)",
         );
     let dir = scratch_dir("inst_name");
     std::fs::write(dir.join("Main.cinch"), src).unwrap();

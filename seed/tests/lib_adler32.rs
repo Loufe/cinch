@@ -160,7 +160,7 @@ fn adler32_streams_preserve_hashes_and_source_continuations() {
 /// One-byte source chunks run within ordinary live-space limits and do not grow the call stack.
 #[test]
 fn adler32_single_byte_stream_copy_is_bounded_and_releases_buffers() {
-    run("case adler32-copy 1 (reader-from-bytes (bytes-new 65536)) adler32-state of (Ok count, (source, state)) -> count == 65536 && eq-u32 (adler32-state-word state) (adler32-sum (bytes-new 65536)); other -> False");
+    run("case adler32-copy 1 (reader-from-bytes (bytes/new 65536)) adler32-state of (Ok count, (source, state)) -> count == 65536 && eq-u32 (adler32-state-word state) (adler32-sum (bytes/new 65536)); other -> False");
 }
 
 /// New public and private declarations have canonical module-owned documentation.

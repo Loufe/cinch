@@ -178,7 +178,7 @@ meta table Has = { ty: Symbol, has: Bool }
 -- and the context is the list `derived-constraints` computed, spliced
 -- with `$(#constraints ...)` (`Size a` for `Box a`, nothing for the
 -- phantom `Tag a` or a type without parameters).
-meta size-inst: TypeExpr -> List DerivedConstraint -> Int -> InstanceDeclAst
+meta size-inst: reflect/Expr -> List DerivedConstraint -> Int -> InstanceDeclAst
 meta size-inst head ctx n = quote-instance
   instance $(#constraints ctx) => Size $(head)
     size _ = $(quoteInt n)
@@ -371,7 +371,7 @@ signature Flat a
 -- The derived `flat-code` records what the deriver read: one per field
 -- `#[json(flatten)]` marks, plus 100 when the type's `#[json(...)]`
 -- options reached the request, plus 1000 when they are the ones written.
-meta flat-inst: TypeExpr -> Nat -> InstanceDeclAst
+meta flat-inst: reflect/Expr -> Nat -> InstanceDeclAst
 meta flat-inst head n = quote-instance
   instance Flat $(head)
     flat-code _ = $(quoteNat n)
@@ -385,7 +385,7 @@ options-code o = case o of
 meta flattened-fields: Symbol -> Query MetaFields
 meta flattened-fields owner = do
   f <- fields-of package owner
-  guard (has-attr-in f.attrs \"json-flatten\")
+  guard (reflect/has-in f.attrs \"json-flatten\")
   pure f
 
 scoped meta rule derive-flat = do

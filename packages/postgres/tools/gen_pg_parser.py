@@ -531,14 +531,14 @@ import data/bool
 import data/bytes
 import data/machine
 import data/nat
-import data/option
+import data/option hiding (from-list)
 import data/ordering
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
 export KeywordCategory, UnreservedKeyword, ColNameKeyword, TypeFuncNameKeyword, ReservedKeyword
-export KeywordInfo, PgKeywordTable, build-keyword-table, lookup-keyword, ascii-char-sym
+export KeywordInfo (..), PgKeywordTable (..), build-keyword-table, lookup-keyword, ascii-char-sym
 export decode-b64
 export kw-count
 export {kw_exports}
@@ -598,7 +598,7 @@ b64-sextet c =
 #[diverges]
 b64-decode-loop: Bytes -> I64 -> Bytes -> I64 -> Unit
 b64-decode-loop src si dst di =
-  let slen = bytes-len-i64 src in
+  let slen = len-i64 src in
   if wrapping-add-i64 si 3 >= slen then ()
   else
     let
@@ -608,10 +608,10 @@ b64-decode-loop src si dst di =
       i3 = wrapping-add-i64 si 3
     in if 0 <= i0 && i0 < slen && 0 <= i1 && i1 < slen && 0 <= i2 && i2 < slen && 0 <= i3 && i3 < slen then
       let
-        v0 = u8-to-u32 (b64-sextet (bytes-get-u8-at src i0))
-        v1 = u8-to-u32 (b64-sextet (bytes-get-u8-at src i1))
-        c2 = bytes-get-u8-at src i2
-        c3 = bytes-get-u8-at src i3
+        v0 = u8-to-u32 (b64-sextet (get-u8-at src i0))
+        v1 = u8-to-u32 (b64-sextet (get-u8-at src i1))
+        c2 = get-u8-at src i2
+        c3 = get-u8-at src i3
         v2 = if c2 == 61 then 0 else u8-to-u32 (b64-sextet c2)
         v3 = if c3 == 61 then 0 else u8-to-u32 (b64-sextet c3)
         triple = bit-or-u32
@@ -620,12 +620,12 @@ b64-decode-loop src si dst di =
         b0 = wrapping-u32-to-u8 (wrapping-shr-u32 triple 16)
         b1 = wrapping-u32-to-u8 (wrapping-shr-u32 triple 8)
         b2 = wrapping-u32-to-u8 triple
-        dlen = bytes-len-i64 dst
-        _ = if 0 <= di && di < dlen then bytes-set-u8-at dst di b0 else ()
+        dlen = len-i64 dst
+        _ = if 0 <= di && di < dlen then set-u8-at dst di b0 else ()
         di1 = wrapping-add-i64 di 1
-        _ = if c2 /= 61 && 0 <= di1 && di1 < dlen then bytes-set-u8-at dst di1 b1 else ()
+        _ = if c2 /= 61 && 0 <= di1 && di1 < dlen then set-u8-at dst di1 b1 else ()
         di2 = wrapping-add-i64 di 2
-        _ = if c3 /= 61 && 0 <= di2 && di2 < dlen then bytes-set-u8-at dst di2 b2 else ()
+        _ = if c3 /= 61 && 0 <= di2 && di2 < dlen then set-u8-at dst di2 b2 else ()
       in b64-decode-loop src (wrapping-add-i64 si 4) dst (wrapping-add-i64 di 3)
     else ()
 
@@ -633,19 +633,19 @@ b64-decode-loop src si dst di =
 decode-b64: String -> Bytes
 decode-b64 s =
   let
-    src = string-to-bytes s
-    slen = bytes-len-i64 src
-  in if slen < 4 then bytes-new 0
+    src = to-bytes s
+    slen = len-i64 src
+  in if slen < 4 then new 0
   else
     let
       quads = wrapping-shr-i64 slen 2
       i1 = wrapping-sub-i64 slen 1
       i2 = wrapping-sub-i64 slen 2
-      pad1 = if 0 <= i1 && i1 < slen && bytes-get-u8-at src i1 == 61 then 1 else 0
-      pad2 = if 0 <= i2 && i2 < slen && bytes-get-u8-at src i2 == 61 then 1 else 0
+      pad1 = if 0 <= i1 && i1 < slen && get-u8-at src i1 == 61 then 1 else 0
+      pad2 = if 0 <= i2 && i2 < slen && get-u8-at src i2 == 61 then 1 else 0
       out-len = wrapping-sub-i64 (wrapping-mul-i64 quads 3) (wrapping-add-i64 pad1 pad2)
-      out-nat = if 0 <= out-len then nat-from-i64 out-len else 0
-      dst = bytes-new out-nat
+      out-nat = if 0 <= out-len then from-i64 out-len else 0
+      dst = new out-nat
       _ = b64-decode-loop src 0 dst 0
     in dst
 
@@ -665,12 +665,12 @@ build-keyword-table _ = PgKeywordTable {{
 read-u16-le: Bytes -> I64 -> U16
 read-u16-le b off =
   let
-    n = bytes-len-i64 b
+    n = len-i64 b
     off1 = wrapping-add-i64 off 1
   in if 0 <= off && off < n && 0 <= off1 && off1 < n then
     let
-      lo = u8-to-u16 (bytes-get-u8-at b off)
-      hi = u8-to-u16 (bytes-get-u8-at b off1)
+      lo = u8-to-u16 (get-u8-at b off)
+      hi = u8-to-u16 (get-u8-at b off1)
     in bit-or-u16 lo (wrapping-shl-u16 hi 8)
   else 0
 
@@ -681,21 +681,20 @@ ascii-char-sym tbl ch =
   else read-u16-le tbl.ascii-syms (wrapping-mul-i64 (u8-to-i64 ch) 2)
 
 -- | Lexicographically compare lowercase `ident` against `words[woff .. woff + wlen)`.
-#[diverges]
 cmp-kw-slice: Bytes -> Bytes -> I64 -> I64 -> I64 -> Ordering
 cmp-kw-slice ident words woff wlen idx =
-  let ilen = bytes-len-i64 ident in
+  let ilen = len-i64 ident in
   if idx >= ilen && idx >= wlen then EQ
   else if idx >= ilen then LT
   else if idx >= wlen then GT
   else
     let
       wi = wrapping-add-i64 woff idx
-      wmax = bytes-len-i64 words
+      wmax = len-i64 words
     in if 0 <= idx && idx < ilen && 0 <= wi && wi < wmax then
       let
-        a = bytes-get-u8-at ident idx
-        b = bytes-get-u8-at words wi
+        a = get-u8-at ident idx
+        b = get-u8-at words wi
       in if a < b then LT
       else if a > b then GT
       else cmp-kw-slice ident words woff wlen (wrapping-add-i64 idx 1)
@@ -720,15 +719,15 @@ kw-bsearch tbl ident lo hi =
       mid = wrapping-add-i64 lo (wrapping-shr-i64 (wrapping-sub-i64 hi lo) 1)
       moff = wrapping-mul-i64 mid 6
       mbytes = tbl.meta
-      mlen = bytes-len-i64 mbytes
+      mlen = len-i64 mbytes
       off2 = wrapping-add-i64 moff 2
       off3 = wrapping-add-i64 moff 3
       off4 = wrapping-add-i64 moff 4
     in if 0 <= off2 && off2 < mlen && 0 <= off3 && off3 < mlen then
       let
         woff = u16-to-i64 (read-u16-le mbytes moff)
-        wlen = u8-to-i64 (bytes-get-u8-at mbytes off2)
-        flags = bytes-get-u8-at mbytes off3
+        wlen = u8-to-i64 (get-u8-at mbytes off2)
+        flags = get-u8-at mbytes off3
         sym = read-u16-le mbytes off4
       in case cmp-kw-slice ident tbl.words woff wlen 0 of
         EQ -> Some (KeywordInfo {{
@@ -743,8 +742,8 @@ kw-bsearch tbl ident lo hi =
 -- | Look up an already-lowercased identifier in PostgreSQL 19's keyword table (`O(log N)`).
 lookup-keyword: PgKeywordTable -> String -> Option KeywordInfo
 lookup-keyword tbl lower-ident =
-  let b = string-to-bytes lower-ident in
-  if bytes-len-i64 b > 63 then None
+  let b = to-bytes lower-ident in
+  if len-i64 b > 63 then None
   else kw-bsearch tbl b 0 kw-count
 """
     (out_dir / "keywords.cinch").write_text(keywords_cinch)
@@ -755,7 +754,7 @@ lookup-keyword tbl lower-ident =
 
 import algebra/semigroup ((<>))
 import data/bytes
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import postgres/parser/keywords (decode-b64)
 
 export build-yytable-bytes
@@ -773,7 +772,7 @@ build-yytable-bytes _ = {yytable_expr}
 
 import algebra/semigroup ((<>))
 import data/bytes
-import data/string
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, compare)
 import postgres/parser/keywords (decode-b64)
 
 export build-yycheck-bytes
@@ -800,11 +799,11 @@ build-yycheck-bytes _ = {yycheck_expr}
 
 import algebra/semigroup ((<>))
 import data/bool
-import data/bytes
+import data/bytes hiding (len)
 import data/machine
 import data/nat
-import data/option
-import data/string
+import data/option hiding (from-list)
+import data/string hiding (len, new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
 import postgres/parser/keywords (PgKeywordTable, build-keyword-table, decode-b64)
 import postgres/parser/tables/yycheck (build-yycheck-bytes)
 import postgres/parser/tables/yytable (build-yytable-bytes)
@@ -812,7 +811,7 @@ import relation/eq (Eq, (==), (/=))
 import relation/ord ((<), (<=), (>), (>=))
 
 export LrStep, StepAccept, StepShift, StepReduce, StepError
-export RuleInfo, PgParserTables
+export RuleInfo (..), PgParserTables (..)
 export yyfinal, yylast, yyntokens, yynnts, yynrules, yynstates, yypact-ninf, yytable-ninf
 export build-parser-tables, query-step, query-goto, query-rule, query-nt-name, state-needs-lookahead
 
@@ -919,10 +918,10 @@ build-parser-tables _ = PgParserTables {{
 get-u16: Bytes -> I64 -> U16
 get-u16 b off =
   let
-    n = bytes-len-i64 b
+    n = len-i64 b
     off1 = wrapping-add-i64 off 1
   in if 0 <= off && off < n && 0 <= off1 && off1 < n then
-    bit-or-u16 (u8-to-u16 (bytes-get-u8-at b off)) (wrapping-shl-u16 (u8-to-u16 (bytes-get-u8-at b off1)) 8)
+    bit-or-u16 (u8-to-u16 (get-u8-at b off)) (wrapping-shl-u16 (u8-to-u16 (get-u8-at b off1)) 8)
   else 0
 
 -- | Read a signed `I16` (little-endian, widened to `I64`) at byte offset `off` in `b`.
@@ -1004,22 +1003,21 @@ query-rule tbl rule-id =
     lhs = wrapping-i64-to-u16 (wrapping-sub-i64 raw-r1 yyntokens)
     yyr2 = tbl.yyr2
     rlen =
-      if 0 <= r && r < bytes-len-i64 yyr2 then u8-to-u16 (bytes-get-u8-at yyr2 r)
+      if 0 <= r && r < len-i64 yyr2 then u8-to-u16 (get-u8-at yyr2 r)
       else 0
   in RuleInfo {{ lhs-nt = lhs, rhs-len = rlen }}
 
 -- | Copy `len` bytes from `src[soff..]` into `dst[di..]`.
-#[diverges]
 copy-nt-bytes: Bytes -> I64 -> Bytes -> I64 -> I64 -> Unit
 copy-nt-bytes src soff dst di len =
   if di >= len then ()
   else
     let
       si = wrapping-add-i64 soff di
-      slen = bytes-len-i64 src
-      dlen = bytes-len-i64 dst
+      slen = len-i64 src
+      dlen = len-i64 dst
     in if 0 <= si && si < slen && 0 <= di && di < dlen then
-      let _ = bytes-set-u8-at dst di (bytes-get-u8-at src si) in
+      let _ = set-u8-at dst di (get-u8-at src si) in
       copy-nt-bytes src soff dst (wrapping-add-i64 di 1) len
     else ()
 
@@ -1033,10 +1031,10 @@ query-nt-name tbl nt-idx =
       lo = u32-to-i64 (get-u32 tbl.nt-str-offs (wrapping-mul-i64 i 4))
       hi = u32-to-i64 (get-u32 tbl.nt-str-offs (wrapping-mul-i64 (wrapping-add-i64 i 1) 4))
       len = wrapping-sub-i64 hi lo
-      n = if 0 <= len then nat-from-i64 len else 0
-      dst = bytes-new n
+      n = if 0 <= len then from-i64 len else 0
+      dst = new n
       _ = copy-nt-bytes tbl.nt-str-blob lo dst 0 len
-    in case string-from-bytes dst of
+    in case from-bytes dst of
       Some s -> s
       None -> "unknown_nt"
 """

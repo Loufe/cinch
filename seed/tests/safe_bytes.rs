@@ -1,10 +1,10 @@
 //! `Bytes` operations are total by construction (design/no-faults.md):
-//! `bytes-get` and `bytes-set` demand evidence that the index is below
-//! `bytes-len b`, `bytes-copy-range` that both ranges end inside their
+//! `bytes/get` and `bytes/set` demand evidence that the index is below
+//! `bytes/len b`, `bytes/copy-range` that both ranges end inside their
 //! buffers, and a byte is an `InRange 0 255 Nat` both ways, so a read's
 //! result carries its range and a write's value must prove it. A
-//! buffer's length never changes, so facts over `bytes-len b` survive
-//! writes to `b`, and `bytes-new n` gives `bytes-len out == n` to the
+//! buffer's length never changes, so facts over `bytes/len b` survive
+//! writes to `b`, and `bytes/new n` gives `bytes/len out == n` to the
 //! name it is bound to. A string literal's read-only backing exists only
 //! inside a `String`: every conversion out copies into a fresh heap
 //! buffer, so a write to it cannot be written.
@@ -48,24 +48,24 @@ fn an_unguarded_index_is_refused_naming_the_obligation() {
     expect_err(
         "unguarded-get",
         common::cinch_corpus::source("safe_bytes", "an_unguarded_index_is_refused_naming_the_obligation"),
-        &["the obligation `0 < (Data.Bytes.bytes-len b)`"],
+        &["the obligation `0 < (data/bytes.len b)`"],
     );
     expect_err(
         "unguarded-set",
         common::cinch_corpus::source("safe_bytes", "an_unguarded_index_is_refused_naming_the_obligation_2"),
-        &["the obligation `i < (Data.Bytes.bytes-len b)`"],
+        &["the obligation `i < (data/bytes.len b)`"],
     );
     // A guard on another buffer proves nothing about this one.
     expect_err(
         "wrong-buffer",
         common::cinch_corpus::source("safe_bytes", "an_unguarded_index_is_refused_naming_the_obligation_3"),
-        &["the obligation `i < (Data.Bytes.bytes-len b)`"],
+        &["the obligation `i < (data/bytes.len b)`"],
     );
     // A literal past a fresh buffer's known length is refused as well.
     expect_err(
         "past-fresh",
         common::cinch_corpus::source("safe_bytes", "an_unguarded_index_is_refused_naming_the_obligation_4"),
-        &["2 < (Data.Bytes.bytes-len b)"],
+        &["2 < (data/bytes.len b)"],
     );
 }
 
@@ -74,12 +74,12 @@ fn an_off_by_one_is_refused() {
     expect_err(
         "le-guard",
         common::cinch_corpus::source("safe_bytes", "an_off_by_one_is_refused"),
-        &["the obligation `i < (Data.Bytes.bytes-len b)`"],
+        &["the obligation `i < (data/bytes.len b)`"],
     );
     expect_err(
         "own-obligation-le",
         common::cinch_corpus::source("safe_bytes", "an_off_by_one_is_refused_2"),
-        &["the obligation `i < (Data.Bytes.bytes-len b)`"],
+        &["the obligation `i < (data/bytes.len b)`"],
     );
     expect_err(
         "recursion-overshoots",
@@ -121,12 +121,12 @@ fn a_copy_range_is_proven() {
     expect_err(
         "copy-overruns",
         common::cinch_corpus::source("safe_bytes", "a_copy_range_is_proven_2"),
-        &["the obligation `(1 + (Data.Bytes.bytes-len b)) <= (Data.Bytes.bytes-len b)`"],
+        &["the obligation `(1 + (data/bytes.len b)) <= (data/bytes.len b)`"],
     );
     expect_err(
         "copy-source-unchecked",
         common::cinch_corpus::source("safe_bytes", "a_copy_range_is_proven_3"),
-        &["(0 + n) <= (Data.Bytes.bytes-len src)"],
+        &["(0 + n) <= (data/bytes.len src)"],
     );
 }
 
@@ -177,7 +177,7 @@ fn the_digit_parse_shape_proves_its_subtraction() {
 
 // ------------------------------------------------------- the linear pass
 
-/// A copy's range has three terms (`di + n <= bytes-len dst`), outside
+/// A copy's range has three terms (`di + n <= bytes/len dst`), outside
 /// difference logic: the obligations below discharge only through the
 /// linear pass (Fourier-Motzkin with a Farkas certificate the checker
 /// re-checks), from a bound that is itself three-term.
@@ -201,6 +201,6 @@ fn an_integer_only_contradiction_is_not_used() {
     expect_err(
         "parity",
         common::cinch_corpus::source("safe_bytes", "an_integer_only_contradiction_is_not_used"),
-        &["the obligation `0 < (Data.Bytes.bytes-len b)`"],
+        &["the obligation `0 < (data/bytes.len b)`"],
     );
 }

@@ -203,7 +203,7 @@ fn sha256_streams_preserve_digests_counts_and_source_continuations() {
 #[test]
 fn sha256_single_byte_stream_copy_is_bounded_and_releases_buffers() {
     for short in [false, true] {
-        run(&format!("case sha256-copy 1 (reader-from-bytes (bytes-new 65536)) (start {}) of (Ok count, (source, state)) -> count == 65536 && same (sha256-state-sum state) (sum {} (bytes-new 65536)); other -> False",if short{"True"}else{"False"},if short{"True"}else{"False"}));
+        run(&format!("case sha256-copy 1 (reader-from-bytes (bytes/new 65536)) (start {}) of (Ok count, (source, state)) -> count == 65536 && same (sha256-state-sum state) (sum {} (bytes/new 65536)); other -> False",if short{"True"}else{"False"},if short{"True"}else{"False"}));
     }
 }
 

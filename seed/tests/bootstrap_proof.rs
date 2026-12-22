@@ -130,7 +130,7 @@ fn arithmetic_search_requires_independently_rechecked_evidence() {
             4,
         ),
     ];
-    // Captured from a valid source byte write where n = bytes-len payload.
+    // Captured from a valid source byte write where n = bytes/len payload.
     // Input order, redundant ranges and aliases used to exhaust search even
     // though 2 < allocated follows from allocated = n + 4 and n >= 0.
     let v = |name: &str| format!(r#"["var","{name}"]"#);

@@ -122,7 +122,7 @@ fn fnv128_large_buffers_keep_a_constant_stack() {
         expected = expected.wrapping_mul(0x1000000000000000000013b);
     }
     run(vec![format!(
-        "hash-is (fnv128a (bytes-new 1048576)) ({}, {})",
+        "hash-is (fnv128a (bytes/new 1048576)) ({}, {})",
         expected >> 64,
         expected as u64
     )]);

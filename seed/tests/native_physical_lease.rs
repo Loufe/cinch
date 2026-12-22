@@ -387,8 +387,8 @@ fn actual_original_null_output_ordinary_native_counterexample() {
 fn actual_conditional_task_capture_admission() {
     compiler_stack(|| {
         for choice in [
-            "if flag then (\\() -> Ok 7) else (\\() -> Ok (bytes-len bytes))",
-            "case flag of True -> (\\() -> Ok 7); False -> (\\() -> Ok (bytes-len bytes))",
+            "if flag then (\\() -> Ok 7) else (\\() -> Ok (bytes/len bytes))",
+            "case flag of True -> (\\() -> Ok 7); False -> (\\() -> Ok (bytes/len bytes))",
         ] {
             for aliased in [false, true] {
                 let (binding, callback) = if aliased {
@@ -398,7 +398,7 @@ fn actual_conditional_task_capture_admission() {
                 let error = common::source_frontend::check_sources(&source, "conditional-task.cinch")
                     .expect_err("one actual callback alternative captures unshareable Bytes");
                 assert!(error.contains("without shareable evidence"), "{error}");
-                let safe = source.replace("bytes-len bytes", "9");
+                let safe = source.replace("bytes/len bytes", "9");
                 common::source_frontend::check_sources(&safe, "conditional-task.cinch")
                     .unwrap_or_else(|error| panic!("shareable callback alternatives: {error}"));
             }

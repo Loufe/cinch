@@ -14,7 +14,7 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 fn bytes(hex: &str) -> String {
-    let mut literal = String::from("(bytes-from-list ");
+    let mut literal = String::from("(bytes/from-list ");
     for pair in hex.as_bytes().chunks_exact(2) {
         let value = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
         write!(literal, "(Cons {value} ").unwrap();
@@ -370,10 +370,10 @@ fn fixed_width_binary_matches_go_and_validates_writes() {
         }
     }
     checks.extend([
-        "case binary-read-u64 BigEndian (bytes-new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-read-u16 LittleEndian (bytes-new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u16 LittleEndian (bytes-new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u64 LittleEndian (bytes-new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
+        "case binary-read-u64 BigEndian (bytes/new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary-read-u16 LittleEndian (bytes/new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary-put-u16 LittleEndian (bytes/new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary-put-u64 LittleEndian (bytes/new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
     ]);
     run("fixed-width", checks);
 }
@@ -481,7 +481,7 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
     for lane in 0..8 {
         let mut encoded = "MZXW6YTBMZXW6YTB".to_owned();
         encoded.replace_range(8 + lane..9 + lane, "!");
-        checks.push(format!("case base32-decode Base32Standard {encoded:?} of\n    Err (InvalidBase32Character c) -> char-code c == 33\n    _ -> False"));
+        checks.push(format!("case base32-decode Base32Standard {encoded:?} of\n    Err (InvalidBase32Character c) -> char/code c == 33\n    _ -> False"));
     }
     for s in [
         "M",
@@ -517,20 +517,20 @@ fn base32_scalar_tails_follow_long_simd_prefixes() {
         ("Base32Standard", "MZXW6YTB", "MY"),
         ("Base32Hex", "CPNMUOJ1", "CO"),
     ] {
-        let prefix = format!("(string-repeat 256 {quantum:?})");
-        let expected = "(string-to-bytes (string-concat (string-repeat 256 \"fooba\") \"f\"))";
+        let prefix = format!("(string/repeat 256 {quantum:?})");
+        let expected = "(string/to-bytes (string/concat (string/repeat 256 \"fooba\") \"f\"))";
         for suffix in [format!("{tail}======"), format!("\r\n{tail}===\r\n===\n")] {
-            checks.push(format!("base32-is {alphabet} (string-concat {prefix} {suffix:?}) {expected}"));
+            checks.push(format!("base32-is {alphabet} (string/concat {prefix} {suffix:?}) {expected}"));
         }
-        checks.push(format!("raw-is {alphabet} (string-concat {prefix} {tail:?}) {expected}"));
+        checks.push(format!("raw-is {alphabet} (string/concat {prefix} {tail:?}) {expected}"));
         for scalar in ['é', '€', '🦀'] {
             for lane in 0..8 {
                 let suffix = format!("{}{}", &quantum[..lane], scalar);
-                checks.push(format!("case base32-decode {alphabet} (string-concat {prefix} {suffix:?}) of\n    Err (InvalidBase32Character c) -> char-code c == {}\n    _ -> False", scalar as u32));
+                checks.push(format!("case base32-decode {alphabet} (string/concat {prefix} {suffix:?}) of\n    Err (InvalidBase32Character c) -> char/code c == {}\n    _ -> False", scalar as u32));
             }
         }
-        checks.push(format!("case base32-raw-decode {alphabet} (string-concat {prefix} \"M\") of\n    Err (InvalidBase32Length count) -> count == 2049\n    _ -> False"));
-        checks.push(format!("case base32-decode {alphabet} (string-concat {prefix} \"====\") of\n    Err InvalidBase32Padding -> True\n    _ -> False"));
+        checks.push(format!("case base32-raw-decode {alphabet} (string/concat {prefix} \"M\") of\n    Err (InvalidBase32Length count) -> count == 2049\n    _ -> False"));
+        checks.push(format!("case base32-decode {alphabet} (string/concat {prefix} \"====\") of\n    Err InvalidBase32Padding -> True\n    _ -> False"));
     }
     run("base32-long-prefix-tails", checks);
 }

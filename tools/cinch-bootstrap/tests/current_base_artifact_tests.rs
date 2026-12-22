@@ -39,7 +39,7 @@ impl Fixture {
             set(&mut interface, "abi", doc(r#"{"convention":"uniform-word, curried apply stub","symbols":[],"layouts":[]}"#));
             interfaces.push(json::obj([("module", text(module)), ("iface_hash", text(interface_hash(&interface).unwrap())), ("interface", interface)]));
         }
-        let mut metadata = doc(r#"{"schema":1,"runtime_abi":10,"target":"x86_64-unknown-linux-gnu","word_size":64,"endian":"little","reclaim":true,"self_describing":true,"units":[{"symbol":"Data.String.string-repeat"},{"symbol":"Data.String.string-concat-all"}]}"#);
+        let mut metadata = doc(r#"{"schema":1,"runtime_abi":10,"target":"x86_64-unknown-linux-gnu","word_size":64,"endian":"little","reclaim":true,"self_describing":true,"units":[{"symbol":"data/string.repeat"},{"symbol":"data/string.concat-all"}]}"#);
         set(&mut metadata, "interfaces", Json::Array(interfaces));
         set(&mut metadata, "object_content_hash", text(content_hash(b"object")));
         set(&mut metadata, "ir_content_hash", text(content_hash(b"LLVM")));

@@ -3,7 +3,7 @@
 //! `head`/`tail`/`last`/`init`, `zip`/`zip-with`/`unzip`, `split-at`,
 //! `span`/`break`, `partition`, `find`/`find-index`/`elem-index`,
 //! `lookup`, the bounded generators `iterate`/`unfold`/`cycle`,
-//! `scanl`/`scanr`, `fold-left1`/`fold-right1`, `transpose`,
+//! `scanl`/`scanr`, `foldable/left1`/`foldable/right1`, `transpose`,
 //! `sort`/`sort-by`, `group-by`, `intersperse`/`intercalate`, `nub` and
 //! `subsequences`).
 //!

@@ -5,7 +5,7 @@ mod numeric_provider;
 
 fn checked_with_nat_method(source: &str, method_body: &str) -> cinch::core::Program {
     let original = include_str!("../../packages/stdlib/data/nat.cinch");
-    let method = "(<) x y = lt-i64 (nat-cmp x y) 0";
+    let method = "(<) x y = lt-i64 (nat/cmp x y) 0";
     assert_eq!(original.matches(method).count(), 1);
     let mut family = numeric_provider::family().unwrap();
     numeric_provider::replace_method(&mut family, "Data.Nat", original, method, method_body).unwrap();
@@ -26,7 +26,7 @@ fn compiled_cinch_reflects_only_actual_numeric_equations() {
     let source = common::cinch_corpus::source("bootstrap_total_semantics", "compiled_cinch_reflects_only_actual_numeric_equations");
     let roots = ["Main.add", "Main.multiply", "Main.subtract", "Main.less", "Main.swapped", "Main.constant", "Main.altered", "Main.alias", "Main.forward"];
     for (label, method, comparison) in [
-        ("actual ordinary Nat order", "(<) x y = lt-i64 (nat-cmp x y) 0", "<"),
+        ("actual ordinary Nat order", "(<) x y = lt-i64 (nat/cmp x y) 0", "<"),
         ("same defining class and slot but different actual body", "(<) x y = False", "opaque"),
     ] {
         let checked = checked_with_nat_method(source, method);
@@ -106,7 +106,7 @@ fn compiled_cinch_method_facts_require_the_actual_selected_implementation() {
     ]);
     let exe = common::build(&dir, "Main.cinch", "method-body-authority").expect("compile selected-method authority checker");
     let original = include_str!("../../packages/stdlib/data/nat.cinch");
-    let method = "(<) x y = lt-i64 (nat-cmp x y) 0";
+    let method = "(<) x y = lt-i64 (nat/cmp x y) 0";
     assert_eq!(original.matches(method).count(), 1);
     for (body, wanted) in [(method, true), ("(<) x y = False", false)] {
         let mut family = numeric_provider::family().unwrap();
