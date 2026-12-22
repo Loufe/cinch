@@ -170,10 +170,10 @@ Batch computations such as request parsers or AST passes often create many short
 ```cinch
 with-arena: (forall (r: Region). arena/Token r e -> [] a) -> Result e a
 with-arena-budget: I64 -> (forall (r: Region). arena/Token r BudgetError -> [] a) -> Result BudgetError a
-arena-abort: forall (r: Region) e a. arena/Token r e -> e -> a
+arena/abort: forall (r: Region) e a. arena/Token r e -> e -> a
 ```
 
-Allocations inside the pure callback run in a dedicated bump arena scoped to the fresh region `r`. Calling `arena-abort tok err` or exceeding the byte budget in `with-arena-budget` jumps back to the prompt in `O(1)`, reclaiming every arena chunk and returning `Err err` or `Err Exhausted` instead of exiting the process with code `73`:
+Allocations inside the pure callback run in a dedicated bump arena scoped to the fresh region `r`. Calling `arena/abort tok err` or exceeding the byte budget in `with-arena-budget` jumps back to the prompt in `O(1)`, reclaiming every arena chunk and returning `Err err` or `Err Exhausted` instead of exiting the process with code `73`:
 
 <!-- cinch:run exit=42 -->
 ```cinch
@@ -194,7 +194,7 @@ alloc-many n acc =
 
 deep-abort: forall (r: Region). arena/Token r Int -> Int -> Int
 deep-abort tok depth =
-  if depth <= 0 then arena-abort tok 40
+  if depth <= 0 then arena/abort tok 40
   else deep-abort tok (depth - 1) + 1
 
 main: Int

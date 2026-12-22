@@ -607,8 +607,8 @@ main = update-cell (mutBorrow 3)
 ```cinch
 type ReclaimFn a = a -> Unit
 
-managed-new:       Share a => a -> ReclaimFn a -> Managed a
-local-managed-new: a -> ReclaimFn a -> LocalManaged a
+managed/new:       Share a => a -> ReclaimFn a -> Managed a
+managed/local-new: a -> ReclaimFn a -> LocalManaged a
 owned-new:         a %1 -> ReclaimFn a -> Owned a
 
 with-managed:       Ref (Managed a)      -> (forall s. Ref s a -> [..e] b) -> [..e] b
@@ -664,7 +664,7 @@ Representation specialization classifies every concrete type before code generat
 - **`ShellUnique` (`%1`/`%aff` outer block with `%many` `Obj`/`TObj` fields):** the outer block is uniquely owned, so outer `cinch_dup` and `rc == 1` checks are elided while shared fields still follow reference counting.
 - **`DeepUnique` (`%1`/`%aff` transitively free of `%many` `Obj`/`TObj` leaves):** the entire subgraph is unique. The compiler emits zero `cinch_dup`, zero `rc.unique` branches, and can use unique transfers for `spawn` and `Channel`; `cinch_mark_mt` atomic marking is skipped because no shared leaf can escape.
 
-The uniqueness classifier also drives branchless `Reuse`/`cinch_free_unique` updates, auto-unboxes single-word `%1`/`%aff` handles (reported as `#[repr(unboxed)]` in checked interfaces), and lets cross-module `Ref`/`Mut` calls pass borrowed words directly with zero caller `Dup`/callee `Drop` traffic. Verify the emitted shape with `cinch emit-ir` or `CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1`.
+The uniqueness classifier also drives branchless `Reuse`/`cinch_free_unique` updates, auto-unboxes single-word `%1`/`%aff` handles (reported as `#[repr(unboxed)]` in checked interfaces), and lets cross-module `Ref`/`Mut` calls pass borrowed words directly with zero caller `Dup`/callee `Drop` traffic. Verify the emitted shape with `cinch emit ir` or `CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1`.
 
 ## Comparing against un-reclaimed builds
 

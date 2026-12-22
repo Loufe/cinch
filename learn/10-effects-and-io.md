@@ -30,6 +30,8 @@ Only program boundaries such as `main: [IO r] Int`, `#[test]` functions, and for
 
 <!-- cinch:run exit=0 stdout="total 12\n" -->
 ```cinch
+import data/string as string
+
 total: List Int -> Int
 total xs = case xs of
   Nil -> 0
@@ -77,6 +79,8 @@ Calling an effectful operation under a pure signature fails because the empty ef
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/string as string
+
 shout: String -> Unit
 shout text = ioWrite (string/to-bytes text)
 
@@ -94,6 +98,8 @@ Calling an `[IO r]` helper from a pure `main: Int` fails for the exact same reas
 
 <!-- cinch:reject contains="effect rows do not match" -->
 ```cinch
+import data/string as string
+
 shout: String -> [IO r] Unit
 shout text = ioWrite (string/to-bytes text)
 
@@ -153,10 +159,10 @@ adjust x =
   in x * s + b
 
 main: Int
-main = reader/run (Settings { scale = 3, offset = 6 }) do
+main = reader/run (Settings { scale = 3, offset = 6 }) (do
   let outer = adjust 4
       inner = local (\c -> Settings { ..c, offset = c.offset + 10 }) (adjust 2)
-  outer + inner + 2
+  outer + inner + 2)
 ```
 
 Because `reader/run` expects a delayed computation, Cinch auto-thunks the `do` block and the `adjust 2` argument without extra `\` wrappers. `adjust` keeps an empty effect row (no `[IO r]`), `local` temporarily updates `Settings` using `Settings { ..c, ... }`, and `main` exits `42`.

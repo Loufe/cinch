@@ -139,7 +139,7 @@ main: Int
 main = if get (Tagged { val = 4, ok = refl }) == 4 then 0 else 1
 ```
 
-Inspecting the emitted LLVM IR with `cinch emit-ir main.cinch --out out.ll` shows two parameters on `Pair` and one on `Tagged`:
+Inspecting the emitted LLVM IR with `cinch emit ir main.cinch -o out.ll` shows two parameters on `Pair` and one on `Tagged`:
 
 ```text
 define i64 @"main/Pair"(i64 %p0, i64 %p1) #3 {

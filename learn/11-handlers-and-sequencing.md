@@ -64,6 +64,8 @@ Because `handle ... with Ask` discharges `Ask`, `handled` has type `Int` with an
 
 <!-- cinch:run exit=0 stdout="42 7\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
@@ -114,6 +116,8 @@ Handler clauses can perform outer effects such as `IO r`:
 
 <!-- cinch:run exit=41 stdout="served\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 
@@ -190,17 +194,17 @@ check-positive n =
   if n <= 0 then throw 42 else n * 2
 
 pipeline: Int -> [Throw Int] Int
-pipeline n =
-  let a = check-positive n
-  in a + 1
+pipeline n = do
+  a <- check-positive n
+  a + 1
 
 main: Int
-main = case catch (pipeline 0) of
+main = case try-result (pipeline 0) of
   Ok v -> v
   Err code -> code
 ```
 
-`catch` accepts `[Throw Int] Int` directly (auto-thunking `pipeline 0`), catches `throw 42` from inside `check-positive`, and returns `Err 42`. Use `try-throw` to lift a `Result` into `Throw e`, or [effect/arena](../library/effect/arena.md) for `O(1)` prompt escape and byte budgets inside pure sub-computations ([allocators and arenas](../reference/25-allocators.md#region-delimited-arenas-and-budgets-effectarena)).
+`try-result` accepts `[Throw Int] Int` directly (auto-thunking `pipeline 0`), catches `throw 42` from inside `check-positive`, and returns `Err 42`. Use `try-throw` to lift a `Result` into `Throw e`, or [effect/arena](../library/effect/arena.md) for `O(1)` prompt escape and byte budgets inside pure sub-computations ([allocators and arenas](../reference/25-allocators.md#region-delimited-arenas-and-budgets-effectarena)).
 
 # The current handler boundary
 

@@ -53,6 +53,9 @@ Here is the complete program fusing two `map-l` passes over a list of `U32` valu
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
+import data/nat as nat
+
 map-l: (a -> b) -> List a -> List b
 map-l f xs = case xs of
   Nil -> Nil
@@ -94,7 +97,7 @@ Because rewrites preserve semantics, the program exits `0` either way. To confir
 Emit LLVM IR and check the calls inside `main`:
 
 ```sh
-cinch emit-ir main.cinch --out main.ll && \
+cinch emit ir main.cinch -o main.ll && \
   grep 'call i64 @"main/map-l' main.ll
 ```
 
@@ -116,6 +119,9 @@ Pure `Eq` rules respect effect order. If a callback mutates a byte buffer, inter
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
+import data/nat as nat
+
 map-l: (a -> b) -> List a -> List b
 map-l f xs = case xs of
   Nil -> Nil

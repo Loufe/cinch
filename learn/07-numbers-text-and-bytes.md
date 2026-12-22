@@ -102,6 +102,9 @@ Byte indexing operations require bounds proofs in their types, and `bytes/new` s
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
+import data/string as string
+
 text: String
 text = "Cinch"
 
@@ -155,6 +158,10 @@ Import `text/show` when you want the generic `show: Show a => a -> String` metho
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
+import data/nat as nat
+import data/option as option
+import data/string as string
 import text/show
 
 price: Nat
@@ -193,8 +200,8 @@ main =
     && clamped == 255
     && is-none applied
     && is-none underflowed
-    && from-option 0 narrowed == 1234
-    && from-option "" decoded == rendered
+    && option/from 0 narrowed == 1234
+    && option/from "" decoded == rendered
     && int-to-string wide == rendered
     && sym-name label == rendered
     && string/length rendered == 4

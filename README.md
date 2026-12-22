@@ -22,9 +22,8 @@ This repository contains the language, the Rust bootstrap compiler (`seed/`), th
 Cinch lets you put a rule in a type and have the compiler enforce it at every call site:
 
 ```cinch
-import data/nat
-import data/non-zero
-import algebra/arithmetic
+import data/nat as nat
+import data/non-zero as non-zero
 
 ratio: Nat -> Nat -> Option Nat
 ratio n d = case non-zero/nat d of
@@ -88,14 +87,17 @@ Common commands:
 
 | Task | Command |
 | --- | --- |
-| Check a program | `cinch check main.cinch` |
+| Check a program | `cinch check main.cinch` (add `--lint` or `-w`/`--watch`) |
 | Run a program | `cinch run main.cinch` |
 | Build an executable | `cinch build main.cinch -o main` |
-| Emit LLVM IR | `cinch emit-ir main.cinch -o main.ll` |
-| Inspect Core IR | `cinch core emit main.cinch` |
+| Format source files | `cinch fmt [--check \| --diff \| --stdin]` |
+| Run architectural, perf, idiom & slop lints | `cinch lint [paths...]` |
+| Apply verified fixes, renames, or codemods | `cinch fix [qualify \| imports \| rename \| codemod]` |
+| Emit LLVM IR or inspect Core IR | `cinch emit ir main.cinch -o main.ll` / `cinch emit core main.cinch` |
+| Verify models, proofs, or mutations | `cinch verify model\|prims\|codegen\|proof-state\|mutate ...` |
 | Start the REPL or language server | `cinch repl` / `cinch lsp` |
 
-See [Using the compiler](reference/01-using-the-compiler.md) for the full CLI, targets, and build artifacts.
+See [Using the compiler](reference/01-using-the-compiler.md) for the full CLI hierarchy, scoped flags (`-C`, `-V`, `-W/-D/-A`, `-Z`), targets, and build artifacts.
 
 ## Documentation
 

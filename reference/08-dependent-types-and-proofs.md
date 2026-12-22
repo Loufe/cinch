@@ -409,7 +409,7 @@ In any proposition position (`proof` declarations, `Fin` bounds, refinement witn
 | Exponents & named specs | `x^k` (constant `k >= 0`), `prop Name ...`, `axiom name: Prop` | none |
 
 - **Structured proof forms:** `calc { a rel b by t1; _ rel c by t2 }` chains equalities or inequalities; `have h: P by t; rest` introduces a local lemma; `assert P by t; rest` checks an erased proposition inline inside executable code.
-- **Interactive proof inspection:** `cinch proof-state <file.cinch> [--line N] [--json]` prints live proof goals, active hypotheses, and tactic outcomes, and editor infoviews read the same goal state on demand.
+- **Interactive proof inspection:** `cinch verify proof-state <file.cinch> [--line N] [--json]` (legacy alias: `cinch proof-state`) prints live proof goals, active hypotheses, and tactic outcomes, and editor infoviews read the same goal state on demand.
 - **Fallback and sequential blocks (`<|>` and `by { ... }`):** `by t1 <|> t2` restores the goal state and tries the second tactic if the first fails. `by { s1; s2; ... }` chains goal-transforming steps such as `simp` and `rw [...]` before closing subgoals (for example `by { simp; omega }`).
 - **Explicit lemma lists, `#[simp]`, and `#[rewrite]`:** `by simp [l1, <- l2]` and `by rw [h1, <- h2]` reference local equalities or checked `proof` declarations. Tagging a proof with `#[simp]` registers it for automatic simplification, and `#[rewrite]` promotes it into an optimizer rewrite rule (`compiler/RewriteRule`).
 

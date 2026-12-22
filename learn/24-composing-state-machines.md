@@ -2,7 +2,7 @@
 
 In [chapter 23](23-state-machines-and-model-checking.md), you checked single-component state machines. Real systems involve multiple actors, interacting subsystems, layered specifications, and failures that span several steps.
 
-In this chapter you compose larger models without blowing up the state space, run native-speed randomized simulations with `effect/test/property`, and debug counterexamples using `cinch model`, `cinch test`, the REPL, and the editor LSP.
+In this chapter you compose larger models without blowing up the state space, run native-speed randomized simulations with `effect/test/property`, and debug counterexamples using `cinch verify model`, `cinch test`, the REPL, and the editor LSP.
 
 # Multi-actor actions with multiple parameters, `Option`, and tuples
 
@@ -63,10 +63,6 @@ Compile-time `machine` checking gives exhaustive small-scope guarantees (up to a
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/finite
-import data/list
-import data/option
-import data/result
 import effect/test/property
 
 data Vault = { balance: Nat }
@@ -156,7 +152,7 @@ Because `sign-in` and `sign-out` touch only `logged_in`, while `enqueue` and `pr
 
 For larger systems, verify a component under an explicit assumption about its environment, and then prove on the composed system that the environment actually upholds that assumption.
 
-An `assume = (\s -> EnvPred s)` clause on `#[liveness]` restricts the check to runs whose every state satisfies `EnvPred`, and records the predicate verbatim in `build/<entry>.manifest.json` and `cinch model inspect`. An assumption that no reachable state satisfies is refused as vacuous, so an `assume` can never quietly turn a claim into a tautology.
+An `assume = (\s -> EnvPred s)` clause on `#[liveness]` restricts the check to runs whose every state satisfies `EnvPred`, and records the predicate verbatim in `build/<entry>.manifest.json` and `cinch verify model inspect`. An assumption that no reachable state satisfies is refused as vacuous, so an `assume` can never quietly turn a claim into a tautology.
 
 Without `assume`, an unconstrained environment action `outage` starves `OpenWorker` of the budget it needs to make progress:
 
@@ -308,12 +304,6 @@ sys-finish s =
   then Some (FullState { ..s, busy = False })
   else None
 
-view-auth: FullState -> AuthView
-view-auth s = AuthView { authed = s.authed }
-
-view-queue: FullState -> QueueView
-view-queue s = QueueView { busy = s.busy }
-
 machine FullSystem
   state = FullState
   init = FullState { authed = False, busy = False, audit_count = 0 }
@@ -411,23 +401,23 @@ Every counterexample trace annotates each step with `(changed: ...)` showing onl
   State 3: BudgetState { budget = 0, reserved = 1, committed = 0 }
 ```
 
-## 2. CLI inspection: `cinch model`
+## 2. CLI inspection: `cinch verify model`
 
-Use `cinch model` to inspect state counts, reductions, deadlocks, shortest traces to predicates, and Graphviz graphs even while a contract is failing:
+Use `cinch verify model` (legacy alias: `cinch model`) to inspect state counts, reductions, deadlocks, shortest traces to predicates, and Graphviz graphs even while a contract is failing:
 
 ```sh
 # Summarize machines and contract/refinement verdicts
-cinch model inspect app.cinch --json
+cinch verify model inspect app.cinch --json
 
 # Find a shortest path to a state, deadlock, or predicate
-cinch model trace app.cinch App --where '\s -> s.done_jobs == 2'
+cinch verify model trace app.cinch App --where '\s -> s.done_jobs == 2'
 
 # Export the transition graph to Graphviz DOT and check meta summaries
-cinch model dot app.cinch App --out app.dot && \
+cinch verify model dot app.cinch App --out app.dot && \
   cinch meta inspect package/meta/machines
 ```
 
-`cinch model inspect` prints the state count, POR pairs, actions, and pass/fail verdicts, exiting `0` when all properties pass and `1` when any fail.
+`cinch verify model inspect` prints the state count, POR pairs, actions, and pass/fail verdicts, exiting `0` when all properties pass and `1` when any fail.
 
 ## 3. Interactive exploration in `cinch repl`
 

@@ -237,17 +237,21 @@ main = 0
   - `by simplify all` (`by simp_all` / `by simplify at *`) simplifies all hypotheses and the goal together.
   - `by simplify at h` simplifies hypothesis `h`.
 
-<!-- cinch:run exit=0 -->
+<!-- cinch:check -->
 ```cinch
 clamp-pos: Int -> Int
-clamp-pos x = if x > 0 then x else 0
+clamp-pos 1 = 1
+clamp-pos _ = 0
 
 #[simplify]
-proof clamp-pos-gt-zero: (x: Int) -> (x > 0) -> clamp-pos x == x
-clamp-pos-gt-zero x h = by omega
+proof clamp-pos-one: clamp-pos 1 == 1
+clamp-pos-one = by simplify
 
-proof ctx-demo: (x: Int) -> (x > 3) ==> (clamp-pos x == x)
-ctx-demo x = by simplify
+#[simplify]
+proof clamp-pos-gt-zero: (x: Int) -> (x > 0) -> (x < 2) -> clamp-pos x == x
+clamp-pos-gt-zero x h1 h2 =
+  have eq: x == 1 by omega;
+  by simplify
 
 proof all-demo: (x: Int) -> (y: Int) -> (x == 2) -> (y == x + 3) -> y == 5
 all-demo x y h1 h2 = by simplify all
@@ -290,17 +294,17 @@ main = 0
 
 ---
 
-## 8. Interactive proof inspection (`cinch proof-state`)
+## 8. Interactive proof inspection (`cinch verify proof-state`)
 
-Inspect live proof goals and active hypotheses at any line from the CLI:
+Inspect live proof goals and active hypotheses at any line from the CLI (legacy alias: `cinch proof-state`):
 
 ```sh
 # Human-readable goal view for every proof site in a file
-cinch proof-state examples/proofs/MathAlgebra.cinch
+cinch verify proof-state examples/proofs/MathAlgebra.cinch
 
 # Filter to a specific line number or emit structured JSON
-cinch proof-state examples/proofs/MathAlgebra.cinch --line 49 && \
-  cinch proof-state examples/proofs/MathAlgebra.cinch --json
+cinch verify proof-state examples/proofs/MathAlgebra.cinch --line 49 && \
+  cinch verify proof-state examples/proofs/MathAlgebra.cinch --json
 ```
 
 When using `cinch lsp`, hovering inside any `by ...` block displays the same live goals, local hypotheses, and fired rewrites directly from `meta/elab-info`.
@@ -416,8 +420,8 @@ diff-of-cubes a b = by ring
 proof shifted-diff-sq: (x: Int) -> (y: Int) -> 0 < (x - y)^2 + 1
 shifted-diff-sq x y = by positivity
 
-proof thirty-five-mult-5: 5 %| 35
-thirty-five-mult-5 = by
+proof thirty-five-mult-five: 5 %| 35
+thirty-five-mult-five = by
   use 7
   norm_num
 

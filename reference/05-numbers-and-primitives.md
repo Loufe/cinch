@@ -69,11 +69,11 @@ Conversions between mathematical integers and machine integers carry proof oblig
 
 | From mathematical integer | To mathematical integer |
 | --- | --- |
-| `nat-to-i64: (n <= 9223372036854775807) => (n: Nat) -> { x: I64 | x == n }` | `nat-from-i64: (0 <= x) => (x: I64) -> { n: Nat | n == x }` |
-| `checked-nat-to-i64: Nat -> Option I64` | `checked-nat-from-i64: I64 -> Option Nat` |
-| `nat-to-int: (n: Nat) -> { x: Int | x == n }` | `nat-from-int: (0 <= x) => (x: Int) -> { n: Nat | n == x }` |
-| `int-to-i64: (-9223372036854775808 <= x, x <= 9223372036854775807) => (x: Int) -> { r: I64 | r == x }` | `int-from-i64: (x: I64) -> { r: Int | r == x }` |
-| `checked-int-to-i64: Int -> Option I64` | `u8-to-nat`, `u16-to-nat`, `u32-to-nat` (total) |
+| `nat/to-i64: (n <= 9223372036854775807) => (n: Nat) -> { x: I64 | x == n }` | `nat/from-i64: (0 <= x) => (x: I64) -> { n: Nat | n == x }` |
+| `nat/checked-to-i64: Nat -> Option I64` | `nat/checked-from-i64: I64 -> Option Nat` |
+| `nat/to-int: (n: Nat) -> { x: Int | x == n }` | `nat/from-int: (0 <= x) => (x: Int) -> { n: Nat | n == x }` |
+| `int/to-i64: (-9223372036854775808 <= x, x <= 9223372036854775807) => (x: Int) -> { r: I64 | r == x }` | `int/from-i64: (x: I64) -> { r: Int | r == x }` |
+| `int/checked-to-i64: Int -> Option I64` | `u8-to-nat`, `u16-to-nat`, `u32-to-nat` (total) |
 
 # Machine integer arithmetic and overflow policies
 
@@ -195,7 +195,7 @@ main = case safeDiv 10 2 of
   None -> 2
 ```
 
-At input boundaries, [data/non-zero](../library/data/non-zero.md) exports `non-zero: Int -> Option (NonZero Int)` and `non-zero-nat: Nat -> Option (NonZero Nat)`; `checked-div` and `checked-rem` accept zero directly and return `Option`.
+At input boundaries, [data/non-zero](../library/data/non-zero.md) exports `non-zero: Int -> Option (NonZero Int)` and `non-zero/nat: Nat -> Option (NonZero Nat)`; `checked-div` and `checked-rem` accept zero directly and return `Option`.
 
 # Standard numeric and boolean operators
 
@@ -276,8 +276,8 @@ main = case char/from-code 55296 of
 
 `String` is immutable UTF-8 text (a module-private wrapper over `Bytes`). String literals (`"..."`) always have type `String`; there is no separate byte-string literal.
 
-- `string-to-bytes: String -> Bytes` copies out the UTF-8 bytes; `string-from-bytes: Bytes -> Option String` validates UTF-8 and copies in.
-- `string-length: String -> Nat` counts Unicode scalar values; `string-byte-length: String -> Nat` counts UTF-8 bytes.
+- `string/to-bytes: String -> Bytes` copies out the UTF-8 bytes; `string/from-bytes: Bytes -> Option String` validates UTF-8 and copies in.
+- `string/length: String -> Nat` counts Unicode scalar values; `string/byte-length: String -> Nat` counts UTF-8 bytes.
 - `pack: List Char -> String` and `unpack: String -> List Char` convert to and from character lists.
 - [data/char](../library/data/char.md) and [data/string](../library/data/string.md) also export ASCII predicates (`is-ascii-digit`, `is-ascii-space`, ...) and low-level `utf8-*` helpers.
 

@@ -137,6 +137,18 @@ main = if double 20 == 42 then 0 else 1
 
 The type checker verifies types, not business logic: a program that passes `check` can still take the `else` branch and exit 1.
 
+# Format, lint, and fix as you go
+
+The `cinch` CLI also includes a zero-config formatter, static linter, and verified auto-fixer:
+
+```sh
+cinch fmt main.cinch          # format in canonical Draft 0.3 style (use --check in CI)
+cinch lint main.cinch         # check architectural, perf, idiom, and slop rules
+cinch fix main.cinch          # apply compiler-verified fixes (add --dry-run to preview)
+```
+
+Pass `--lint` to `cinch check --lint main.cinch` to run typechecking and linting in a single pass, or `-w` to re-run on save (`cinch check -w main.cinch`). See [Using the compiler](../reference/01-using-the-compiler.md) for the full command hierarchy and `-C`/`-V`/`-W`/`-D`/`-A` flags.
+
 # Exercises
 
 1. Add `triple: Int -> Int` with its definition, and make `main` succeed only when `triple 14 == 42`.

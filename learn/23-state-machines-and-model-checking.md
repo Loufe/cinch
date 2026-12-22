@@ -589,9 +589,6 @@ capture s = if s.phase == 1 then Some (CheckoutState { phase = 2 }) else None
 settle: CheckoutState -> Option CheckoutState
 settle s = if s.phase == 2 then Some (CheckoutState { phase = 3 }) else None
 
-project: CheckoutState -> OrderSpecState
-project s = OrderSpecState { paid = s.phase == 3 }
-
 steps-until-abstract-move: CheckoutState -> Nat
 steps-until-abstract-move s =
   if s.phase == 0 then 3
@@ -916,4 +913,4 @@ Symmetry reduction merges states that differ only by swapping `Node` labels (`N0
 
 </details>
 
-Next: compose larger multi-actor models and debug them with `cinch model`, the REPL, and LSP in [chapter 24](24-composing-state-machines.md), read the [guide for TLA+ users and checkable value domains](../reference/30-tla-plus-guide-and-value-domains.md), or consult [runtime upgrades and temporal contracts](../reference/17-upgrades-and-temporal-contracts.md).
+Next: compose larger multi-actor models and debug them with `cinch verify model`, the REPL, and LSP in [chapter 24](24-composing-state-machines.md), read the [guide for TLA+ users and checkable value domains](../reference/30-tla-plus-guide-and-value-domains.md), or consult [runtime upgrades and temporal contracts](../reference/17-upgrades-and-temporal-contracts.md).

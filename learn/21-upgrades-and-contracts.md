@@ -93,7 +93,7 @@ Changing `value` from `Nat` to `Int` breaks prefix compatibility, so the rule em
 Checking records `Upgrade` instances, layout identities, and verified contracts in the module's compiled `.cpk` interface and `build/main.manifest.json`. Inspect the compiled interface from the CLI:
 
 ```sh
-cinch emit-ir main.cinch --out main.ll && \
+cinch emit ir main.cinch -o main.ll && \
   cinch iface dump --json build/main.cpk
 ```
 

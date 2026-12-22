@@ -20,32 +20,104 @@ Building from source requires Rust, `clang` 19 or newer on `PATH` (or via `CINCH
 
 Every compile command takes one entry `.cinch` file. Imports resolve against sibling files beside the entry first, then `vendor/`, and finally the toolchain's `cinch/stdlib` package (overridable via `CINCH_STDLIB`).
 
+The Stage 3 CLI organizes commands into **daily single-word verbs** and **two-level tool families** (`emit`, `verify`, `pkg`, `doc`, `meta`, `hotpatch`, `daemon`). Run `cinch --help` or `cinch help <command|-C|-V|-W|-Z>` for topic help.
+
+## Daily commands
+
 | Command | Purpose | Primary outputs |
 | --- | --- | --- |
-| `cinch check <file.cinch>` | Parse, typecheck, and verify obligations without emitting code (`--format sarif` emits SARIF 2.1.0). | `build/` interfaces & manifest |
-| `cinch emit-ir <file.cinch> [-o out.ll]` | Emit LLVM IR text (defaults to stdout; requires `main`). | LLVM IR + `build/` artifacts |
-| `cinch emit-object <lib.cinch> [-o out.o]` | Emit a closed library object file (must not declare `main`). | `<out>.o`, `<out>.ll`, `<out>.abi.json` |
-| `cinch build <file.cinch> [-o out]` | Compile and link an executable, Wasm module, or `--shared` library. | `<out>`, `<out>.ll`, `build/` artifacts |
-| `cinch run <file.cinch> [args...]` | Compile and run `<file.cinch>` in a temp directory, returning its exit code. | `build/` artifacts (temp binary removed) |
-| `cinch test` | Run `#[test]`, `#[property]`, derived tests, and inline `meta test` checks. | Test report |
-| `cinch fix [--strict]` | Apply verified compiler quick-fixes in place (`--strict` skips unverified edits). | Updated `.cinch` files |
-| `cinch core emit\|verify\|diff ...` | Dump, verify, or diff Core IR artifacts. | `build/<entry>.core` (or `-o`) |
-| `cinch iface dump <file.cpk> --json` | Inspect a packed `.cpk` module interface as JSON. | JSON on stdout |
-| `cinch model inspect\|trace\|dot ...` | Inspect `machine` state spaces, trace deadlocks, or export Graphviz DOT. | Stdout or `-o out.dot` |
-| `cinch cxx [build] <bindings.json> --out-dir <dir>` | Generate C++17 bindings or build native C++ exports / GDExtensions. | Generated files and binaries |
-| `cinch doc <subcommand> ...` | Extract docs, render Markdown/HTML, search by type, or run doctests. | See [Chapter 28](28-documentation.md) |
+| `cinch check [-w\|--watch] [--lint] <file.cinch>` | Parse, typecheck, and verify obligations without emitting code (`--format sarif` emits SARIF 2.1.0; `--lint` runs lints alongside checking). | `build/` interfaces & manifest |
+| `cinch build [-w\|--watch] <file.cinch> [-o out]` | Compile and link an executable, Wasm module, or `--shared` library (`--backend llvm\|fast`). | `<out>`, `<out>.ll`, `build/` artifacts |
+| `cinch run [-w\|--watch] <file.cinch> [-- args...]` | Compile and run `<file.cinch>` in a temp directory, returning its exit code (`--backend llvm\|fast\|jit`). | `build/` artifacts (temp binary removed) |
+| `cinch test [-w\|--watch] [--doc] [--mutate]` | Run `#[test]`, `#[property]`, derived tests, doctests (`--doc`), inline `meta test` checks, or mutation tests (`--mutate`). | Test report |
+| `cinch bench` | Run statistical benchmarks. | Benchmark report |
+| `cinch fmt [paths...] [--check] [--diff [<rev>]] [--stdin]` | Zero-config conventional Draft 0.3 source formatter with AST-equivalence verification. | Formatted `.cinch` files (or check status) |
+| `cinch lint [paths...] [options]` | Run architectural (`deslop`), perf/runtime-hazard, boundary, idiom (`hlint`), and slop lints. | Diagnostics (`human`, `agent`, `json`, `sarif`) |
+| `cinch fix [paths...] [qualify\|imports\|rename\|codemod]` | Apply compiler-verified lint fixes, symbol renames, import qualifications, and codemods. | Updated `.cinch` files |
 | `cinch repl` | Start an interactive session (`:type` shows canonical quantifier order). | See [Chapter 26](26-repl.md) |
-| `cinch lsp` | Run the Language Server Protocol daemon over stdio. | See [Chapter 27](27-language-server.md) |
-| `cinch pkg add\|install\|info\|publish\|verify` | Manage project dependencies, lockfiles, and registry releases. | See [Chapter 29](29-package-management.md) |
-| `cinch jit ...` | Execute via LLVM ORC LLJIT (requires `--features jit`). | None on disk |
 
-Running `cinch` with no arguments, `--help`, or an unknown subcommand prints usage to stderr and exits `2`.
+## Toolchains and introspection
 
-Without `-o`, `build` and `emit-object` name outputs after the entry file stem (for example, `main.cinch` produces `main` and `main.ll`) and always place `build/` beside the entry source. Single-file commands such as `cinch run hello.cinch` derive the module name from the filename automatically without a module header.
+| Command | Purpose | Primary outputs |
+| --- | --- | --- |
+| `cinch emit ir <file.cinch> [-o out.ll]` | Emit LLVM IR text (requires `main`; legacy alias: `cinch emit-ir`). | LLVM IR + `build/` artifacts |
+| `cinch emit object <lib.cinch> <out.ll> <out.o> <out.abi>` | Emit a closed library object file (must not declare `main`; legacy alias: `cinch emit-object`). | `<out>.o`, `<out>.ll`, `<out>.abi.json` |
+| `cinch emit core\|core-check\|core-diff ...` | Dump, verify, or diff Core IR artifacts (legacy alias: `cinch core emit\|verify\|diff`). | `build/<entry>.core` (or `-o`) |
+| `cinch emit interfaces\|bodies <file.cinch> [-o out]` | Emit compiled module interfaces or lowered bodies. | `.cpk` / `.bodies` artifacts |
+| `cinch emit cxx [build] <bindings.json> --out-dir <dir>` | Generate C++17 bindings or build native C++ exports / GDExtensions (legacy alias: `cinch cxx`). | Generated files and binaries |
+| `cinch verify model inspect\|trace\|dot ...` | Inspect `machine` state spaces, trace deadlocks, or export Graphviz DOT (legacy alias: `cinch model`). | Stdout or `-o out.dot` |
+| `cinch verify prims\|codegen\|proof-state\|mutate ...` | Run primitive verification, codegen translation validation, proof-goal inspection, or mutation verification (legacy aliases: `verify-prims`, `verify-codegen`, `proof-state`, `mutate --verify`). | Verification report |
+| `cinch meta schema\|query\|inspect\|explain\|graph\|stats\|diff` | Inspect and query compile-time relational tables and rules. | Table/JSON/CSV/DOT output |
+| `cinch doc build\|search\|lookup\|render ...` | Extract docs, render Markdown/HTML, search by type, or run doctests (`cinch test --doc`). | See [Chapter 28](28-documentation.md) |
+| `cinch pkg add\|install\|info\|publish\|verify\|base-artifact` | Manage project dependencies, lockfiles, base artifacts, and registry releases. | See [Chapter 29](29-package-management.md) |
+| `cinch hotpatch ...` | Inspect, verify, bundle, and roll back live-patchable modules. | See [Chapter 17](17-upgrades-and-temporal-contracts.md) |
+| `cinch daemon start\|status\|ping\|stop [--socket <path>]` | Manage the resident incremental compiler server (legacy alias: `cinch --serve`). | Daemon status |
+| `cinch lsp` | Run the Language Server Protocol daemon over stdio (including `textDocument/formatting`). | See [Chapter 27](27-language-server.md) |
+| `cinch iface dump <file.cpk> --json` | Inspect a packed `.cpk` module interface as JSON. | JSON on stdout |
+| `cinch jit ...` | Execute via LLVM ORC LLJIT (seed compiler with `--features jit`). | None on disk |
 
-Commands that produce executables (`build` without `--shared`, `emit-ir`, and `run`) require a `main` entry point. Library commands (`check` and `emit-object`) do not, and `emit-object` rejects modules that define an entry point.
+Running `cinch` with no arguments or an unknown subcommand prints usage to stderr and exits `2` (`--help`/`-h` and `cinch help <topic>` print help and exit `0`). Legacy flat subcommands (`emit-ir`, `emit-object`, `core emit`, `model`, `watch`, `verify-prims`, `verify-codegen`, `proof-state`, `cxx`, `--serve`) remain accepted as silent aliases for scripts and bootstrap compatibility.
+
+Without `-o`, `build` and `emit object` name outputs after the entry file stem (for example, `main.cinch` produces `main` and `main.ll`) and always place `build/` beside the entry source. Single-file commands such as `cinch run hello.cinch` derive the module name from the filename automatically without a module header.
+
+Commands that produce executables (`build` without `--shared`, `emit ir`, and `run`) require a `main` entry point. Library commands (`check` and `emit object`) do not, and `emit object` rejects modules that define an entry point.
 
 During production builds, the compiler also rejects test-only mock wrappers, applies configured instrumentation wrappers, and finalizes extensible data types across linked packages (see [Chapter 14](14-staging-and-macros.md)).
+
+## Formatting (`cinch fmt`)
+
+`cinch fmt` is Cinch's zero-config conventional formatter for Draft 0.3 source files. It parses each file, renders canonical 2-space layout, leading-comma lists, aligned `|` constructor bars, grouped imports, and preserved comments, and **re-parses** its output to verify structural AST equivalence (`E-FMT-AST-DRIFT`) before writing any bytes.
+
+```sh
+cinch fmt                        # format all .cinch files in the project
+cinch fmt src/main.cinch         # format specific files or directories
+cinch fmt --check                # exit 1 if any file would change (CI mode)
+cinch fmt --diff                 # format only git-modified .cinch files
+cinch fmt --diff origin/main     # format .cinch files changed since a git ref
+cinch fmt --stdin --assume-filename src/main.cinch < src/main.cinch
+```
+
+Opt out of formatting for hand-aligned tables or DSL blocks with `-- cinch-fmt: off` / `-- cinch-fmt: on` comments or a `#[fmt-skip]` attribute on a declaration. The same formatter powers `textDocument/formatting` in `cinch lsp`.
+
+## Linting (`cinch lint`)
+
+`cinch lint` runs Cinch's built-in static analysis packs on Stage 3 source and elaborated IR:
+
+| Pack | Focus | Examples |
+| --- | --- | --- |
+| `arch` | Architectural hygiene & layering (deslop) | Oversized functions/files (`L-ARCH-BIG-FN`, `L-ARCH-BIG-FILE`), duplicate function bodies, dead/unused declarations, `#![module-scc("...")]` layer violations, unquoted SQL string concatenation |
+| `perf` | Runtime & algorithmic hazards | Unbounded recursion/allocation patterns, `O(n²)` list appends in loops, N+1 query/I/O loops, unguarded retries |
+| `idiom` | Functional & Haskell-style idioms (`hlint`) | Redundant `case`/`if`/`do`/lambda/brackets, boolean simplifications, `map`/`filter`/`fold` fusion suggestions, `Option`/`Result` combinator rewrites, house-style `|>` vs `$` checks |
+| `slop` | AI-slop & defensive-coding guardrails | No-op wrappers, tautological assertions, swallowed errors, empty/redundant catch-all fallbacks, unrequested stubs |
+
+```sh
+cinch lint                                     # lint the workspace
+cinch lint src/ --only arch,idiom              # run selected packs
+cinch lint --ignore L-IDIOM-USE-PIPELINE       # skip specific rules
+cinch lint -D arch -W idiom -A L-SLOP-COMMENT  # override severities on CLI
+cinch lint --format sarif                      # human (default), agent, json, or sarif
+cinch lint --baseline .cinch-lint.baseline     # report only findings not in baseline
+cinch lint --update-baseline                   # refresh baseline snapshot
+cinch lint --ratchet                           # fail if baseline counts grow; shrink when fixed
+cinch lint --diff origin/main                  # lint only files changed since ref
+cinch check --lint src/main.cinch              # run lints inline during typechecking
+```
+
+House-style preferences (such as `|>` vs `$` pipeline style) can be configured in `cinch.toml` under `[lints.style]`. Suppress individual findings with `#[allow(L-...)]` (or `#![allow(...)]` at module scope); rules marked non-suppressible reject `#[allow(...)]` with `E-LINT-FORBIDDEN-ALLOW`.
+
+## Automated fixes and codemods (`cinch fix`)
+
+`cinch fix` applies compiler-verified edits, re-checking each change before writing to disk:
+
+```sh
+cinch fix [paths...] [--dry-run] [--suggested] [--rule <code|pack>] [--strict]
+cinch fix rename --module data/option --from from-option --to from [--kind fn] [--owner T] [--dry-run]
+cinch fix qualify --module data/list [--alias list] [paths...] [--dry-run]
+cinch fix imports [paths...] [--dry-run]
+cinch fix codemod [rules.json] [--plugin <mod>:<entry>|all] [--list-plugins] [--dry-run]
+```
+
+By default `cinch fix` applies only `SafeAuto` fixes; pass `--suggested` to include semantics-preserving style suggestions, `--dry-run` to preview diffs without writing, and `--strict` to skip any edit that fails re-checking.
 
 ## Compilation modes and tradeoffs
 
@@ -76,18 +148,32 @@ Projects using compile-time rules, custom lints, or instrumentation record their
 
 # Flags
 
+## Scoped option namespaces
+
+The Stage 3 CLI groups tuning, verification, lint, and internal compiler flags into four short namespaces (both `-C key=val` and `-Ckey=val` forms are accepted; run `cinch help -C`, `cinch help -V`, `cinch help -W`, or `cinch help -Z` for summaries):
+
+| Namespace | Purpose | Keys / Examples |
+| --- | --- | --- |
+| `-C <k>[=<v>]` | Codegen, optimization, and linking | `opt-level=0\|1\|2\|3` (shorthand `-O0`..`-O3`, `--release` = `-O2`), `inline=on\|off\|threshold\|benefit`, `reclaim=perceus\|none`, `stack-alloc=on\|off`, `stack-frame-limit=<bytes>`, `target-cpu=native\|generic`, `shared`, `link-obj=<path>`, `runtime-archive=<path>`, `allow-raw-link=<name>` |
+| `-V <k>[=<v>]` | Verification profile and proof checking | `profile=dev\|strict\|jpl`, `prims=default\|strict\|lax\|off`, `deny-todo`, `uncapped-models`, `proof-cache=<dir>`, `replay-only` |
+| `-W` / `-D` / `-A <r>` | Lint severity overrides | `-W <pack\|code>` (warn), `-D <pack\|code>` (deny as error), `-A <pack\|code>` (allow/suppress) |
+| `-Z <k>[=<v>]` | Internal compiler & bootstrap flags | `rc-debug`, `lss-stats`, `dump-core=<stage>`, `escape-report`, `print-link-plan`, `worker=ir\|stream\|object` |
+
+Other global options: `-j` / `--jobs <N>` (worker thread budget), `-w` / `--watch` (re-run on file changes for `check`, `build`, `run`, `test`), `--backend llvm|fast|jit`, `-h` / `--help`, and `-V` / `--version` (when passed standalone without a subcommand).
+
 ## Output, linking, and optimization
 
 | Flag | Modes | Effect |
 | --- | --- | --- |
-| `-o <path>` | `emit-ir`, `emit-object`, `build` | Output path. `emit-object` refuses paths colliding with its `.ll` or `.abi.json` companions. |
-| `--opt-level <0\|1\|2\|3>` | `build`, `run`, `emit-object` | Optimization level passed to `clang` as `-O<n>`. Defaults to `0` for `build`/`run` and `2` for `emit-object`. |
-| `--shared` | `build` | Emit a self-contained native shared library (no `main` required; atomic output replacement). |
+| `-o <path>` | `emit ir`, `emit object`, `build` | Output path. `emit object` refuses paths colliding with its `.ll` or `.abi.json` companions. |
+| `-O<0\|1\|2\|3>` / `-C opt-level=<n>` | `build`, `run`, `emit object` | Optimization level (legacy alias: `--opt-level <n>`). `--release` is equivalent to `-O2`. |
+| `--shared` / `-C shared` | `build` | Emit a self-contained native shared library (no `main` required; atomic output replacement). |
+| `--backend <llvm\|fast\|jit>` | `build`, `run`, `test` | Select the LLVM optimizing backend, the fast direct-native backend (`--fast`), or the seed JIT runner. |
 | `--native-object <path>` | `build`, `run` | Link an additional native object or static archive (repeatable). |
 | `--package-object <path>` | `build`, `run` | Link a separately compiled package object after verifying its SHA-256 against `.abi.json`. |
-| `--object-roots <path>` | `emit-object` | JSON manifest specifying concrete library variants to retain. |
-| `--preserve-wrap-hooks` | `emit-object`, `build` | Suppress cross-module inlining of exported functions so `world` `WrapFn` hooks can intercept calls. |
-| `--print-link-plan` | `check`, `emit-ir`, `emit-object`, `build`, `run` | Print every native link contribution and its requesting package before linking. |
+| `--object-roots <path>` | `emit object` | JSON manifest specifying concrete library variants to retain. |
+| `--preserve-wrap-hooks` | `emit object`, `build` | Suppress cross-module inlining of exported functions so `world` `WrapFn` hooks can intercept calls. |
+| `--print-link-plan` / `-Z print-link-plan` | `check`, `emit`, `build`, `run` | Print every native link contribution and its requesting package before linking. |
 | `--allow-raw-link <name>` | same | Consent to one package's raw linker flags (CLI form of `raw_link` in `.cinchpkg`). |
 | `--rebuild` | same | Recompute the package-store entry instead of reusing an existing one. |
 | `--` | `run` | Stop parsing compiler flags; forward remaining words to the program (`process/args`). |
@@ -128,10 +214,10 @@ Unrecognized words are not rejected as unknown flags: before the entry file they
 Core is the typed, annotated intermediate representation between typechecking and LLVM emission. Inspecting Core shows specialization, reference-count insertion, and target lowering without reading raw LLVM IR.
 
 ```sh
-cinch core emit main.cinch && \
-  cinch core emit main.cinch --stage=owned -o main.owned.core && \
-  cinch core verify build/main.core && \
-  cinch core diff build/main.core build/main.owned.core
+cinch emit core main.cinch && \
+  cinch emit core main.cinch --stage=owned -o main.owned.core && \
+  cinch emit core-check build/main.core && \
+  cinch emit core-diff build/main.core build/main.owned.core
 ```
 
 ## Pipeline stages
@@ -165,31 +251,31 @@ unit main/main : Int
 end
 ```
 
-- **`cinch core verify <file.core>`** re-parses a Core dump and validates its structure, scoping, dictionary slots, and ownership operations. It exits `0` when valid or `1` with `unit:path: message` on error.
-- **`cinch core diff <a.core> <b.core>`** compares two dumps unit by unit in canonical order, ignoring header target lines, and prints the first structural path where they diverge (exit `0` if equal, `1` if different).
+- **`cinch emit core-check <file.core>`** (legacy alias: `cinch core verify`) re-parses a Core dump and validates its structure, scoping, dictionary slots, and ownership operations. It exits `0` when valid or `1` with `unit:path: message` on error.
+- **`cinch emit core-diff <a.core> <b.core>`** (legacy alias: `cinch core diff`) compares two dumps unit by unit in canonical order, ignoring header target lines, and prints the first structural path where they diverge (exit `0` if equal, `1` if different).
 
-# Model inspection (`cinch model`)
+# Model inspection (`cinch verify model`)
 
-For modules declaring explicit-state `machine`s, `cinch model` inspects explored state graphs, finds shortest counterexample traces, and exports Graphviz DOT diagrams even when a `#[invariant]`, `#[liveness]`, or `#[refines]` property fails:
+For modules declaring explicit-state `machine`s, `cinch verify model` (legacy alias: `cinch model`) inspects explored state graphs, finds shortest counterexample traces, and exports Graphviz DOT diagrams even when a `#[invariant]`, `#[liveness]`, or `#[refines]` property fails:
 
 ```sh
-cinch model inspect protocol.cinch [MachineName] [--json] [--model-fail-on-capped]
-cinch model trace protocol.cinch MachineName --state 4
-cinch model trace protocol.cinch MachineName --deadlock
-cinch model trace protocol.cinch MachineName --where '\s -> s.phase == 2'
-cinch model dot protocol.cinch MachineName -o graph.dot
+cinch verify model inspect protocol.cinch [MachineName] [--json] [--model-fail-on-capped]
+cinch verify model trace protocol.cinch MachineName --state 4
+cinch verify model trace protocol.cinch MachineName --deadlock
+cinch verify model trace protocol.cinch MachineName --where '\s -> s.phase == 2'
+cinch verify model dot protocol.cinch MachineName -o graph.dot
 ```
 
-`cinch model inspect` reports state and transition counts, deadlocks, action parameter domains, symmetry/POR reductions, and verdicts for every invariant and refinement, exiting `0` if all pass and `1` if any fail. See [Learn Chapter 24](../learn/24-composing-state-machines.md) and [Chapter 30](30-tla-plus-guide-and-value-domains.md) for worked examples.
+`cinch verify model inspect` reports state and transition counts, deadlocks, action parameter domains, symmetry/POR reductions, and verdicts for every invariant and refinement, exiting `0` if all pass and `1` if any fail. See [Learn Chapter 24](../learn/24-composing-state-machines.md) and [Chapter 30](30-tla-plus-guide-and-value-domains.md) for worked examples.
 
-These commands run directly in the self-hosted compiler. Pass `--interfaces path/to/base.cpk` explicitly, or run from a bootstrap workspace so the base package is discovered automatically. `--model-fail-on-capped` (or `CINCH_MODEL_FAIL_ON_CAPPED=1`) turns bounded exploration into a failure; malformed arguments exit `2`, while source, machine lookup, and output-file errors exit `1`.
+These commands run directly in the self-hosted compiler. Pass `--interfaces path/to/base.cpk` explicitly, or run from a bootstrap workspace so the base package is discovered automatically. `-V uncapped-models` / `--model-fail-on-capped` (or `CINCH_MODEL_FAIL_ON_CAPPED=1`) turns bounded exploration into a failure; malformed arguments exit `2`, while source, machine lookup, and output-file errors exit `1`.
 
 # Cross compilation
 
-`check`, `emit-ir`, and `emit-object` support all five triples on any host. The compiler derives OS, architecture, C library, word size, and byte order solely from `--target`, emits the matching LLVM `target triple` and `target datalayout`, and selects matching `#[when(...)]` conditions on imports and declarations as well as target clauses in `prim` bodies:
+`check`, `emit ir`, and `emit object` support all five triples on any host. The compiler derives OS, architecture, C library, word size, and byte order solely from `--target`, emits the matching LLVM `target triple` and `target datalayout`, and selects matching `#[when(...)]` conditions on imports and declarations as well as target clauses in `prim` bodies:
 
 ```sh
-cinch emit-ir main.cinch --target aarch64-unknown-linux-gnu | grep -E 'target (triple|datalayout)'
+cinch emit ir main.cinch --target aarch64-unknown-linux-gnu | grep -E 'target (triple|datalayout)'
 ```
 
 - **WebAssembly (`wasm32-unknown-unknown`)**: `build` compiles the freestanding runtime archive (`seed/runtime`) on demand and links with `clang -c` plus `wasm-ld` (override via `CINCH_WASM_LD` if not beside Clang or on your PATH). `run` executes the resulting `.wasm` module under Node and returns its exit code.
@@ -201,7 +287,7 @@ A pure executable defines `main: Int`. An effectful executable defines `main: [I
 
 <!-- cinch:run exit=0 -->
 ```cinch
-fib: Int -> Int
+fib: Nat -> Nat
 fib n = if n == 0 then 0 else if n == 1 then 1 else fib (n - 1) + fib (n - 2)
 
 main: Int
@@ -270,7 +356,7 @@ Every compile writes a `build/` directory beside the entry file so downstream mo
 
 Each compile also populates a per-user package store (`CINCH_STORE`, defaulting to `~/Library/Caches/cinch/store` on macOS or `$XDG_CACHE_HOME/cinch/store` / `~/.cache/cinch/store` on Linux). Writes stage into a temporary directory and swap atomically. Corrupt or incomplete entries rebuild automatically on the next compile; `--rebuild` forces a rewrite.
 
-For continuous reload-on-save workflows, `cinch watch check|build|run|serve|query` (see [Chapter 32](32-file-watching.md)) runs a kernel watcher (`inotify`/`kqueue`) and drives incremental `--serve-stream` checks. `cinch repl` and `cinch lsp` share the same incremental engine (see [Chapter 18](18-artifacts-and-incremental.md)).
+For continuous reload-on-save workflows, pass `-w` / `--watch` to `cinch check`, `cinch build`, `cinch run`, or `cinch test` (or use `cinch watch check|build|run|serve|query`; see [Chapter 32](32-file-watching.md)) to run a kernel watcher (`inotify`/`kqueue`) and drive incremental resident checks (`cinch daemon start|status|ping|stop`). `cinch repl` and `cinch lsp` share the same incremental engine (see [Chapter 18](18-artifacts-and-incremental.md)).
 
 # Environment variables
 

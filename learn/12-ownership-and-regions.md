@@ -232,8 +232,8 @@ Passing `demand y` out of the `let ~y` scope would leave a dangling borrow after
 ```cinch
 type ReclaimFn a = a -> Unit
 
-managed-new:       Share a => a -> ReclaimFn a -> Managed a
-local-managed-new: a -> ReclaimFn a -> LocalManaged a
+managed/new:       Share a => a -> ReclaimFn a -> Managed a
+managed/local-new: a -> ReclaimFn a -> LocalManaged a
 owned-new:         a %1 -> ReclaimFn a -> Owned a
 
 with-managed:       Ref (Managed a)      -> (forall s. Ref s a -> [..e] b) -> [..e] b
@@ -269,6 +269,8 @@ cinch: exhausted: heap (100010 bytes)
 
 <!-- cinch:run exit=0 stdout="42 7\n" -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 

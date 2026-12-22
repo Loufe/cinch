@@ -1,12 +1,12 @@
 # Cinch documentation
 
-Cinch is a strict functional language with dependent and refinement types, row-typed effects, linear ownership, and native LLVM compilation without a garbage collector. Every chapter below tracks the **Rust compiler** (`seed/`). Features still under construction are tagged <span class="support-tag support-tag--planned">Coming soon</span> alongside the current boundary.
+Cinch is a strict functional language with dependent and refinement types, row-typed effects, linear ownership, and native LLVM compilation without a garbage collector. Every chapter below tracks the current compiler toolchain (the self-hosted Stage 3 compiler in `compiler/` and the Rust bootstrap seed in `seed/`). Features still under construction are tagged <span class="support-tag support-tag--planned">Coming soon</span> alongside the current boundary.
 
 # Start learning
 
 [**Language tutorial →**](learn/00-tutorial.md)
 
-Twenty-four chapters taking you from a first native binary through functions, algebraic data, explicit errors, modules, effects, ownership, refinements, dependent proofs, streams, structured concurrency, macros, FFI, hot upgrades, built-in state-machine model checking, and multi-component protocol composition. Chapters 1–21, 23, and 24 end with exercises and solutions; complete examples carry executable compiler verification markers.
+Twenty-five chapters taking you from a first native binary through functions, algebraic data, explicit errors, modules, effects, ownership, refinements, dependent proofs, streams, structured concurrency, macros, FFI, hot upgrades, built-in state-machine model checking, multi-component protocol composition, and proving mathematical theorems. Chapters 1–21, 23, and 24 end with exercises and solutions; complete examples carry executable compiler verification markers.
 
 | Topic | Chapters |
 | --- | --- |
@@ -21,11 +21,11 @@ Twenty-four chapters taking you from a first native binary through functions, al
 
 [**Compiler user's guide →**](reference/00-guide.md)
 
-The complete reference manual in 31 chapters: CLI commands, lexical and expression syntax, types and kinds, primitives, refinements, modules, dependent proofs, effects, ownership, laziness, optimization, concurrency, staging, FFI, attributes, C/FFI type layout, native memory layout and niche optimization, allocators, REPL, LSP, documentation tools, package management, and a TLA+ guide with checkable value domains.
+The complete reference manual in 32 chapters: CLI commands (`fmt`, `lint`, `fix`, `emit`, `verify`, `daemon`), lexical and expression syntax, types and kinds, primitives, refinements, modules, dependent proofs, effects, ownership, laziness, optimization, concurrency, staging, FFI, attributes, C/FFI type layout, native memory layout and niche optimization, allocators, REPL, LSP, documentation tools, package management, file watching, and a TLA+ guide with checkable value domains.
 
 | If you need to… | Open |
 | --- | --- |
-| Build, run, cross-compile, or inspect Core/IR | [Using the compiler](reference/01-using-the-compiler.md) |
+| Build, run, format, lint, fix, cross-compile, or inspect Core/IR | [Using the compiler](reference/01-using-the-compiler.md) |
 | Read named slots, shapes and partial applications | [Reading a signature with braces](reference/00-guide.md#reading-a-signature-with-braces) |
 | Check syntax, precedence, or type rules | [Expressions and patterns](reference/03-expressions-and-patterns.md), [Types and kinds](reference/04-types-and-kinds.md) |
 | Discharge a refinement or proof obligation | [Refinements](reference/06-refinements.md), [Dependent types and proofs](reference/08-dependent-types-and-proofs.md) |

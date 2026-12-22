@@ -21,7 +21,7 @@ A refinement alias may also take index parameters before its body, letting the s
 type InRange (lo: Int) (hi: Int) a = { x: a | lo <= x && x <= hi }
 ```
 
-`InRange` and `NonZero` are defined in [algebra/arithmetic](../library/algebra/arithmetic.md) and re-exported by the prelude. Bounds are inclusive, so `InRange 0 255 Nat` supplies `0 <= x && x <= 255` as a fact, and `InRange 0 255 r` is valid in predicate position. Standard library functions return refined types directly: `bytes-len: Bytes -> InRange 0 9223372036854775807 Nat`, `char-code: Char -> InRange 0 1114111 Nat`, and `u32-to-i64: U32 -> InRange 0 4294967295 I64`.
+`InRange` and `NonZero` are defined in [algebra/arithmetic](../library/algebra/arithmetic.md) and re-exported by the prelude. Bounds are inclusive, so `InRange 0 255 Nat` supplies `0 <= x && x <= 255` as a fact, and `InRange 0 255 r` is valid in predicate position. Standard library functions return refined types directly: `bytes/len: Bytes -> InRange 0 9223372036854775807 Nat`, `char/code: Char -> InRange 0 1114111 Nat`, and `u32-to-i64: U32 -> InRange 0 4294967295 I64`.
 
 A refinement predicate must reference the refined binder and belong to the decidable fragment: the builtin structural and floating-point predicates, numeric comparisons (`< <= > >= == /=`), index equality, and conjunctions (`&&`) or disjunctions (`||`) of those.
 
@@ -100,7 +100,7 @@ main = case checked-small 3 of
 
 `unrefine value` extracts the underlying carrier and compiles to the identity. Comparison-only refinements (such as `InRange 0 255 Nat`) weaken implicitly to their carrier type without `unrefine`; structural refinements (`NonEmpty`, `Sorted`, `Ascii`) require an explicit `unrefine`.
 
-Library modules typically wrap transparent construction in smart constructors returning `Option`: [data/non-empty](../library/data/non-empty.md) exports `non-empty: List a -> Option (NonEmpty a)`, and [data/non-zero](../library/data/non-zero.md) exports `non-zero: Int -> Option (NonZero Int)` and `non-zero-nat: Nat -> Option (NonZero Nat)`.
+Library modules typically wrap transparent construction in smart constructors returning `Option`: [data/non-empty](../library/data/non-empty.md) exports `non-empty: List a -> Option (NonEmpty a)`, and [data/non-zero](../library/data/non-zero.md) exports `non-zero: Int -> Option (NonZero Int)` and `non-zero/nat: Nat -> Option (NonZero Nat)`.
 
 <!-- cinch:run exit=0 -->
 ```cinch

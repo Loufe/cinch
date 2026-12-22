@@ -473,7 +473,7 @@ Runtime headers and descriptors are internal ABI details; user and foreign code 
 Three tools let you verify the exact layout and allocation behavior the compiler chose for any module:
 
 1. **Interface layout table (`.cpk`):** Run `cinch check main.cinch` and inspect the recorded layouts in JSON with `cinch iface dump --json build/main.cpk` to see `repr`, byte `size`, `align`, `fields`, and `discriminant` for every type.
-2. **Emitted LLVM IR:** Run `cinch emit-ir main.cinch -o main.ll` to inspect function signatures (`i64`, `{ i64, i64 }`, `{ i8, i64 }`, `sret`, `#csr`, `#ww`, `#cpr`) and confirm the absence of `@cinch_alloc_ctor` inside hot loops.
+2. **Emitted LLVM IR:** Run `cinch emit ir main.cinch -o main.ll` to inspect function signatures (`i64`, `{ i64, i64 }`, `{ i8, i64 }`, `sret`, `#csr`, `#ww`, `#cpr`) and confirm the absence of `@cinch_alloc_ctor` inside hot loops.
 3. **Runtime allocation and RC diagnostics:** Run the compiled binary with environment flags (see [Allocators and heap tuning](25-allocators.md)):
 
 ```sh

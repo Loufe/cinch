@@ -18,7 +18,7 @@ Prerequisites: [effects and IO](10-effects-and-io.md) for `[IO r]` effect rows, 
 ```cinch
 main: Int
 main =
-  let pending = delay (20 + 22)
+  let pending = delay (\() -> 20 + 22)
   in if force pending == 42 then 0 else 1
 ```
 
@@ -30,6 +30,8 @@ Effects inside a delayed computation stay visible in its type. A thunk that writ
 
 <!-- cinch:run exit=0 stdout="A" -->
 ```cinch
+import data/bytes as bytes
+
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
   let b = bytes/new 1
@@ -43,7 +45,7 @@ mark v = do
 
 once: [IO r] Int
 once =
-  let pending = delay (mark 65)
+  let pending = delay (\() -> mark 65)
   in if force pending == 1 then 0 else 1
 
 main: [IO r] Int
@@ -58,7 +60,7 @@ Because `Thunk` is affine by default, forcing the same thunk twice fails as a us
 ```cinch
 main: Int
 main =
-  let pending = delay (20 + 22)
+  let pending = delay (\() -> 20 + 22)
       a = force pending
       b = force pending
   in if a + b == 84 then 0 else 1
@@ -98,6 +100,8 @@ Each entry into the block allocates a fresh memo group, so two separate calls ev
 
 <!-- cinch:run exit=0 stdout="XX" -->
 ```cinch
+import data/bytes as bytes
+
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
   let b = bytes/new 1
@@ -125,6 +129,8 @@ First-class `[E] T` computation types (`[] T` when pure), `delay` thunks, and `~
 
 <!-- cinch:run exit=0 stdout="AAB" -->
 ```cinch
+import data/bytes as bytes
+
 one-byte: InRange 0 255 Nat -> Bytes
 one-byte v =
   let b = bytes/new 1
@@ -136,11 +142,14 @@ mark v = do
   _ <- ioWrite (one-byte v)
   1
 
+body: Unit -> [IO r] Nat
+body _ = mark 65
+
 called-twice: [IO r] Nat
-called-twice = body + body
-  where
-    body: [IO r] Nat
-    body = mark 65
+called-twice = do
+  x <- body ()
+  y <- body ()
+  x + y
 
 demanded-twice: [IO r] Nat
 demanded-twice = cell + cell

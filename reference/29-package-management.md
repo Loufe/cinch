@@ -246,6 +246,7 @@ Suppose a library `acme/greet` provides `greet.cinch` and an application `acme/a
 
 <!-- cinch:project group=pkg-two-module file=main.cinch exit=0 stdout="hello, world" -->
 ```cinch
+import data/string as string
 import greet (greeting)
 
 main: [IO r] Int
@@ -256,6 +257,8 @@ main = do
 
 <!-- cinch:project group=pkg-two-module file=greet.cinch -->
 ```cinch
+import data/string as string
+
 export greeting
 
 greeting: String -> String

@@ -34,7 +34,7 @@ Start at [chapter 2](02-values-and-layout.md) for literal, layout, and operator 
 
 | Chapter | What it covers |
 | --- | --- |
-| [1. Build and run your first program](01-first-program.md) | Build the compiler, save a complete program, run it, and see a type error on purpose. |
+| [1. Build and run your first program](01-first-program.md) | Build the compiler, save a complete program, check/format/lint/run it, and see a type error on purpose. |
 | [2. Values, expressions, and layout](02-values-and-layout.md) | Types and literals, indentation blocks, function application, and tight punctuation. |
 | [3. Functions, types, and local definitions](03-functions.md) | Arrow types, curried application, optional `forall` quantifiers, default totality, and `where` helpers. |
 | [4. Model data and handle every case](04-data-and-matching.md) | Unified `data` for variants and records, deep updates, optics, coverage, and pattern order. |
@@ -67,7 +67,7 @@ Start at [chapter 2](02-values-and-layout.md) for literal, layout, and operator 
 | [21. State evolution and temporal contracts](21-upgrades-and-contracts.md) | Version live state with `Upgrade` instances, guard transitions with temporal invariants, and compose instrumentation safely. |
 | [22. Build a small order calculator](22-putting-it-together.md) | Requirements, a complete implementation, boundary tests, and extensions in stages. |
 | [23. State machines, fairness, and model checking](23-state-machines-and-model-checking.md) | Model protocols with `machine`, check safety and liveness under fairness, and verify `#[refines]` between models. |
-| [24. Composing state machines and debugging models](24-composing-state-machines.md) | Compose multi-actor machines, verify assume-guarantee contracts, and inspect counterexamples with `cinch model`. |
+| [24. Composing state machines and debugging models](24-composing-state-machines.md) | Compose multi-actor machines, verify assume-guarantee contracts, and inspect counterexamples with `cinch verify model`. |
 | [25. Proving programs and mathematics](25-proving-programs-and-math.md) | Write pure-ASCII proofs from scratch with algebraic tactics, `calc` chains, `assert ... by`, and `data ... : Prop` predicates. |
 
 # Keep a reference nearby

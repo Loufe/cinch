@@ -18,19 +18,24 @@ Rather than polling modification times or relying on raw OS callbacks that drop 
 | **VCS deferral (`state-enter` / `state-leave`)** | Entering a named state (such as `"git.rebase"` or `"cinch.bundle"`) pauses `watch/wait` delivery until the matching `state-leave`, flushing one coalesced batch afterward. |
 | **Project config & ignores** | Automatically respects `.watchmanconfig` (`ignore_dirs`, `settle`), `.cinchwatchignore` (line-based globs and directories), and built-in VCS/editor ignores (`.git`, `.jj`, `target`, `node_modules`, `*.swp`, `*~`, `.#*`). |
 
-# Compiler reload-on-save (`cinch watch`)
+# Compiler reload-on-save (`-w`/`--watch` and `cinch watch`)
 
-`cinch watch` attaches the kernel watcher directly to typechecking, native builds, long-running servers, and JSON delta queries:
+Pass `-w` or `--watch` to daily commands (`cinch check -w`, `cinch build -w`, `cinch run -w`, `cinch test -w`, `cinch lint -w`), or invoke `cinch watch` directly, to attach the kernel watcher to typechecking, native builds, long-running servers, and JSON delta queries:
 
 ```sh
-# Instant typechecking on save:
-cinch watch check src/main.cinch
+# Instant typechecking on save (shorthand for `cinch watch check`):
+cinch check -w src/main.cinch
 
 # Rebuild a native executable (or --shared library) on save:
-cinch watch build src/main.cinch -o build/app --opt-level 1
+cinch build -w src/main.cinch -o build/app -O1
 
 # Compile, run, and cleanly restart a long-running process on save:
-cinch watch run src/server.cinch -- --port 8080
+cinch run -w src/server.cinch -- --port 8080
+
+# Manage the resident incremental compiler daemon:
+cinch daemon start
+cinch daemon status
+cinch daemon stop
 
 # Drive the self-hosted compiler's resident incremental `--serve-stream` server
 # (keeps decoded contracts, item fingerprints, and unit IR cache resident in RAM):

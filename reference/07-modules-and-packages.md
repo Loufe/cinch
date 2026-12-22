@@ -39,6 +39,7 @@ Instantiation occurs at the `import` site, passing arguments in parentheses befo
 <!-- cinch:project group=modules-params file=main.cinch exit=0 stdout="20" -->
 ```cinch
 import api
+import data/string as string
 import tally (step-up) as up
 import tally (step-down) as down
 
@@ -90,6 +91,7 @@ Selective, qualified, and renaming imports:
 
 <!-- cinch:project group=modules-two file=main.cinch exit=0 stdout="hello, world" -->
 ```cinch
+import data/string as string
 import greeting (greet)
 
 main: [IO r] Int
@@ -100,6 +102,8 @@ main = do
 
 <!-- cinch:project group=modules-two file=greeting.cinch -->
 ```cinch
+import data/string as string
+
 export greet
 
 greet: String -> String
@@ -116,6 +120,8 @@ main = if g/greet "x" == "hello, x" then 0 else 1
 
 <!-- cinch:project group=modules-qualified file=greeting.cinch -->
 ```cinch
+import data/string as string
+
 export greet
 
 greet: String -> String
@@ -132,6 +138,8 @@ main = if hail "x" == "hello, x" then 0 else 1
 
 <!-- cinch:project group=modules-rename file=greeting.cinch -->
 ```cinch
+import data/string as string
+
 export greet
 
 greet: String -> String
@@ -426,8 +434,9 @@ An equation immediately beneath a method's signature provides its default body. 
 <!-- cinch:project group=modules-default file=main.cinch exit=0 stdout="10" -->
 ```cinch
 import api (Label, label, level)
-import inst (Box)
 import data/nat
+import data/string as string
+import inst (Box)
 
 main: [IO r] Int
 main = do

@@ -8,13 +8,13 @@ Let us start with a complete program that runs two tasks concurrently inside a s
 ```cinch
 import effect/concurrent
 
-work: [Async r, Cancel r] Result LoadError (Nat, Nat)
+work: [Async r, IO, Cancel r] Result LoadError (Nat, Nat)
 work = withScope (\s -> do
-  h <- spawn s (Ok 20)
-  h2 <- spawn s (Ok 2)
+  h <- spawn s (\() -> Ok 20)
+  h2 <- spawn s (\() -> Ok 2)
   joinAllOrCancel s h h2)
 
-main: [Async r, Cancel r] Int
+main: [Async r, IO, Cancel r] Int
 main = case work of
   Ok (a, b) -> if a * 10 + b == 202 then 0 else 1
   Err _ -> 2
@@ -47,9 +47,9 @@ Any binding whose type mentions `Task` defaults to linear (`%1`). `joinAllOrCanc
 ```cinch
 import effect/concurrent
 
-work: [Async r, Cancel r] Result LoadError (Nat, Nat)
+work: [Async r, IO, Cancel r] Result LoadError (Nat, Nat)
 work = withScope (\s -> do
-  h <- spawn s (Ok 1)
+  h <- spawn s (\() -> Ok 1)
   joinAllOrCancel s h h)
 
 main: Int
@@ -81,6 +81,7 @@ Functions in Cinch are total by default, so finite tasks need no cancellation bo
 
 <!-- cinch:run exit=0 stdout="C" -->
 ```cinch
+import data/bytes as bytes
 import effect/concurrent
 
 one-byte: InRange 0 255 Nat -> Bytes
@@ -92,20 +93,20 @@ one-byte v =
 put-byte: InRange 0 255 Nat -> [IO r] Unit
 put-byte v = ioWrite (one-byte v)
 
-#[diverges]
-worker: [IO r, Cancel r] Result LoadError Nat
-worker = case poll-cancel of
+#[decreases(fuel)]
+worker: Nat -> [IO r, Cancel r] Result LoadError Nat
+worker fuel = if fuel == 0 then Ok 0 else case pollCancel () of
   True -> do
     put-byte 67
     Ok 0
   False -> do
-    sleep-or-cancel 1
-    worker
+    _ <- ioSleep 1
+    worker (fuel - 1)
 
 work: [Async r, IO r, Cancel r] Result LoadError (Nat, Nat)
 work = withScope (\s -> do
-  h <- spawn s (Err (LoadError 2))
-  h2 <- spawn s worker
+  h <- spawn s (\() -> do { _ <- ioSleep 5; Err (LoadError 2) })
+  h2 <- spawn s (\() -> worker 500)
   joinAllOrCancel s h h2)
 
 main: [Async r, IO r, Cancel r] Int
@@ -133,9 +134,9 @@ import effect/concurrent
 read-mut: Mut g Nat -> Nat
 read-mut m = copyOut m
 
-bad: Mut g Nat -> [Async r, Cancel r] Result LoadError Nat
+bad: Mut g Nat -> [Async r, IO, Cancel r] Result LoadError Nat
 bad m = withScope (\s -> do
-  h <- spawn s (Ok (read-mut m))
+  h <- spawn s (\() -> Ok (read-mut m))
   joinAllOrCancel s h)
 
 main: Int
@@ -146,11 +147,12 @@ Capturing an unshared mutable `Bytes` buffer or a local `~` memo cell is rejecte
 
 <!-- cinch:reject contains="shared across tasks without shareable evidence" -->
 ```cinch
+import data/bytes as bytes
 import effect/concurrent
 
-bad: Bytes -> [Async r, Cancel r] Result LoadError Nat
+bad: Bytes -> [Async r, IO, Cancel r] Result LoadError Nat
 bad b = withScope (\s -> do
-  h <- spawn s (Ok (bytes/len b))
+  h <- spawn s (\() -> Ok (bytes/len b))
   joinAllOrCancel s h)
 
 main: Int
@@ -159,11 +161,12 @@ main = 0
 
 <!-- cinch:reject contains="thread-shared memo cell cannot cross a task boundary" -->
 ```cinch
+import data/bytes as bytes
 import effect/concurrent
 
-bad: [Async r, Cancel r] Result LoadError Nat
+bad: [Async r, IO, Cancel r] Result LoadError Nat
 bad = let ~y = bytes/len (bytes/new 2) in withScope (\s -> do
-  h <- spawn s (Ok (copyOut (demand y)))
+  h <- spawn s (\() -> Ok (copyOut (demand y)))
   joinAllOrCancel s h)
 
 main: Int
@@ -218,18 +221,21 @@ produce tx n = if n == 0
     Ok () -> produce tx (n - 1)
     Err _ -> 1
 
-consume: Receiver Nat -> Nat -> [Channel] Nat
-consume rx acc = case receiver-recv rx of
-  Ok v -> consume rx (acc + v)
-  Err _ -> acc
+#[diverges]
+consume: Receiver Nat -> Nat -> [Channel, Cancel r] Nat
+consume rx acc = case pollCancel () of
+  True -> acc
+  False -> case receiver-recv rx of
+    Ok v -> consume rx (acc + v)
+    Err _ -> acc
 
-work: Sender Nat -> Receiver Nat -> [Async r, Cancel r, Channel] Result LoadError (Nat, Nat)
+work: Sender Nat -> Receiver Nat -> [Async r, IO, Cancel r, Channel] Result LoadError (Nat, Nat)
 work tx rx = withScope (\s -> do
-  p <- spawn s (Ok (produce tx 5))
-  c <- spawn s (Ok (consume rx 0))
+  p <- spawn s (\() -> Ok (produce tx 5))
+  c <- spawn s (\() -> Ok (consume rx 0))
   joinAllOrCancel s p c)
 
-main: [Async r, Cancel r, Channel] Int
+main: [Async r, IO, Cancel r, Channel] Int
 main = do
   (tx, rx) <- channel/pair 2
   res <- work tx rx
@@ -245,7 +251,7 @@ Every send operation takes its payload at `%1`: if the send fails or cancels bef
 import effect/channel
 
 bad-send: Channel Nat -> Nat %1 -> [Channel, Cancel r] Bool
-bad-send ch msg = case poll-cancel of
+bad-send ch msg = case poll-cancel () of
   True -> False
   False -> case channel/send-or-cancel ch msg of
     Ok () -> True
@@ -265,9 +271,9 @@ import effect/channel
 
 #[diverges]
 slow-with-cleanup: Channel Nat -> [IO r, Cancel r, Channel] Nat
-slow-with-cleanup done = case poll-cancel of
+slow-with-cleanup done = case poll-cancel () of
   True -> do
-    _ <- channel/send done 99
+    ignore (channel/send done 99)
     0
   False -> do
     sleep-or-cancel 5
@@ -275,7 +281,7 @@ slow-with-cleanup done = case poll-cancel of
 
 main: [Async r, IO r, Cancel r, Channel] Int
 main = do
-  done <- channel/new (1: Nat)
+  done <- channel/new 1
   winner <- race (42: Nat) (slow-with-cleanup done)
   acked <- channel/try-recv done
   case (winner, acked) of
