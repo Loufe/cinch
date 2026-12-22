@@ -7602,12 +7602,16 @@ impl Checker {
                 // (`import meta/compiler (diag)`, `meta/compiler/diag`)
                 // imports that module under its name, so its members read
                 // qualified (`diag/error`); the other members select names
-                // from the source's surface as usual.
+                // from the source's surface as usual. A name the source
+                // exports is that member, even when a nested module shares
+                // it (`text/lex` exports `token` and has `text/lex/token`).
                 let mut selected: Vec<(String, String)> = Vec::with_capacity(i.members.len());
                 for member in &i.members {
                     let local = member.as_name.as_ref().map_or_else(|| member.name.text.clone(), |a| a.text.clone());
                     let nested = format!("{target}/{}", member.name.text);
-                    if self.module_names.contains(&nested) {
+                    if self.module_names.contains(&nested)
+                        && !self.lists_export(&target, &member.name.text)
+                    {
                         views.push(ImportView {
                             target: nested,
                             alias: local,
@@ -46981,6 +46985,33 @@ impl Checker {
         self.staging_fns.insert(id.to_string(), units);
         self.checked_early.insert((module.to_string(), name.to_string()));
         Ok(())
+    }
+
+    /// Whether `module`'s export list names `name`, directly or through a
+    /// module it re-exports. Import views are built before surfaces settle,
+    /// so this reads the lists as written.
+    fn lists_export(&self, module: &str, name: &str) -> bool {
+        let mut pending = vec![module];
+        let mut seen = HashSet::new();
+        while let Some(home) = pending.pop() {
+            if !seen.insert(home) {
+                continue;
+            }
+            for item in self.module_exports.get(home).into_iter().flatten() {
+                match item {
+                    ast::ExportItem::Name(n) if n.text == name => return true,
+                    ast::ExportItem::Member(path) | ast::ExportItem::Full(path)
+                        if path.parts().last() == Some(&name) => return true,
+                    ast::ExportItem::Module(path) => {
+                        if let Some(known) = self.module_names.get(&path.parts().join("/")) {
+                            pending.push(known);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
     }
 
     /// Build the checking module's scope (surface grammar local
