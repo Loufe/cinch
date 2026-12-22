@@ -204,6 +204,8 @@ fn insert_with_projection_impl(
     // An open program runs a lending unit's body in a word-typed worker
     // behind its owned symbol (`crate::core::LentEntry`), which a wide
     // position cannot cross; a wide unit there keeps every parameter owned.
+    // A tail-call group shares one worker signature, so a wide member keeps
+    // the whole group owned.
     if boundary.is_some_and(|b| !b.closed) {
         let mut wide: std::collections::HashSet<&str> = program
             .fns
@@ -225,7 +227,14 @@ fn insert_with_projection_impl(
                 .map(|(name, _)| name.as_str()),
         );
         if !wide.is_empty() {
-            modes.retain(|k, _| prims.contains(k.as_str()) || !wide.contains(k.as_str()));
+            let wide_groups: std::collections::HashSet<String> = crate::core::tail_groups(&program)
+                .into_iter()
+                .filter(|(group, _)| group.members.iter().any(|m| wide.contains(m.as_str())))
+                .flat_map(|(group, _)| group.members)
+                .collect();
+            modes.retain(|k, _| {
+                prims.contains(k.as_str()) || !(wide.contains(k.as_str()) || wide_groups.contains(k.as_str()))
+            });
         }
     }
     program.lent = modes.iter().filter(|(k, _)| prims.contains(*k)).map(|(k, m)| (k.clone(), m.clone())).collect();
