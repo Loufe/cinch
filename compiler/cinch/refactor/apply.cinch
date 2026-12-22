@@ -8,7 +8,7 @@
 import text/lex/token as token
 import algebra/semigroup ((<>))
 import cinch/library
-import cinch/refactor/qualify (PreludeRule, prelude-qualify-rules, qualify-edits-for-module)
+import cinch/refactor/qualify (PreludeRule, prelude-qualify-rules, prelude-surface-names, qualify-edits-for-module)
 import cinch/refactor/types
 import data/bool (not)
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup)
@@ -256,8 +256,8 @@ rename-map-for-module ops renames wm =
           else acc
         QualifyOperation q -> acc) hash-map-empty ops
 
-plan-module: Workspace -> List SelectedPlugin -> List PreludeRule -> List CodemodOp -> WorkspaceModule -> HashMap String String -> Result String (Option ChangedFile, Nat)
-plan-module ws plugins qrules ops wm renames =
+plan-module: Workspace -> List SelectedPlugin -> List PreludeRule -> List String -> List CodemodOp -> WorkspaceModule -> HashMap String String -> Result String (Option ChangedFile, Nat)
+plan-module ws plugins qrules prelude-names ops wm renames =
   let module-renames = rename-map-for-module ops renames wm
       plugin-result = case plugins of
         [] -> Ok []
@@ -267,7 +267,7 @@ plan-module ws plugins qrules ops wm renames =
     Ok plugin-edits ->
       let tokens = tokens-of-module wm
           base-edits = token-edits module-renames wm.workspace-module-bytes tokens <> plugin-edits
-      in case qualify-edits-for-module ws renames qrules wm of
+      in case qualify-edits-for-module ws renames qrules prelude-names wm of
         Err e -> Err e
         Ok q-edits ->
           let edits = filter-token-edits base-edits q-edits <> q-edits
@@ -285,13 +285,13 @@ plan-module ws plugins qrules ops wm renames =
                        Err err -> Err ("edited module no longer parses: " <> library-error-text err)
                        Ok _ -> Ok (Some (ChangedFile wm.workspace-module-path bytes), length-nat edits)
 
-plan-modules: Workspace -> List SelectedPlugin -> List PreludeRule -> List CodemodOp -> List WorkspaceModule -> HashMap String String -> List ChangedFile -> Nat -> Result String (List ChangedFile, Nat)
-plan-modules ws plugins qrules ops mods renames changed edit-count = case mods of
+plan-modules: Workspace -> List SelectedPlugin -> List PreludeRule -> List String -> List CodemodOp -> List WorkspaceModule -> HashMap String String -> List ChangedFile -> Nat -> Result String (List ChangedFile, Nat)
+plan-modules ws plugins qrules prelude-names ops mods renames changed edit-count = case mods of
   [] -> Ok (reverse changed, edit-count)
-  wm : rest -> case plan-module ws plugins qrules ops wm renames of
+  wm : rest -> case plan-module ws plugins qrules prelude-names ops wm renames of
     Err e -> Err e
-    Ok (None, n) -> plan-modules ws plugins qrules ops rest renames changed (edit-count + n)
-    Ok (Some cf, n) -> plan-modules ws plugins qrules ops rest renames (cf : changed) (edit-count + n)
+    Ok (None, n) -> plan-modules ws plugins qrules prelude-names ops rest renames changed (edit-count + n)
+    Ok (Some cf, n) -> plan-modules ws plugins qrules prelude-names ops rest renames (cf : changed) (edit-count + n)
 
 -- Write every changed file through a sibling temp and rename.
 write-changed: List ChangedFile -> [IO r] Result String Nat
@@ -327,7 +327,9 @@ apply-rule-file should-write ws rules = case validate-operations ws rules.rule-o
       Err e -> Err e
       Ok plugins -> case prelude-qualify-rules ws renames of
         Err e -> Err e
-        Ok qrules -> case plan-modules ws plugins qrules rules.rule-operations ws.workspace-files renames [] 0 of
+        Ok qrules ->
+          let prelude-names = prelude-surface-names ws renames
+          in case plan-modules ws plugins qrules prelude-names rules.rule-operations ws.workspace-files renames [] 0 of
           Err e -> Err e
           Ok (changed, edit-count) ->
             if should-write then case write-changed changed of
