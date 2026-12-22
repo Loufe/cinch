@@ -188,7 +188,7 @@ Comments start with `--` to the end of the line, or wrap nested regions with `{-
 | --- | --- |
 | `cinch: 2:11: integer literal cannot have type Bool (in main.cinch)` | `if 1 then 0 else 1` |
 | ``cinch: 2:12: the obligation `1 <= 0` of this call is false: its arguments are known here and do not satisfy it (in main.cinch)`` | `(0: Nat) - 1` |
-| ``cinch: main.cinch: 2:18: the non-associative operator `==` cannot be chained at precedence 3; add parentheses`` | `1 == 1 == True` |
+| ``cinch: main.cinch: 2:17: the non-associative operator `<` cannot be chained at precedence 3; add parentheses`` | `1 < 2 < 3` |
 | `cinch: main.cinch: 2:1: tabs are rejected in indentation` | a declaration indented with a tab |
 | ``cinch: main.cinch: 4:4: expected `in` ...`` | a `let` binding indented left of the first binding |
 
