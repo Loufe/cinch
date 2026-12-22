@@ -99,13 +99,15 @@ Left associativity groups `10 - 3 - 2` as `(10 - 3) - 2`, or `5`. Precedence gro
 
 Comparison operators are non-associative, so chaining them is a compile error:
 
-<!-- cinch:reject contains="the non-associative operator `==` cannot be chained at precedence 3; add parentheses" -->
+<!-- cinch:reject contains="the non-associative operator `<` cannot be chained at precedence 3; add parentheses" -->
 ```cinch
 main: Int
-main = if 1 == 1 == True then 0 else 1
+main = if 1 < 2 < 3 then 0 else 1
 ```
 
-Write `1 == 1 && True` when you want two tests. `&&` and `||` short-circuit. If `spin` never returns, `if True || (spin 1 == 0) then 7 else 8` evaluates to `7`.
+Write `1 < 2 && 2 < 3` instead.
+
+`&&` and `||` skip their right side when the left side already decides the answer. This is called short-circuiting. For example, if a function `spin` never returns, `True || (spin 1 == 0)` is still `True`.
 
 Cinch also applies a tight punctuation rule to `-`, `/`, `:`, and `.`:
 - `read-config` and `x-y` (tight `-`) are single kebab-case identifiers; put spaces around subtraction (`x - y`).
