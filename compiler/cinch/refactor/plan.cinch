@@ -504,7 +504,22 @@ check-identities rn before after =
       Some n -> case first-difference (expected-symbols rn m.mi-uses) (list/filter (\use -> (use: NameUse).use-symbol /= "") (n: ModuleIdentity).mi-uses) 0 of
         Some (wanted, found, at) -> Some (path <> ":" <> line-at (n.mi-file).workspace-module-text at <> ": a reference to `" <> wanted <> "` now resolves to `" <> found <> "`"
           <> (if list/length-nat (n: ModuleIdentity).mi-errors > list/length-nat m.mi-errors then " (" <> new-error m n <> ")" else ""))
-        None -> if list/length-nat n.mi-errors > list/length-nat m.mi-errors then Some (path <> ": " <> new-error m n) else None) before.ii-modules
+        None ->
+          if list/length-nat n.mi-errors > list/length-nat m.mi-errors then Some (path <> ": " <> new-error m n)
+          else if bool/not m.mi-shared then None
+          else case stray-method before after m n of
+            Some label -> Some (path <> ": an instance defines `" <> label <> "`, which its class no longer declares")
+            None -> None) before.ii-modules
+
+-- The resolver leaves instance labels to the checker, so compare them here.
+-- Only importable modules: a test fragment may take its class from a file
+-- that nothing links to it.
+stray-method: IdentityIndex -> IdentityIndex -> ModuleIdentity -> ModuleIdentity -> Option String
+stray-method before after m n =
+  let known = \index method -> is-some (hash-map-lookup (method: MethodSite).method-symbol (index: IdentityIndex).ii-owners)
+      was = list/length-nat (list/filter (\method -> bool/not (known before method)) m.mi-methods)
+      strays = list/filter (\method -> bool/not (known after method)) n.mi-methods
+  in if list/length-nat strays > was then (case strays of method : _ -> Some (method: MethodSite).method-label; [] -> None) else None
 
 new-error: ModuleIdentity -> ModuleIdentity -> String
 new-error m n =

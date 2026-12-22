@@ -303,9 +303,25 @@ type-head ty = case ty of
   TApp s f args -> type-head f
   other -> ""
 
-method-sites: HashMap String (String, String) -> Decl -> list/List MethodSite
-method-sites owners d = case d of
-  DInstance s implicit n params t members -> case hash-map-lookup (type-head t) owners of
+-- The module that declares each class, or "" when several declare it.
+class-homes: list/List Module -> HashMap String String
+class-homes modules = list/foldl (\acc m -> list/foldl (\seen d -> case d of
+  DClass s name params members -> hash-map-insert name (case hash-map-lookup name seen of Some other -> ""; None -> (m: Module).name) seen
+  other -> seen) acc (module-decls m)) hash-map-empty modules
+
+-- A base module may instantiate a class it does not import. The class keeps
+-- its written name, and its own module may not have been resolved yet.
+class-owner: HashMap String (String, String) -> HashMap String String -> String -> Option (String, String)
+class-owner owners classes head = case hash-map-lookup head owners of
+  Some pair -> Some pair
+  None -> case hash-map-lookup head classes of
+    Some "" -> None
+    Some home -> Some (home, head)
+    None -> None
+
+method-sites: HashMap String (String, String) -> HashMap String String -> Decl -> list/List MethodSite
+method-sites owners classes d = case d of
+  DInstance s implicit n params t members -> case class-owner owners classes (type-head t) of
     None -> []
     Some (home, class-name) -> list/filter-map (\m -> case m of
       DFun ms label clauses -> Some (MethodSite (span-offset s) label (global-name home label))
@@ -376,8 +392,8 @@ variant-uses first others = case others of
     let known = list/foldl (\acc use -> hash-map-insert (nat-to-string (use: NameUse).use-at) True acc) hash-map-empty first
     in variant-uses (first <> list/filter (\use -> bool/not (member? (nat-to-string (use: NameUse).use-at) known)) next) rest
 
-resolve-one: HashMap String Bool -> Bool -> Resolving -> (WorkspaceModule, ParseResult, Module) -> Resolving
-resolve-one sources shared st (file, parsed, written) =
+resolve-one: HashMap String Bool -> HashMap String String -> Bool -> Resolving -> (WorkspaceModule, ParseResult, Module) -> Resolving
+resolve-one sources classes shared st (file, parsed, written) =
   let written-decls = module-decls written
       counts = conditional-counts written-decls
       variant = \n -> Module written.span written.name (decl-spine written.span (first-platforms st.rs-done (platform-variant n counts written-decls hash-map-empty) hash-map-empty))
@@ -397,7 +413,7 @@ resolve-one sources shared st (file, parsed, written) =
         (list/map named-of (collect-implicit-ctors decls st.rs-done))
         (list/map named-of scoped.surface)
         (variant-uses (list/reverse (list/foldl decl-uses [] scoped.body)) later-uses)
-        (list/concat-map (method-sites owners) scoped.body)
+        (list/concat-map (method-sites owners classes) scoped.body)
         (list/concat-map (bundle-rows home) decls)
         errors
         shared
@@ -501,9 +517,10 @@ index-identities ws =
       sorted = list/filter (\m -> member? (m: Module).name early) ordered
         <> list/filter (\m -> bool/not (member? (m: Module).name early)) ordered <> stuck
       sources = reference-names modules
+      classes = class-homes modules
       entries = list/filter-map (\m -> hash-map-lookup (m: Module).name names) sorted
-      shared = list/foldl (resolve-one sources True) (Resolving hash-map-empty hash-map-empty []) entries
-      finished = list/foldl (resolve-one sources False) shared (list/reverse parsed.pw-alone)
+      shared = list/foldl (resolve-one sources classes True) (Resolving hash-map-empty hash-map-empty []) entries
+      finished = list/foldl (resolve-one sources classes False) shared (list/reverse parsed.pw-alone)
       prelude-surface = case hash-map-lookup "prelude" shared.rs-done of
         Some scoped -> list/map named-of (scoped: Scoped).surface
         None -> []
