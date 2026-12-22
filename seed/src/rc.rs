@@ -2789,7 +2789,12 @@ impl Verifier<'_, '_, '_> {
                 })
         };
         match arg {
-            Core::Let(_, _, _, body) => return self.safe_borrow_argument(head, index, body),
+            // A count operation in front of the result does not change what
+            // the result owns: a value read from a block that is then dropped.
+            Core::Let(_, _, _, body) | Core::Dup(_, _, body) | Core::Drop(_, _, body) => {
+                return self.safe_borrow_argument(head, index, body)
+            }
+            Core::Release(rel) => return self.safe_borrow_argument(head, index, &rel.body),
             Core::If(_, yes, no) => return self.safe_borrow_argument(head, index, &yes.body)
                 && self.safe_borrow_argument(head, index, &no.body),
             Core::Case { alts, .. } => return alts.iter()
