@@ -2966,10 +2966,10 @@ wording flags for future decisions).
 - **D13 (P4)**: `Bytes` language signatures are `Nat`-typed with the
   machine-word conversion inside the intrinsic units; byte faults use the
   existing panic path (71), no new fault codes.
-- **D14 (spec reconciliation)**: surface infix `&&`/`||` are special forms
-  that short-circuit: the parser elaborates them to `if` (primitive types
-  specification section 10 MUST). Parenthesized `(&&)`/`(||)` still name
-  the strict prelude class methods, which are different operations.
+- **D14 (spec reconciliation)**: `&&` and `||` short-circuit (primitive
+  types specification, section 6). The parser elaborates the infix forms
+  to `if`; `(&&)` and `(||)` name the `data/bool` functions, whose second
+  argument is suspended.
   Ambiguous integer literals default to the mathematical `Int` only when
   pending literal wants block resolution (D7), now recorded in the spec.
 - **D15 (P5 defaults)**: unannotated binders default `%many`, except

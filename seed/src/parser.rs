@@ -9066,10 +9066,7 @@ fn reduce(vals: &mut Vec<Term>, op: Name, span: Span) -> Result<()> {
             lhs => Term::App(Box::new(lhs), vec![rhs], span),
         }
     } else if op.text == "&&" || op.text == "||" {
-        // Surface `&&`/`||` are special forms that short-circuit: they
-        // elaborate to `if`, not to method application (primitive types
-        // specification section 10). The strict `(&&)`/`(||)` class
-        // methods are different operations and stay reachable as values.
+        // Infix `&&`/`||` become `if` (primitive types specification, section 6).
         let bool_con = |text: &str| {
             Term::Con(ConPath {
                 segments: vec![Name::new(text, span)],
