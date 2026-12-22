@@ -163,8 +163,8 @@ write-from writer input at done direct = case writer of
     Some failure -> (WriteEvent (u64-to-i64-clamped done) error, writer)
     None -> let input-len = bytes-len-u64 input in
       if le-u64 at input-len then
-        let remaining = wrapping-sub-u64 input-len at in let available = effect/buffered/writer/available writer in
-        if le-u64 remaining available then
+        let remaining = wrapping-sub-u64 input-len at in let room = available writer in
+        if le-u64 remaining room then
           let next = retain writer (part input at remaining) in
           let total = case checked-add-u64 done remaining of Some sum -> sum; None -> max-bound-u64 in
           (WriteEvent (u64-to-i64-clamped total) None, next)
@@ -183,11 +183,11 @@ write-from writer input at done direct = case writer of
                         Some next-at -> write-from next input next-at total direct
                         None -> write-failure next done (CustomError "invalid caller write interval")
                       else write-failure next done (core/ShortWrite remaining 0)
-        else let full = retain writer (part input at available) in
-          let total = case checked-add-u64 done available of Some sum -> sum; None -> max-bound-u64 in
+        else let full = retain writer (part input at room) in
+          let total = case checked-add-u64 done room of Some sum -> sum; None -> max-bound-u64 in
           case flush full of
             (Some failure, next) -> (WriteEvent (u64-to-i64-clamped total) (Some failure), next)
-            (None, next) -> case checked-add-u64 at available of
+            (None, next) -> case checked-add-u64 at room of
               Some next-at -> write-from next input next-at total direct
               None -> write-failure next done (CustomError "invalid caller write interval")
       else write-failure writer done (CustomError "invalid caller write interval")
@@ -331,21 +331,21 @@ read-source source wanted attempts = case buffer-source-read source wanted of
 -- | Read one source event into private chunks and preserve partial progress independently of source failure.
 #[diverges]
 read-from-step: Writer -> BufferSource -> I64 -> [IO] (TransferEvent, Writer, BufferSource)
-read-from-step writer source total = let available = effect/buffered/writer/available writer in
-  case read-source source available 0 of
+read-from-step writer source total = let room = available writer in
+  case read-source source room 0 of
     (event, next-source) -> case event of
-      ReadEvent actual payload status -> case buffer-read-accepted available event of
+      ReadEvent actual payload status -> case buffer-read-accepted room event of
         Err failure -> (TransferEvent total (Some failure), writer, next-source)
         Ok count -> case checked-u64-to-i64 count of
           Some accepted ->
             let next = retain writer (part payload 0 count) in let sum = wrapping-add-i64 total accepted in
             case status of
               None -> read-from-loop next next-source sum
-              Some End -> if eq-u64 (effect/buffered/writer/available next) 0 then
+              Some End -> if eq-u64 (available next) 0 then
                 case flush next of (failure, final) -> (TransferEvent sum failure, final, next-source)
                 else (TransferEvent sum None, next, next-source)
               Some failure -> (TransferEvent sum status, next, next-source)
-          None -> (TransferEvent total (Some (InvalidReadCount available actual (bytes-len-u64 payload))), writer, next-source)
+          None -> (TransferEvent total (Some (InvalidReadCount room actual (bytes-len-u64 payload))), writer, next-source)
 
 -- | Delegate to an underlying direct-read sink only with an empty buffer; otherwise fill and flush in order.
 #[diverges]
