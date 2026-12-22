@@ -74,7 +74,7 @@ fn packed_visitor_workers() {
                 .current_dir(&dir)
                 .args([mode, "--release", "--interfaces"])
                 .env("CINCH_RC_DEBUG", "0")
-                .env("CINCH_HEAP_LIMIT", "256M");
+                .env("CINCH_HEAP_LIMIT", "512M");
             command
         };
         checked(

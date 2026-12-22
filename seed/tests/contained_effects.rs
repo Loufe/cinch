@@ -2,8 +2,8 @@
 mod common;
 
 fn function<'a>(ir: &'a str, name: &str) -> &'a str {
-    let key = if name == "direct" {
-        ".direct".to_string()
+    let key = if name == "direct" || name == "branched" {
+        format!(".{name}")
     } else {
         format!(".{name}\"(")
     };
@@ -64,4 +64,21 @@ fn outward_control() {
         // Open residual and yielding handler clause must retain their suffix.
         assert_eq!(extensions, [0, 0, 0, 0, 0, 1, 1]);
     }
+}
+
+#[test]
+fn compound_branch_and_let_handlers_stay_contained() {
+    let src = common::cinch_corpus::source("contained_effects", "compound_contained");
+    let (exit, out, ir) =
+        common::source_frontend::run_project_ir_at_scope(&[("Main.cinch", src)], true).unwrap();
+    assert_eq!((exit, out.as_str()), (0, "ABCABC"));
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    let body = function(&ir, "branched");
+    assert_eq!(
+        body.matches("call i64 @cinch_ev_yield_extend(").count(),
+        0,
+        "compound branch/let around self-contained handlers must not allocate outward yield_extend:\n{body}"
+    );
 }

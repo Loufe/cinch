@@ -921,6 +921,24 @@ resume-body-safe-for exact multishot term = case term of
 -- Koka-style evidence-passing handler classification:
 -- 0 = NonTail (requires local CPS), 1 = Tail (every exit is tail call `k expr`),
 -- 2 = Abort (`k` has 0 uses).
+is-identity-tail-of: Nat -> Nat -> CoreTerm -> Bool
+is-identity-tail-of k target term = case term of
+  CLocal _ _ result _ [] -> result == target
+  CLet _ _ key _ _ rhs body ->
+    key /= k && key /= target && is-identity-tail-of k target rhs && is-identity-tail-of k key body
+  CIf _ _ cond yes no ->
+    resume-uses resume-max k cond == 0 && resume-uses resume-max target cond == 0
+      && is-identity-tail-of k target yes && is-identity-tail-of k target no
+  CProved _ _ _ body -> is-identity-tail-of k target body
+  CRefine _ _ _ body -> is-identity-tail-of k target body
+  CRefineProof _ _ witness body ->
+    resume-uses resume-max k witness == 0 && resume-uses resume-max target witness == 0 && is-identity-tail-of k target body
+  CForget _ _ body -> is-identity-tail-of k target body
+  CCast _ _ body -> is-identity-tail-of k target body
+  CRequire _ _ body -> is-identity-tail-of k target body
+  CDischarge _ _ _ _ body -> is-identity-tail-of k target body
+  other -> False
+
 handler-tail-alts: Nat -> CoreTerm -> Bool
 handler-tail-alts k alts = case alts of
   CAlternativesEnd sp -> True
@@ -931,7 +949,7 @@ handler-clause-tail: Nat -> CoreTerm -> Bool
 handler-clause-tail k term = case term of
   CApply sp ty (CLocal at ft key name actuals) arg ->
     key == k && resume-uses resume-max k arg == 0
-  CLet _ _ key _ _ rhs (CLocal _ _ result _ []) | key == result && key /= k ->
+  CLet _ _ key _ _ rhs body | key /= k && is-identity-tail-of k key body ->
     handler-clause-tail k rhs
   CLet sp ty key name sc rhs body ->
     resume-uses resume-max k rhs == 0 && key /= k && handler-clause-tail k body
@@ -959,7 +977,7 @@ handler-strip-alts k res alts = case alts of
 handler-clause-strip: Nat -> UType -> CoreTerm -> CoreTerm
 handler-clause-strip k res term = case term of
   CApply sp ty (CLocal at ft key name actuals) arg | key == k -> arg
-  CLet _ _ key _ _ rhs (CLocal _ _ result _ []) | key == result && key /= k ->
+  CLet _ _ key _ _ rhs body | key /= k && is-identity-tail-of k key body ->
     handler-clause-strip k res rhs
   CLet sp ty key name sc rhs body -> CLet sp res key name sc rhs (handler-clause-strip k res body)
   CIf sp ty condition yes no -> CIf sp res condition (handler-clause-strip k res yes) (handler-clause-strip k res no)

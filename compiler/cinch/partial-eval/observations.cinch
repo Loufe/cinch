@@ -1,34 +1,36 @@
+-- Scalar and state replacement for a recursive consumer of a closure record
+-- (CT-108, CT-110). The invariant for each virtual local m is m = factory(slots).
+-- Supports pure non-scalar state parameters, richer observation bodies
+-- (CLet, CCase, CPrimitive, CApplyEff, literals, tuples) with capture-avoiding
+-- binder freshening, local CLet remainder aliases (`let next = force xs.rest`),
+-- and handled effect scopes (`CHandle`) inside effectful consumer loops.
 import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase,
-  CEArgumentsEnd, CEInstance, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPConstructor, CPVar,
-  CPWild, CPrimitive, CUnit, CUse, CorePattern, CoreTerm, core-type
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDischarge, CForget, CGuard, CHandle, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPAs,
+  CPConstructor, CPField, CPTuple, CPVar, CPWild, CPrimitive, CProved, CQualifiedUse, CRefine,
+  CRequire, CString, CSymbol, CTuple, CUnit, CUse, CorePattern, CoreTerm, core-type
 )
 import cinch/nominal (GlobalSymbol)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/domain (
-  pe-discardable, pe-max-nat, pe-max-shape-free, pe-max-spec-nodes, pe-pats-max-id,
+  pe-has-usage-arrow, pe-max-nat, pe-max-shape-free, pe-max-spec-nodes, pe-pats-max-id,
   pe-rebuild-spine, pe-spine, pe-term-max-id, pe-term-nodes
 )
 import cinch/partial-eval/env (pe-mentions-global)
 import cinch/partial-eval/online (pe-pat-fields-list)
-import cinch/type (mono, scheme-body)
+import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
 import cinch/type/subst (same-shape)
 import cinch/type/syntax (UFun, UFunEff, UType)
 import data/hash-map (HashMap, empty)
--- Scalar replacement for a recursive consumer of a closure record.
--- The invariant for each virtual local m is m = factory(slots). Only
--- constructor creation and partial applications may be discarded.
 import data/hash-map as hash-map
-import data/list (all, length-nat)
+import data/list (all, any, length-nat)
 import data/list as list
 import text/lex/token (Span)
 
 export fuse-observations
 
--- Each field may close over a different permutation or subset of the
--- parameters. Even identical lifted functions can have different captures.
 data Field = {
   code: CoreDefinition,
   captures: list/List CoreTerm,
@@ -41,9 +43,9 @@ data Recipe = {
   params: list/List CorePattern,
 }
 
-scalar-parameter: CorePattern -> Bool
-scalar-parameter pat = case pat of
-  CPVar sp ty id label -> pe-discardable empty (CLocal sp ty id label [])
+pure-parameter: CorePattern -> Bool
+pure-parameter pat = case pat of
+  CPVar _ ty _ _ -> not (pe-has-usage-arrow ty)
   _ -> False
 
 parameter-use: list/List CorePattern -> CoreTerm -> Bool
@@ -51,10 +53,6 @@ parameter-use ps term = case term of
   CLocal _ _ id _ [] -> any (\pat -> case pat of CPVar _ _ key _ -> key == id; _ -> False) ps
   _ -> False
 
--- Check every initializer, including fields the consumer never reads.
--- An effect or even a pure computation here would make removal unsound.
--- A lifted function with no captures can occur directly in the
--- constructor. Require a genuinely unsaturated reference in either form.
 field-of: HashMap String CoreDefinition -> list/List CorePattern -> HashMap Nat Field -> CoreTerm -> Option Field
 field-of defs params known term = case term of
   CLocal _ _ id _ [] -> hash-map/lookup id known
@@ -85,7 +83,6 @@ recipe defs factory params known term = case term of
       None -> None
     _ -> None
 
--- Projection must be a flat irrefutable match on this constructor.
 select-field: Nat -> list/List CorePattern -> list/List Field -> Option Field -> Option Field
 select-field wanted pats defs found = case (pats, defs) of
   ([], []) -> found
@@ -95,7 +92,7 @@ select-field wanted pats defs found = case (pats, defs) of
 
 project: Recipe -> CoreTerm -> Option (Field, CoreTerm)
 project r term = case term of
-  CCase _ _ (CLocal _ _ id _ [])
+  CCase _ _ (CLocal _ _ _ _ [])
     (CAlternative _ (CPConstructor _ _ tag _ _ fields)
       (CApply _ _ (CLocal _ _ selected _ []) (CUnit sp ty)) (CAlternativesEnd _)) | tag == r.tag ->
         (case pe-pat-fields-list fields of
@@ -105,22 +102,131 @@ project r term = case term of
           _ -> None)
   _ -> None
 
--- Substitute only simple operands into a binder-free observation. Reject
--- any free variable outside the lifted parameters (including the thunk's
--- Unit argument). The inserted terms belong to the caller's scope.
-instantiate: HashMap Nat CoreTerm -> CoreTerm -> Option CoreTerm
-instantiate env term = case term of
-  CLocal _ _ id _ [] -> hash-map/lookup id env
-  CApply sp t f x -> case (instantiate env f, instantiate env x) of
-    (Some h, Some a) -> Some (CApply sp t h a)
-    _ -> None
-  CIf sp ty c y n -> case (instantiate env c, instantiate env y, instantiate env n) of
-    (Some test, Some yes, Some no) -> Some (CIf sp ty test yes no)
-    _ -> None
-  CMethod _ _ _ _ _ _ [CEInstance _ _ _ [] (CEArgumentsEnd _)] -> Some term
-  CUse _ _ _ _ _ -> Some term
-  CInt _ _ _ -> Some term
-  CUnit _ _ -> Some term
+freshen-obs-pat: Nat -> HashMap Nat CoreTerm -> CorePattern -> Option (CorePattern, HashMap Nat CoreTerm, Nat)
+freshen-obs-pat nid env pat = case pat of
+  CPVar sp ty id name ->
+    let fresh = nid in
+    Some (CPVar sp ty fresh name, hash-map/insert id (CLocal sp ty fresh name []) env, nid + 1)
+  CPWild _ _ -> Some (pat, env, nid)
+  CPAs sp ty id name inner ->
+    let fresh = nid in
+    case freshen-obs-pat (nid + 1) (hash-map/insert id (CLocal sp ty fresh name []) env) inner of
+      Some (i2, env2, nid2) -> Some (CPAs sp ty fresh name i2, env2, nid2)
+      None -> None
+  CPConstructor sp ty cname actuals rty fields ->
+    case freshen-obs-pat nid env fields of
+      Some (f2, env2, nid2) -> Some (CPConstructor sp ty cname actuals rty f2, env2, nid2)
+      None -> None
+  CPTuple sp ty fields ->
+    case freshen-obs-pat nid env fields of
+      Some (f2, env2, nid2) -> Some (CPTuple sp ty f2, env2, nid2)
+      None -> None
+  CPField sp first rest ->
+    case freshen-obs-pat nid env first of
+      Some (a2, env1, nid1) -> case freshen-obs-pat nid1 env1 rest of
+        Some (r2, env2, nid2) -> Some (CPField sp a2 r2, env2, nid2)
+        None -> None
+      None -> None
+  _ -> Some (pat, env, nid)
+
+-- Substitute closed factory slots into an observation body while freshening
+-- local CLet and CAlternative binders so multiple observations never collide.
+#[diverges]
+instantiate: HashMap Nat CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
+instantiate env nid term = case term of
+  CLocal _ _ id _ [] ->
+    case hash-map/lookup id env of
+      Some v -> Some (v, nid)
+      None -> None
+  CApply sp t f x ->
+    case instantiate env nid f of
+      Some (h, nid1) -> case instantiate env nid1 x of
+        Some (a, nid2) -> Some (CApply sp t h a, nid2)
+        None -> None
+      None -> None
+  CApplyEff sp t row f x ->
+    case instantiate env nid f of
+      Some (h, nid1) -> case instantiate env nid1 x of
+        Some (a, nid2) -> Some (CApplyEff sp t row h a, nid2)
+        None -> None
+      None -> None
+  CIf sp ty c y n ->
+    case instantiate env nid c of
+      Some (test, nid1) -> case instantiate env nid1 y of
+        Some (yes, nid2) -> case instantiate env nid2 n of
+          Some (no, nid3) -> Some (CIf sp ty test yes no, nid3)
+          None -> None
+        None -> None
+      None -> None
+  CLet sp ty id name sc rhs body ->
+    case (scheme-params sc, scheme-requirements sc, instantiate env nid rhs) of
+      ([], [], Some (r2, nid1)) ->
+        let fresh = nid1
+            env1 = hash-map/insert id (CLocal sp (scheme-body sc) fresh name []) env
+        in case instantiate env1 (nid1 + 1) body of
+          Some (b2, nid2) -> Some (CLet sp ty fresh name sc r2 b2, nid2)
+          None -> None
+      _ -> None
+  CCase sp ty scrut arms ->
+    case instantiate env nid scrut of
+      Some (s2, nid1) -> case instantiate-alts env nid1 arms of
+        Some (a2, nid2) -> Some (CCase sp ty s2 a2, nid2)
+        None -> None
+      None -> None
+  CGuard sp ty g body ->
+    case instantiate env nid g of
+      Some (g2, nid1) -> case instantiate env nid1 body of
+        Some (b2, nid2) -> Some (CGuard sp ty g2 b2, nid2)
+        None -> None
+      None -> None
+  CPrimitive sp ty op args ->
+    case instantiate-args env nid args of
+      Some (a2, nid1) -> Some (CPrimitive sp ty op a2, nid1)
+      None -> None
+  CTuple sp ty fields ->
+    case instantiate-args env nid fields of
+      Some (f2, nid1) -> Some (CTuple sp ty f2, nid1)
+      None -> None
+  CProved sp ty ev b -> case instantiate env nid b of Some (b2, n1) -> Some (CProved sp ty ev b2, n1); None -> None
+  CRefine sp ty ev b -> case instantiate env nid b of Some (b2, n1) -> Some (CRefine sp ty ev b2, n1); None -> None
+  CForget sp ty b -> case instantiate env nid b of Some (b2, n1) -> Some (CForget sp ty b2, n1); None -> None
+  CCast sp ty b -> case instantiate env nid b of Some (b2, n1) -> Some (CCast sp ty b2, n1); None -> None
+  CRequire sp ty b -> case instantiate env nid b of Some (b2, n1) -> Some (CRequire sp ty b2, n1); None -> None
+  CDischarge sp ty ev fl b -> case instantiate env nid b of Some (b2, n1) -> Some (CDischarge sp ty ev fl b2, n1); None -> None
+  CMethod _ _ _ _ _ _ _ -> Some (term, nid)
+  CQualifiedUse _ _ _ _ _ _ -> Some (term, nid)
+  CUse _ _ _ _ _ -> Some (term, nid)
+  CInt _ _ _ -> Some (term, nid)
+  CString _ _ _ -> Some (term, nid)
+  CChar _ _ _ -> Some (term, nid)
+  CSymbol _ _ _ -> Some (term, nid)
+  CUnit _ _ -> Some (term, nid)
+  _ -> None
+
+#[diverges]
+instantiate-args: HashMap Nat CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
+instantiate-args env nid args = case args of
+  CArgumentsEnd _ -> Some (args, nid)
+  CArgument sp first rest ->
+    case instantiate env nid first of
+      Some (a2, nid1) -> case instantiate-args env nid1 rest of
+        Some (r2, nid2) -> Some (CArgument sp a2 r2, nid2)
+        None -> None
+      None -> None
+  _ -> None
+
+#[diverges]
+instantiate-alts: HashMap Nat CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
+instantiate-alts env nid alts = case alts of
+  CAlternativesEnd _ -> Some (alts, nid)
+  CAlternative sp pat body rest ->
+    case freshen-obs-pat nid env pat of
+      Some (pat2, env1, nid1) -> case instantiate env1 nid1 body of
+        Some (b2, nid2) -> case instantiate-alts env nid2 rest of
+          Some (r2, nid3) -> Some (CAlternative sp pat2 b2 r2, nid3)
+          None -> None
+        None -> None
+      None -> None
   _ -> None
 
 bind-inputs: list/List CorePattern -> list/List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
@@ -139,32 +245,36 @@ data Plan = {
   ty: UType,
   index: Nat,
   arity: Nat,
+  rem-aliases: HashMap Nat (list/List CoreTerm),
 }
 
-substitute-all: HashMap Nat CoreTerm -> list/List CoreTerm -> Option (list/List CoreTerm)
-substitute-all env terms = case terms of
-  [] -> Some []
-  x : xs -> case (instantiate env x, substitute-all env xs) of
-    (Some a, Some rest) -> Some (a : rest)
-    _ -> None
+with-rem-alias: Plan -> Nat -> list/List CoreTerm -> Plan
+with-rem-alias p id refs =
+  Plan p.source p.slots p.key p.driver p.target p.ty p.index p.arity (hash-map/insert id refs p.rem-aliases)
 
--- Substitute in two distinct scopes. The initializer refers to factory
--- parameters, while the observation refers to the lifted definition.
-observe: Plan -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm)
-observe p term = case term of
+substitute-all: HashMap Nat CoreTerm -> Nat -> list/List CoreTerm -> Option (list/List CoreTerm, Nat)
+substitute-all env nid terms = case terms of
+  [] -> Some ([], nid)
+  x : xs ->
+    case instantiate env nid x of
+      Some (a, nid1) -> case substitute-all env nid1 xs of
+        Some (rest, nid2) -> Some (a : rest, nid2)
+        None -> None
+      None -> None
+
+observe: Plan -> Nat -> CoreTerm -> Option (HashMap Nat CoreTerm, CoreTerm, Nat)
+observe p nid term = case term of
   CCase _ _ (CLocal _ _ key _ []) _ | key == p.key -> case project p.source term of
     Some (field, unit) -> case (field.code.clauses, bind-inputs p.source.params p.slots empty) of
-      ([CoreClause _ ps rhs], Some env) -> case substitute-all env field.captures of
-        Some refs -> case bind-inputs ps (refs <> [unit]) empty of
-          Some inputs -> Some (inputs, rhs)
+      ([CoreClause _ ps rhs], Some env) -> case substitute-all env nid field.captures of
+        Some (refs, nid1) -> case bind-inputs ps (refs <> [unit]) empty of
+          Some inputs -> Some (inputs, rhs, nid1)
           None -> None
         None -> None
       _ -> None
     None -> None
   _ -> None
 
--- Only pure application spines may be taken apart. Keep argument
--- computations in order, even when a slot is unused at the next step.
 factory-call: CoreTerm -> list/List CoreTerm -> Option (String, list/List CoreTerm)
 factory-call term args = case term of
   CApply _ _ f x -> factory-call f (x : args)
@@ -177,84 +287,267 @@ fits ps args = case (ps, args) of
   (CPVar _ t _ _ : rest, x : xs) -> same-shape t (core-type x) && fits rest xs
   _ -> False
 
--- Only a force directly in the recursive argument can advance the
--- producer. Rebuild the arguments there, preserving their evaluation order.
-advance: Plan -> CoreTerm -> Option (list/List CoreTerm)
-advance p term = case term of
+#[diverges]
+extract-advance-call: String -> list/List CorePattern -> CoreTerm -> Option (CoreTerm -> CoreTerm, list/List CoreTerm)
+extract-advance-call factory params term = case term of
+  CLet sp _ id name sc rhs rest ->
+    case extract-advance-call factory params rest of
+      Some (wrap, args) -> Some (\k -> CLet sp (core-type k) id name sc rhs (wrap k), args)
+      None -> None
+  CCase sp _ scrut (CAlternative asp pat body (CAlternativesEnd esp)) ->
+    case extract-advance-call factory params body of
+      Some (wrap, args) -> Some (\k -> CCase sp (core-type k) scrut (CAlternative asp pat (wrap k) (CAlternativesEnd esp)), args)
+      None -> None
+  _ ->
+    case factory-call term [] of
+      Some (name, args) | name == factory && fits params args ->
+        Some (\k -> k, args)
+      _ -> None
+
+advance-force: Plan -> Nat -> CoreTerm -> Option (CoreTerm -> CoreTerm, list/List CoreTerm, Nat)
+advance-force p nid term = case term of
   CPrimitive _ _ "thunk-force" (CArgument _ value (CArgumentsEnd _)) ->
-    (case observe p value of
-      Some (env, CPrimitive _ _ "thunk-delay" (CArgument _ (CLambda _ _ _ body) (CArgumentsEnd _))) ->
-        (case factory-call body [] of
-          Some (name, args) | name == p.source.factory && fits p.source.params args ->
-            substitute-all env args
-          _ -> None)
+    (case observe p nid value of
+      Some (env, CPrimitive _ _ "thunk-delay" (CArgument _ (CLambda _ _ _ body) (CArgumentsEnd _)), nid1) ->
+        (case instantiate env nid1 body of
+          Some (inst-body, nid2) ->
+            (case extract-advance-call p.source.factory p.source.params inst-body of
+              Some (wrap, args) -> Some (wrap, args, nid2)
+              None -> None)
+          None -> None)
       _ -> None)
   _ -> None
+
+advance: Plan -> Nat -> CoreTerm -> Option (CoreTerm -> CoreTerm, list/List CoreTerm, Nat)
+advance p nid term = case term of
+  CLocal _ _ id _ [] ->
+    case hash-map/lookup id p.rem-aliases of
+      Some refs -> Some (\k -> k, refs, nid)
+      None -> None
+  _ -> advance-force p nid term
+
+-- Check that local remainder alias `rem-id` is ONLY passed as argument `p.index`
+-- of saturated recursive `p.driver` calls (never escaping as a codata value).
+#[diverges]
+only-used-as-remainder: Plan -> Nat -> CoreTerm -> Bool
+only-used-as-remainder p rem-id term =
+  if not (term-uses-id rem-id term) then True
+  else case term of
+    CIf _ _ c y n ->
+      not (term-uses-id rem-id c)
+        && only-used-as-remainder p rem-id y
+        && only-used-as-remainder p rem-id n
+    CLet _ _ id _ _ rhs body ->
+      only-used-as-remainder p rem-id rhs
+        && (id == rem-id || only-used-as-remainder p rem-id body)
+    CCase _ _ scrut arms ->
+      not (term-uses-id rem-id scrut)
+        && only-used-as-remainder p rem-id arms
+    CAlternative _ _ body rest ->
+      only-used-as-remainder p rem-id body
+        && only-used-as-remainder p rem-id rest
+    CGuard _ _ g body ->
+      not (term-uses-id rem-id g)
+        && only-used-as-remainder p rem-id body
+    CHandle _ _ _ _ hbody h ->
+      not (term-uses-id rem-id h)
+        && only-used-as-remainder p rem-id hbody
+    CProved _ _ _ b -> only-used-as-remainder p rem-id b
+    CRefine _ _ _ b -> only-used-as-remainder p rem-id b
+    CForget _ _ b -> only-used-as-remainder p rem-id b
+    CCast _ _ b -> only-used-as-remainder p rem-id b
+    CRequire _ _ b -> only-used-as-remainder p rem-id b
+    CDischarge _ _ _ _ b -> only-used-as-remainder p rem-id b
+    _ -> case pe-spine term [] of
+      (CUse _ _ (GlobalSymbol name) "value" [], args) | name == p.driver && length-nat args == p.arity ->
+        only-at-index p.index rem-id 0 args
+      _ ->
+        case term of
+          CApply _ _ f x -> only-used-as-remainder p rem-id f && only-used-as-remainder p rem-id x
+          CApplyEff _ _ _ f x -> only-used-as-remainder p rem-id f && only-used-as-remainder p rem-id x
+          _ -> False
+
+only-at-index: Nat -> Nat -> Nat -> list/List CoreTerm -> Bool
+only-at-index target-idx rem-id idx args = case args of
+  [] -> True
+  a : rest ->
+    let ok =
+          if idx == target-idx then
+            (case a of CLocal _ _ id _ [] -> id == rem-id; _ -> not (term-uses-id rem-id a))
+          else not (term-uses-id rem-id a)
+    in ok && only-at-index target-idx rem-id (idx + 1) rest
+
+bind-temp-lets: Span -> Nat -> list/List CoreTerm -> (list/List (Nat, UType, CoreTerm), list/List CoreTerm, Nat)
+bind-temp-lets sp nid vals = case vals of
+  [] -> ([], [], nid)
+  v : rest ->
+    let vty = core-type v
+        tid = nid
+        ref = CLocal sp vty tid "#rem-slot" []
+    in case bind-temp-lets sp (nid + 1) rest of
+      (bs, refs, nid2) -> ((tid, vty, v) : bs, ref : refs, nid2)
+
+wrap-temp-lets: Span -> list/List (Nat, UType, CoreTerm) -> CoreTerm -> CoreTerm
+wrap-temp-lets sp binds body = case binds of
+  [] -> body
+  (tid, vty, rhs) : rest ->
+    let inner = wrap-temp-lets sp rest body
+    in CLet sp (core-type inner) tid "#rem-slot" (mono vty) rhs inner
 
 replace-at: forall a. Nat -> list/List a -> list/List a -> list/List a
 replace-at n items xs = case xs of
   [] -> []
   y : ys -> if n == 0 then items <> ys else y : replace-at (n - 1) items ys
 
-fresh-slots: Span -> Nat -> list/List CoreTerm -> (list/List CorePattern, list/List CoreTerm)
+fresh-slots: Span -> Nat -> list/List CoreTerm -> (list/List CorePattern, list/List CoreTerm, Nat)
 fresh-slots sp nid values = case values of
-  [] -> ([], [])
+  [] -> ([], [], nid)
   x : xs -> case fresh-slots sp (nid + 1) xs of
-    (ps, refs) -> (CPVar sp (core-type x) nid "#slot" : ps, CLocal sp (core-type x) nid "#slot" [] : refs)
+    (ps, refs, nid2) -> (CPVar sp (core-type x) nid "#slot" : ps, CLocal sp (core-type x) nid "#slot" [] : refs, nid2)
 
--- Any escape, partial recursive call or unrecognized observation
--- abandons the entire worker. Do not float observations through guards.
 #[diverges]
-lower: Plan -> CoreTerm -> Option CoreTerm
-lower p term =
-  let go = lower p in
-  if not (term-uses-id p.key term) && not (pe-mentions-global p.driver term) then Some term
+lower: Plan -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
+lower p nid term =
+  if not (term-uses-id p.key term) && not (pe-mentions-global p.driver term)
+     && (case term of CLocal _ _ id _ [] -> (case hash-map/lookup id p.rem-aliases of Some _ -> False; None -> True); _ -> True)
+  then
+    -- Still check that no local remainder alias escapes inside `term`!
+    if has-escaping-rem-alias p term then None else Some (term, nid)
   else case term of
-    CIf sp ty c y n -> case (go c, go y, go n) of
-      (Some a, Some b, Some e) -> Some (CIf sp ty a b e)
-      _ -> None
-    CLet sp ty id name sc value body -> case (go value, go body) of
-      (Some a, Some b) -> Some (CLet sp ty id name sc a b)
-      _ -> None
-    -- Keep the scrutinee at its original demand point and leave each
-    -- continuation in its own arm. A bare use of the virtual record
-    -- (including a scrutinized remainder) still rejects the entire plan.
-    CCase sp ty value arms -> case observe p term of
-      Some (env, rhs) -> instantiate env rhs
-      None -> case (go value, go arms) of
-        (Some a, Some b) -> Some (CCase sp ty a b)
-        _ -> None
-    CAlternative sp pat body rest -> case (go body, go rest) of
-      (Some a, Some b) -> Some (CAlternative sp pat a b)
-      _ -> None
+    CIf sp ty c y n ->
+      case lower p nid c of
+        Some (a, nid1) -> case lower p nid1 y of
+          Some (b, nid2) -> case lower p nid2 n of
+            Some (e, nid3) -> Some (CIf sp ty a b e, nid3)
+            None -> None
+          None -> None
+        None -> None
+    CLet sp ty id name sc value body ->
+      case (scheme-params sc, scheme-requirements sc, advance-force p nid value) of
+        ([], [], Some (wrap, next-vals, nid1)) | only-used-as-remainder p id body ->
+          let (temp-binds, refs, nid2) = bind-temp-lets sp nid1 next-vals
+              p2 = with-rem-alias p id refs
+          in case lower p2 nid2 body of
+            Some (b2, nid3) -> Some (wrap (wrap-temp-lets sp temp-binds b2), nid3)
+            None -> None
+        _ ->
+          case lower p nid value of
+            Some (a, nid1) -> case lower p nid1 body of
+              Some (b, nid2) -> Some (CLet sp ty id name sc a b, nid2)
+              None -> None
+            None -> None
+    CCase sp ty value arms ->
+      case observe p nid term of
+        Some (env, rhs, nid1) -> instantiate env nid1 rhs
+        None ->
+          case lower p nid value of
+            Some (a, nid1) -> case lower p nid1 arms of
+              Some (b, nid2) -> Some (CCase sp ty a b, nid2)
+              None -> None
+            None -> None
+    CAlternative sp pat body rest ->
+      case lower p nid body of
+        Some (a, nid1) -> case lower p nid1 rest of
+          Some (b, nid2) -> Some (CAlternative sp pat a b, nid2)
+          None -> None
+        None -> None
+    CGuard sp ty g body ->
+      if term-uses-id p.key g || pe-mentions-global p.driver g then None
+      else case lower p nid body of
+        Some (b2, nid1) -> Some (CGuard sp ty g b2, nid1)
+        None -> None
+    CHandle sp ty label residual hbody h ->
+      if term-uses-id p.key h || pe-mentions-global p.driver h || has-escaping-rem-alias p h then None
+      else case lower p nid hbody of
+        Some (b2, nid1) -> Some (CHandle sp ty label residual b2 h, nid1)
+        None -> None
+    CPrimitive sp ty op args ->
+      case lower-arg-spine p nid args of
+        Some (a2, nid1) -> Some (CPrimitive sp ty op a2, nid1)
+        None -> None
+    CTuple sp ty fields ->
+      case lower-arg-spine p nid fields of
+        Some (f2, nid1) -> Some (CTuple sp ty f2, nid1)
+        None -> None
+    CProved sp ty ev b -> case lower p nid b of Some (b2, n1) -> Some (CProved sp ty ev b2, n1); None -> None
+    CRefine sp ty ev b -> case lower p nid b of Some (b2, n1) -> Some (CRefine sp ty ev b2, n1); None -> None
+    CForget sp ty b -> case lower p nid b of Some (b2, n1) -> Some (CForget sp ty b2, n1); None -> None
+    CCast sp ty b -> case lower p nid b of Some (b2, n1) -> Some (CCast sp ty b2, n1); None -> None
+    CRequire sp ty b -> case lower p nid b of Some (b2, n1) -> Some (CRequire sp ty b2, n1); None -> None
+    CDischarge sp ty ev fl b -> case lower p nid b of Some (b2, n1) -> Some (CDischarge sp ty ev fl b2, n1); None -> None
     _ -> case pe-spine term [] of
       (CUse sp _ (GlobalSymbol name) "value" [], args) | name == p.driver && length-nat args == p.arity ->
-        (case lower-args p 0 args of
-          Some xs -> pe-rebuild-spine sp (CUse sp p.ty (GlobalSymbol p.target) "value" []) xs
+        (case lower-args p nid 0 args of
+          Some (wrap, xs, nid1) ->
+            case pe-rebuild-spine sp (CUse sp p.ty (GlobalSymbol p.target) "value" []) xs of
+              Some call -> Some (wrap call, nid1)
+              None -> None
           None -> None)
       _ -> case term of
-        CApply sp ty f x -> case (go f, go x) of
-          (Some h, Some a) -> Some (CApply sp ty h a)
-          _ -> None
-        CApplyEff sp ty row f x -> case (go f, go x) of
-          (Some h, Some a) -> Some (CApplyEff sp ty row h a)
-          _ -> None
+        CApply sp ty f x ->
+          case lower p nid f of
+            Some (h, nid1) -> case lower p nid1 x of
+              Some (a, nid2) -> Some (CApply sp ty h a, nid2)
+              None -> None
+            None -> None
+        CApplyEff sp ty row f x ->
+          case lower p nid f of
+            Some (h, nid1) -> case lower p nid1 x of
+              Some (a, nid2) -> Some (CApplyEff sp ty row h a, nid2)
+              None -> None
+            None -> None
         _ -> None
 
 #[diverges]
-lower-args: Plan -> Nat -> list/List CoreTerm -> Option (list/List CoreTerm)
-lower-args p n args = case args of
-  [] -> Some []
-  x : xs -> case lower-args p (n + 1) xs of
-    Some rest -> if n == p.index then (case advance p x of
-      Some next -> Some (next <> rest)
-      None -> None)
-      else case lower p x of
-        Some a -> Some (a : rest)
-        None -> None
-    None -> None
+has-escaping-rem-alias: Plan -> CoreTerm -> Bool
+has-escaping-rem-alias p term = case term of
+  CLocal _ _ id _ _ ->
+    case hash-map/lookup id p.rem-aliases of
+      Some _ -> True
+      None -> False
+  CIf _ _ c y n -> has-escaping-rem-alias p c || has-escaping-rem-alias p y || has-escaping-rem-alias p n
+  CLet _ _ _ _ _ r b -> has-escaping-rem-alias p r || has-escaping-rem-alias p b
+  CCase _ _ s a -> has-escaping-rem-alias p s || has-escaping-rem-alias p a
+  CAlternative _ _ b r -> has-escaping-rem-alias p b || has-escaping-rem-alias p r
+  CApply _ _ f x -> has-escaping-rem-alias p f || has-escaping-rem-alias p x
+  CApplyEff _ _ _ f x -> has-escaping-rem-alias p f || has-escaping-rem-alias p x
+  CPrimitive _ _ _ a -> has-escaping-rem-alias p a
+  CTuple _ _ f -> has-escaping-rem-alias p f
+  CArgument _ a r -> has-escaping-rem-alias p a || has-escaping-rem-alias p r
+  CHandle _ _ _ _ b h -> has-escaping-rem-alias p b || has-escaping-rem-alias p h
+  CLambda _ _ _ b -> has-escaping-rem-alias p b
+  _ -> False
 
--- Preserve the original effect row on the last replacement arrow.
+#[diverges]
+lower-arg-spine: Plan -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
+lower-arg-spine p nid args = case args of
+  CArgumentsEnd _ -> Some (args, nid)
+  CArgument sp first rest ->
+    case lower p nid first of
+      Some (a2, nid1) -> case lower-arg-spine p nid1 rest of
+        Some (r2, nid2) -> Some (CArgument sp a2 r2, nid2)
+        None -> None
+      None -> None
+  _ -> None
+
+#[diverges]
+lower-args: Plan -> Nat -> Nat -> list/List CoreTerm -> Option (CoreTerm -> CoreTerm, list/List CoreTerm, Nat)
+lower-args p nid n args = case args of
+  [] -> Some (\k -> k, [], nid)
+  x : xs ->
+    if n == p.index then
+      case advance p nid x of
+        Some (wrap, next, nid1) -> case lower-args p nid1 (n + 1) xs of
+          Some (wrap2, rest, nid2) -> Some (\k -> wrap (wrap2 k), next <> rest, nid2)
+          None -> None
+        None -> None
+    else
+      case lower p nid x of
+        Some (a, nid1) -> case lower-args p nid1 (n + 1) xs of
+          Some (wrap2, rest, nid2) -> Some (wrap2, a : rest, nid2)
+          None -> None
+        None -> None
+
 change-domain: Nat -> list/List CoreTerm -> UType -> Option UType
 change-domain index values ty = if index == 0 then (case (values, ty) of
   ([x], UFun _ result) -> Some (UFun (core-type x) result)
@@ -274,7 +567,7 @@ lookup-recipe defs name args =
   if length-nat args == 0 || length-nat args > pe-max-shape-free then None else
   case hash-map/lookup name defs of
     Some factory -> case factory.clauses of
-      [CoreClause _ params body] | all scalar-parameter params && fits params args ->
+      [CoreClause _ params body] | all pure-parameter params && fits params args ->
         recipe defs name params empty body
       _ -> None
     None -> None
@@ -299,12 +592,12 @@ fuse-observations defs d target args = case d.clauses of
   [CoreClause sp ps body] | length-nat ps == length-nat args ->
     (case find-factory defs ps args 0 of
       Some (index, id, layout, initial) | pe-mentions-global d.name body ->
-        let nid = pe-max-nat (pe-pats-max-id ps) (pe-term-max-id body) + 1 in
-        case (change-domain index initial (scheme-body d.scheme), fresh-slots sp nid initial) of
-          (Some ty, (params, slots)) ->
-            let plan = Plan layout slots id d.name target ty index (length-nat ps) in
-            case lower plan body of
-              Some result | pe-term-nodes result <= pe-max-spec-nodes && not (pe-mentions-global d.name result) ->
+        let nid0 = pe-max-nat (pe-pats-max-id ps) (pe-term-max-id body) + 1 in
+        case (change-domain index initial (scheme-body d.scheme), fresh-slots sp nid0 initial) of
+          (Some ty, (params, slots, nid1)) ->
+            let plan = Plan layout slots id d.name target ty index (length-nat ps) empty in
+            case lower plan nid1 body of
+              Some (result, _) | pe-term-nodes result <= pe-max-spec-nodes && not (pe-mentions-global d.name result) ->
                 let worker = CoreDefinition d.s target (mono ty) [] [] [] [CoreClause sp (replace-at index params ps) result]
                 in Some (worker, replace-at index initial args)
               _ -> None

@@ -60,3 +60,21 @@ fn forcing_inside_a_delay_is_not_a_productive_back_edge() {
         "{error}"
     );
 }
+
+#[test]
+fn tuple_state_let_observation_and_let_remainder_fuse() {
+    let src = source("observe_prefix", "rich_obs");
+    let (exit, output, ir) =
+        common::source_frontend::run_project_files_with_ir(&[("Main.cinch", src)]).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    let worker = ir
+        .split("\ndefine ")
+        .filter_map(|s| s.split_once("\n}").map(|p| p.0))
+        .find(|body| body.lines().next().unwrap().contains(".drive") && body.contains("self.loop:"))
+        .expect("residual drive loop");
+    assert!(!worker.contains("@__apply"), "{worker}");
+    assert!(!worker.contains("cinch_alloc_shaped"), "{worker}");
+}

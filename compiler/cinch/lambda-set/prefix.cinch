@@ -1,5 +1,11 @@
+-- Eliminate imported and local partials via exact or chained incremental
+-- saturation across strict sequences, non-identity pure forwarding wrappers,
+-- and branch-selective scalarization across CIf and CCase (CT-022..024, CT-034).
 import algebra/semigroup
-import cinch/core/syntax (CIf, CLet, CLocal, CUse, CoreTerm)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CCase, CGuard, CIf, CLet, CLocal, CPAs, CPConstructor, CPField,
+  CPTuple, CPVar, CPWild, CUse, CorePattern, CoreTerm, core-type
+)
 import cinch/lambda-set/analysis (
   LssCtx, LssLam, LssLamKnown, LssVal, lss-bind-args-lr, lss-is-pure-spine
 )
@@ -7,57 +13,136 @@ import cinch/nominal (GlobalSymbol)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/domain (pe-has-usage-arrow, pe-rebuild-spine, pe-spine)
 import cinch/partial-eval/online (pe-wrap-lets)
-import data/hash-map (HashMap)
--- Eliminate an imported partial with one exact application in a strict
--- sequence. The prefix arguments stay at their original evaluation point.
+import cinch/type (Scheme, scheme-params, scheme-requirements)
+import cinch/type/syntax (UType)
+import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
+import data/list (all, any, length-nat, map)
 import data/list as list
 import text/lex/token (Span)
 
 export fuse-prefix, fuse-callback
 
--- Walk only through strict lets. Exactly one child may consume the local.
--- No rewrites inside an alternative, lambda, handler or escaping value.
+pat-binds-id: Nat -> CorePattern -> Bool
+pat-binds-id needle pat = case pat of
+  CPVar _ _ id _ -> id == needle
+  CPAs _ _ id _ inner -> id == needle || pat-binds-id needle inner
+  CPConstructor _ _ _ _ _ fs -> pat-binds-id needle fs
+  CPTuple _ _ fs -> pat-binds-id needle fs
+  CPField _ a b -> pat-binds-id needle a || pat-binds-id needle b
+  _ -> False
+
+-- Walk through strict lets, supporting both direct saturation and chained
+-- incremental partial applications (`let f2 = f1 b in ... f2 c`) while keeping
+-- every argument evaluated at its original strict position.
 #[diverges]
-saturate: Span -> Nat -> CoreTerm -> list/List CoreTerm -> Nat -> CoreTerm -> Option CoreTerm
-saturate sp id worker prefix arity term = case term of
+saturate: Span -> Nat -> Nat -> CoreTerm -> list/List CoreTerm -> Nat -> CoreTerm -> Option (CoreTerm, Nat)
+saturate sp nid id worker prefix arity term = case term of
   CLet at ty key name sc rhs body | key /= id ->
     if term-uses-id id rhs then
       if term-uses-id id body then None
-      else case saturate sp id worker prefix arity rhs of
-        Some call -> Some (CLet at ty key name sc call body)
-        None -> None
-    else case saturate sp id worker prefix arity body of
-      Some rest -> Some (CLet at ty key name sc rhs rest)
+      else case saturate sp nid id worker prefix arity rhs of
+        Some (call, nid1) -> Some (CLet at ty key name sc call body, nid1)
+        None ->
+          let is-mono = case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; _ -> False
+          in if not (is-mono && lss-is-pure-spine rhs) then None
+          else case pe-spine rhs [] of
+            (CLocal _ _ hit _ [], more-args)
+              | hit == id
+                && length-nat more-args > 0
+                && length-nat prefix + length-nat more-args < arity
+                && not (any (term-uses-id id) more-args) ->
+              case lss-bind-args-lr at nid more-args of
+                (more-binds, more-vars, nid1) ->
+                  case saturate sp nid1 key worker (prefix <> more-vars) arity body of
+                    Some (rest, nid2) -> Some (pe-wrap-lets at more-binds rest, nid2)
+                    None -> None
+            _ -> None
+    else case saturate sp nid id worker prefix arity body of
+      Some (rest, nid1) -> Some (CLet at ty key name sc rhs rest, nid1)
       None -> None
   _ -> case pe-spine term [] of
     (CLocal _ _ key _ [], args) | key == id && length-nat prefix + length-nat args == arity && not (any (term-uses-id id) args) ->
-      pe-rebuild-spine sp worker (prefix <> args)
+      case pe-rebuild-spine sp worker (prefix <> args) of
+        Some rebuilt -> Some (rebuilt, nid)
+        None -> None
     _ -> None
 
--- Raise at the call site only. Follow fully applied local forwarders
--- until the object table proves the entire chain stops before entry.
--- Fuel bounds cycles. Never copy a formal into the caller.
+bind-formals: list/List CorePattern -> list/List CoreTerm -> HashMap Nat CoreTerm -> Option (HashMap Nat CoreTerm)
+bind-formals pats args env = case (pats, args) of
+  ([], []) -> Some env
+  (CPVar _ _ id _ : ps, a : xs) -> bind-formals ps xs (hash-map/insert id a env)
+  (CPWild _ _ : ps, _ : xs) -> bind-formals ps xs env
+  _ -> None
+
+subst-formal: HashMap Nat CoreTerm -> CoreTerm -> CoreTerm
+subst-formal env term = case term of
+  CLocal _ _ id _ [] ->
+    case hash-map/lookup id env of
+      Some arg -> arg
+      None -> term
+  _ -> term
+
+-- Raise at the call site only. Follow saturated pure local forwarders
+-- (including pre-supplied constant/global prefixes and reordered/dropped pure
+-- formals) until reaching an unsaturated eligible external or local target.
 #[diverges]
 resolve-prefix: LssCtx -> Nat -> CoreTerm -> list/List CoreTerm -> Option (CoreTerm, list/List CoreTerm, Nat)
 resolve-prefix ctx fuel head args = case head of
   CUse _ ty (GlobalSymbol name) role [] | not (pe-has-usage-arrow ty) ->
     case hash-map/lookup name (ctx.defs-info) of
       Some info | info.eligible-target ->
-        let supplied = length-nat args in
-        if role == "external" && info.is-external && supplied > 0 && supplied < info.arity then
+        let supplied = length-nat args
+            role-ok = (role == "external" && info.is-external) || (role == "value" && not (info.is-external))
+        in if role-ok && supplied > 0 && supplied < info.arity then
           Some (head, args, info.arity)
-        else if role == "value" && fuel > 0 && supplied == info.arity then
+        else if role == "value" && not (info.is-external) && fuel > 0 && supplied == info.arity then
           case info.forwarding-head of
-            Some target -> case (target, args) of
-              (CLocal _ _ _ _ [], callback : rest) | lss-is-pure-spine callback ->
-                case pe-spine callback rest of
-                  (worker, prefix) -> resolve-prefix ctx (fuel - 1) worker prefix
-              (CUse _ _ _ _ [], _) -> resolve-prefix ctx (fuel - 1) target args
-              _ -> None
+            Some (fpats, fhead, fargs) ->
+              case bind-formals fpats args empty of
+                Some fenv ->
+                  let head1 = subst-formal fenv fhead
+                      args1 = map (subst-formal fenv) fargs
+                  in if not (lss-is-pure-spine head1) then None
+                     else case pe-spine head1 args1 of
+                       (worker, prefix) -> resolve-prefix ctx (fuel - 1) worker prefix
+                None -> None
             None -> None
         else None
       _ -> None
+  _ -> None
+
+#[diverges]
+fuse-prefix-alts: Span -> Nat -> Nat -> String -> Scheme -> CoreTerm -> CoreTerm -> list/List CoreTerm -> Nat -> Bool -> Bool -> CoreTerm -> Option (CoreTerm, Nat, Bool, Bool)
+fuse-prefix-alts sp nid id binder sc saved worker prefix arity saw-sat saw-other alts = case alts of
+  CAlternativesEnd _ ->
+    if saw-sat && saw-other then Some (alts, nid, saw-sat, saw-other) else None
+  CAlternative asp pat body rest ->
+    if pat-binds-id id pat then None
+    else if not (term-uses-id id body) then
+      case fuse-prefix-alts sp nid id binder sc saved worker prefix arity saw-sat True rest of
+        Some (rest2, nid1, s1, o1) -> Some (CAlternative asp pat body rest2, nid1, s1, o1)
+        None -> None
+    else
+      let try-arm = case body of
+            CGuard gsp gty g inner | not (term-uses-id id g) ->
+              case saturate sp nid id worker prefix arity inner of
+                Some (inner2, nid1) -> Some (CGuard gsp gty g inner2, nid1)
+                None -> None
+            _ -> saturate sp nid id worker prefix arity body
+      in case try-arm of
+        Some (sat-body, nid1) ->
+          case fuse-prefix-alts sp nid1 id binder sc saved worker prefix arity True saw-other rest of
+            Some (rest2, nid2, s1, o1) -> Some (CAlternative asp pat sat-body rest2, nid2, s1, o1)
+            None -> None
+        None ->
+          let escaped-body = case body of
+                CGuard gsp gty g inner | not (term-uses-id id g) ->
+                  CGuard gsp gty g (CLet sp (core-type inner) id binder sc saved inner)
+                _ -> CLet sp (core-type body) id binder sc saved body
+          in case fuse-prefix-alts sp nid id binder sc saved worker prefix arity saw-sat True rest of
+            Some (rest2, nid1, s1, o1) -> Some (CAlternative asp pat escaped-body rest2, nid1, s1, o1)
+            None -> None
   _ -> None
 
 #[diverges]
@@ -67,21 +152,37 @@ fuse-prefix ctx nid term = case term of
     (head, args) -> case resolve-prefix ctx 8 head args of
       Some (worker, supplied, arity) -> case lss-bind-args-lr sp nid supplied of
         (binds, prefix, next) ->
-          let exact = saturate sp id worker prefix arity
-              -- Keep the saved words strict. The escaping branch alone
-              -- needs the original binder and a materialized closure.
-              rewritten = case (head, body) of
-                (CUse _ _ _ "external" [], CIf at result cond yes no) | not (term-uses-id id cond)
-                  && term-uses-id id yes && term-uses-id id no ->
-                  (case pe-rebuild-spine sp worker prefix of
-                    Some saved -> (case (exact yes, exact no) of
-                      (Some left, None) -> Some (CIf at result cond left (CLet sp result-ty id binder sc saved no))
-                      (None, Some right) -> Some (CIf at result cond (CLet sp result-ty id binder sc saved yes) right)
-                      _ -> None)
-                    None -> None)
-                _ -> exact body
+          let rewritten = case (head, body) of
+                (CUse _ _ _ role [], CIf at result cond yes no)
+                  | (role == "external" || role == "value")
+                    && not (term-uses-id id cond)
+                    && term-uses-id id yes && term-uses-id id no ->
+                  (case saturate sp next id worker prefix arity body of
+                    Some hit -> Some hit
+                    None ->
+                      case pe-rebuild-spine sp worker prefix of
+                        Some saved ->
+                          (case (saturate sp next id worker prefix arity yes, saturate sp next id worker prefix arity no) of
+                            (Some (left, nid1), None) ->
+                              Some (CIf at result cond left (CLet sp (core-type no) id binder sc saved no), nid1)
+                            (None, Some (right, nid1)) ->
+                              Some (CIf at result cond (CLet sp (core-type yes) id binder sc saved yes) right, nid1)
+                            _ -> None)
+                        None -> None)
+                (CUse _ _ _ role [], CCase at result scrut alts)
+                  | (role == "external" || role == "value") && not (term-uses-id id scrut) ->
+                  (case saturate sp next id worker prefix arity body of
+                    Some hit -> Some hit
+                    None ->
+                      case pe-rebuild-spine sp worker prefix of
+                        Some saved ->
+                          case fuse-prefix-alts sp next id binder sc saved worker prefix arity False False alts of
+                            Some (alts2, nid1, _, _) -> Some (CCase at result scrut alts2, nid1)
+                            None -> None
+                        None -> None)
+                _ -> saturate sp next id worker prefix arity body
           in case rewritten of
-            Some result -> Some (pe-wrap-lets sp binds result, next)
+            Some (result, final-nid) -> Some (pe-wrap-lets sp binds result, final-nid)
             None -> None
       None -> None
   _ -> None
@@ -104,8 +205,8 @@ fuse-callback ctx env nid sp id rhs body = case pe-spine rhs [] of
         LssLamKnown (first : rest) -> case remaining ctx first of
           Some arity | length-nat args < arity && all (\lam -> remaining ctx lam == Some arity) rest ->
             case lss-bind-args-lr sp nid args of
-              (binds, prefix, next) -> case saturate sp id (CLocal sp ty key name []) prefix arity body of
-                Some result -> Some (pe-wrap-lets sp binds result, next)
+              (binds, prefix, next) -> case saturate sp next id (CLocal sp ty key name []) prefix arity body of
+                Some (result, final-nid) -> Some (pe-wrap-lets sp binds result, final-nid)
                 None -> None
           _ -> None
         _ -> None

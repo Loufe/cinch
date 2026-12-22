@@ -31449,6 +31449,8 @@ pub(crate) enum AllocSpec {
     InPlace,
     /// Worst-case allocation sites along any single non-recursive path <= `n`.
     Bounded(u64),
+    /// Path-sensitive allocation contract on non-error returns (`no-alloc-on-ok` / `bounded-on-ok(n)`).
+    BoundedOnOk(u64),
 }
 
 /// The safety assertions one attachment position carries (section 10),
@@ -31633,6 +31635,8 @@ impl SafetySet {
                 AllocSpec::Once => "alloc=once".to_string(),
                 AllocSpec::InPlace => "alloc=in-place".to_string(),
                 AllocSpec::Bounded(n) => format!("alloc=bounded({n})"),
+                AllocSpec::BoundedOnOk(0) => "alloc=no-alloc-on-ok".to_string(),
+                AllocSpec::BoundedOnOk(n) => format!("alloc=bounded-on-ok({n})"),
             });
         }
         if let Some((n, _)) = self.max_complexity {
@@ -31843,6 +31847,30 @@ fn parse_alloc_args(a: &crate::ast::Attribute) -> Result<AllocSpec> {
     }
     if s == "in-place" {
         return Ok(AllocSpec::InPlace);
+    }
+    if s == "no-alloc-on-ok" {
+        return Ok(AllocSpec::BoundedOnOk(0));
+    }
+    if let Some(inner) = s
+        .strip_prefix("bounded-on-ok(")
+        .and_then(|r| r.strip_suffix(')'))
+        .map(str::trim)
+    {
+        if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_digit()) {
+            let n = inner.parse::<u64>().map_err(|_| {
+                Error::at(
+                    a.span,
+                    "an allocation bound is a non-negative integer representable in 64 bits",
+                )
+            })?;
+            return Ok(AllocSpec::BoundedOnOk(n));
+        }
+        return Err(Error::at(
+            a.span,
+            format!(
+                "`{s}` is not an allocation bound: `#[alloc \"bounded-on-ok(n)\"]` takes a non-negative integer literal `n` (attribute annotations specification section 10)"
+            ),
+        ));
     }
     if let Some(inner) = s
         .strip_prefix("bounded(")

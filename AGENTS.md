@@ -14,13 +14,13 @@ For `train:conflict` or `train:failed`, inspect the run, fix the conflict, polic
 
 ## Definition of done
 
-Any language, type-system, verification, codegen, or CLI feature is **not done** until the self-hosted Cinch compiler (`compiler/`) has full feature parity with the Rust seed (`seed/`). Implementing a feature only in the Rust seed / Stage 0 bootstrap compiler is never sufficient (unless the user explicitly asks for a seed-only experiment).
+The self-hosted Stage 3 Cinch compiler (`compiler/`) is the authoritative compiler. Implementing a feature only in the Rust seed / Stage 0 bootstrap compiler (`seed/`) is never sufficient (unless the user explicitly asks for a seed-only experiment). Conversely, for `seed/`, we only care about compilation, syntax, checking soundness, and bootstrap compatibility working—performance optimizations no longer need to be implemented in or ported to `seed/`.
 
 Specifically, before considering a compiler feature complete:
 
-- **Self-hosted implementation:** Implement the full feature (surface parsing, name resolution, type/effect/verification checking, Core/IR lowering, interface/manifest emission, and diagnostics) in `compiler/` alongside any required `seed/` or `seed/runtime/` changes.
-- **Stage 3 fixed point:** Rebuild the bootstrap ladder and pass `tooling/bootstrap.sh check` (or `tooling/bootstrap.sh --seed-stage3 auto check` inside a feature lane, followed by a full cold `tooling/bootstrap.sh check` on the `main` integration wave) so Stages 2 and 3 reach a verified fixed point (with all smokes, interface self-check, and changed-source probe passing).
-- **Stage 3 test parity:** Route integration tests through `common::source_frontend` / `common::drive_with_profile` (never hardcoding Rust-seed-only entry points) and verify they pass directly against the Stage 3 self-hosted compiler via `tooling/run-stage-targets.sh --stage 3 ...`, as well as against the Rust seed.
+- **Self-hosted implementation:** Implement the full feature (surface parsing, name resolution, type/effect/verification checking, Core/IR optimizations and lowering, interface/manifest emission, and diagnostics) in `compiler/`, plus any `seed/runtime/` support needed by native binaries. Only port surface syntax, checking, or ABI changes to `seed/` when required to parse, typecheck, or bootstrap `compiler/` and the Cinch test corpus—do not duplicate performance optimizations in `seed/`.
+- **Stage 3 fixed point:** Rebuild the bootstrap ladder and pass `tooling/bootstrap.sh check` (or `tooling/bootstrap.sh --seed-stage3 auto check` / `tooling/module-build.sh --fixpoint` inside a feature lane, followed by a full cold `tooling/bootstrap.sh check` on the `main` integration wave) so Stages 2 and 3 reach a verified fixed point (with all smokes, interface self-check, and changed-source probe passing).
+- **Stage 3 test verification:** Route integration tests through `common::source_frontend` / `common::drive_with_profile` (never hardcoding Rust-seed-only entry points) and verify they pass directly against the Stage 3 self-hosted compiler via `tooling/run-stage-targets.sh --stage 3 ...`. Performance-optimization assertions (IR shape, allocation/reuse counts, specialization, devirtualization) target Stage 3; `seed/` only needs syntax, checking, and functional execution to work.
 
 ## Tests and the Cinch corpus
 

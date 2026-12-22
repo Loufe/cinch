@@ -73,3 +73,15 @@ fn normal_path_demand_and_escape() {
         check_clause(&ir, "stored", "@cinch_ev_push_ex(", ", i64 0, i64 2)", true);
     }
 }
+
+#[test]
+fn chained_identity_lets_stay_tail_resumptive() {
+    let src = common::cinch_corpus::source("resume_paths", "chained_tail");
+    let (exit, out, ir) =
+        common::source_frontend::run_project_ir_at_scope(&[("Main.cinch", src)], true).unwrap();
+    assert_eq!((exit, out.as_str()), (0, ""));
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    check_clause(&ir, "chained", "@cinch_ev_push(", ", i64 0)", false);
+}

@@ -1,15 +1,20 @@
+-- Classify the result of a branch relative to one lexical binding.
+-- A call slot is a destination, never evidence that the callee borrows.
 import algebra/semigroup
-import cinch/core/syntax (CLambda, CLet, CLocal, CTuple, CUse, CoreTerm)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDischarge, CForget, CGuard, CIf, CInt, CLambda, CLet, CLocal, CMethod, CPrimitive, CProved,
+  CRefine, CRequire, CString, CSymbol, CTuple, CUnit, CUse, CoreTerm
+)
 import cinch/lambda-set/analysis (lss-is-trivial-arg)
 import cinch/nominal (GlobalSymbol)
 import cinch/ownership (term-uses-id)
 import cinch/partial-eval/domain (pe-spine)
-import data/list (all, any)
--- Classify the result of a branch relative to one lexical binding.
--- A call slot is a destination, never evidence that the callee borrows.
+import cinch/type (scheme-params, scheme-requirements)
+import data/list (any)
 import data/list as list
 
-export split-destinations
+export split-destinations, freshenable-term
 
 data Destination
   | ReturnedLocal: Destination
@@ -27,12 +32,41 @@ argument-slot id pos args = case args of
   CLocal _ _ key _ [] : _ | key == id -> Some pos
   _ : rest -> argument-slot id (pos + 1) rest
 
--- Keep the renamed arm binder-free apart from the introduced let.
--- In particular, do not rename into a handler or recursive binding.
-plain-operand: CoreTerm -> Bool
-plain-operand term = case term of
-  CUse _ _ (GlobalSymbol _) "value" [] -> True
-  _ -> lss-is-trivial-arg term
+-- Accept every term form whose binders and subterms `pe-freshen-term` renames,
+-- rejecting recursive bindings, scopes, polymorphic lets, and unfreshened nodes.
+#[diverges]
+freshenable-term: CoreTerm -> Bool
+freshenable-term term = case term of
+  CLocal _ _ _ _ [] -> True
+  CUse _ _ _ _ _ -> True
+  CMethod _ _ _ _ _ _ _ -> True
+  CInt _ _ _ -> True
+  CString _ _ _ -> True
+  CChar _ _ _ -> True
+  CSymbol _ _ _ -> True
+  CUnit _ _ -> True
+  CLet _ _ _ _ sc rhs body ->
+    (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; _ -> False)
+      && freshenable-term rhs && freshenable-term body
+  CLambda _ _ _ body -> freshenable-term body
+  CApply _ _ f x -> freshenable-term f && freshenable-term x
+  CApplyEff _ _ _ f x -> freshenable-term f && freshenable-term x
+  CIf _ _ c y n -> freshenable-term c && freshenable-term y && freshenable-term n
+  CCase _ _ s alts -> freshenable-term s && freshenable-term alts
+  CAlternative _ _ b r -> freshenable-term b && freshenable-term r
+  CAlternativesEnd _ -> True
+  CGuard _ _ g b -> freshenable-term g && freshenable-term b
+  CTuple _ _ fs -> freshenable-term fs
+  CPrimitive _ _ _ args -> freshenable-term args
+  CArgument _ a r -> freshenable-term a && freshenable-term r
+  CArgumentsEnd _ -> True
+  CProved _ _ _ b -> freshenable-term b
+  CRefine _ _ _ b -> freshenable-term b
+  CForget _ _ b -> freshenable-term b
+  CCast _ _ b -> freshenable-term b
+  CRequire _ _ b -> freshenable-term b
+  CDischarge _ _ _ _ b -> freshenable-term b
+  _ -> False
 
 #[diverges]
 destination: Nat -> CoreTerm -> Destination
@@ -56,15 +90,15 @@ destination id term = case term of
         None -> UnknownUse)
     _ -> UnknownUse)
 
--- Only the second arm is freshened. Keep that traversal binder-free.
+-- Duplicate the pure prefix across arms whose destinations differ whenever the
+-- duplicated arm is completely binder-freshenable by `pe-freshen-term`.
 split-destinations: Nat -> CoreTerm -> CoreTerm -> Bool
-split-destinations id yes no = case pe-spine no [] of
-  (head, args) | plain-operand head && all plain-operand args ->
-    (case (destination id yes, destination id no) of
-      (CallSlot f i, CallSlot g j) -> f /= g || i /= j
-      (UnknownUse, _) -> False
-      (_, CallSlot _ _) -> True
-      (CalledLocal, CalledLocal) -> False
-      (_, CalledLocal) -> True
-      _ -> False)
-  _ -> False
+split-destinations id yes no =
+  if not (freshenable-term no) then False
+  else case (destination id yes, destination id no) of
+    (CallSlot f i, CallSlot g j) -> f /= g || i /= j
+    (UnknownUse, _) -> False
+    (_, CallSlot _ _) -> True
+    (CalledLocal, CalledLocal) -> False
+    (_, CalledLocal) -> True
+    _ -> False

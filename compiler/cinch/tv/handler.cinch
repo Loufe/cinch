@@ -1,0 +1,933 @@
+-- In-compiler LLVM handler-transition and frame-ownership verifier (CT-194).
+-- Simulates emitted handler entry CFGs across normal (0), abort (1), and
+-- yield/capture (2) runtime outcomes without executing native code, proving
+-- prompt push/pop stack discipline, frame initialization & RC ownership,
+-- non-escape of stack prompts/frames, acyclicity, and relational equivalence.
+
+import data/list as list
+import data/bool as bool
+import data/string as string
+import algebra/semigroup
+import data/int
+import data/char (code)
+import data/nat (saturating-sub, to-int)
+import data/option (Option, None, Some)
+import data/result (Result, Ok, Err)
+import data/list (all, any, elem, length-nat, reverse)
+import data/string (concat, concat-all, slice, unpack)
+import text/scan (string-contains, string-ends-with, string-split-on, string-starts-with, string-strip, string-words)
+import text/show (int-to-string, nat-to-string)
+import cinch/prim-verify/sem-graph (last-nonempty)
+import cinch/prim-verify/types (join-str)
+import cinch/tv/memory (tv-collect-body-lines)
+import cinch/tv/llvm (TvReport)
+
+export HandlerTransition (..), compare-handler-transition-ir, handler-transitions-for-symbol
+export validate-fn-handler-transitions, validate-module-handler-transitions
+
+data HVal
+  | HVParam: Nat -> HVal
+  | HVInt: Int -> HVal
+  | HVBool: Bool -> HVal
+  | HVGlobal: String -> HVal
+  | HVPrompt: Nat -> HVal
+  | HVStackSlot: String -> HVal
+  | HVFrame: Nat -> HVal
+  | HVFrameField: Nat -> Nat -> HVal
+  | HVMarker: Nat -> HVal
+  | HVIdentity: HVal
+  | HVReply: Nat -> HVal
+  | HVFinalized: HVal
+  | HVUnit: HVal
+
+data HFrame = {
+  fid: Nat,
+  bytes: Int,
+  arity: Nat,
+  fields: list/List (Option String),
+  rc: Nat,
+  vis: Option Nat,
+}
+
+data HScope = {
+  prompt-id: Nat,
+  label-val: Int,
+  owner-fid: Nat,
+}
+
+data HandlerTransition = {
+  ht-result: String,
+  ht-events: list/List String,
+  ht-allocated: Int,
+}
+
+data HState = {
+  hs-status: Int,
+  hs-vals: list/List (String, HVal),
+  hs-stack: list/List (String, Option HVal),
+  hs-frames: list/List HFrame,
+  hs-next-fid: Nat,
+  hs-next-vis: Nat,
+  hs-prompts: Nat,
+  hs-scopes: list/List HScope,
+  hs-events: list/List String,
+  hs-allocated: Int,
+  hs-calls: Nat,
+  hs-pushes: Nat,
+  hs-finalized: Bool,
+  hs-rehandled: Bool,
+}
+
+hval-tag: HVal -> String
+hval-tag v = case v of
+  HVParam idx -> "param:" <> nat-to-string idx
+  HVInt n -> "int:" <> int-to-string n
+  HVBool b -> if b then "bool:1" else "bool:0"
+  HVGlobal s -> "global:" <> s
+  HVPrompt n -> "prompt:" <> nat-to-string n
+  HVStackSlot s -> "slot:" <> s
+  HVFrame id -> "frame:" <> nat-to-string id
+  HVFrameField id idx -> "field:" <> nat-to-string id <> ":" <> nat-to-string idx
+  HVMarker n -> "marker:" <> nat-to-string n
+  HVIdentity -> "identity"
+  HVReply n -> if n == 0 then "reply" else "reply:" <> nat-to-string n
+  HVFinalized -> "finalized"
+  HVUnit -> "unit"
+
+hval-is-escaping: HVal -> Bool
+hval-is-escaping v = case v of
+  HVPrompt _ -> True
+  HVFrame _ -> True
+  HVFrameField _ _ -> True
+  HVStackSlot _ -> True
+  other -> False
+
+strip-quotes: String -> String
+strip-quotes s = join-str "" (string-split-on "\"" s)
+
+clean-ir-line: String -> String
+clean-ir-line raw =
+  let trimmed = string-strip raw in
+  if string-starts-with ";" trimmed then ""
+  else
+    let no-comment = case string-split-on ";" trimmed of
+          first : _ -> first
+          [] -> ""
+        no-meta = case string-split-on ", !" no-comment of
+          first : _ -> first
+          [] -> ""
+    in string-strip (strip-quotes no-meta)
+
+parse-decimal-digits: list/List Char -> Int -> Option Int
+parse-decimal-digits cs acc = case cs of
+  [] -> Some acc
+  ch : rest ->
+    let c = code ch in
+    if c < 48 || c > 57 then None
+    else parse-decimal-digits rest (acc * 10 + to-int (c - 48))
+
+parse-signed-int: String -> Option Int
+parse-signed-int s =
+  let t = string-strip s in
+  case unpack t of
+    [] -> None
+    ch : rest | code ch == 45 -> (case rest of
+      [] -> None
+      _ -> case parse-decimal-digits rest 0 of
+        Some n -> Some (0 - n)
+        None -> None)
+    cs -> parse-decimal-digits cs 0
+
+parse-pos-nat: String -> Option Nat
+parse-pos-nat s =
+  let t = string-strip s in
+  case unpack t of
+    [] -> None
+    cs -> parse-nat-digits cs 0
+
+parse-nat-digits: list/List Char -> Nat -> Option Nat
+parse-nat-digits cs acc = case cs of
+  [] -> Some acc
+  ch : rest ->
+    let c = code ch in
+    if c < 48 || c > 57 then None
+    else parse-nat-digits rest (acc * 10 + (c - 48))
+
+lookup-val: String -> list/List (String, HVal) -> Option HVal
+lookup-val key pairs = case pairs of
+  [] -> None
+  (k, v) : rest -> if k == key then Some v else lookup-val key rest
+
+set-val: String -> HVal -> list/List (String, HVal) -> list/List (String, HVal)
+set-val key val pairs = (key, val) : pairs
+
+lookup-stack: String -> list/List (String, Option HVal) -> Option (Option HVal)
+lookup-stack key slots = case slots of
+  [] -> None
+  (k, v) : rest -> if k == key then Some v else lookup-stack key rest
+
+set-stack: String -> Option HVal -> list/List (String, Option HVal) -> list/List (String, Option HVal)
+set-stack key val slots = case slots of
+  [] -> [(key, val)]
+  (k, old) : rest ->
+    if k == key then (key, val) : rest
+    else (k, old) : set-stack key val rest
+
+lookup-frame: Nat -> list/List HFrame -> Option HFrame
+lookup-frame fid frames = case frames of
+  [] -> None
+  f : rest -> if f.fid == fid then Some f else lookup-frame fid rest
+
+update-frame: HFrame -> list/List HFrame -> list/List HFrame
+update-frame target frames = case frames of
+  [] -> []
+  f : rest ->
+    if f.fid == target.fid then target : rest
+    else f : update-frame target rest
+
+remove-frame: Nat -> list/List HFrame -> list/List HFrame
+remove-frame fid frames = case frames of
+  [] -> []
+  f : rest ->
+    if f.fid == fid then rest
+    else f : remove-frame fid rest
+
+repeat-none: Nat -> list/List (Option String)
+repeat-none n = if n == 0 then [] else None : repeat-none (n - 1)
+
+set-field-at: Nat -> String -> list/List (Option String) -> Result String (list/List (Option String))
+set-field-at idx sym fields = case fields of
+  [] -> Err "frame field index out of bounds"
+  cur : rest ->
+    if idx == 0 then
+      case cur of
+        Some _ -> Err "bad field store: duplicate store to frame field"
+        None -> Ok (Some sym : rest)
+    else case set-field-at (idx - 1) sym rest of
+      Ok more -> Ok (cur : more)
+      Err e -> Err e
+
+require-fields-ready: list/List (Option String) -> Result String (list/List String)
+require-fields-ready fields = case fields of
+  [] -> Ok []
+  None : _ -> Err "uninitialized field"
+  Some s : rest -> case require-fields-ready rest of
+    Ok more -> Ok (s : more)
+    Err e -> Err e
+
+expose-frame: Nat -> HState -> Result String (String, HState)
+expose-frame fid st = case lookup-frame fid st.hs-frames of
+  None -> Err "dead or unknown frame"
+  Some f ->
+    if f.rc == 0 then Err "dead or unknown frame"
+    else case require-fields-ready f.fields of
+      Err e -> Err e
+      Ok ready ->
+        let (key, next-vis, frames1) = case f.vis of
+              Some k -> (k, st.hs-next-vis, st.hs-frames)
+              None ->
+                let k = st.hs-next-vis
+                    f1 = HFrame f.fid f.bytes f.arity f.fields f.rc (Some k)
+                in (k, k + 1, update-frame f1 st.hs-frames)
+            desc = "frame#" <> nat-to-string key <> "[" <> join-str "," ready <> "]@" <> nat-to-string f.rc
+            st1 = HState st.hs-status st.hs-vals st.hs-stack frames1 st.hs-next-fid next-vis
+                    st.hs-prompts st.hs-scopes st.hs-events st.hs-allocated st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled
+        in Ok (desc, st1)
+
+expose-scopes-snapshot: list/List HScope -> HState -> Result String (list/List String, HState)
+expose-scopes-snapshot scopes st = case scopes of
+  [] -> Ok ([], st)
+  sc : rest ->
+    case expose-frame sc.owner-fid st of
+      Err e -> Err e
+      Ok (fdesc, st1) ->
+        case expose-scopes-snapshot rest st1 of
+          Err e -> Err e
+          Ok (more, st2) ->
+            Ok ((int-to-string sc.label-val <> ":" <> fdesc) : more, st2)
+
+expose-live-snapshot: list/List HFrame -> HState -> Result String (list/List String, HState)
+expose-live-snapshot frames st = case frames of
+  [] -> Ok ([], st)
+  f : rest ->
+    case expose-frame f.fid st of
+      Err e -> Err e
+      Ok (fdesc, st1) ->
+        case expose-live-snapshot rest st1 of
+          Err e -> Err e
+          Ok (more, st2) -> Ok (fdesc : more, st2)
+
+record-event: String -> HState -> Result String HState
+record-event tag st =
+  case expose-scopes-snapshot (reverse st.hs-scopes) st of
+    Err e -> Err e
+    Ok (sdescs, st1) ->
+      case expose-live-snapshot st1.hs-frames st1 of
+        Err e -> Err e
+        Ok (ldescs, st2) ->
+          let ev = tag <> "|scopes={" <> join-str ";" sdescs <> "}|live={" <> join-str ";" ldescs <> "}"
+          in Ok (HState st2.hs-status st2.hs-vals st2.hs-stack st2.hs-frames st2.hs-next-fid st2.hs-next-vis
+                  st2.hs-prompts st2.hs-scopes (ev : st2.hs-events) st2.hs-allocated st2.hs-calls st2.hs-pushes st2.hs-finalized st2.hs-rehandled)
+
+release-frame: Nat -> HState -> Result String HState
+release-frame fid st = case lookup-frame fid st.hs-frames of
+  None -> Err "dead or unknown frame"
+  Some f ->
+    if f.rc == 0 then Err "dead or unknown frame"
+    else
+      let st-ev-res = case f.vis of
+            Some _ ->
+              case expose-frame fid st of
+                Err e -> Err e
+                Ok (fdesc, st1) -> record-event ("release:" <> fdesc) st1
+            None -> Ok st
+      in case st-ev-res of
+        Err e -> Err e
+        Ok st1 ->
+          case lookup-frame fid st1.hs-frames of
+            None -> Err "dead or unknown frame"
+            Some fnow ->
+              let new-rc = saturating-sub fnow.rc 1 in
+              if new-rc == 0 then
+                case require-fields-ready fnow.fields of
+                  Err _ -> Err "drop of uninitialized fields"
+                  Ok _ ->
+                    if any (\sc -> sc.owner-fid == fid) st1.hs-scopes then
+                      Err "drop under live prompt"
+                    else
+                      Ok (HState st1.hs-status st1.hs-vals st1.hs-stack (remove-frame fid st1.hs-frames)
+                            st1.hs-next-fid st1.hs-next-vis st1.hs-prompts st1.hs-scopes st1.hs-events
+                            st1.hs-allocated st1.hs-calls st1.hs-pushes st1.hs-finalized st1.hs-rehandled)
+              else
+                let f2 = HFrame fnow.fid fnow.bytes fnow.arity fnow.fields new-rc fnow.vis
+                in Ok (HState st1.hs-status st1.hs-vals st1.hs-stack (update-frame f2 st1.hs-frames)
+                        st1.hs-next-fid st1.hs-next-vis st1.hs-prompts st1.hs-scopes st1.hs-events
+                        st1.hs-allocated st1.hs-calls st1.hs-pushes st1.hs-finalized st1.hs-rehandled)
+
+eval-operand: String -> HState -> Result String HVal
+eval-operand raw st =
+  let op = string-strip raw in
+  if string-starts-with "@" op then Ok (HVGlobal op)
+  else if op == "true" then Ok (HVBool True)
+  else if op == "false" then Ok (HVBool False)
+  else if op == "null" || op == "zeroinitializer" then Ok (HVInt 0)
+  else case parse-signed-int op of
+    Some n -> Ok (HVInt n)
+    None ->
+      case lookup-val op st.hs-vals of
+        Some v -> Ok v
+        None -> Err ("unknown operand " <> op)
+
+parse-ctor-alloc-arity: String -> Option Nat
+parse-ctor-alloc-arity callee =
+  if string-starts-with "cinch.typed.alloc.ctor." callee then
+    case parse-pos-nat (slice callee 23 (string/length callee)) of
+      Some bytes | bytes >= 8 -> Some (bytes / 8)
+      other -> None
+  else if string-starts-with "Tuple." callee then
+    case string-split-on "@" (slice callee 6 (string/length callee)) of
+      arity-str : _ -> parse-pos-nat arity-str
+      [] -> None
+  else None
+
+tuple-args-to-fields: list/List HVal -> Result String (list/List (Option String))
+tuple-args-to-fields args = case args of
+  [] -> Ok []
+  HVGlobal sym : rest ->
+    case tuple-args-to-fields rest of
+      Ok more -> Ok (Some sym : more)
+      Err e -> Err e
+  _ : _ -> Err "nonstatic field"
+
+parse-arg-operands: String -> HState -> Result String (list/List HVal)
+parse-arg-operands arg-str st =
+  let trimmed = string-strip arg-str in
+  if string/length trimmed == 0 then Ok []
+  else eval-call-items (string-split-on "," trimmed) st
+
+eval-call-items: list/List String -> HState -> Result String (list/List HVal)
+eval-call-items items st = case items of
+  [] -> Ok []
+  item : rest ->
+    case last-nonempty (string-words (string-strip item)) of
+      None -> Err "unsupported call argument"
+      Some tok ->
+        case eval-operand tok st of
+          Err e -> Err e
+          Ok v ->
+            case eval-call-items rest st of
+              Err e -> Err e
+              Ok more -> Ok (v : more)
+
+#[diverges]
+step-call: String -> list/List HVal -> Bool -> HState -> Result String (HVal, HState)
+step-call callee args is-tail st =
+  case parse-ctor-alloc-arity callee of
+    Some arity ->
+      let fields-res =
+            if string-starts-with "Tuple." callee then
+              if length-nat args /= arity then Err "tuple arity mismatch"
+              else tuple-args-to-fields args
+            else Ok (repeat-none arity)
+      in case fields-res of
+        Err e -> Err e
+        Ok fields ->
+          let fid = st.hs-next-fid
+              bytes = to-int (arity * 8)
+              fr = HFrame fid bytes arity fields 1 None
+              st1 = HState st.hs-status st.hs-vals st.hs-stack (st.hs-frames <> [fr]) (fid + 1) st.hs-next-vis
+                      st.hs-prompts st.hs-scopes st.hs-events (st.hs-allocated + bytes) st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled
+          in Ok (HVFrame fid, st1)
+    None ->
+      if callee == "cinch.rc.dup.obj" || callee == "cinch.typed.rc.dup" then
+        case args of
+          [HVFrame fid] ->
+            case lookup-frame fid st.hs-frames of
+              None -> Err "dup of dead frame"
+              Some f ->
+                if f.rc == 0 then Err "dup of dead frame"
+                else
+                  let f1 = HFrame f.fid f.bytes f.arity f.fields (f.rc + 1) f.vis
+                  in Ok (HVUnit, HState st.hs-status st.hs-vals st.hs-stack (update-frame f1 st.hs-frames)
+                          st.hs-next-fid st.hs-next-vis st.hs-prompts st.hs-scopes st.hs-events
+                          st.hs-allocated st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled)
+          _ -> Ok (HVUnit, st)
+      else if callee == "cinch.typed.rc.drop" || callee == "cinch.rc.drop.obj" then
+        case args of
+          [HVFrame fid] ->
+            case release-frame fid st of
+              Err e -> Err e
+              Ok st1 -> Ok (HVUnit, st1)
+          _ -> Ok (HVUnit, st)
+      else if callee == "cinch_ev_push" || callee == "cinch.runtime.evPush" then
+        case args of
+          [HVPrompt pid, HVInt lbl, HVFrame fid, HVInt mask] ->
+            if st.hs-pushes > 0 || mask /= 0 then Err "unsupported prompt"
+            else
+              let sc = HScope pid lbl fid
+                  st1 = HState st.hs-status st.hs-vals st.hs-stack st.hs-frames st.hs-next-fid st.hs-next-vis
+                          st.hs-prompts (sc : st.hs-scopes) st.hs-events st.hs-allocated st.hs-calls (st.hs-pushes + 1) st.hs-finalized st.hs-rehandled
+                  st2-res = if callee == "cinch.runtime.evPush" then release-frame fid st1 else Ok st1
+              in case st2-res of
+                Err e -> Err e
+                Ok st2 ->
+                  case record-event ("push:" <> int-to-string lbl) st2 of
+                    Err e -> Err e
+                    Ok st3 -> Ok (HVMarker pid, st3)
+          [HVPrompt _, _, HVFrame _, _] -> Err "dynamic prompt label"
+          _ -> Err "unsupported push"
+      else if callee == "cinch_ev_pop" || callee == "cinch.runtime.evPop" then
+        case (st.hs-scopes, args) of
+          (sc : rest-scopes, [HVPrompt pid]) | sc.prompt-id == pid ->
+            case record-event "pop" st of
+              Err e -> Err e
+              Ok st1 ->
+                Ok (HVUnit, HState st1.hs-status st1.hs-vals st1.hs-stack st1.hs-frames st1.hs-next-fid st1.hs-next-vis
+                      st1.hs-prompts rest-scopes st1.hs-events st1.hs-allocated st1.hs-calls st1.hs-pushes st1.hs-finalized st1.hs-rehandled)
+          _ -> Err "unmatched pop"
+      else if callee == "cinch.prim.neI64" || callee == "cinch.prim.eqI64" then
+        case args of
+          [HVInt a, HVInt b] ->
+            let eq = a == b
+                res = if callee == "cinch.prim.eqI64" then eq else bool/not eq
+            in Ok (HVInt (if res then 1 else 0), st)
+          _ -> Err "symbolic comparison"
+      else if callee == "cinch.runtime.evIsYielding" then
+        step-call "cinch_ev_is_yielding" [] is-tail st
+      else if callee == "cinch_ev_is_yielding" then
+        if length-nat args /= 0 || st.hs-calls == 0 || st.hs-rehandled then
+          Err "unexpected status read"
+        else case record-event "status" st of
+          Err e -> Err e
+          Ok st1 -> Ok (HVInt st1.hs-status, st1)
+      else if callee == "cinch_ev_yield_rehandle" || callee == "cinch.runtime.evYieldRehandle" then
+        case args of
+          [HVInt lbl, HVFrame fid, HVIdentity, HVInt abort-m, HVInt cap-m] ->
+            if st.hs-status /= 2 || length-nat st.hs-scopes /= 0 || st.hs-rehandled then
+              Err "bad rehandle"
+            else if abort-m /= 0 || cap-m /= 0 then
+              Err "unsupported dispatch"
+            else
+              case expose-frame fid st of
+                Err e -> Err e
+                Ok (fdesc, st1) ->
+                  let st2 = HState st1.hs-status st1.hs-vals st1.hs-stack st1.hs-frames st1.hs-next-fid st1.hs-next-vis
+                              st1.hs-prompts st1.hs-scopes st1.hs-events st1.hs-allocated st1.hs-calls st1.hs-pushes st1.hs-finalized True
+                      ev-tag = concat-all ["rehandle:", int-to-string lbl, ":", fdesc, ":identity:", int-to-string abort-m, ":", int-to-string cap-m]
+                  in case record-event ev-tag st2 of
+                    Err e -> Err e
+                    Ok st3 ->
+                      if callee == "cinch.runtime.evYieldRehandle" then
+                        case release-frame fid st3 of
+                          Err e -> Err e
+                          Ok st4 -> Ok (HVUnit, st4)
+                      else Ok (HVUnit, st3)
+          [_, HVFrame _, _, _, _] -> Err "dynamic rehandle label or dispatch"
+          _ -> Err "unsupported rehandle"
+      else if any hval-is-escaping args then
+        Err "escaping frame"
+      else if callee == "cinch_ev_id_closure" || callee == "cinch.runtime.evIdClosure" then
+        case record-event ("call:" <> callee) st of
+          Err e -> Err e
+          Ok st1 -> Ok (HVIdentity, st1)
+      else if callee == "cinch.typed.rc.drop.leaf" || callee == "cinch_ev_trace_index" || callee == "cinch.rc.drop.tobj" then
+        case record-event ("call:" <> callee) st of
+          Err e -> Err e
+          Ok st1 -> Ok (HVUnit, st1)
+      else if string-starts-with "cinch_ev_" callee || string-starts-with "cinch.typed.alloc." callee || string-starts-with "cinch.typed.rc." callee then
+        Err ("unsupported runtime operation " <> callee)
+      else
+        let arg-tags = join-str "," (list/map hval-tag args) in
+        case record-event ("call:" <> callee <> "(" <> arg-tags <> ")") st of
+          Err e -> Err e
+          Ok st1 ->
+            if st1.hs-calls > 0 && length-nat st1.hs-scopes == 0 then
+              if bool/not is-tail || st1.hs-finalized then Err "unsupported finalizer"
+              else
+                Ok (HVFinalized, HState st1.hs-status st1.hs-vals st1.hs-stack st1.hs-frames st1.hs-next-fid st1.hs-next-vis
+                      st1.hs-prompts st1.hs-scopes st1.hs-events st1.hs-allocated st1.hs-calls st1.hs-pushes True st1.hs-rehandled)
+            else if st1.hs-calls == 0 && length-nat st1.hs-scopes > 0 then
+              let cidx = st1.hs-calls in
+              Ok (HVReply cidx, HState st1.hs-status st1.hs-vals st1.hs-stack st1.hs-frames st1.hs-next-fid st1.hs-next-vis
+                    st1.hs-prompts st1.hs-scopes st1.hs-events st1.hs-allocated (cidx + 1) st1.hs-pushes st1.hs-finalized st1.hs-rehandled)
+            else Err "expected one scoped body call"
+
+extract-global-token: String -> Option String
+extract-global-token op =
+  case string-split-on "@" op of
+    _ : after : _ ->
+      let sym = case string-split-on "," after of
+            s : _ -> string-strip (case string-split-on ")" s of a : _ -> a; [] -> s)
+            [] -> after
+      in if string/length sym > 0 then Some ("@" <> sym) else None
+    _ -> None
+
+parse-call-op: String -> Option (Bool, String, String)
+parse-call-op op =
+  let is-tail = string-starts-with "musttail " op
+      rest0 = if is-tail then string-strip (slice op 9 (string/length op))
+              else if string-starts-with "tail " op then string-strip (slice op 5 (string/length op))
+              else op
+  in if bool/not (string-starts-with "call " rest0) then None
+  else case string-split-on "@" rest0 of
+    _ : after-parts ->
+      let after-at = join-str "@" after-parts in
+      case string-split-on "(" after-at of
+        callee-raw : inside-parts ->
+          let inside-joined = join-str "(" inside-parts in
+          if string-starts-with ")" inside-joined then
+            Some (is-tail, string-strip callee-raw, "")
+          else case string-split-on ")" inside-joined of
+            arg-str : _ -> Some (is-tail, string-strip callee-raw, arg-str)
+            [] -> None
+        _ -> None
+    _ -> None
+
+parse-phi-incoming: String -> String -> Result String String
+parse-phi-incoming op prev-label =
+  let body = string-strip (slice op 8 (string/length op))
+      chunks = string-split-on "[" body
+      matches = find-phi-matches chunks prev-label
+  in case matches of
+    [val-tok] -> Ok val-tok
+    [] -> Err ("missing phi incoming for %" <> prev-label)
+    _ -> Err "ambiguous phi"
+
+find-phi-matches: list/List String -> String -> list/List String
+find-phi-matches chunks prev-label = case chunks of
+  [] -> []
+  chunk : rest ->
+    let more = find-phi-matches rest prev-label in
+    case string-split-on "]" chunk of
+      inside : _ ->
+        case string-split-on "," inside of
+          [vraw, lraw] ->
+            let lbl = string-strip lraw in
+            if lbl == ("%" <> prev-label) then string-strip vraw : more else more
+          _ -> more
+      [] -> more
+
+step-instruction: String -> Option String -> Option String -> HState -> Result String HState
+step-instruction line dst-opt prev-opt st =
+  let op = case dst-opt of
+        Some _ ->
+          case string-split-on " = " line of
+            _ : rhs-parts -> string-strip (join-str " = " rhs-parts)
+            _ -> line
+        None -> line
+      bind-res = \val st-next -> case dst-opt of
+        Some dst -> Ok (HState st-next.hs-status (set-val dst val st-next.hs-vals) st-next.hs-stack st-next.hs-frames
+                          st-next.hs-next-fid st-next.hs-next-vis st-next.hs-prompts st-next.hs-scopes st-next.hs-events
+                          st-next.hs-allocated st-next.hs-calls st-next.hs-pushes st-next.hs-finalized st-next.hs-rehandled)
+        None -> Ok st-next
+  in if op == "alloca [6 x i64]" || op == "alloca [6 x i64], align 8" then
+    if st.hs-prompts > 0 then Err "multiple prompts"
+    else
+      let pid = st.hs-prompts
+          st1 = HState st.hs-status st.hs-vals st.hs-stack st.hs-frames st.hs-next-fid st.hs-next-vis
+                  (pid + 1) st.hs-scopes st.hs-events st.hs-allocated st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled
+      in bind-res (HVPrompt pid) st1
+  else if op == "alloca i64" || op == "alloca i64, align 8" then
+    case dst-opt of
+      None -> Err "unnamed alloca"
+      Some dst ->
+        let st1 = HState st.hs-status st.hs-vals (set-stack dst None st.hs-stack) st.hs-frames
+                    st.hs-next-fid st.hs-next-vis st.hs-prompts st.hs-scopes st.hs-events
+                    st.hs-allocated st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled
+        in bind-res (HVStackSlot dst) st1
+  else if string-starts-with "ptrtoint ptr getelementptr" op then
+    case extract-global-token op of
+      Some g -> bind-res (HVGlobal g) st
+      None -> Err ("unsupported ptrtoint gep: " <> op)
+  else if string-starts-with "ptrtoint ptr " op && string-ends-with " to i64" op then
+    let inner = string-strip (slice op 13 (saturating-sub (string/length op) 7)) in
+    case eval-operand inner st of
+      Err e -> Err e
+      Ok v ->
+        case v of
+          HVPrompt _ -> bind-res v st
+          HVFrame fid ->
+            case lookup-frame fid st.hs-frames of
+              Some f | f.rc > 0 -> bind-res v st
+              _ -> Err "unknown cast"
+          HVGlobal _ -> bind-res v st
+          _ -> Err "unknown cast"
+  else if string-starts-with "inttoptr i64 " op && string-ends-with " to ptr" op then
+    let inner = string-strip (slice op 13 (saturating-sub (string/length op) 7)) in
+    case eval-operand inner st of
+      Err e -> Err e
+      Ok v -> bind-res v st
+  else if string-starts-with "getelementptr " op then
+    let parts = string-split-on "," op in
+    case parts of
+      _ : ptr-part : idx-part : _ ->
+        case last-nonempty (string-words (string-strip ptr-part)) of
+          None -> Err ("unsupported gep ptr: " <> op)
+          Some ptok ->
+            case last-nonempty (string-words (string-strip idx-part)) of
+              None -> Err ("unsupported gep index: " <> op)
+              Some itok ->
+                case (eval-operand ptok st, parse-pos-nat itok) of
+                  (Ok (HVFrame fid), Some idx) -> bind-res (HVFrameField fid idx) st
+                  _ -> Err ("unsupported gep target: " <> op)
+      _ -> Err ("unsupported gep: " <> op)
+  else if string-starts-with "store i64 " op then
+    let rest0 = slice op 10 (string/length op) in
+    case string-split-on "," rest0 of
+      val-part : ptr-part : _ ->
+        case last-nonempty (string-words (string-strip ptr-part)) of
+          None -> Err "malformed store pointer"
+          Some ptok ->
+            case (eval-operand (string-strip val-part) st, eval-operand ptok st) of
+              (Err e, _) -> Err e
+              (_, Err e) -> Err e
+              (Ok v, Ok p) ->
+                case p of
+                  HVStackSlot s ->
+                    Ok (HState st.hs-status st.hs-vals (set-stack s (Some v) st.hs-stack) st.hs-frames
+                          st.hs-next-fid st.hs-next-vis st.hs-prompts st.hs-scopes st.hs-events
+                          st.hs-allocated st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled)
+                  HVFrame fid -> store-frame-field fid 0 v st
+                  HVFrameField fid idx -> store-frame-field fid idx v st
+                  _ -> Err "bad field store"
+      _ -> Err "malformed store"
+  else if string-starts-with "load i64, ptr " op then
+    let rest0 = slice op 14 (string/length op)
+        ptok = case string-split-on "," rest0 of first : _ -> string-strip first; [] -> string-strip rest0
+    in case eval-operand ptok st of
+      Err e -> Err e
+      Ok (HVStackSlot s) ->
+        case lookup-stack s st.hs-stack of
+          Some (Some v) -> bind-res v st
+          Some None -> Err "uninitialized value"
+          None -> Err "unknown load"
+      Ok _ -> Err "unknown load"
+  else if string-starts-with "phi i64 " op then
+    case prev-opt of
+      None -> Err "phi in entry block"
+      Some prev ->
+        case parse-phi-incoming op prev of
+          Err e -> Err e
+          Ok "undef" -> Ok st
+          Ok tok ->
+            case eval-operand tok st of
+              Err e -> Err e
+              Ok v -> bind-res v st
+  else if string-starts-with "icmp eq i64 " op || string-starts-with "icmp ne i64 " op then
+    let is-eq = string-starts-with "icmp eq i64 " op
+        rest0 = slice op 12 (string/length op)
+    in case string-split-on "," rest0 of
+      [lhs-raw, rhs-raw] ->
+        case (eval-operand lhs-raw st, eval-operand rhs-raw st) of
+          (Ok (HVInt a), Ok (HVInt b)) ->
+            let cmp = if is-eq then a == b else a /= b
+            in bind-res (HVBool cmp) st
+          (Err e, _) -> Err e
+          (_, Err e) -> Err e
+          _ -> Err "symbolic branch"
+      _ -> Err "malformed icmp"
+  else case parse-call-op op of
+    Some (is-tail, callee, arg-str) ->
+      case parse-arg-operands arg-str st of
+        Err e -> Err e
+        Ok arg-vals ->
+          case step-call callee arg-vals is-tail st of
+            Err e -> Err e
+            Ok (ret-v, st1) -> bind-res ret-v st1
+    None -> Err ("unsupported instruction " <> op)
+
+store-frame-field: Nat -> Nat -> HVal -> HState -> Result String HState
+store-frame-field fid idx v st =
+  case v of
+    HVGlobal sym ->
+      case lookup-frame fid st.hs-frames of
+        None -> Err "bad field store"
+        Some f ->
+          if f.rc == 0 then Err "bad field store"
+          else case set-field-at idx sym f.fields of
+            Err e -> Err e
+            Ok fields1 ->
+              let f1 = HFrame f.fid f.bytes f.arity fields1 f.rc f.vis
+              in Ok (HState st.hs-status st.hs-vals st.hs-stack (update-frame f1 st.hs-frames)
+                      st.hs-next-fid st.hs-next-vis st.hs-prompts st.hs-scopes st.hs-events
+                      st.hs-allocated st.hs-calls st.hs-pushes st.hs-finalized st.hs-rehandled)
+    _ -> Err "nonstatic field"
+
+split-dest-line: String -> Option String
+split-dest-line line =
+  case string-split-on " = " line of
+    lhs : _ : _ ->
+      let d = string-strip lhs in
+      if string-starts-with "%" d then Some d else None
+    _ -> None
+
+step-block-body: list/List String -> Option String -> HState -> Result String (String, HState)
+step-block-body lines prev-opt st = case lines of
+  [] -> Err "empty basic block"
+  [term] -> Ok (term, st)
+  line : rest ->
+    let prev-for-inst = if string-starts-with "phi " (case split-dest-line line of
+          Some _ -> (case string-split-on " = " line of _ : r -> string-strip (join-str " = " r); _ -> line)
+          None -> line) then prev-opt else prev-opt
+    in case step-instruction line (split-dest-line line) prev-for-inst st of
+      Err e -> Err e
+      Ok st1 -> step-block-body rest prev-opt st1
+
+lookup-block: String -> list/List (String, list/List String) -> Option (list/List String)
+lookup-block lbl blocks = case blocks of
+  [] -> None
+  (k, ls) : rest -> if k == lbl then Some ls else lookup-block lbl rest
+
+#[diverges]
+execute-cfg: list/List (String, list/List String) -> Option String -> String -> list/List String -> HState -> Result String HandlerTransition
+execute-cfg blocks prev-opt label seen st =
+  if elem label seen then Err "cyclic handler boundary"
+  else case lookup-block label blocks of
+    None -> Err ("missing block " <> label)
+    Some lines ->
+      case step-block-body lines prev-opt st of
+        Err e -> Err e
+        Ok (term, st1) ->
+          if string-starts-with "br label %" term then
+            let tgt = string-strip (slice term 10 (string/length term))
+            in execute-cfg blocks (Some label) tgt (label : seen) st1
+          else if string-starts-with "br i1 " term then
+            let rest0 = slice term 6 (string/length term) in
+            case string-split-on "," rest0 of
+              [cond-raw, t-raw, f-raw] ->
+                let t-lbl = strip-label-prefix t-raw
+                    f-lbl = strip-label-prefix f-raw
+                in case (eval-operand cond-raw st1, t-lbl, f-lbl) of
+                  (Ok (HVBool c), Some tl, Some fl) ->
+                    execute-cfg blocks (Some label) (if c then tl else fl) (label : seen) st1
+                  (Err e, _, _) -> Err e
+                  _ -> Err "unsupported branch"
+              _ -> Err ("unsupported terminator " <> term)
+          else if string-starts-with "ret i64 " term then
+            let op-raw = string-strip (slice term 8 (string/length term)) in
+            if st1.hs-calls /= 1 || length-nat st1.hs-frames /= 0 || length-nat st1.hs-scopes /= 0 then
+              Err "incomplete frame"
+            else case eval-operand op-raw st1 of
+              Err e -> Err e
+              Ok rv ->
+                if hval-is-escaping rv then Err "escaping result"
+                else Ok (HandlerTransition (hval-tag rv) (reverse st1.hs-events) st1.hs-allocated)
+          else Err ("unsupported terminator " <> term)
+
+strip-label-prefix: String -> Option String
+strip-label-prefix raw =
+  let t = string-strip raw in
+  if string-starts-with "label %" t then Some (string-strip (slice t 7 (string/length t)))
+  else None
+
+parse-cfg-blocks: list/List String -> Option String -> list/List String -> list/List (String, list/List String) -> Result String (list/List (String, list/List String))
+parse-cfg-blocks lines cur-lbl cur-acc blocks = case lines of
+  [] ->
+    case cur-lbl of
+      None -> Ok (reverse blocks)
+      Some lbl -> Ok (reverse ((lbl, reverse cur-acc) : blocks))
+  raw : rest ->
+    let line = clean-ir-line raw in
+    if string/length line == 0 then
+      parse-cfg-blocks rest cur-lbl cur-acc blocks
+    else if string-ends-with ":" line then
+      let next-lbl = slice line 0 (saturating-sub (string/length line) 1)
+          blocks1 = case cur-lbl of
+            None -> blocks
+            Some prev-lbl -> (prev-lbl, reverse cur-acc) : blocks
+      in if any (\(k, _) -> k == next-lbl) blocks1 then Err ("duplicate block " <> next-lbl)
+         else parse-cfg-blocks rest (Some next-lbl) [] blocks1
+    else case cur-lbl of
+      None -> parse-cfg-blocks rest (Some "entry") [line] blocks
+      Some _ -> parse-cfg-blocks rest cur-lbl (line : cur-acc) blocks
+
+init-param-vals: list/List String -> Nat -> list/List (String, HVal)
+init-param-vals ps idx = case ps of
+  [] -> []
+  p : rest -> (p, HVParam idx) : init-param-vals rest (idx + 1)
+
+extract-header-params: list/List String -> list/List String
+extract-header-params items = case items of
+  [] -> []
+  item : rest ->
+    case last-nonempty (string-words (string-strip item)) of
+      Some p | string-starts-with "%" p -> p : extract-header-params rest
+      _ -> extract-header-params rest
+
+find-handler-define: list/List String -> String -> Option (list/List String, list/List String)
+find-handler-define lines exact-sym = case lines of
+  [] -> None
+  raw : rest ->
+    let t = clean-ir-line raw
+        needle = "@" <> exact-sym <> "("
+    in if string-starts-with "define i64 " t && string-contains needle t then
+      case string-split-on "(" t of
+        _ : after : _ ->
+          case string-split-on ")" after of
+            pstr : _ ->
+              let items = if string/length (string-strip pstr) == 0 then [] else string-split-on "," pstr
+              in Some (extract-header-params items, tv-collect-body-lines rest [])
+            [] -> None
+        _ -> None
+    else find-handler-define rest exact-sym
+
+body-is-handler-entry: list/List String -> Bool
+body-is-handler-entry lines = any (\raw ->
+  let t = clean-ir-line raw in
+  string-contains "alloca [6 x i64]" t
+    || string-contains "cinch_ev_push" t
+    || string-contains "cinch.runtime.evPush" t
+    || string-contains "cinch_ev_yield_rehandle" t
+    || string-contains "cinch.runtime.evYieldRehandle" t) lines
+
+run-handler-outcomes: list/List String -> list/List (String, list/List String) -> Result String (HandlerTransition, HandlerTransition, HandlerTransition)
+run-handler-outcomes params blocks =
+  let pvals = init-param-vals params 0
+      mk-state = \status -> HState status pvals [] [] 0 0 0 [] [] 0 0 0 False False
+  in case execute-cfg blocks None "entry" [] (mk-state 0) of
+    Err e -> Err ("status 0: " <> e)
+    Ok t0 ->
+      case execute-cfg blocks None "entry" [] (mk-state 1) of
+        Err e -> Err ("status 1: " <> e)
+        Ok t1 ->
+          case execute-cfg blocks None "entry" [] (mk-state 2) of
+            Err e -> Err ("status 2: " <> e)
+            Ok t2 -> Ok (t0, t1, t2)
+
+handler-transitions-for-symbol: String -> String -> Result String (HandlerTransition, HandlerTransition, HandlerTransition)
+handler-transitions-for-symbol ir-text symbol =
+  let all-lines = string-split-on "\n" ir-text
+      clean-sym = strip-quotes symbol
+      found = case find-handler-define all-lines clean-sym of
+        Some res -> Some res
+        None -> find-handler-define all-lines ("cinch.typed.m." <> clean-sym)
+  in case found of
+    None -> Err ("missing handler definition for " <> clean-sym)
+    Some (params, body-lines) ->
+      case parse-cfg-blocks body-lines None [] [] of
+        Err e -> Err e
+        Ok blocks -> run-handler-outcomes params blocks
+
+same-string-list: list/List String -> list/List String -> Bool
+same-string-list xs ys = case (xs, ys) of
+  ([], []) -> True
+  (x : xr, y : yr) -> x == y && same-string-list xr yr
+  _ -> False
+
+same-transition: HandlerTransition -> HandlerTransition -> Bool
+same-transition a b =
+  a.ht-result == b.ht-result && same-string-list a.ht-events b.ht-events
+
+compare-handler-transition-ir: String -> String -> String -> Result String (Int, Int, Int)
+compare-handler-transition-ir source-ir residual-ir symbol =
+  case (handler-transitions-for-symbol source-ir symbol, handler-transitions-for-symbol residual-ir symbol) of
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+    (Ok (s0, s1, s2), Ok (r0, r1, r2)) ->
+      if bool/not (same-transition s0 r0) then Err "semantic mismatch, status 0"
+      else if bool/not (same-transition s1 r1) then Err "semantic mismatch, status 1"
+      else if bool/not (same-transition s2 r2) then Err "semantic mismatch, status 2"
+      else Ok (r0.ht-allocated - s0.ht-allocated, r1.ht-allocated - s1.ht-allocated, r2.ht-allocated - s2.ht-allocated)
+
+validate-fn-handler-transitions: String -> String -> Option TvReport
+validate-fn-handler-transitions fn-name ir-text =
+  let all-lines = string-split-on "\n" ir-text
+      clean-name = strip-quotes fn-name
+      found = case find-handler-define all-lines ("cinch.typed.m." <> clean-name) of
+        Some res -> Some res
+        None -> find-handler-define all-lines clean-name
+  in case found of
+    None -> None
+    Some (params, body-lines) ->
+      if bool/not (body-is-handler-entry body-lines) then None
+      else case parse-cfg-blocks body-lines None [] [] of
+        Err e -> Some (TvReport { fn = fn-name, stage = "handler-transition", status = "disproved", details = e })
+        Ok blocks ->
+          case run-handler-outcomes params blocks of
+            Err e -> Some (TvReport { fn = fn-name, stage = "handler-transition", status = "disproved", details = e })
+            Ok (t0, _, _) ->
+              Some (TvReport {
+                fn = fn-name,
+                stage = "handler-transition",
+                status = "verified",
+                details = concat-all [
+                  "balanced prompt push/pop, frame RC, and normal/abort/capture transitions (frame=",
+                  int-to-string t0.ht-allocated,
+                  "B)"
+                ]
+              })
+
+collect-handler-define-names: list/List String -> String -> list/List String
+collect-handler-define-names lines prefix = case lines of
+  [] -> []
+  raw : rest ->
+    let t = string-strip raw
+        more = collect-handler-define-names rest prefix
+    in if string-starts-with "define i64 " t && string-contains "@" t then
+      let clean = clean-ir-line raw in
+      case string-split-on "@" clean of
+        _ : after : _ ->
+          case string-split-on "(" after of
+            fname : _ ->
+              let disp = if string-starts-with "cinch.typed.m." fname then slice fname 14 (string/length fname) else fname in
+              if string-starts-with prefix disp
+                && bool/not (string-ends-with ".app" disp)
+                && bool/not (string-ends-with ".exit" disp)
+                && bool/not (string-ends-with ".wrap" disp)
+              then disp : more
+              else more
+            [] -> more
+        _ -> more
+    else more
+
+audit-handler-names: list/List String -> String -> list/List TvReport
+audit-handler-names names ir-text = case names of
+  [] -> []
+  nm : rest ->
+    case validate-fn-handler-transitions nm ir-text of
+      Some rep -> rep : audit-handler-names rest ir-text
+      None -> audit-handler-names rest ir-text
+
+validate-module-handler-transitions: String -> String -> list/List TvReport
+validate-module-handler-transitions ir-text prefix =
+  audit-handler-names (collect-handler-define-names (string-split-on "\n" ir-text) prefix) ir-text

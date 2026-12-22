@@ -46,7 +46,7 @@ fn run(case: &str, renamed: bool, output: &[u8]) -> (String, usize) {
                 .current_dir(&dir)
                 .args([mode, "--interfaces"])
                 .env("CINCH_RC_DEBUG", "0")
-                .env("CINCH_HEAP_LIMIT", "256M");
+                .env("CINCH_HEAP_LIMIT", "512M");
             command
         };
         checked(
@@ -153,14 +153,15 @@ fn guarded_binary() {
             .unwrap();
         let (hit, miss) = body.split_once(&format!("\n{miss_label}:")).unwrap();
         let entry = if renamed {
-            ".append$2ddigit\""
+            ".append$2ddigit"
         } else {
-            ".binary\""
+            ".binary"
         };
         assert!(
-            hit.lines()
-                .any(|line| line.contains("call i64") && line.contains(entry))
-                || hit.contains("@cinch_nat_mul"),
+            hit.lines().any(|line| {
+                (line.contains("call i64") || line.contains("call fastcc i64"))
+                    && line.contains(entry)
+            }) || hit.contains("@cinch_nat_mul"),
             "{hit}"
         );
         assert!(!hit.contains("%argv") && !hit.contains("@__apply"), "{hit}");

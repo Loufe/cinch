@@ -1,12 +1,12 @@
 import algebra/semigroup
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge,
-  CErasedApply, CForget, CGuard
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDischarge, CErasedApply, CForget, CGuard
 )
 import cinch/core/syntax (
   CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope,
-  CMethod, CPolyElim
+  CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim
 )
 import cinch/core/syntax (
   CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
@@ -36,7 +36,7 @@ import cinch/lambda-set/analysis (
   lss-targets-distinct-names, lss-targets-valid
 )
 import cinch/lambda-set/analysis (lss-top, lss-ty-has-arrow)
-import cinch/lambda-set/local-escape (split-destinations)
+import cinch/lambda-set/local-escape (freshenable-term, split-destinations)
 import cinch/lambda-set/prefix (fuse-callback, fuse-prefix)
 import cinch/nominal (GlobalSymbol)
 import cinch/ownership (term-uses-id)
@@ -46,7 +46,7 @@ import cinch/partial-eval/domain (
 )
 import cinch/partial-eval/online (pe-wrap-lets)
 import cinch/partial-eval/spec (pe-freshen-pat, pe-freshen-term, pe-in-string-set, pe-is-word-type)
-import cinch/type (scheme-params, scheme-requirements)
+import cinch/type (Scheme, scheme-params, scheme-requirements)
 import cinch/type/syntax (UType)
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
@@ -147,8 +147,60 @@ lss-rw-list ctx st env gdicts excluded known-envs can-rw nid sid xs = case xs of
         case lss-rw-list ctx st env gdicts excluded known-envs can-rw nid1 sid1 rest of
           (ts, vs, nid2, sid2, rw2) -> (t1 : ts, v1 : vs, nid2, sid2, lss-join-rw rw1 rw2)
 
+rw-pat-binds-id: Nat -> CorePattern -> Bool
+rw-pat-binds-id needle pat = case pat of
+  CPVar _ _ id _ -> id == needle
+  CPAs _ _ id _ inner -> id == needle || rw-pat-binds-id needle inner
+  CPConstructor _ _ _ _ _ fs -> rw-pat-binds-id needle fs
+  CPTuple _ _ fs -> rw-pat-binds-id needle fs
+  CPField _ a b -> rw-pat-binds-id needle a || rw-pat-binds-id needle b
+  _ -> False
+
+#[diverges]
+split-return-alts: Span -> Nat -> String -> Scheme -> CoreTerm -> Nat -> Nat -> Bool -> CoreTerm -> Option (CoreTerm, Nat, Nat, Bool)
+split-return-alts sp id name sc rhs nid use-cnt saw-skip alts = case alts of
+  CAlternativesEnd _ ->
+    if use-cnt > 0 && use-cnt <= 4 && saw-skip then Some (alts, nid, use-cnt, saw-skip) else None
+  CAlternative asp pat body rest ->
+    if rw-pat-binds-id id pat then None
+    else if not (term-uses-id id body) then
+      case split-return-alts sp id name sc rhs nid use-cnt True rest of
+        Some (rest2, nid1, u1, s1) -> Some (CAlternative asp pat body rest2, nid1, u1, s1)
+        None -> None
+    else if use-cnt >= 4 then None
+    else
+      case body of
+        CGuard gsp gty g inner ->
+          if term-uses-id id g then None
+          else if use-cnt == 0 then
+            let wrapped = CGuard gsp gty g (CLet sp (core-type inner) id name sc rhs inner)
+            in case split-return-alts sp id name sc rhs nid 1 saw-skip rest of
+              Some (rest2, nid1, u1, s1) -> Some (CAlternative asp pat wrapped rest2, nid1, u1, s1)
+              None -> None
+          else if not (freshenable-term inner) then None
+          else
+            case pe-freshen-term nid [] (CLet sp (core-type inner) id name sc rhs inner) of
+              (wrapped-inner, nid1) ->
+                case split-return-alts sp id name sc rhs nid1 (use-cnt + 1) saw-skip rest of
+                  Some (rest2, nid2, u1, s1) -> Some (CAlternative asp pat (CGuard gsp gty g wrapped-inner) rest2, nid2, u1, s1)
+                  None -> None
+        _ ->
+          if use-cnt == 0 then
+            let wrapped = CLet sp (core-type body) id name sc rhs body
+            in case split-return-alts sp id name sc rhs nid 1 saw-skip rest of
+              Some (rest2, nid1, u1, s1) -> Some (CAlternative asp pat wrapped rest2, nid1, u1, s1)
+              None -> None
+          else if not (freshenable-term body) then None
+          else
+            case pe-freshen-term nid [] (CLet sp (core-type body) id name sc rhs body) of
+              (wrapped, nid1) ->
+                case split-return-alts sp id name sc rhs nid1 (use-cnt + 1) saw-skip rest of
+                  Some (rest2, nid2, u1, s1) -> Some (CAlternative asp pat wrapped rest2, nid2, u1, s1)
+                  None -> None
+  _ -> None
+
 -- The prefix only captures values. Build it once on the selected arm,
--- after the independent pure predicate. Give each let its own binder.
+-- after any independent pure predicate or intervening pure let binding.
 #[diverges]
 split-return: Nat -> CoreTerm -> Option (CoreTerm, Nat)
 split-return nid term = case term of
@@ -157,21 +209,44 @@ split-return nid term = case term of
       (case (scheme-params scheme, scheme-requirements scheme) of
         ([], []) -> split-return nid (CLet sp ty alias label scheme rhs rest)
         _ -> None)
+  CLet sp ty id name sc rhs (CLet lsp lty lid lname lsc lrhs lbody)
+    | lid /= id
+      && not (term-uses-id id lrhs)
+      && not (term-uses-id lid rhs)
+      && pe-is-pure-row (core-effects lrhs)
+      && not (pe-has-usage-arrow (core-type rhs))
+      && lss-is-pure-spine rhs ->
+      (case (scheme-params lsc, scheme-requirements lsc) of
+        ([], []) ->
+          case split-return nid (CLet sp (core-type lbody) id name sc rhs lbody) of
+            Some (sunk, next) -> Some (CLet lsp lty lid lname lsc lrhs sunk, next)
+            None -> None
+        _ -> None)
   CLet sp ty id name sc rhs (CIf at result cond yes no) ->
     if term-uses-id id cond || not (pe-is-pure-row (core-effects cond))
       || pe-has-usage-arrow (core-type rhs) || not (lss-is-pure-spine rhs) then None
     else case (yes, no) of
       (CLocal _ _ key _ [], other) | key == id && term-uses-id id other ->
-        Some (CIf at result cond rhs (CLet sp ty id name sc rhs other), nid)
+        Some (CIf at result cond rhs (CLet sp (core-type other) id name sc rhs other), nid)
       (other, CLocal _ _ key _ []) | key == id && term-uses-id id other ->
-        Some (CIf at result cond (CLet sp ty id name sc rhs other) rhs, nid)
+        Some (CIf at result cond (CLet sp (core-type other) id name sc rhs other) rhs, nid)
+      _ | term-uses-id id yes && not (term-uses-id id no) ->
+        Some (CIf at result cond (CLet sp (core-type yes) id name sc rhs yes) no, nid)
+      _ | not (term-uses-id id yes) && term-uses-id id no ->
+        Some (CIf at result cond yes (CLet sp (core-type no) id name sc rhs no), nid)
       _ | split-destinations id yes no ->
-        (case pe-freshen-term nid [] (CLet sp ty id name sc rhs no) of
-          (other, next) -> Some (CIf at result cond (CLet sp ty id name sc rhs yes) other, next))
+        (case pe-freshen-term nid [] (CLet sp (core-type no) id name sc rhs no) of
+          (other, next) -> Some (CIf at result cond (CLet sp (core-type yes) id name sc rhs yes) other, next))
       _ | split-destinations id no yes ->
-        (case pe-freshen-term nid [] (CLet sp ty id name sc rhs yes) of
-          (other, next) -> Some (CIf at result cond other (CLet sp ty id name sc rhs no), next))
+        (case pe-freshen-term nid [] (CLet sp (core-type yes) id name sc rhs yes) of
+          (other, next) -> Some (CIf at result cond other (CLet sp (core-type no) id name sc rhs no), next))
       _ -> None
+  CLet sp ty id name sc rhs (CCase at result scrut alts) ->
+    if term-uses-id id scrut || not (pe-is-pure-row (core-effects scrut))
+      || pe-has-usage-arrow (core-type rhs) || not (lss-is-pure-spine rhs) then None
+    else case split-return-alts sp id name sc rhs nid 0 False alts of
+      Some (alts2, next, _, _) -> Some (CCase at result scrut alts2, next)
+      None -> None
   _ -> None
 
 #[diverges]

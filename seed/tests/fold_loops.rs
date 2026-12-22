@@ -19,7 +19,8 @@ fn callbacks_stop_and_preserve_order() {
 // Look only at workers reached by actual calls from main. The ABI may
 // retain a generic definition and closure entry points for other callers.
 fn symbol(line: &str) -> Option<&str> {
-    Some(line.split_once('@')?.1.split_once('(')?.0.trim_matches('"'))
+    let raw = line.split_once('@')?.1.split_once('(')?.0.trim_matches('"');
+    Some(if raw.starts_with("__apply.") { "__apply" } else { raw })
 }
 
 fn calls(body: &str) -> impl Iterator<Item = &str> {
@@ -1623,5 +1624,52 @@ fn versioned_callback() {
                 assert_eq!(headers, 2 * guards);
             }
         }
+    }
+}
+
+#[test]
+fn multi_arg_three_way_and_cross_version_transfer_loops_specialize() {
+    let src = common::cinch_corpus::source("fold_loops", "dispatch_multi_and_transfer");
+    let (exit, output, ir) =
+        common::source_frontend::run_project_ir_at_scope(&[("Main.cinch", src)], true).unwrap();
+    assert_eq!((exit, output.as_str()), (0, ""));
+    if common::external_frontend::configured().unwrap().is_none() {
+        return;
+    }
+    let defs = definitions(&ir);
+    let fold_versions: Vec<_> = defs
+        .iter()
+        .filter(|(name, _)| name.contains("fold$2dbin3$dispatch"))
+        .collect();
+    assert_eq!(
+        fold_versions.len(),
+        3,
+        "expected 3 specialized loop versions for 3-target binary fold"
+    );
+    for (name, body) in fold_versions {
+        let lines = cycle_lines(body).expect("expected loop cycle in fold-bin3 version");
+        assert!(!cycle_calls(&lines).contains(&"__apply"), "{name}");
+        assert!(
+            !lines.iter().any(|l| l.contains("%cloeq") && l.contains("icmp eq")),
+            "{name} still tests closure tag inside hot loop"
+        );
+    }
+
+    let phase_versions: Vec<_> = defs
+        .iter()
+        .filter(|(name, _)| name.contains("phase$2dloop$dispatch"))
+        .collect();
+    assert_eq!(
+        phase_versions.len(),
+        2,
+        "expected 2 specialized loop versions for phase-transfer loop"
+    );
+    for (name, body) in phase_versions {
+        let lines = cycle_lines(body).expect("expected loop cycle in phase-loop version");
+        assert!(!cycle_calls(&lines).contains(&"__apply"), "{name}");
+        assert!(
+            !lines.iter().any(|l| l.contains("%cloeq") && l.contains("icmp eq")),
+            "{name} still tests closure tag inside hot loop"
+        );
     }
 }

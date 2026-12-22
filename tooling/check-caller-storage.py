@@ -19,7 +19,7 @@ def check(stage, work, retaining, renamed):
         source = (CASES / f"{case}.cinch").read_text()
         if renamed:
             names = {"visit": "inspect", "decide": "pick", "add": "offset"}
-            return re.sub(r"\b(visit|decide|add)\b", lambda m: names[m[0]], source)
+            return re.sub(r"(?<!hiding \()\b(visit|decide|add)\b", lambda m: names[m[0]], source)
         return source
 
     base = stage / "base-objects.json"

@@ -12,7 +12,8 @@ fn recursive(case: &str, save: bool, retains: bool) {
                 .replace("visit:", "inspect:")
                 .replace("export visit", "export inspect")
                 .replace("decide", "pick")
-                .replace("add", "offset")
+                .replace("add ", "offset ")
+                .replace("add:", "offset:")
                 .replace("32 False", "32 True")
                 .replace("== 20", "== 12")
         } else {
@@ -99,4 +100,52 @@ fn cancellation_observes_live_capture() {
     let (exit, output, _) =
         common::source_frontend::run_project_ir_at_scope(&files, false).unwrap();
     assert_eq!((exit, output.as_str()), (0, "C"));
+}
+
+#[test]
+fn packed_object_boundary_caller_storage() {
+    let Some(frontend) = common::external_frontend::configured().unwrap() else {
+        return;
+    };
+    let (Some(objects_path), Some(runtime_path)) = (
+        std::env::var_os("CINCH_TEST_OBJECTS"),
+        std::env::var_os("CINCH_TEST_RUNTIME_ARCHIVE"),
+    ) else {
+        return;
+    };
+    let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let real_cinch = repo_root.join("build/modules/cinch");
+    let compiler_bin = if real_cinch.exists() {
+        real_cinch
+    } else {
+        frontend.compiler.clone()
+    };
+    let stage_dir = common::project("caller_storage_stage_probe", &[]);
+    std::os::unix::fs::symlink(&compiler_bin, stage_dir.join("cinch")).unwrap();
+    std::os::unix::fs::symlink(&frontend.interfaces, stage_dir.join("base.cpk")).unwrap();
+    let mut provider: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&objects_path).unwrap()).unwrap();
+    provider["runtime_archive"] =
+        serde_json::Value::String(std::path::PathBuf::from(runtime_path).display().to_string());
+    std::fs::write(stage_dir.join("base-objects.json"), provider.to_string()).unwrap();
+
+    let script = repo_root.join("tooling/check-caller-storage.py");
+    for extra in [&[][..], &["--renamed"][..]] {
+        let out = Command::new("python3")
+            .arg(&script)
+            .arg(&stage_dir)
+            .args(extra)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "check-caller-storage.py {extra:?} failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    common::cleanup(&stage_dir);
 }

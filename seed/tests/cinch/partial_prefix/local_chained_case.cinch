@@ -1,0 +1,43 @@
+-- expect: run 0
+import data/nat
+import data/bytes
+import data/string (to-bytes)
+
+data Outcome
+  | Value: Nat -> Outcome
+  | Escaped: (Nat -> Nat) -> Outcome
+
+local-digits: Nat -> Nat -> Nat -> Nat -> Nat
+local-digits a b c d = ((a * 10 + b) * 10 + c) * 10 + d
+
+-- Non-identity pure forwarder pre-supplying constant prefix `4`.
+with-preset: Nat -> (Nat -> Nat -> Nat)
+with-preset b = local-digits 4 b
+
+chained-local: Nat -> [IO] Nat
+chained-local n = do
+  _ <- ioWrite (to-bytes "a")
+  let p1 = with-preset (n + 1)
+  let p2 = p1 (n + 2)
+  _ <- ioWrite (to-bytes "b")
+  let res = p2 (n + 3)
+  _ <- ioWrite (to-bytes "c")
+  res
+
+#[inline(never)]
+branch-case: Nat -> Nat -> Outcome
+branch-case tag n =
+  let p = local-digits 1 2 n
+  in case tag of
+    0 -> Value 99
+    1 -> Value (p 4)
+    _ -> Escaped p
+
+main: [IO] Int
+main = do
+  v <- chained-local 4
+  let t0 = if v == 4567 then 0 else 2
+      t1 = if v == 4567 then 1 else 2
+      ok1 = case branch-case t0 3 of Value x -> x == 99; Escaped _ -> False
+      ok2 = case branch-case t1 3 of Value x -> x == 1234; Escaped _ -> False
+  if v == 4567 && ok1 && ok2 then 0 else 1
