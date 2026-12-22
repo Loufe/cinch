@@ -9,13 +9,14 @@ pub fn select(
     ir: &mut IrSlab,
     definitions: usize,
     main: u64,
+    explicit_modules: usize,
     sources: &SourceSlab,
     tokens: &CpuTokenSlab,
-) -> Result<(), String> {
+) -> Result<u32, String> {
     let entry = ir
         .fns
         .iter()
-        .rposition(|f| f.name_hash == main)
+        .rposition(|f| f.name_hash == main && (f.mod_id as usize) < explicit_modules)
         .ok_or("missing `main` entrypoint")?;
     let mut index = vec![usize::MAX; definitions];
     for (i, f) in ir.fns.iter().enumerate() {
@@ -55,7 +56,8 @@ pub fn select(
             }
         }
     }
+    let entry_id = ir.fns[entry].def_id;
     let mut keep = live.into_iter();
     ir.fns.retain(|_| keep.next().unwrap());
-    Ok(())
+    Ok(entry_id)
 }

@@ -594,17 +594,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         }
         // Hash both path style (`data/list`) and PascalCase dot segments (`Data.List`)
         mod_name_map.insert(fnv1a(f.mod_name.as_bytes()), f.mod_id);
-        let mut seg_hash = 14695981039346656037u64;
-        let mut path_hash = seg_hash;
-        for part in f.mod_name.split('/') {
-            let bytes = part.as_bytes();
-            path_hash = (path_hash ^ fnv1a(bytes)).wrapping_mul(1099511628211);
-            let mut capitalized = bytes.to_vec();
-            if let Some(first) = capitalized.first_mut() {
-                first.make_ascii_uppercase();
-            }
-            seg_hash = (seg_hash ^ fnv1a(&capitalized)).wrapping_mul(1099511628211);
-        }
+        let [path_hash, seg_hash] = crate::slab::imports::module_hashes(&f.mod_name);
         mod_name_map.insert(path_hash, f.mod_id);
         mod_name_map.insert(seg_hash, f.mod_id);
     }

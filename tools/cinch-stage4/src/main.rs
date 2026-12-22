@@ -204,12 +204,11 @@ fn run_build_subcommand(args: &[String]) {
         std::process::exit(1);
     });
     let mod_paths = collect_input_modules(&inputs);
-    let slab = ingest_source_slab_with_slice_size(&mod_paths, CPU_SLICE_BYTES).unwrap_or_else(|e| {
+    let target = target_opt.as_deref().map(requested_target).unwrap_or_else(TargetKind::host_default);
+    let (slab, tok) = cinch_stage4::slab::imports::load(&mod_paths, target).unwrap_or_else(|e| {
         eprintln!("ingest: {e}");
         std::process::exit(1);
     });
-    let tok = lex_and_split_cpu(&slab);
-    let target = target_opt.as_deref().map(requested_target).unwrap_or_else(TargetKind::host_default);
     if target == TargetKind::LinuxArm64 && opt_level < 2 {
         eprintln!("linux-arm64 is unavailable for native build");
         std::process::exit(2);
@@ -221,8 +220,9 @@ fn run_build_subcommand(args: &[String]) {
     }
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
     let mut ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
-    let main_h = fnv1a(b"main");
-    build_targets::select(&mut ir, hdr.defs.len(), main_h, &slab, &tok).unwrap_or_else(|e| {
+    let entry = build_targets::select(
+        &mut ir, hdr.defs.len(), fnv1a(b"main"), mod_paths.len(), &slab, &tok,
+    ).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
@@ -233,7 +233,7 @@ fn run_build_subcommand(args: &[String]) {
         let entry_idx = ir
             .fns
             .iter()
-            .rposition(|f| f.name_hash == main_h)
+            .rposition(|f| f.def_id == entry)
             .unwrap_or_else(|| {
                 eprintln!("missing `main` entrypoint");
                 std::process::exit(1);
@@ -262,7 +262,7 @@ fn run_build_subcommand(args: &[String]) {
         println!(
             "built {} [IRSLAB1 -O{opt_level} via {mode}] ({} mods, {} fns, {} B) in {:.2} ms",
             out_path.display(),
-            mod_paths.len(),
+            slab.files.len(),
             ir.fns.len(),
             exe_bytes.len(),
             ms
@@ -276,7 +276,7 @@ fn run_build_subcommand(args: &[String]) {
             .fns
             .iter()
             .rev()
-            .find(|f| f.name_hash == main_h)
+            .find(|f| f.def_id == entry)
             .unwrap_or_else(|| {
                 eprintln!("missing `main` entrypoint");
                 std::process::exit(1);
@@ -294,7 +294,7 @@ fn run_build_subcommand(args: &[String]) {
         println!(
             "built {} [linux-x86_64 ELF64] ({} mods, {} fns, {} B) in {:.2} ms",
             out_path.display(),
-            mod_paths.len(),
+            slab.files.len(),
             code.fns.len(),
             stats.total_bytes,
             ms
@@ -309,7 +309,7 @@ fn run_build_subcommand(args: &[String]) {
             .fns
             .iter()
             .rev()
-            .find(|f| f.name_hash == main_h)
+            .find(|f| f.def_id == entry)
             .unwrap_or_else(|| {
                 eprintln!("missing `main` entrypoint");
                 std::process::exit(1);
@@ -336,7 +336,7 @@ fn run_build_subcommand(args: &[String]) {
             println!(
                 "built {} ({} mods, {} fns, {} B, incremental {} dirty pages) in {:.2} ms",
                 out_path.display(),
-                mod_paths.len(),
+                slab.files.len(),
                 code.fns.len(),
                 stats.total_bytes,
                 dirty_pages,
@@ -346,7 +346,7 @@ fn run_build_subcommand(args: &[String]) {
             println!(
                 "built {} ({} mods, {} fns, {} B) in {:.2} ms",
                 out_path.display(),
-                mod_paths.len(),
+                slab.files.len(),
                 code.fns.len(),
                 stats.total_bytes,
                 ms
@@ -355,7 +355,7 @@ fn run_build_subcommand(args: &[String]) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = (hdr, ir, main_h, out_path, t0, extra_dylibs);
+        let _ = (hdr, ir, entry, out_path, t0, extra_dylibs);
         eprintln!("build subcommand standalone runtime is currently macOS arm64");
         std::process::exit(1);
     }
@@ -401,11 +401,11 @@ fn run_run_subcommand(args: &[String]) {
         std::process::exit(1);
     });
     let mod_paths = collect_input_modules(&inputs);
-    let slab = ingest_source_slab_with_slice_size(&mod_paths, CPU_SLICE_BYTES).unwrap_or_else(|e| {
+    let target = TargetKind::host_default();
+    let (slab, tok) = cinch_stage4::slab::imports::load(&mod_paths, target).unwrap_or_else(|e| {
         eprintln!("ingest: {e}");
         std::process::exit(1);
     });
-    let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
     if ast.error_count > 0 {
         eprintln!("parse failed with {} error(s)", ast.error_count);
@@ -413,8 +413,9 @@ fn run_run_subcommand(args: &[String]) {
     }
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
     let mut ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
-    let main_h = fnv1a(b"main");
-    build_targets::select(&mut ir, hdr.defs.len(), main_h, &slab, &tok).unwrap_or_else(|e| {
+    let entry = build_targets::select(
+        &mut ir, hdr.defs.len(), fnv1a(b"main"), mod_paths.len(), &slab, &tok,
+    ).unwrap_or_else(|e| {
         eprintln!("{e}");
         std::process::exit(1);
     });
@@ -429,7 +430,7 @@ fn run_run_subcommand(args: &[String]) {
             .fns
             .iter()
             .rev()
-            .find(|f| f.name_hash == main_h)
+            .find(|f| f.def_id == entry)
             .unwrap_or_else(|| {
                 eprintln!("missing `main` entrypoint");
                 std::process::exit(1);
@@ -478,7 +479,7 @@ fn run_run_subcommand(args: &[String]) {
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = (hdr, ir, main_h, prog_args, extra_dylibs);
+        let _ = (hdr, ir, entry, prog_args, extra_dylibs);
         eprintln!("run --fast standalone runtime is currently macOS arm64");
         std::process::exit(1);
     }
