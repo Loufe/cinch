@@ -225,7 +225,7 @@ fn insert_with_projection_impl(
                 .map(|(name, _)| name.as_str()),
         );
         if !wide.is_empty() {
-            modes.retain(|k, _| !wide.contains(k.as_str()));
+            modes.retain(|k, _| prims.contains(k.as_str()) || !wide.contains(k.as_str()));
         }
     }
     program.lent = modes.iter().filter(|(k, _)| prims.contains(*k)).map(|(k, m)| (k.clone(), m.clone())).collect();
@@ -567,13 +567,13 @@ fn borrow_modes(
     }
     let mut modes: Modes = HashMap::new();
     let mut prims: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // A primitive's wrapper takes its lent convention at its own symbol,
-    // with no owned entry beside it, and an object emits it `linkonce_odr`
-    // under the runtime name every other object and the stage compiler
-    // also define: a mixture of conventions would be resolved by the
-    // linker, not by anyone who knows. So only a closed program lends to
-    // primitives.
-    let lend_prims = boundary.closed;
+    // In an open object, a lent primitive runs its zero-RC body in a
+    // module-private `@"<sym>#borrow"` worker while keeping its public
+    // `linkonce_odr` / exported `@"<sym>"` entry owned, matching the
+    // self-hosted compiler (`RuntimeIr.Ownership`). That avoids link-time
+    // convention mismatches across objects while eliminating per-call RC
+    // retain/release inside `base.o` and `library.o`.
+    let lend_prims = true;
     for f in &program.fns {
         if f.ctor.is_some() || f.meta.prim_body || excluded.contains(f.id.as_str()) {
             continue;
@@ -581,10 +581,12 @@ fn borrow_modes(
         if f.prim.is_some() && !lend_prims {
             continue;
         }
-        if f.prim.is_none() && !defines(&f.id.symbol()) {
-            if let Some((m, _)) = boundary.imported.get(f.id.as_str()).filter(|(m, _)| m.len() == f.arity() && m.iter().any(|b| *b)) {
-                modes.insert(f.id.to_string(), m.clone());
-                fixed.insert(f.id.to_string());
+        if !defines(&f.id.symbol()) {
+            if f.prim.is_none() {
+                if let Some((m, _)) = boundary.imported.get(f.id.as_str()).filter(|(m, _)| m.len() == f.arity() && m.iter().any(|b| *b)) {
+                    modes.insert(f.id.to_string(), m.clone());
+                    fixed.insert(f.id.to_string());
+                }
             }
             continue;
         }
