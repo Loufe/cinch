@@ -204,12 +204,6 @@ SPECIAL_OPS: List[Tuple[str, str, Optional[str], str, str]] = [
     ("text/json", "value", None, "parse-pure", "pure"),
     ("text/json", "value", None, "parse-bind", "bind"),
     ("text/json", "value", None, "parse-fmap", "fmap"),
-    ("text/json/types", "value", None, "parser-pure", "pure"),
-    ("text/json/types", "value", None, "parser-bind", "bind"),
-    ("text/json/types", "value", None, "parser-map", "map"),
-    ("text/json/types", "value", None, "parser-ap", "ap"),
-    ("text/json/types", "value", None, "parser-alt", "alt"),
-    ("text/json/types", "value", None, "parser-fail", "fail"),
 ]
 
 SPECIAL_KEPT = {
@@ -1651,10 +1645,10 @@ def discover_modules(repo_root: Path) -> List[Module]:
     return mods
 
 
-def check_pinned(result: AuditResult) -> List[str]:
+def check_pinned(operations: List[dict]) -> List[str]:
     failures: List[str] = []
     by_key: Dict[Tuple[str, str, Optional[str], str], str] = {}
-    for op in result.operations:
+    for op in operations:
         key = (op["module"], op["kind"], op.get("owner"), op["from"])
         by_key[key] = op["to"]
 
@@ -1674,12 +1668,6 @@ def check_pinned(result: AuditResult) -> List[str]:
         ("text/json", "value", None, "parse-json", "__KEEP__"),
         ("text/parse", "value", None, "parse-fail", "__KEEP__"),
         ("text/parse", "value", None, "parse-note", "__KEEP__"),
-        ("text/json/types", "value", None, "parser-pure", "pure"),
-        ("text/json/types", "value", None, "parser-bind", "bind"),
-        ("text/json/types", "value", None, "parser-map", "map"),
-        ("text/json/types", "value", None, "parser-ap", "ap"),
-        ("text/json/types", "value", None, "parser-alt", "alt"),
-        ("text/json/types", "value", None, "parser-fail", "fail"),
     ]
     for mod, kind, owner, old, expected in pinned:
         key = (mod, kind, owner, old)
@@ -1699,7 +1687,7 @@ def check_pinned(result: AuditResult) -> List[str]:
         ("text/parse", "parse-note"),
         ("text/json", "parse-json"),
     ):
-        for op in result.operations:
+        for op in operations:
             if op.get("module") == mod and op.get("from") == old:
                 failures.append(f"pinned keep operation present: {mod}:{old}")
     return failures
@@ -1766,47 +1754,37 @@ def verify_renamed(modules: List[Module], manifest: dict) -> List[str]:
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--emit", metavar="PATH", help="write renames.json manifest")
-    ap.add_argument("--check", action="store_true", help="verify pinned audit invariants")
-    ap.add_argument("--verify", action="store_true", help="check a renamed tree against renames.json")
+    ap.add_argument("--emit", metavar="PATH", help="derive the manifest from a tree without the renames")
+    ap.add_argument("--check", action="store_true", help="check the committed manifest and that no old name is left")
     args = ap.parse_args(argv)
 
-    if not args.emit and not args.check and not args.verify:
-        ap.error("one of --emit, --check or --verify is required")
+    if not args.emit and not args.check:
+        ap.error("one of --emit or --check is required")
 
     repo_root = Path(__file__).resolve().parents[2]
     modules = discover_modules(repo_root)
-    if args.verify:
+    if args.check:
         manifest = json.loads((repo_root / "tooling/codemod/renames.json").read_text())
-        stale = verify_renamed(modules, manifest)
-        for line in stale:
+        failures = check_pinned(manifest["operations"]) + verify_renamed(modules, manifest)
+        for line in failures:
             print(line, file=sys.stderr)
-        print(f"{len(manifest['operations'])} renames checked, {len(stale)} old names left")
-        return 1 if stale else 0
+        print(f"{len(manifest['operations'])} renames checked, {len(failures)} problems")
+        return 1 if failures else 0
     result = audit_modules(modules)
 
-    if args.emit:
-        out_path = Path(args.emit)
-        if not out_path.is_absolute():
-            out_path = repo_root / out_path
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(
-            json.dumps(build_manifest(result), indent=2, ensure_ascii=False) + "\n"
-        )
+    out_path = Path(args.emit)
+    if not out_path.is_absolute():
+        out_path = repo_root / out_path
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(
+        json.dumps(build_manifest(result), indent=2, ensure_ascii=False) + "\n"
+    )
 
     print_report(result)
 
-    failures: List[str] = []
-    failures.extend(result.unresolved)
-    if args.check:
-        failures.extend(check_pinned(result))
-
-    if failures:
-        print("failures:", file=sys.stderr)
-        for f in failures:
-            print(f"  {f}", file=sys.stderr)
-        return 1
-    return 0
+    for line in result.unresolved:
+        print(f"unresolved collision: {line}", file=sys.stderr)
+    return 1 if result.unresolved else 0
 
 
 if __name__ == "__main__":
