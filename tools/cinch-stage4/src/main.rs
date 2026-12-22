@@ -1,3 +1,5 @@
+mod build_targets;
+
 use cinch_stage4::aarch64::compile_aarch64_parallel;
 use cinch_stage4::ast_slab::*;
 use cinch_stage4::check::check_and_lower_all;
@@ -218,8 +220,12 @@ fn run_build_subcommand(args: &[String]) {
         std::process::exit(1);
     }
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
-    let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
+    let mut ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let main_h = fnv1a(b"main");
+    build_targets::select(&mut ir, hdr.defs.len(), main_h, &slab, &tok).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
 
     // Release path (`--opt-level 2|3` / `--release`): stream compact binary `IRSLAB1`
     // directly into `cinch-llvm-daemon` (or piped zero-disk-`.ll` clang fallback).
@@ -406,8 +412,12 @@ fn run_run_subcommand(args: &[String]) {
         std::process::exit(1);
     }
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
-    let ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
+    let mut ir = cinch_stage4::ir_slab::lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let main_h = fnv1a(b"main");
+    build_targets::select(&mut ir, hdr.defs.len(), main_h, &slab, &tok).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
