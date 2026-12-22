@@ -1,0 +1,71 @@
+-- expect: run 0
+import algebra/semigroup
+import data/bool as bool
+import data/option (Option, Some, None)
+import data/string as string
+import prim/machine (wrapping-add-i64)
+
+export main, branchless-guard-sample, branchless-prefix-or-sample, capturing-option-fallback
+
+#[diverges]
+spin-int: Unit -> Int
+spin-int u = spin-int u
+
+#[diverges]
+spin-str: String -> String
+spin-str s = spin-str s
+
+-- User-defined monomorphic & polymorphic functions taking suspended `[] a`
+-- parameters (zero compiler magic names).
+guard-i64: Bool -> [] I64 -> I64
+guard-i64 cond computation = if cond then computation else 0
+
+guard-int: Bool -> [] Int -> Int
+guard-int cond computation = if cond then computation else 0
+
+or-else: forall a. Option a -> [] a -> a
+or-else opt fallback = case opt of
+  Some x -> x
+  None -> fallback
+
+lazy-choose: forall a. Bool -> [] a -> [] a -> a
+lazy-choose cond yes no = if cond then yes else no
+
+#[noinline]
+branchless-guard-sample: Bool -> I64 -> I64
+branchless-guard-sample cond n =
+  let picked = guard-i64 cond n
+  in wrapping-add-i64 picked 1
+
+#[noinline]
+branchless-prefix-or-sample: Bool -> Bool -> Bool
+branchless-prefix-or-sample a b =
+  let combined = (||) a b
+  in bool/not combined
+
+#[noinline]
+capturing-option-fallback: Option String -> String -> String
+capturing-option-fallback opt tag =
+  let payload = string/concat ("fallback-" <> tag) "-value"
+  in or-else opt payload
+
+main: Int
+main =
+  let r1 = branchless-guard-sample True 42 == 43
+      r2 = branchless-guard-sample False 42 == 1
+      r3 = guard-int False (spin-int ()) == 0
+      r4 = or-else (Some 7) (spin-int ()) == 7
+      r5 = or-else None 99 == 99
+      r6 = lazy-choose True 11 (spin-int ()) == 11
+      r7 = lazy-choose False (spin-int ()) 22 == 22
+      r8 = branchless-prefix-or-sample (bool/not r1) (bool/not r2)
+      r9 = bool/not (branchless-prefix-or-sample (bool/not r1) r2)
+      r10 = bool/not (branchless-prefix-or-sample r1 (bool/not r2))
+      s1 = capturing-option-fallback (if r1 then Some "present" else None) "unused"
+      s2 = capturing-option-fallback (if bool/not r1 then Some "present" else None) "needed"
+      s3 = or-else (Some "kept") (spin-str ("dropped-" <> "heap"))
+      ok = r1 && r2 && r3 && r4 && r5 && r6 && r7 && r8 && r9 && r10
+        && s1 == "present"
+        && s2 == "fallback-needed-value"
+        && s3 == "kept"
+  in if ok then 0 else 1

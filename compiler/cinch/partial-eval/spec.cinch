@@ -3,7 +3,7 @@ import data/list as list
 import cinch/partial-eval/growth (grows)
 
 import cinch/nominal (GlobalSymbol)
-import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEGiven, CEInstance, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CorePattern, CoreTerm, DataLayout, UnboxedData, UnpackedRecord, ValueData, core-data-layout, core-data-name, core-effects, core-type, effect-type-scope, scheme-closed, scheme-index-scope)
+import cinch/core/syntax (CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDecision, CDischarge, CEArgument, CEGiven, CEInstance, CENeeded, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPConstructor, CPErasedValue, CPField, CPProof, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CorePattern, CoreTerm, DataLayout, UnboxedData, UnpackedRecord, ValueData, core-data-layout, core-data-name, core-effects, core-type, effect-type-scope, scheme-closed, scheme-index-scope)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/source-emission (SourceEmissionRequest, source-emission-transform, source-emission-specialize)
 import cinch/instance (CoreInstance)
@@ -246,6 +246,8 @@ pe-is-bindable-shape tables term = case term of
   CLocal _ _ _ _ [] -> True
   CInt _ _ _ -> True
   CUnit _ _ -> True
+  CLambda _ _ _ _ -> True
+  CPrimitive _ _ "thunk-delay" (CArgument _ inner (CArgumentsEnd _)) -> pe-is-bindable-shape tables inner
   CUse _ _ (GlobalSymbol name) role _ -> role == "constructor" || (role == "value" && (case hash-map/lookup name (tables.arities) of Some a -> a > 0; None -> False))
   CTuple _ _ fields -> case pe-arg-list fields of
     Some fs -> pe-all-bindable tables fs
@@ -324,6 +326,11 @@ pe-shape-go tables env base-id depth from-local free free-tys free-ids has-func 
               Some ("t:(" <> keys <> ")", CTuple sp ty (pe-arg-spine sp built), f2, ft2, fi2, hf2, hc2)
             None -> None
           None -> None)
+      CPrimitive sp ty "thunk-delay" (CArgument asp inner (CArgumentsEnd esp)) | depth < pe-max-shape-depth && pe-type-closed ty ->
+        (case pe-shape-go tables env base-id (depth + 1) from-loc2 free free-tys free-ids has-func has-computed inner of
+          Some (k, t, f2, ft2, fi2, hf2, hc2) ->
+            Some ("d:(" <> k <> ")", CPrimitive sp ty "thunk-delay" (CArgument asp t (CArgumentsEnd esp)), f2, ft2, fi2, hf2, hc2)
+          None -> None)
       CApply sp ty _ _ | depth < pe-max-shape-depth && pe-type-closed ty ->
         (case pe-spine resolved [] of
           (CUse csp cty (GlobalSymbol cname) "constructor" cactuals, cargs) | pe-type-closed cty && pe-types-closed cactuals ->
@@ -399,7 +406,9 @@ pe-interesting-param term pid callee pos kind = case term of
   CGuard _ _ g b -> pe-interesting-param g pid callee pos kind || pe-interesting-param b pid callee pos kind
   CTuple _ _ fs -> pe-interesting-param fs pid callee pos kind
   CPrimitive _ _ op args ->
-    (kind == 3 && pe-args-mention-var pid args) || pe-interesting-param args pid callee pos kind
+    (kind == 0 && op == "thunk-force" && pe-args-mention-var pid args)
+      || (kind == 3 && pe-args-mention-var pid args)
+      || pe-interesting-param args pid callee pos kind
   CArgument _ a rest -> pe-interesting-param a pid callee pos kind || pe-interesting-param rest pid callee pos kind
   CProved _ _ _ b -> pe-interesting-param b pid callee pos kind
   CRefine _ _ _ b -> pe-interesting-param b pid callee pos kind
@@ -703,6 +712,7 @@ pe-template-has-compound: CoreTerm -> Bool
 pe-template-has-compound tmpl = case tmpl of
   CTuple _ _ _ -> True
   CApply _ _ _ _ -> True
+  CPrimitive _ _ "thunk-delay" (CArgument _ _ (CArgumentsEnd _)) -> True
   _ -> False
 
 #[diverges]
@@ -737,6 +747,12 @@ pe-term-embeds a b =
                     n1 == n2 && r1 == r2 && pe-terms-embed-pairwise args1 args2
                   _ -> False)
         _ -> False
+    CPrimitive _ _ "thunk-delay" (CArgument _ inner2 (CArgumentsEnd _)) ->
+      pe-term-embeds a inner2
+        || (case a of
+              CPrimitive _ _ "thunk-delay" (CArgument _ inner1 (CArgumentsEnd _)) ->
+                pe-term-embeds inner1 inner2
+              _ -> False)
     CUse _ _ (GlobalSymbol n2) r2 _ ->
       case a of
         CUse _ _ (GlobalSymbol n1) r1 _ -> n1 == n2 && r1 == r2
@@ -758,6 +774,8 @@ pe-term-strictly-embeds prev cur =
       case pe-spine cur [] of
         (CUse _ _ _ _ _, args) -> length-nat args > 0 && any (pe-term-embeds prev) args
         _ -> False
+    CPrimitive _ _ "thunk-delay" (CArgument _ inner (CArgumentsEnd _)) ->
+      pe-term-embeds prev inner
     _ -> False)
 
 pe-any-ancestor-embeds: String -> Nat -> CoreTerm -> HashMap String (list/List CoreTerm) -> Bool
