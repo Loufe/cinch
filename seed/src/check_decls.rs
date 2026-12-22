@@ -53783,7 +53783,7 @@ impl Checker {
                         break;
                     }
                 }
-                if defaulted {
+                if defaulted || self.default_container_literals(&wants, &pending) {
                     continue;
                 }
                 let mut residual: Vec<Want> = Vec::new();

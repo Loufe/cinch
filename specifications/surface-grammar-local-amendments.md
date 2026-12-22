@@ -184,7 +184,9 @@ decision record in `compiler/CONFORMANCE.md` where applicable.
 
 - `[a, b, c]` desugars to `from-list` at the expected type's `FromList
   c e` instance (elements typed by the literal); unconstrained, it
-  defaults to the prelude `List`.
+  defaults to the prelude `List`. A literal known only as `t a`, for
+  some container `t` that class constraints alone mention, is also a
+  `List`. An ambiguous container that no literal produced is refused.
 - `{k => v, k2 => v2}` desugars to `from-map/map` over a `List (k, v)` of
   pairs at the expected type's `FromMap m k v` instance.
 - Instances opt in per container; the slice also introduces the

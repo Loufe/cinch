@@ -15981,6 +15981,29 @@ impl Checker {
         }
     }
 
+    /// A class over containers (`Foldable t`) leaves a list literal's
+    /// container known only as `t a`. When nothing else settles it, the
+    /// literal is a `List`. Only a literal's own `FromList` want counts, so
+    /// any other ambiguous container is still refused.
+    fn default_container_literals(&mut self, wants: &[Want], pending: &[usize]) -> bool {
+        for &i in pending {
+            let wanted = self.uni.zonk_class(&wants[i].class);
+            let [container, element] = wanted.args.as_slice() else { continue };
+            if wanted.class != crate::known::FROM_LIST {
+                continue;
+            }
+            let Ty::App(head, _) = container else { continue };
+            if !matches!(self.uni.zonk(head), Ty::Meta(_)) {
+                continue;
+            }
+            let list = Ty::Adt(crate::known::LIST.into(), vec![element.clone()]);
+            if self.uni.unify(container, &list).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Choose the Haskell-style default type for a deferred literal
     /// metavariable: `F64` if any pending literal tied to `meta` is a float
     /// literal (`1.5`, `0.0`, `1e-4`), otherwise `Int`.
@@ -27939,6 +27962,9 @@ impl Checker {
                     }
                 }
                 if defaulted {
+                    continue;
+                }
+                if self.default_container_literals(&wants, &pending) {
                     continue;
                 }
                 // Close any remaining unconstrained row meta on compiler-checked

@@ -455,7 +455,7 @@ Optics compile directly to concrete, unboxed functions without wrapper closures 
 | --- | --- |
 | `()` | The sole inhabitant of `Unit`. |
 | `(a, b)`, `(a, b, c)`, ... | Structural n-ary tuple product. |
-| `[a, b, c]` | `FromList` literal at the expected container type (`List` when unconstrained). |
+| `[a, b, c]` | `FromList` literal at the expected container type. It is a `List` when nothing else decides, including as an argument of a function over any `Foldable` (`elem x ["a", "b"]`). |
 | `[start .. end]` | Finite [`Enum`](../library/data/enum.md) range; `[1 .. 3]` has three elements. |
 | `[start, next .. end]` | Stepped finite `Enum` range; `[1, 3 .. 7]` has four elements. |
 | `{k1 => v1, k2 => v2}` | `FromMap` literal at the expected map type (e.g., `Map String Int`). |
