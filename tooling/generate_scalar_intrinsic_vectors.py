@@ -35,8 +35,8 @@ def vectors() -> list[dict]:
         for index, (left, right) in enumerate(pairs):
             args = f"{literal(left, name)} {literal(right, name)}"
             for op, result in [("wrapping-add", left + right), ("wrapping-sub", left - right),
-                               ("wrapping-mul", left * right), ("and", left & right),
-                               ("or", left | right), ("xor", left ^ right)]:
+                               ("wrapping-mul", left * right), ("bit-and", left & right),
+                               ("bit-or", left | right), ("bit-xor", left ^ right)]:
                 add(f"{op}-{name}-{index}", f"W.{op}-{name.lower()} {args}", normalize(result, width, signed), name)
             for op, result in [("eq", left == right), ("ne", left != right), ("lt", left < right),
                                ("le", left <= right), ("gt", left > right), ("ge", left >= right)]:
