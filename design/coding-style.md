@@ -70,12 +70,12 @@ Write declarative, compositional code using Cinch's standard algebraic and categ
 - **Typeclasses:** Implement and use `Eq`, `Ord`, `Show`, `Hash`, `Semigroup` (`<>`), `Monoid` (`mempty`), `Functor` (`map`, `<$>`), `Applicative` (`pure`, `<*>`, `lift-a2`), `Monad` (`>>=`, `join`, `>=>`, `<=<`), `Foldable`, `Traversable`, and `Alternative` wherever a type has a lawful instance.
   - Place instances in the type's home module (no orphan instances).
   - Remember Cinch's explicit-constraint rule: a class constraint entails nothing, so state the exact constraints a function needs (e.g., `using (f :: Functor m, a :: Applicative m)`).
-- **`Foldable` combinators:** Import `Category.Foldable` and use `any`, `all`, `elem`, `not-elem`, `find`, `fold-map`, `foldr`, `foldl`, `sum`, `product`, `null`, and `length` instead of writing bespoke recursive list/container traversals (`any-done`, `all-valid`, `find-header`, etc.).
+- **`Foldable` combinators:** Use the prelude's `any`, `all`, `elem`, `not-elem`, `find`, `foldr`, `foldl`, `length`, and `is-empty`, and import `category/foldable` for `fold-map`, `sum`, `product`, and `to-list`, instead of writing bespoke recursive list/container traversals (`any-done`, `all-valid`, `find-header`, etc.).
   ```cinch
   -- Avoid hand-rolled recursive predicate checks
   -- Prefer:
-  has-done :: List TodoItem -> Bool
-  has-done = Foldable.any (\item -> item.done)
+  has-done: List TodoItem -> Bool
+  has-done = any (\item -> item.done)
   ```
 - **`do` blocks for `Option` / `Result` sequencing:** Prefer `do` blocks backed by `OptionSequencing` or `ResultSequencing` (from `Effect.Sequencing`)—or `<$>` / `>>=` for short pipelines—over nested pyramids of `case ... of Some x -> case ... of Some y -> ...` or `Ok x -> case ... of Ok y -> ...`.
   ```cinch

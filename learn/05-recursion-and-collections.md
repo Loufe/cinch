@@ -56,7 +56,7 @@ Local recursive helpers use `letrec`, where each binding carries a signature and
 
 `foldr` captures the recursion pattern once: supply the empty-list value and the step function. `total-fold xs = foldr (\x acc -> x + acc) 0 xs` computes the same sum as `total`.
 
-`data/list` (re-exported by `prelude`) provides list-specific `foldr` and `map`, while `category/foldable` and `category/functor` provide generic versions across containers:
+The `prelude` versions work on any container: `map` comes from `category/functor`, and `foldr`, `foldl`, `any`, `all`, `elem`, `not-elem`, `find`, `length`, and `is-empty` come from `category/foldable`. `data/list` keeps list-only versions, such as `list/map`. `category/foldable` has more:
 
 | Name | Signature | Result |
 | --- | --- | --- |
@@ -67,7 +67,7 @@ Local recursive helpers use `letrec`, where each binding carries a signature and
 
 Partial operations return `Option` rather than crashing on an empty container. `data/list` also provides `sum-list: Add a => a -> List a -> a`, so `sum-list 0 xs` sums a list with an explicit zero seed and only an `Add` constraint.
 
-If you call a generic `category/foldable` combinator directly on an inline list literal, bind the literal to a typed name first (`xs: List Nat; xs = [3, 4, 5]`) so the literal's type is settled before resolution.
+An inline literal works too: in `elem name ["add", "sub"]` nothing else names a container, so the literal is a `List`.
 
 # Choose what happens next
 
