@@ -69,6 +69,7 @@ fn main() {
         Some("emit-object") => (Mode::EmitObject, &args[1..]),
         Some("build") => (Mode::Build, &args[1..]),
         Some("run") => (Mode::Run, &args[1..]),
+        Some("fmt") => exit(cinch::fmt::cli(&args[1..])),
         Some("base-artifact") => exit(cinch::base_artifact::cli(&args[1..])),
         Some("jit") => {
             #[cfg(all(feature = "jit", any(target_os = "macos", target_os = "linux")))]

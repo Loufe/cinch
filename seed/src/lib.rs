@@ -28,6 +28,7 @@ pub mod grind;
 pub mod core;
 pub mod source_carriers;
 pub mod driver;
+pub mod fmt;
 pub mod ifaceopt;
 pub mod instantiate;
 pub mod interface;
@@ -92,8 +93,6 @@ pub mod wide;
 pub mod total;
 pub mod syntax;
 
-use std::fmt;
-
 /// A compile-time diagnostic with an optional source position.
 #[derive(Clone, Debug)]
 pub struct Error {
@@ -111,8 +110,8 @@ impl Error {
     }
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.span {
             Some(span) => write!(f, "{}: {}", span, self.message),
             None => write!(f, "{}", self.message),
