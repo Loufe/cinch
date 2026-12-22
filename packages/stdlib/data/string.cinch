@@ -42,7 +42,7 @@ import prim/machine (
   count-ones-u64, count-ones-u32, u32-to-i64, wrapping-u32-to-u8, lt-u32, wrapping-i64-to-u8,
   wrapping-i64-to-u32, wrapping-i64-to-u64, u8-to-u64, u32-to-u64, wrapping-shr-u64,
   raw-div-u64, wrapping-mul-u64, wrapping-sub-u64, wrapping-u64-to-u32, wrapping-u64-to-u8,
-  lt-u64, ge-u64, wrapping-add-u64, eq-u32, target-big-endian, bit-and-u32, wrapping-shr-u32,
+  lt-u64, ge-u64, wrapping-add-u64, eq-u32, target-big-endian, bit-and-u32, bit-or-u32, wrapping-shr-u32,
   bit-xor-u64, trailing-zeros-u64, mask-i64)
 import prim/wide
 import prim/simd-ext (simd-u8x16-shuffle, simd-u8x16-xor, simd-u8x16-or)
@@ -51,7 +51,7 @@ import data/hash
 import algebra/semigroup
 import algebra/monoid
 
-export String, compare-bytes-from, copy-bytes-into, empty, pack, byte-index-from, byte-length, byte-length-i64, char-at, char-at-from, clone, compare, concat, concat-all, from-bytes, from-i64, from-u64, from-hex-u64, get-u8-at, join, length, length-from, load-le64-at, repeat, slice, to-bytes, utf8-first, utf8-last, unpack, utf8-at, utf8-scalar-at, utf8-char, utf8-cont, utf8-encode-into, utf8-encode-width, utf8-lead-payload, utf8-min, utf8-valid-from, utf8-width
+export String, compare-bytes-from, copy-bytes-into, empty, pack, byte-index-from, byte-length, byte-length-i64, char-at, char-at-from, clone, compare, concat, concat-all, from-bytes, from-bytes-range, from-i64, from-u64, from-hex-u64, get-u8-at, join, length, length-from, load-le64-at, repeat, slice, to-bytes, utf8-first, utf8-last, unpack, utf8-at, utf8-scalar-at, utf8-char, utf8-cont, utf8-encode-into, utf8-encode-width, utf8-lead-payload, utf8-min, utf8-valid-from, utf8-width
 export from-nat, from-int, from-symbol
 export substring-index, has-substring, scalar-index, has-prefix, has-suffix
 export load-u128-at, char-at-width, slice-bytes, find-byte-from, find-substring-from
@@ -451,6 +451,57 @@ from-bytes b =
   -- The conversion in copies (the wrap/copy discipline): after
   -- wrapping, no alias of the caller's buffer can mutate the string.
   if utf8-valid-from b 0 then Some (StrBuf (bytes-copy b)) else None
+
+is-ascii-tail: (n <= bytes/len b) => (b: Bytes) -> (i: Nat) -> (n: Nat) -> Bool
+is-ascii-tail b i n =
+  if i < n then
+    if get b i < 128 then is-ascii-tail b (i + 1) n else False
+  else True
+
+#[diverges]
+is-ascii-simd-loop: (lim + 16 <= bytes/len b) => (b: Bytes) -> (i: I64) -> (lim: Nat) -> Bool
+is-ascii-simd-loop b i lim =
+  if 0 <= i && nat/from-i64 i <= lim then
+    if eq-u32 (simd-u8x16-movemask (bytes/load-u128-at b i)) 0 then
+      is-ascii-simd-loop b (wrapping-add-i64 i 16) lim
+    else False
+  else eq-u32 (simd-u8x16-movemask (bytes/load-u128-at b (nat/to-i64 lim))) 0
+
+is-ascii-bytes: Bytes -> Bool
+is-ascii-bytes b =
+  let n = bytes/len b in
+  if n == 0 then True
+  else if 16 <= n then
+    let lim = n - 16 in
+    is-ascii-simd-loop b 0 lim
+  else if 8 <= n then
+    let
+      w0 = load-le64 b 0
+      w1 = load-le64 b (n - 8)
+    in eq-u64 (bit-and-u64 (bit-or-u64 w0 w1) 0x8080808080808080) 0
+  else if 4 <= n then
+    let
+      w0 = load-le32 b 0
+      w1 = load-le32 b (n - 4)
+    in eq-u32 (bit-and-u32 (bit-or-u32 w0 w1) 0x80808080) 0
+  else is-ascii-tail b 0 n
+
+-- | Validate and copy `b[start..end)` into a fresh immutable `String` in one allocation.
+-- Uses a SWAR/SIMD ASCII fast path when all bytes in the slice have bit 7 clear.
+from-bytes-range: Bytes -> Nat -> Nat -> Option String
+from-bytes-range b start end =
+  let n = bytes/len b in
+  if start <= end && end <= n then
+    let len = end - start in
+    if len == 0 then Some empty
+    else
+      let
+        out = bytes/new len
+        _ = copy-bytes-into out b 0 start len
+      in if is-ascii-bytes out then Some (StrBuf out)
+         else if utf8-valid-from out 0 then Some (StrBuf out)
+         else None
+  else None
 
 foreign import ccall "cinch.runtime.symName" sym-name-bytes: Symbol -> Bytes
 

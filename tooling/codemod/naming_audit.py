@@ -40,6 +40,21 @@ Deterministic choices documented in code:
   checked globally for one consistent destination per field spelling.
 * Explicit suffix/abbreviation operations from section 4 are emitted first
   and override generic derivation for the named declarations.
+
+The rules above propose names for a tree that still has the old ones, so
+--emit and --check only make sense there. renames.json is the reviewed result.
+Review kept more of a name than the rules do:
+
+* A name drops only words its module path already says, or a fixed
+  abbreviation of them (vk, gl, pg, h1, h2, h3, ws). VkCommandPool becomes
+  CommandPool, not Pool.
+* A family that shares a prefix drops it together or keeps it, and a type's
+  constructors do the same.
+* No name takes a built-in one (None, Ok, Result), and none loses a word that
+  carries meaning (non-zero-f64, anti-replay-rejects).
+
+--verify checks a renamed tree against the manifest: no module may export or
+declare an old name that the manifest gave a new one.
 """
 
 from __future__ import annotations
@@ -1729,17 +1744,45 @@ def print_report(result: AuditResult) -> None:
         print(f"  {line}")
 
 
+def verify_renamed(modules: List[Module], manifest: dict) -> List[str]:
+    """Old names a module still declares, though the manifest renamed them."""
+    renamed: Dict[str, Dict[str, str]] = {}
+    for op in manifest["operations"]:
+        if op["kind"] != "field":
+            renamed.setdefault(op["module"], {})[op["from"]] = op["to"]
+    by_name = {mod.module_name: mod for mod in modules}
+    failures: List[str] = []
+    for name, ops in sorted(renamed.items()):
+        mod = by_name.get(name)
+        if mod is None:
+            continue
+        fresh = set(ops.values())
+        declared = set(mod.values) | set(mod.types) | set(mod.constructors)
+        for old in sorted(declared & set(ops)):
+            if old not in fresh:
+                failures.append(f"{name} still declares `{old}`; it is `{ops[old]}` now")
+    return failures
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--emit", metavar="PATH", help="write renames.json manifest")
     ap.add_argument("--check", action="store_true", help="verify pinned audit invariants")
+    ap.add_argument("--verify", action="store_true", help="check a renamed tree against renames.json")
     args = ap.parse_args(argv)
 
-    if not args.emit and not args.check:
-        ap.error("one of --emit or --check is required")
+    if not args.emit and not args.check and not args.verify:
+        ap.error("one of --emit, --check or --verify is required")
 
     repo_root = Path(__file__).resolve().parents[2]
     modules = discover_modules(repo_root)
+    if args.verify:
+        manifest = json.loads((repo_root / "tooling/codemod/renames.json").read_text())
+        stale = verify_renamed(modules, manifest)
+        for line in stale:
+            print(line, file=sys.stderr)
+        print(f"{len(manifest['operations'])} renames checked, {len(stale)} old names left")
+        return 1 if stale else 0
     result = audit_modules(modules)
 
     if args.emit:
