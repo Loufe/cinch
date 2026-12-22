@@ -7,7 +7,7 @@ import cinch/soa/index (nat-to-u64-clamped)
 import cinch/nominal (GlobalSymbol)
 import cinch/ast
 import cinch/ast/codec (lower-cons-pattern, lower-list-pattern)
-import cinch/nominal (interface-global, kernel-type-name, source-global, global-algebra-arithmetic-nonzero, global-data-core-cons, global-data-core-nil, raw-interface-global, resolved-nominals)
+import cinch/nominal (interface-global, kernel-type-name, source-global, global-algebra-arithmetic-nonzero, global-data-core-cons, global-data-core-nil, raw-interface-global)
 import cinch/builtin (cell-effect-name, builtin-bindings)
 import cinch/report (Diagnostic)
 import cinch/load (LoadedInterface, loaded-identities, loaded-names)
@@ -911,28 +911,17 @@ full-export-constructors home name owner symbol declarations visible scopes =
   else case hash-map-lookup owner scopes of
     Some (Scoped _ surface body _ _) -> full-export-constructors-in (short-name name) symbol body (binding-index surface)
     None -> []
-nominal-row-matches: String -> Json -> Bool
-nominal-row-matches identity rows = case rows of
-  JArr row rest -> case context-field "identity" row of
-    JStr found -> found == identity || nominal-row-matches identity rest
-    other -> nominal-row-matches identity rest
-  other -> False
-constructor-of-type: String -> Json -> Bool
-constructor-of-type symbol metadata = case raw-interface-global symbol of
-  Some identity -> nominal-row-matches identity (resolved-nominals metadata)
-  None -> False
 #[diverges]
 full-export-constructors-in: String -> String -> list/List Decl -> HashMap String Binding -> list/List Binding
 full-export-constructors-in name symbol declarations visible = case declarations of
   [] -> []
   declaration : rest -> case declaration of
     DData sp owner params ctors -> if declared-name owner name then ctor-bindings ctors visible else full-export-constructors-in name symbol rest visible
-    DExternal sp owner category declared metadata | category == "constructor" ->
-      if constructor-of-type symbol metadata then
-        case hash-map-lookup (short-name owner) visible of
-          Some binding -> binding : full-export-constructors-in name symbol rest visible
-          None -> full-export-constructors-in name symbol rest visible
-      else full-export-constructors-in name symbol rest visible
+    -- An imported type's own row lists its constructors. A constructor
+    -- that only takes the type as a field belongs to another type.
+    DExternal sp owner category declared metadata | (category == "type" || category == "data") && owner == symbol ->
+      json-ctor-bindings (json-field "ctors" metadata) visible
+        <> json-ctor-bindings (json-field "constructors" metadata) visible
     DGeneratedGroup sp owner tag inner -> full-export-constructors-in name symbol (decls-of inner <> rest) visible
     other -> full-export-constructors-in name symbol rest visible
 ctor-bindings: list/List (String, TypeExpr) -> HashMap String Binding -> list/List Binding
