@@ -44842,6 +44842,11 @@ fn check_program_multi_full_prepared_core(
         c.collecting_declarations = true;
         for m in prelude.iter().chain(modules) {
             c.module_names.insert(m.name.text.clone());
+            let exports = m.decls.iter().filter_map(|d| match d {
+                ast::Decl::Export(e) => Some(e.items.iter().cloned()),
+                _ => None,
+            });
+            c.written_exports.insert(m.name.text.clone(), exports.flatten().collect());
             if let Some(parent) = &m.parent_module {
                 c.parent_module.insert(m.name.text.clone(), parent.clone());
                 let short = m
@@ -47124,7 +47129,8 @@ impl Checker {
 
     /// Whether `module`'s export list names `name`, directly or through a
     /// module it re-exports. Import views are built before surfaces settle,
-    /// so this reads the lists as written.
+    /// so this reads the lists as written, including those of modules that
+    /// come later in the same source.
     fn lists_export(&self, module: &str, name: &str) -> bool {
         let mut pending = vec![module];
         let mut seen = HashSet::new();
@@ -47132,7 +47138,8 @@ impl Checker {
             if !seen.insert(home) {
                 continue;
             }
-            for item in self.module_exports.get(home).into_iter().flatten() {
+            let lists = self.written_exports.get(home).or_else(|| self.module_exports.get(home));
+            for item in lists.into_iter().flatten() {
                 match item {
                     ast::ExportItem::Name(n) if n.text == name => return true,
                     ast::ExportItem::Member(path) | ast::ExportItem::Full(path)

@@ -8185,6 +8185,9 @@ struct Checker {
     module_views: HashMap<String, Vec<ImportView>>,
     /// Each module's `export` items; a module with none exports its
     /// declared names as before.
+    /// Export lists as written, known for every module before any is
+    /// collected, so that they do not depend on source order.
+    written_exports: HashMap<String, Vec<ast::ExportItem>>,
     module_exports: HashMap<String, Vec<ast::ExportItem>>,
     /// The `import data` / snapshot bindings' provenance, for the artifact manifest.
     data_imports: Vec<DataImport>,
@@ -9669,6 +9672,7 @@ impl Checker {
             visible: Vec::new(),
             scope_views: Vec::new(),
             module_views: HashMap::new(),
+            written_exports: HashMap::new(),
             module_exports: HashMap::new(),
             data_imports: Vec::new(),
             module_surface: HashMap::new(),
