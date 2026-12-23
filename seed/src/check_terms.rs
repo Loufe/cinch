@@ -25924,7 +25924,10 @@ impl Checker {
                     // A direct call leaves the prompt installed. Forwarding
                     // must instead dispatch outside it, even for a tail k.
                     Some(kl) if ecore_is_tail_resumptive(&body, kl)
-                        && matches!(perf_resolved.tail, RowTail::Closed)
+                        // Resuming k contributes its own open row. Only an
+                        // independent tail can hide another operation here.
+                        && (matches!(perf_resolved.tail, RowTail::Closed)
+                            || perf_resolved.tail == self.uni.resolve_row(&k_eff).tail)
                         && !perf_resolved.labels.iter().any(|op| op.head == label.head) => {
                         strip_tail_resumption(&body, kl)
                     }
