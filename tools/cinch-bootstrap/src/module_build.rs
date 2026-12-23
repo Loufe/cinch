@@ -1691,8 +1691,14 @@ fn compile_module(
             return Ok(Front::Refused(
                 fs::read_to_string(directory.join("unit.ll.diagnostics"))
                     .ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(log),
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if log.trim().is_empty() {
+                            format!("--emit-object exited with status {code} without diagnostics")
+                        } else {
+                            log
+                        }
+                    }),
             ));
         }
         if !config.keep {
