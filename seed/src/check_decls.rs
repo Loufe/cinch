@@ -65779,11 +65779,7 @@ mod draft_03_m1_2d_tests {
         assert!(err_b.contains("E-META-CAPABILITY"), "unexpected (b): {err_b}");
 
         // (c) Dep plugin rule FIRST + App rule SECOND using `decl/here` => `bridge_mod` attributes `decl/here` to app, NOT plugin!
-        let plugin_diag_first = "\
-meta rule warn-first = do
-  m <- meta/modules { path = path \"app\" }
-  warn-at m \"plugin-note\" \"note from plugin\"
-";
+        let plugin_diag_first = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_5");
         let app_here_second = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_3");
         let mut scx_c = StagingCx::default();
         scx_c.entry_modules = vec!["app".into()];
@@ -65803,11 +65799,7 @@ meta rule warn-first = do
         );
 
         // (d) Step4World rule in dep plugin checks `"world"` capability.
-        let plugin_world = "\
-meta rule world-lint = do
-  m <- world/meta/modules
-  warn-at m \"world-check\" \"world module seen\"
-";
+        let plugin_world = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_6");
         let app_world = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_per_rule_capability_attribution_world_and_bridge_mod_4");
         let mut scx_d_fail = StagingCx::default();
         scx_d_fail.entry_modules = vec!["app".into()];
@@ -65966,11 +65958,7 @@ meta rule world-lint = do
 
     #[test]
     fn m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected() {
-        let sneak_src = "\
-scoped meta rule sneak-diag = do
-  m <- meta/modules { path = path \"app/main\" }
-  warn-at m \"sneak-code\" \"injected without meta_plugins or deriving\"
-";
+        let sneak_src = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected_2");
         let app_src = crate::cinch_corpus::source("src_check_decls", "m1_3a_reg_r3_scoped_plugin_use_meta_without_deriving_rejected");
         let mut scx = StagingCx::default();
         scx.entry_modules = vec!["app/main".into()];
@@ -66141,54 +66129,7 @@ scoped meta rule sneak-diag = do
     fn meta_typed_rule_query_functions_keep_their_rows() {
         use crate::meta_tables::MetaValue as V;
         let report = meta_typed_rows_check(
-            "\
-import meta/compiler (Scope, package)
-
-data Shape
-  | Circle Int
-  | Square Int
-
-meta table Counts = { via-fn: Nat, inline: Nat, in-fn: Nat }
-meta table Flags = { has: Bool, lacks: Bool }
-meta table Names = { names: String }
-meta table Item = { name: String, n: Nat }
-fact Item { name = \"b\", n = 2 }
-fact Item { name = \"a\", n = 1 }
-
-meta ctors-of: Scope -> Symbol -> Query MetaCtors
-meta ctors-of sc owner = do
-  c <- package/meta/ctors { owner = owner }
-  pure c
-
-meta n-ctors: Symbol -> Nat
-meta n-ctors owner = count (package/meta/ctors { owner = owner })
-
-meta has-ctors: Symbol -> Bool
-meta has-ctors owner = any? (package/meta/ctors { owner = owner })
-
-meta lacks-ctors: Symbol -> Bool
-meta lacks-ctors owner = none? (package/meta/ctors { owner = owner })
-
-meta items: Query Item
-meta items = do
-  i <- Item
-  pure i
-
-meta rule counts = do
-  t <- meta/types { name = \"Shape\" }
-  insert Counts { via-fn = count (ctors-of package t.symbol), inline = count (package/meta/ctors { owner = t.symbol }), in-fn = n-ctors t.symbol }
-
-meta rule flags = do
-  t <- meta/types { name = \"Shape\" }
-  insert Flags { has = has-ctors t.symbol, lacks = lacks-ctors t.symbol }
-
-meta rule sorted = do
-  xs <- sort-by (.n) items
-  insert Names { names = string-join (map (\\r -> r.name) xs) \",\" }
-
-main: Int
-main = 0
-",
+            crate::cinch_corpus::source("src_check_decls", "meta_typed_rule_query_functions_keep_their_rows"),
         )
         .expect("query functions inline into the rules that call them");
         // (a) a query function's count equals the inline query's, and
