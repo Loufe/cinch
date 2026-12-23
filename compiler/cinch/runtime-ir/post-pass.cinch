@@ -744,10 +744,20 @@ drop-trailing-empty ls = case ls of
   [""] -> []
   x : rest -> x : (drop-trailing-empty rest)
 
-emit-one-demand: list/List CoreDefinition -> ProgramInfo -> InlinePlan -> Demand -> EmittedUnit
-emit-one-demand definitions info plan demand =
+-- All workers see the same immutable frontier. Keep its three shared
+-- inputs in one capture and compute the version boundary once, before
+-- handing a callback to the work-stealing pool.
+data EmissionFrontier
+  | EmissionFrontier: list/List CoreDefinition -> ProgramInfo -> InlinePlan -> Nat -> EmissionFrontier
+
+emit-batch: EmissionFrontier -> list/List Demand -> list/List EmittedUnit
+emit-batch snapshot batch = case batch of
+  [] -> []
+  item : rest -> emit-one-demand snapshot item : emit-batch snapshot rest
+
+emit-one-demand: EmissionFrontier -> Demand -> EmittedUnit
+emit-one-demand (EmissionFrontier definitions info plan base-version-count) demand =
   let key = demand-key demand in
-  let base-version-count = length-nat (info.versions) in
   let emitted-dict = case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && bool/not (is-published-monomorphic-dict info name classes); other -> False in
   let unit-writer = Writer 0 (GlobalOutput (sb-with-capacity 256) hash-map/empty [] (runtime-source-trace info)) (sb-with-capacity 512) [] (LayoutPlan [])
         (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map/empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map/empty in
@@ -918,14 +928,13 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
             else partition-frontier-cache cache dirty-names dirty-keys frontier (emitted-n + reused-n) [] [] in
       let fresh-units = case misses of
             [] -> []
-            [only] -> [emit-one-demand definitions info plan only]
             many ->
+              let snapshot = EmissionFrontier definitions info plan (length-nat (info.versions)) in
               let count = length-nat many in
-              if count < 16 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
+              if count < 16 || tuning.workers == 1 then map (emit-one-demand snapshot) many
               else
-                let width = tuning-chunk-size tuning count in
-                if width == 1 then parMap (emit-one-demand definitions info plan) many
-                else flatten-lists (parMap (\batch -> map (emit-one-demand definitions info plan) batch) (chunk-list width many)) in
+                let batches = chunk-list (tuning-chunk-size tuning count) many in
+                flatten-lists (parMap (emit-batch snapshot) batches) in
       case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->
           workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state

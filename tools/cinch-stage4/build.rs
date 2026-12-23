@@ -3,9 +3,8 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
-// Keep the normal lexer's length buckets as the single source of
-// reserved spellings. Reject changes to the grammar of a bucket instead
-// of silently generating a partial keyword table.
+// Both backends use the lexer's canonical token spellings. The scanner
+// itself compares packed integers and may change its dispatch strategy.
 fn emit_keywords(out: &std::path::Path) -> String {
     const SOURCE: &str = "../../packages/stdlib/text/lex.cinch";
     println!("cargo:rerun-if-changed={SOURCE}");
@@ -13,43 +12,27 @@ fn emit_keywords(out: &std::path::Path) -> String {
     let mut rust =
         String::from("#[inline(always)] fn is_keyword(s: &[u8]) -> bool { match s.len() {\n");
     let mut metal = String::from("inline bool is_keyword_bytes(device const uchar* src, uint start, uint len) { switch (len) {\n");
+    let mut buckets = std::collections::BTreeMap::<usize, Vec<&str>>::new();
     let mut seen = std::collections::BTreeSet::new();
-    let dispatch = source
-        .split_once("keyword-of-length n w =")
-        .unwrap()
-        .1
-        .split_once("else False")
-        .unwrap()
-        .0;
-    for line in dispatch.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        let clause = line
-            .trim_start_matches("else ")
-            .strip_prefix("if eq-i64 n ")
-            .unwrap();
-        let (length, bucket) = clause.split_once(" then ").unwrap();
-        let length = length.parse::<usize>().unwrap();
-        let marker = format!("\n{bucket} =");
-        let body = source
-            .split_once(&marker)
-            .unwrap()
-            .1
-            .split_once("\n\n")
-            .unwrap()
-            .0;
+    for line in source.lines().map(str::trim) {
+        let Some(binding) = line.strip_prefix("kw-") else { continue };
+        if binding.ends_with(": Token") { continue; }
+        let (name, literal) = binding.split_once(" = TWord \"")
+            .unwrap_or_else(|| panic!("unexpected keyword binding: {line}"));
+        let word = literal.strip_suffix('"').expect("unterminated keyword");
+        assert!(name.eq_ignore_ascii_case(word), "keyword token spelling: {name}");
+        assert!(word.bytes().all(|b| b.is_ascii_alphabetic()) && seen.insert(name));
+        buckets.entry(word.len()).or_default().push(word);
+    }
+    let scanner = source.split_once("keyword-token-at b i len =").expect("keyword scanner").1
+        .split_once("\n\n").expect("end of keyword scanner").0;
+    let used: std::collections::BTreeSet<_> = scanner.split_whitespace()
+        .filter_map(|s| s.strip_prefix("kw-")).collect();
+    assert_eq!(seen, used, "keyword table and lexer disagree");
+    for (length, words) in buckets {
         let mut patterns = Vec::new();
         let mut tests = Vec::new();
-        for term in body.split("||") {
-            let word = term
-                .trim()
-                .strip_prefix("is-spelled w \"")
-                .unwrap()
-                .strip_suffix('"')
-                .unwrap();
-            assert!(
-                word.bytes().all(|b| b.is_ascii_alphabetic())
-                    && word.len() == length
-                    && seen.insert(word)
-            );
+        for word in words {
             patterns.push(format!("b{word:?}"));
             let bytes: Vec<_> = word
                 .chars()

@@ -37,6 +37,7 @@ pub const CORE_INTRINSIC: u8 = 28;  // data_a = extra_start (args), data_b = arg
 
 pub const CORE_GUARDED_ALT: u8 = 29; // data_a = Boolean condition, data_b = rhs_node
 
+pub const CORE_BYTES: u8 = 31; // extra_start, count of checked U8 expressions
 pub const CORE_CTOR_TAG: u8 = 30; // data_a = scrutinee
 
 // ── Pattern alternative kinds (stored in `CoreSlab.aux` for `CORE_ALT`) ─────
@@ -105,6 +106,7 @@ pub const CORE_LAYOUT: [u8; 32] = {
     t[CORE_ALT as usize] = CLAY_B;
     t[CORE_TUPLE as usize] = CLAY_EXTRA;
     t[CORE_LIST as usize] = CLAY_EXTRA;
+    t[CORE_BYTES as usize] = CLAY_EXTRA;
     t[CORE_RECORD as usize] = CLAY_EXTRA;
     t[CORE_PROJ as usize] = CLAY_A;
     t[CORE_NEG as usize] = CLAY_A;
@@ -152,10 +154,23 @@ pub struct CoreSlab {
     pub total_resolved_refs: usize,
     pub total_unifications: usize,
     pub type_warnings: usize,
+    pub byte_literal_error: Option<(u32, u32, &'static str)>,
     pub ownership_violations: usize,
     pub header_ms: f64,
     pub check_ms: f64,
     pub merge_ms: f64,
+}
+
+impl CoreSlab {
+    pub fn validate_byte_literals(&self, slab: &crate::slab::SourceSlab, tokens: &crate::cpu_lex::CpuTokenSlab) -> Result<(), String> {
+        let Some((module, token, error)) = self.byte_literal_error else { return Ok(()); };
+        let file = &slab.files[module as usize];
+        let offset = tokens.off.get(token as usize).copied().unwrap_or(file.start_off);
+        let prefix = &slab.bytes.as_slice()[file.start_off as usize..offset as usize];
+        let line = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+        let column = prefix.iter().rev().take_while(|&&b| b != b'\n').count() + 1;
+        Err(format!("{}:{line}:{column}: {error}", file.path.display()))
+    }
 }
 
 pub struct LocalCoreChunk {
@@ -173,6 +188,7 @@ pub struct LocalCoreChunk {
     pub resolved_refs: usize,
     pub unifications: usize,
     pub type_warnings: usize,
+    pub byte_literal_error: Option<(u32, u32, &'static str)>,
     pub ownership_violations: usize,
 }
 
@@ -191,6 +207,7 @@ impl LocalCoreChunk {
             resolved_refs: 0,
             unifications: 0,
             type_warnings: 0,
+            byte_literal_error: None,
             ownership_violations: 0,
         }
     }
