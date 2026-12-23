@@ -17,6 +17,14 @@
 
 This repository contains the language, the Rust bootstrap compiler (`seed/`), the self-hosted Cinch compiler (`compiler/`), the runtime and standard library, first-party packages, tooling, and the source for [cinch.systems](https://cinch.systems).
 
+## When to try Cinch
+
+Cinch suits programs where you want to model valid states with data types, keep effects visible in function signatures, and compile to native code. If you like Elm's pattern matching, try writing the pure part of a program first. You can add [refinements](reference/06-refinements.md) for properties such as valid array indices and [ownership constraints](reference/10-ownership-and-memory.md) for resources that must be consumed exactly once.
+
+For an on-device music library, a useful first project is matching tracks from existing fingerprints. Represent a match as unique, ambiguous or missing, and test that ambiguous candidates stay separate. Keep file scanning and audio decoding at the [I/O boundary](reference/09-effects-and-capabilities.md). A type can enforce that a fingerprint has the expected length. Deciding whether two recordings are the same still needs real examples and a tested matching policy.
+
+Check the [support matrix](reference/16-support-and-roadmap.md) and build on your target device before committing to a port. If you already have reliable Rust or Zig decoders, keep them behind a [foreign interface](reference/15-ffi-layout-and-attributes.md). For an array-heavy fingerprinting kernel, benchmark the same workload in a specialized array language such as Futhark. Measure scan time, peak memory and latency on the target hardware.
+
 ## Highlights
 
 Cinch lets you put a rule in a type and have the compiler enforce it at every call site:
