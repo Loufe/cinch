@@ -114,6 +114,13 @@ pub fn provider_entry_for_roots(
             compiler_sources.insert(comp_main.to_string_lossy().into_owned(), bytes);
         }
     }
+    let compiler_sources = if !compiler_sources.is_empty()
+        && repo_root.join("packages/stdlib/package.toml").is_file()
+    {
+        crate::stdlib_closure::resolve_stdlib_closure(repo_root, &compiler_sources)?
+    } else {
+        compiler_sources
+    };
     Ok(artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources))
 }
 

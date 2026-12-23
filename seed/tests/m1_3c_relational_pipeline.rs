@@ -21,7 +21,7 @@ use cinch::discr_tree::{flatten_iterm, DiscrTreeBuilder};
 use cinch::driver::query::{CoreFactKind, Engine, Query, Value};
 use cinch::driver::{check_sources, check_sources_full_report, read_package_interfaces};
 use cinch::interface::SCHEMA_VERSION;
-use cinch::lsp::{parse_json, LspServer};
+use cinch::json_util::{parse_json, Json};
 use cinch::meta_driver::{verify_suggested_edit, MetaDiagnosticRecord, SuggestEdit};
 use cinch::meta_eval::TwoTierInterner;
 use cinch::meta_tables::{CanonicalRows, MetaScope, TableId, TableRegistry};
@@ -660,28 +660,47 @@ fn m1_3c_verified_suggest_edit_lsp_code_action_and_cinch_fix() {
     std::fs::write(dir.join("Main.cinch"), src_with_valid_fix).unwrap();
 
     // LSP `textDocument/codeAction` must return the verified `quickfix` WorkspaceEdit!
-    let mut srv = LspServer::new();
+    let mut srv = common::stage3_cli::Stage3LspClient::spawn();
     let uri = format!("file://{}/Main.cinch", dir.display());
-    srv.handle(&format!(
-        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"rootUri":"file://{}"}}}}"#,
-        dir.display()
-    ));
-    let open_resps = srv.handle(&format!(
-        r#"{{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{{"textDocument":{{"uri":"{uri}","version":1,"text":{}}}}}}}"#,
-        serde_json::to_string(src_with_valid_fix).unwrap()
-    ));
-    let ca_resps = srv.handle(&format!(
-        r#"{{"jsonrpc":"2.0","id":2,"method":"textDocument/codeAction","params":{{"textDocument":{{"uri":"{uri}"}},"range":{{"start":{{"line":20,"character":0}},"end":{{"line":25,"character":20}}}}}}}}"#
-    ));
-    let ca_str = ca_resps.join("\n");
+    let _ = srv.request_json(
+        "initialize",
+        Json::obj(vec![("rootUri", Json::Str(format!("file://{}", dir.display())))]),
+    );
+    srv.notify(
+        "textDocument/didOpen",
+        Json::obj(vec![(
+            "textDocument",
+            Json::obj(vec![
+                ("uri", Json::Str(uri.clone())),
+                ("version", Json::Num(1.0)),
+                ("text", Json::Str(src_with_valid_fix.to_string())),
+            ]),
+        )]),
+    );
+    let ca_resp = srv.request_json(
+        "textDocument/codeAction",
+        Json::obj(vec![
+            ("textDocument", Json::obj(vec![("uri", Json::Str(uri))])),
+            (
+                "range",
+                Json::obj(vec![
+                    ("start", Json::obj(vec![("line", Json::Num(20.0)), ("character", Json::Num(0.0))])),
+                    ("end", Json::obj(vec![("line", Json::Num(25.0)), ("character", Json::Num(20.0))])),
+                ]),
+            ),
+        ]),
+    );
+    let ca_str = ca_resp.to_text();
+    srv.shutdown();
     assert!(
         ca_str.contains("replace old-fn call") && ca_str.contains("\"new-fn\""),
-        "LSP textDocument/codeAction must emit verified SuggestEdit:\n{ca_str}\ndidOpen={open_resps:?}"
+        "LSP textDocument/codeAction must emit verified SuggestEdit:\n{ca_str}"
     );
-    let _ = parse_json(ca_resps.last().unwrap()).expect("valid LSP JSON response");
+    let _ = parse_json(&ca_str).expect("valid LSP JSON response");
 
     // `cinch fix --strict` applies the verified edit on disk and exits 0!
-    let fix_out = cinch_cmd(&dir)
+    let fix_out = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .current_dir(&dir)
         .args(["fix", "--strict", "Main.cinch"])
         .output()
         .expect("run cinch fix --strict");
@@ -700,7 +719,8 @@ fn m1_3c_verified_suggest_edit_lsp_code_action_and_cinch_fix() {
     // Invalid SuggestEdit: `cinch fix --strict` MUST refuse and keep disk clean!
     let broken_fix_src = src_with_valid_fix.replace("\"new-fn\"", "\"\\\"broken_str\\\"\"");
     std::fs::write(dir.join("Main.cinch"), &broken_fix_src).unwrap();
-    let strict_fail = cinch_cmd(&dir)
+    let strict_fail = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .current_dir(&dir)
         .args(["fix", "--strict", "Main.cinch"])
         .output()
         .expect("run cinch fix --strict on invalid fix");
@@ -1238,7 +1258,7 @@ fn m1_3c_bug4_ifds_field_sensitivity_summary_sarif_and_multifile_fix() {
     let mod_b_src = common::cinch_corpus::source("m1_3c_relational_pipeline", "m1_3c_bug4_ifds_field_sensitivity_summary_sarif_and_multifile_fix_3");
     std::fs::write(fix_dir.join("ModA.cinch"), mod_a_src).unwrap();
     std::fs::write(fix_dir.join("ModB.cinch"), mod_b_src).unwrap();
-    let ok_fix = cinch_cmd(&fix_dir).args(["fix", "--strict", "ModB.cinch"]).output().unwrap();
+    let ok_fix = std::process::Command::new(common::stage3_cli::stage3_compiler()).current_dir(&fix_dir).args(["fix", "--strict", "ModB.cinch"]).output().unwrap();
     assert!(
         ok_fix.status.success(),
         "multi-file cinch fix --strict failed:\nstderr: {}",
@@ -1254,7 +1274,7 @@ fn m1_3c_bug4_ifds_field_sensitivity_summary_sarif_and_multifile_fix() {
     std::fs::write(fix_dir.join("ModA.cinch"), mod_a_src).unwrap();
     let bad_b_src = mod_b_src.replace("\"new-b\"", "\"\\\"bad_str\\\"\"");
     std::fs::write(fix_dir.join("ModB.cinch"), &bad_b_src).unwrap();
-    let fail_fix = cinch_cmd(&fix_dir).args(["fix", "--strict", "ModB.cinch"]).output().unwrap();
+    let fail_fix = std::process::Command::new(common::stage3_cli::stage3_compiler()).current_dir(&fix_dir).args(["fix", "--strict", "ModB.cinch"]).output().unwrap();
     assert!(!fail_fix.status.success(), "strict fix with one bad edit must abort");
     assert_eq!(
         std::fs::read_to_string(fix_dir.join("ModA.cinch")).unwrap(),

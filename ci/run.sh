@@ -3,6 +3,15 @@
 # so Nix, Cargo and npm retain their own caches and can inspect Git metadata.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+if [[ " $* " == *" website-deploy "* ]]; then
+  [[ -z ${CI:-} && ${CINCH_DEPLOY_HOST:-} == root@?* ]] || {
+    echo "Manual deployment requires CINCH_DEPLOY_HOST=root@HOST outside CI" >&2
+    exit 1
+  }
+  if [[ -z ${CINCH_CATALOGUE_REGISTRY:-} ]]; then
+    export CINCH_CATALOGUE_OFFLINE=1
+  fi
+fi
 for step in "$@"; do
   echo "==> $step" >&2
   case "$step" in
@@ -40,6 +49,7 @@ for step in "$@"; do
       cp tooling/nightly-release.md dist/README.md ;;
     registry) (cd registry && npm test) ;;
     website-check) (
+      python3 infra/test_site.py
       cd website
       bash scripts/test-vercel-ignore.sh
       sh ../tooling/tests/test_install_sh.sh
@@ -53,6 +63,7 @@ for step in "$@"; do
       npm run verify:downloads
       npm run verify:hoogle
     ) ;;
+    website-deploy) bash infra/deploy-site.sh ;;
     hosting) nix eval --json .#hostingCheck ;;
     hosting-vm) nix build -L --no-link .#checks.x86_64-linux.community-vm ;;
     publication-tests) cargo test --offline --manifest-path tools/cinch-bootstrap/Cargo.toml --test nightly_tests ;;

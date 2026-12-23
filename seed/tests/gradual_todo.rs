@@ -7,7 +7,7 @@ mod common;
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::Mode;
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use common::source_frontend::{
     check_source_interfaces, check_sources, check_sources_profile, run_source,
 };

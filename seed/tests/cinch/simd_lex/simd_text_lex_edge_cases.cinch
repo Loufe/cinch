@@ -1,0 +1,180 @@
+-- expect: run 0
+import text/lex (lex-tokens, lex-source)
+import text/lex/token (
+  Lexed, LexedTokens, LexedFail, LToken, lt-token,
+  Token, TVar, TCon, TWord, TPunct, TOp, TInt, TStr, TChar, TAttr, TInnerAttr,
+  TColon, TQualSlash, TProjDot, TOpticDot, TLArrowOpt, TPrimFrag, TTickName, TTickType, TEOF,
+  LexErrorKind, TabInIndentation, UnexpectedChar, lex-error-kind
+)
+import data/string (string-to-bytes, string-compare)
+import data/list (List, Nil, Cons, length)
+
+tok-eq: Token -> Token -> Bool
+tok-eq a b = case (a, b) of
+  (TVar x, TVar y) -> string-compare x y == 0
+  (TCon x, TCon y) -> string-compare x y == 0
+  (TWord x, TWord y) -> string-compare x y == 0
+  (TPunct x, TPunct y) -> string-compare x y == 0
+  (TOp x, TOp y) -> string-compare x y == 0
+  (TInt x, TInt y) -> string-compare x y == 0
+  (TStr x, TStr y) -> x == y
+  (TChar x, TChar y) -> x == y
+  (TAttr x, TAttr y) -> string-compare x y == 0
+  (TInnerAttr x, TInnerAttr y) -> string-compare x y == 0
+  (TColon, TColon) -> True
+  (TQualSlash, TQualSlash) -> True
+  (TProjDot, TProjDot) -> True
+  (TOpticDot, TOpticDot) -> True
+  (TLArrowOpt, TLArrowOpt) -> True
+  (TPrimFrag x, TPrimFrag y) -> string-compare x y == 0
+  (TTickName x, TTickName y) -> string-compare x y == 0
+  (TTickType x, TTickType y) -> string-compare x y == 0
+  (TEOF, TEOF) -> True
+  _ -> False
+
+expect-tokens: Int -> List LToken -> List Token -> Int
+expect-tokens idx ts es = case (ts, es) of
+  (Nil, Nil) -> 0
+  (Cons lt rts, Cons e res) ->
+    if tok-eq (lt-token lt) e then expect-tokens (idx + 1) rts res else idx
+  _ -> idx
+
+src1: String
+src1 =
+  "very_long_identifier_name_over_16_bytes foo!(x) bang! Foo/let (let) letrec signature component \"\" \"0123456789abcde\" \"0123456789abcdef\" \"0123456789abcdefg\" \"esc\\\"é🚀\" 0 9 123456789012345678 1234567890123456789 -42 x-42 %0 %1 %aff %many %xor\n-- a very long comment over 16 bytes with utf8 é🚀\n{- nested {- comment over 16 bytes -} end -}\nprim f: Int\n  llvm { %r = add i64 %0, 1 }\nx"
+
+-- Exercise all 29 byte equivalence classes and modal `scan-loop` transitions
+-- (`unsafe prim`, back-to-back `prim`, heredocs, CRLF/CR, attributes, ticks, optics/projections).
+src2: String
+src2 =
+  "#![no_prelude]\r\n#[inline(always)]\rSigma [| |] $(x)\ta.b .c a..b a.0 :: <-? 'z' 'sym ''Ty\nunsafe prim p1: Int\n  llvm { ret i64 0 }\nunsafe prim p2: Int\n  llvm { ret i64 1 }\nafter_prim <<~EOF + 1\n  hi\nEOF\nafter_hd"
+
+is-tab-err: Lexed -> Bool
+is-tab-err r = case r of
+  LexedFail _ TabInIndentation -> True
+  _ -> False
+
+is-unexpected-err: Lexed -> Bool
+is-unexpected-err r = case r of
+  LexedFail _ UnexpectedChar -> True
+  _ -> False
+
+main: Int
+main =
+  let
+    b = string-to-bytes src1
+    res1 = case lex-tokens b of
+      LexedTokens ts ->
+        expect-tokens 1 ts
+          [ TVar "very_long_identifier_name_over_16_bytes"
+          , TVar "foo"
+          , TPunct "!"
+          , TPunct "("
+          , TVar "x"
+          , TPunct ")"
+          , TVar "bang!"
+          , TCon "Foo"
+          , TQualSlash
+          , TVar "let"
+          , TPunct "("
+          , TVar "let"
+          , TPunct ")"
+          , TWord "letrec"
+          , TWord "let"
+          , TWord "signature"
+          , TWord "component"
+          , TStr (string-to-bytes "")
+          , TStr (string-to-bytes "0123456789abcde")
+          , TStr (string-to-bytes "0123456789abcdef")
+          , TStr (string-to-bytes "0123456789abcdefg")
+          , TStr (string-to-bytes "esc\"é🚀")
+          , TInt "0"
+          , TInt "9"
+          , TInt "123456789012345678"
+          , TInt "1234567890123456789"
+          , TInt "-42"
+          , TVar "x"
+          , TOp "-"
+          , TInt "42"
+          , TPunct "%0"
+          , TPunct "%1"
+          , TPunct "%aff"
+          , TPunct "%many"
+          , TOp "%"
+          , TVar "xor"
+          , TWord "prim"
+          , TVar "f"
+          , TColon
+          , TCon "Int"
+          , TVar "llvm"
+          , TPunct "{"
+          , TPrimFrag " %r = add i64 %0, 1 "
+          , TPunct "}"
+          , TVar "x"
+          , TEOF
+          ]
+      _ -> 99
+    res2 = case lex-tokens (string-to-bytes src2) of
+      LexedTokens ts ->
+        expect-tokens 200 ts
+          [ TInnerAttr "no_prelude"
+          , TAttr "inline(always)"
+          , TWord "Sigma"
+          , TPunct "[|"
+          , TPunct "|]"
+          , TPunct "$"
+          , TPunct "("
+          , TVar "x"
+          , TPunct ")"
+          , TVar "a"
+          , TProjDot
+          , TVar "b"
+          , TOpticDot
+          , TVar "c"
+          , TVar "a"
+          , TPunct ".."
+          , TVar "b"
+          , TVar "a"
+          , TPunct "."
+          , TInt "0"
+          , TOp "::"
+          , TLArrowOpt
+          , TChar 122
+          , TTickName "sym"
+          , TTickType "Ty"
+          , TVar "unsafe"
+          , TWord "prim"
+          , TVar "p1"
+          , TColon
+          , TCon "Int"
+          , TVar "llvm"
+          , TPunct "{"
+          , TPrimFrag " ret i64 0 "
+          , TPunct "}"
+          , TVar "unsafe"
+          , TWord "prim"
+          , TVar "p2"
+          , TColon
+          , TCon "Int"
+          , TVar "llvm"
+          , TPunct "{"
+          , TPrimFrag " ret i64 1 "
+          , TPunct "}"
+          , TVar "after_prim"
+          , TStr (string-to-bytes "hi\n")
+          , TOp "+"
+          , TInt "1"
+          , TVar "after_hd"
+          , TEOF
+          ]
+      _ -> 199
+    ok2 = case lex-source b of
+      LexedTokens ts -> length ts > 35
+      _ -> False
+    ok-tab = is-tab-err (lex-tokens (string-to-bytes "  \tx"))
+    ok-bad = is-unexpected-err (lex-tokens (string-to-bytes "x ` y"))
+      && is-unexpected-err (lex-tokens (string-to-bytes "é"))
+  in if res1 /= 0 then res1
+     else if res2 /= 0 then res2
+     else if ok2 && ok-tab && ok-bad then 0
+     else 299

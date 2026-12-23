@@ -127,17 +127,11 @@ fn rust_byte_view_scalar_observations_o2_preserve_retained_owners() {
 /// The added observation has canonical owned documentation and preserves private storage boundaries.
 #[test]
 fn byte_view_scalar_observation_has_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        VIEW,
-        Some("Data.Bytes.View"),
-        "Data.Bytes.View",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(VIEW, Some("Data.Bytes.View"), "Data.Bytes.View")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     let declaration = declarations
         .iter()
         .find(|d| d.name == "byte-view-utf8-at")

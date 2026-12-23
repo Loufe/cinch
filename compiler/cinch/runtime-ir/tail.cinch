@@ -25,7 +25,7 @@ import cinch/ownership (term-uses-id, arm-has-reuse-alloc)
 import cinch/document
 import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
 import cinch/runtime-ir/plan (ChainDispatch, HeaderDispatch, ImmediateDispatch, NoArm, RuntimeContext, TagArm, WordArm, Writer, allocate-loop-arguments, argument-words, arguments, arity, arm-plan, base, call, case-dispatch, cat, class-bindings, constructor, continue-if, count-boxed-ctor-arms, data-declaration, definition-parameters, definition-rigids, definition-uses-ev, definition-value-dependencies, emit-lines, entry, ev-specialized-name, exposed-worker, flat-pattern-fields, fresh, given-bindings, given-roots, given-types, head, insn-parts, insn2, insn3, insn4, insn5, insn6, is-value-type, join, line, line-label, list-at-least-two, list-is-singleton, load-loop-arguments, local, loop-metadata, padding-words, program-arch, program-borrow-modes, program-has-view-proxies, proof-stage-arities, recursive-call, refuse, resolve-view-proxy, row-guarded, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, specialized-name, start-tail-worker, store-loop-arguments, symbol, tail-worker-name, take-parameter-root, value-llvm, value-llvms, value-parameters, wide-type, with-representations, word-aliases-unused, word-class, word-type, WorkerBinding, worker-binding, worker-definition, worker-linkage, worker-open, writer-program, ww-plan, term-can-yield, term-uses-ev)
-import cinch/runtime-ir/llvm (all-i64-llvms, best-discriminating-pos, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, description-escaped, drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed, group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value, nat-switch-entries, niche-word-literal, regular-constructor, request-data, runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields, storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes)
+import cinch/runtime-ir/llvm (arm-has-heap-reuse-alloc, all-i64-llvms, best-discriminating-pos, class-vector, constructor-context, constructor-tag-for, count-op, data-descriptor, description-escaped, drop-unused-reset-fields, dup-used-reset-fields, fields-are-dead, final-result, fvals-as-borrowed, group-strings-by-byte, group-strings-by-len, load-reset-fields, local-function-value, nat-switch-entries, niche-word-literal, regular-constructor, request-data, runtime-source-bindings, scoped-partial-name, shape-description, single-ctor-fields, storage-fields, string-bytes, typed-words, val-code, value-live-in-body, wide-code, word-codes)
 import cinch/runtime-ir/ownership (term-fields, borrowed-local-word, call-spine, collect-string-arms, collect-tag-groups, constructor-call-context, drop-locals, emit-niche-encode, emit-niche-pack, erased-constructor-call, is-bare-value-local, is-string-type, reset-partition-fields, stamp-reuse-header, store-reuse-words, tag-group-switch-entries, term-types, typed-arguments, typed-call, typed-call-kind, typed-values, wide-refusal, writer-type-is-non-nullary-unique, typed-self-tail-call)
 import cinch/runtime-ir/array (TrmcStep, allocate-trmc-slots, allocate-typed-loop-args, args-have-frame-borrowed, call-fastcc, capture-roots, capture-types, capture-values, captured-bindings, cpr-agg-type, cpr-emit-insert, cpr-plan, def-isa-mask, definition-has-non-word, definition-result-llvm, definition-sret-result, ev-bound-pairs, ev-opening-rigid-pairs, ev-root-pairs, ev-subst-clauses, function-hints, function-is-multiversion, llvm-hint, load-typed-loop-args, niche-owner-ctor, parameter-roots, parameter-value, pattern-types, runtime-source-captures, runtime-source-result, self-binding, self-loop-call-args, self-tail-present, store-typed-loop-args, tail-group-singleton, take-types, trmc-step-parts, trmc-worker-eligible, typed-call-fastcc, unboxed-owner, value-field-types, value-param-llvms, value-signature, value-sret-info, value-types, worker-open-isa, worker-uses-arena, ww-bind-params, ww-param-llvms)
 import cinch/runtime-ir/value-loop (advance-value-loop, return-indirect, start-value-loop)
@@ -43,7 +43,21 @@ worker-clauses: List CoreDefinition -> List Local -> List Local -> Nat -> List C
 worker-clauses definitions prefix roots offset clauses w =
   worker-clauses-arena definitions prefix roots offset None clauses w
 worker-clauses-arena: List CoreDefinition -> List Local -> List Local -> Nat -> Option String -> List CoreClause -> Writer -> Writer
-worker-clauses-arena definitions prefix roots offset arena-handle clauses w = case clauses of
+worker-clauses-arena definitions prefix roots offset arena-handle clauses w =
+  let eval-clause = \arm-ls w0 fail-lbl body ->
+        let ret-llvm = value-llvm (w0.context) (core-type body)
+            body-locals = (EvFunction ret-llvm (ev-root-pairs roots)) : arm-ls
+        in case (worker-result (expr-hooks ())) definitions body-locals roots w0 fail-lbl body of
+          (done, result) ->
+            let exited = (case arena-handle of
+                  Some h -> insn3 done "  call i64 @cinch_arena_exit_phase(i64 " h ")"
+                  None -> done)
+            in insn4 exited "  ret " (value-llvm (exited.context) (core-type body)) " " result
+  in case dtree-compile-clauses eval-clause prefix w offset clauses of
+    Some compiled -> compiled
+    None -> worker-clauses-arena-linear definitions prefix roots offset arena-handle clauses w
+worker-clauses-arena-linear: List CoreDefinition -> List Local -> List Local -> Nat -> Option String -> List CoreClause -> Writer -> Writer
+worker-clauses-arena-linear definitions prefix roots offset arena-handle clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nexteq" in
@@ -59,7 +73,7 @@ worker-clauses-arena definitions prefix roots offset arena-handle clauses w = ca
           let returned = insn4 exited "  ret " (value-llvm (exited.context) (core-type body)) " " result in
           case rest of
             [] | irref -> returned
-            other -> worker-clauses-arena definitions prefix roots offset arena-handle rest (line-label returned failed)
+            other -> worker-clauses-arena-linear definitions prefix roots offset arena-handle rest (line-label returned failed)
 -- The ev specializer rewrites the body to the caller's actual types, so an
 -- opening that becomes a caller rigid must map that rigid to the parameter's
 -- representation class; concrete actuals keep the original rigid because
@@ -633,7 +647,16 @@ cpr-case-chain definitions ctor fllvms agg-ty locals roots w ty value drop-scrut
         in cpr-case-chain definitions ctor fllvms agg-ty locals roots (line-label done failed) ty value drop-scrut rest
   other -> line (refuse w (Span 0 0 1 1) "malformed case alternative spine in CPR worker") "  unreachable"
 worker-clauses-sret: List CoreDefinition -> List Local -> List Local -> Nat -> Nat -> Nat -> List CoreClause -> Writer -> Writer
-worker-clauses-sret definitions prefix roots offset sz al clauses w = case clauses of
+worker-clauses-sret definitions prefix roots offset sz al clauses w =
+  let eval-sret = \arm-ls w0 fail-lbl body ->
+        let body-locals = (EvFunction "void" (ev-root-pairs roots)) : arm-ls
+        in case (worker-result (expr-hooks ())) definitions body-locals roots w0 fail-lbl body of
+          (done, result) -> return-indirect done sz al result
+  in case dtree-compile-clauses eval-sret prefix w offset clauses of
+    Some compiled -> compiled
+    None -> worker-clauses-sret-linear definitions prefix roots offset sz al clauses w
+worker-clauses-sret-linear: List CoreDefinition -> List Local -> List Local -> Nat -> Nat -> Nat -> List CoreClause -> Writer -> Writer
+worker-clauses-sret-linear definitions prefix roots offset sz al clauses w = case clauses of
   [] -> line w "  unreachable"
   (CoreClause sp patterns body) : rest ->
     let (one, failed) = fresh w "nexteq" in
@@ -645,7 +668,7 @@ worker-clauses-sret definitions prefix roots offset sz al clauses w = case claus
           let returned = return-indirect done sz al result
           in case rest of
             [] | irref -> returned
-            other -> worker-clauses-sret definitions prefix roots offset sz al rest (line-label returned failed)
+            other -> worker-clauses-sret-linear definitions prefix roots offset sz al rest (line-label returned failed)
 proof-worker-stages-named: List CoreDefinition -> List Nat -> String -> CoreDefinition -> List Local -> List Local -> Nat -> List UType -> List Nat -> Nat -> Writer -> Writer
 proof-worker-stages-named definitions classes base-name d prefix roots offset types arities rung w = case arities of
   [] -> refuse w (Span 0 0 1 1) "runtime function has no checked proof stage"
@@ -1122,7 +1145,7 @@ tail-sink-trmc-branch definitions locals flat roots context w ty value pointer o
     TrmcTail self-name self-classes arity loop mask root-slot hole-slot None ->
       if not (value-live-in-body locals value branch) && trmc-step-ok w self-name self-classes arity old-arity branch then
         emit-trmc-reset-reuse definitions locals roots self-name self-classes arity loop mask root-slot hole-slot w ty value pointer (writer-type-is-non-nullary-unique w ty) old-arity old-desc fvals missed branch
-      else if not (value-live-in-body locals value branch) && arm-has-reuse-alloc old-arity branch then
+      else if not (value-live-in-body locals value branch) && arm-has-heap-reuse-alloc w old-arity branch then
         (case (emit-reset-reuse (expr-hooks ())) definitions locals w ty value pointer (writer-type-is-non-nullary-unique w ty) old-desc fvals old-arity branch of
           (done, res) -> tail-finish-ret context (drop-locals roots done) res)
       else if trmc-can-sink-reset-reuse w self-name self-classes arity locals flat value old-arity branch then
@@ -1399,10 +1422,13 @@ tail-binding: List CoreDefinition -> List Local -> List Local -> TailContext -> 
 tail-binding definitions locals roots context w failed bound ty word body =
   let scoped = bound : locals in
   let owned = (Discard ty word) : roots in
-  let (one, cleanup) = fresh w "tailcleanup" in
-  let emitted = tail-result definitions scoped owned context one cleanup body
-      released = count-op False ty word (line-label emitted cleanup)
-  in insn2 released "  br label %" failed
+  if failed == "" then
+    tail-result definitions scoped owned context w "" body
+  else
+    let (one, cleanup) = fresh w "tailcleanup" in
+    let emitted = tail-result definitions scoped owned context one cleanup body
+        released = count-op False ty word (line-label emitted cleanup)
+    in insn2 released "  br label %" failed
 tail-emit-default: List CoreDefinition -> List Local -> List Local -> TailContext -> Writer -> UType -> String -> Bool -> String -> Option (CorePattern, CoreTerm) -> Writer
 tail-emit-default definitions locals roots context w ty value drop-scrut fallback def-opt =
   let entered = line-label w fallback in

@@ -70,6 +70,13 @@ pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: 
             compiler_sources.insert(comp_main.to_string_lossy().into_owned(), bytes);
         }
     }
+    let compiler_sources = if !compiler_sources.is_empty()
+        && ctx.root.join("packages/stdlib/package.toml").is_file()
+    {
+        crate::stdlib_closure::resolve_stdlib_closure(&ctx.root, &compiler_sources)?
+    } else {
+        compiler_sources
+    };
     let library = output.join("library"); fs::create_dir(&library).map_err(|e| e.to_string())?;
     let entry = library.join("CinchBaseObject.cinch");
     let entry_bytes = bootstrap_objects::artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources);

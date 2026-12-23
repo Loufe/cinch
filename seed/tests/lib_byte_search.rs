@@ -257,19 +257,13 @@ fn byte_search_kernels_compile_for_wasm_arm_and_big_endian_targets() {
 /// All new implementation declarations have canonical owned documentation.
 #[test]
 fn byte_search_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        SEARCH,
-        Some("Data.Bytes.Search"),
-        "Data.Bytes.Search",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(SEARCH, Some("Data.Bytes.Search"), "Data.Bytes.Search")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

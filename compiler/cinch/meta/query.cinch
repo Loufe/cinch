@@ -1,0 +1,318 @@
+-- | cinch/meta/query: read-only `cinch meta query` and `cinch meta inspect`.
+
+import algebra/semigroup ((<>))
+import cinch/ast (DFun, EApp, EBind, EBin, ECon, EDo, EDoLet, ELet, ELitChar, ELitInt, ELitStr, ELitSym, ENeg, EProject, ERecord, ERecordField, ERecordInit, ETuple, EVar, Expr, exprs-of)
+import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
+import cinch/meta/eval (MetaEvalState, build-fn-env, eval-meta-expr)
+import cinch/meta/schema (MetaColumn, MetaInspection, MetaSchema, format-meta-row-plain, format-meta-val, resolve-meta-schema)
+import cinch/meta/types (MetaSiteCtx, MetaVal, MVBool, MVInt, MVNat, MVRecord, MVString, MVSymbol, MVTuple, meta-val-eq, meta-val-render, normalize-table-name)
+import cinch/parallel (parse-nat-word)
+import cinch/parse (parse-generated-declarations)
+import cinch/parse/token (Fix)
+import data/bool (not)
+import data/hash-map (hash-map-lookup)
+import data/list (List, lookup, map, reverse)
+import data/nat (nat-to-int)
+import data/option (Option, None, Some)
+import data/string (string-from-bytes)
+import text/lex/token (Span)
+import text/scan (string-contains, string-join, string-split-on, string-starts-with, string-strip)
+import text/show (int-to-string, nat-to-string)
+
+export run-meta-query-eval, run-meta-inspect-render
+
+query-fixes: List (String, Fix)
+query-fixes =
+  [ ("*", Fix "infixl" 7)
+  , ("/", Fix "infixl" 7)
+  , ("+", Fix "infixl" 6)
+  , ("-", Fix "infixl" 6)
+  , ("<>", Fix "infixr" 5)
+  , ("==", Fix "infix" 4)
+  , ("/=", Fix "infix" 4)
+  , ("<", Fix "infix" 4)
+  , ("<=", Fix "infix" 4)
+  , (">", Fix "infix" 4)
+  , (">=", Fix "infix" 4)
+  , ("&&", Fix "infixr" 3)
+  , ("||", Fix "infixr" 2)
+  ]
+
+list-count: forall a. List a -> Nat
+list-count xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + list-count rest
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+jobj-of: List (String, Json) -> Json
+jobj-of xs = case xs of
+  [] -> JObjEnd
+  (k, v) : rest -> JObj k v (jobj-of rest)
+
+json-str: Json -> String
+json-str doc = case string-from-bytes (ordered-json-bytes doc) of
+  Some s -> s
+  None -> "[]"
+
+last-seg: String -> String
+last-seg raw = last-seg-go (string-split-on "/" (normalize-table-name raw)) ""
+
+last-seg-go: List String -> String -> String
+last-seg-go xs best = case xs of
+  [] -> best
+  x : rest -> last-seg-go rest x
+
+-- ---------------------------------------------------------------------------
+-- `insert` write rejection (queries are strictly read-only)
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+expr-has-insert: Expr -> Bool
+expr-has-insert e = case e of
+  EDo _ stmts -> any-expr-has-insert (exprs-of stmts)
+  EApp _ (EVar _ fn) _ -> last-seg fn == "insert"
+  EApp _ f a -> expr-has-insert f || expr-has-insert a
+  EBind _ _ rhs -> expr-has-insert rhs
+  EBin _ _ a b -> expr-has-insert a || expr-has-insert b
+  _ -> False
+
+#[diverges]
+any-expr-has-insert: List Expr -> Bool
+any-expr-has-insert xs = case xs of
+  [] -> False
+  x : rest -> expr-has-insert x || any-expr-has-insert rest
+
+-- ---------------------------------------------------------------------------
+-- Query evaluation
+-- ---------------------------------------------------------------------------
+
+eval-q-expr: MetaInspection -> List (String, MetaVal) -> Expr -> MetaVal
+eval-q-expr insp env e =
+  let fn-env = build-fn-env insp.mi-program
+      st = MetaEvalState fn-env insp.mi-store (MetaSiteCtx "Main" (Span 0 0 1 1))
+  in case eval-meta-expr 8000 st env e of
+    (v, _) -> v
+
+resolve-q-source: MetaInspection -> List (String, MetaVal) -> Expr -> List MetaVal
+resolve-q-source insp env rhs = case rhs of
+  ECon _ tname _ -> table-vals-for insp tname
+  EVar _ tname -> table-vals-for insp tname
+  ERecord _ tname fields ->
+    let rows = table-rows-for insp tname
+        flts = eval-q-filters insp env fields
+    in map MVRecord (filter-rows-eq flts rows [])
+  _ -> []
+
+table-rows-for: MetaInspection -> String -> List (List (String, MetaVal))
+table-rows-for insp tname = case resolve-meta-schema insp tname of
+  Some sch -> case hash-map-lookup sch.ms-canonical insp.mi-rows of
+    Some rs -> rs
+    None -> []
+  None -> []
+
+table-vals-for: MetaInspection -> String -> List MetaVal
+table-vals-for insp tname = map MVRecord (table-rows-for insp tname)
+
+eval-q-filters: MetaInspection -> List (String, MetaVal) -> Expr -> List (String, MetaVal)
+eval-q-filters insp env fields = case fields of
+  ERecordField _ k rhs rest ->
+    (k, eval-q-expr insp env rhs) : eval-q-filters insp env rest
+  ERecordInit _ [k] (Some rhs) rest ->
+    (k, eval-q-expr insp env rhs) : eval-q-filters insp env rest
+  _ -> []
+
+filter-rows-eq: List (String, MetaVal) -> List (List (String, MetaVal)) -> List (List (String, MetaVal)) -> List (List (String, MetaVal))
+filter-rows-eq flts rows acc = case rows of
+  [] -> reverse acc
+  r : rest ->
+    if row-eq-all flts r then filter-rows-eq flts rest (r : acc)
+    else filter-rows-eq flts rest acc
+
+row-eq-all: List (String, MetaVal) -> List (String, MetaVal) -> Bool
+row-eq-all flts row = case flts of
+  [] -> True
+  (k, want) : rest -> case lookup k row of
+    Some actual -> meta-val-eq actual want && row-eq-all rest row
+    None -> False
+
+eval-q-bind: MetaInspection -> List (List (String, MetaVal)) -> String -> Expr -> List (List (String, MetaVal))
+eval-q-bind insp envs binder rhs = case envs of
+  [] -> []
+  env : rest ->
+    let vals = resolve-q-source insp env rhs
+        bound = map (\v -> (binder, v) : env) vals
+    in bound <> eval-q-bind insp rest binder rhs
+
+filter-q-guard: MetaInspection -> List (List (String, MetaVal)) -> Expr -> List (List (String, MetaVal))
+filter-q-guard insp envs cond = case envs of
+  [] -> []
+  env : rest -> case eval-q-expr insp env cond of
+    MVBool True -> env : filter-q-guard insp rest cond
+    _ -> filter-q-guard insp rest cond
+
+col-name-of-expr: Expr -> Nat -> String
+col-name-of-expr e idx = case e of
+  EProject _ _ fld -> fld
+  EVar _ v -> v
+  _ -> "col" <> nat-to-string idx
+
+cols-of-yield: Expr -> List String
+cols-of-yield e = case e of
+  ETuple _ args -> cols-of-exprs (exprs-of args) 1
+  ERecord _ _ fs -> cols-of-rec fs
+  _ -> [col-name-of-expr e 1]
+
+cols-of-exprs: List Expr -> Nat -> List String
+cols-of-exprs xs idx = case xs of
+  [] -> []
+  x : rest -> col-name-of-expr x idx : cols-of-exprs rest (idx + 1)
+
+cols-of-rec: Expr -> List String
+cols-of-rec fs = case fs of
+  ERecordField _ k _ rest -> k : cols-of-rec rest
+  ERecordInit _ [k] _ rest -> k : cols-of-rec rest
+  _ -> []
+
+vals-of-yield: MetaInspection -> List (String, MetaVal) -> Expr -> List MetaVal
+vals-of-yield insp env e = case e of
+  ETuple _ args -> map (eval-q-expr insp env) (exprs-of args)
+  ERecord _ _ fs -> vals-of-rec insp env fs
+  _ -> [eval-q-expr insp env e]
+
+vals-of-rec: MetaInspection -> List (String, MetaVal) -> Expr -> List MetaVal
+vals-of-rec insp env fs = case fs of
+  ERecordField _ _ rhs rest -> eval-q-expr insp env rhs : vals-of-rec insp env rest
+  ERecordInit _ [_] (Some rhs) rest -> eval-q-expr insp env rhs : vals-of-rec insp env rest
+  _ -> []
+
+eval-q-stmts: MetaInspection -> List (List (String, MetaVal)) -> List Expr -> Result String (List String, List (List MetaVal))
+eval-q-stmts insp envs stmts = case stmts of
+  [] -> Ok ([], [])
+  [last] -> case last of
+    EApp _ (EVar _ fn) inner | last-seg fn == "yield" || last-seg fn == "pure" ->
+      let cols = cols-of-yield inner
+          rows = map (\env -> vals-of-yield insp env inner) envs
+      in Ok (cols, rows)
+    _ ->
+      let cols = cols-of-yield last
+          rows = map (\env -> vals-of-yield insp env last) envs
+      in Ok (cols, rows)
+  stmt : rest -> case stmt of
+    EBind _ binder rhs ->
+      eval-q-stmts insp (eval-q-bind insp envs binder rhs) rest
+    EApp _ (EVar _ gname) cond | last-seg gname == "guard" ->
+      eval-q-stmts insp (filter-q-guard insp envs cond) rest
+    EApp _ (EVar _ iname) _ | last-seg iname == "insert" ->
+      Err "query is read-only; `insert` is not allowed"
+    _ -> eval-q-stmts insp envs rest
+
+-- ---------------------------------------------------------------------------
+-- Formatters
+-- ---------------------------------------------------------------------------
+
+csv-escape: String -> String
+csv-escape s =
+  if string-contains "," s || string-contains "\"" s || string-contains "\n" s then
+    "\"" <> string-join "\"\"" (string-split-on "\"" s) <> "\""
+  else s
+
+val-to-json: MetaVal -> Json
+val-to-json v = case v of
+  MVBool b -> JBool b
+  MVNat n -> JNum (nat-to-int n)
+  MVInt n -> JNum n
+  MVString s -> JStr s
+  MVSymbol s -> JStr s
+  _ -> JStr (meta-val-render v)
+
+zip-cols-vals: List String -> List MetaVal -> List (String, Json)
+zip-cols-vals cs vs = case (cs, vs) of
+  (c : cr, v : vr) -> (c, val-to-json v) : zip-cols-vals cr vr
+  _ -> []
+
+render-q-table: List String -> List (List MetaVal) -> String
+render-q-table cols rows =
+  let header = string-join " | " cols
+      body = map (\r -> string-join " | " (map format-meta-val r)) rows
+  in string-join "\n" (header : body)
+
+render-q-csv: List String -> List (List MetaVal) -> String
+render-q-csv cols rows =
+  let header = string-join "," (map csv-escape cols)
+      body = map (\r -> string-join "," (map (\v -> csv-escape (meta-val-render v)) r)) rows
+  in string-join "\n" (header : body)
+
+render-q-json: List String -> List (List MetaVal) -> String
+render-q-json cols rows =
+  json-str (jarr-of (map (\r -> jobj-of (zip-cols-vals cols r)) rows))
+
+-- ---------------------------------------------------------------------------
+-- Public entry points
+-- ---------------------------------------------------------------------------
+
+run-meta-query-eval: MetaInspection -> String -> String -> Result String String
+run-meta-query-eval insp fmt query-src =
+  case parse-generated-declarations "Main" ("__q = " <> query-src) query-fixes of
+    Err msg -> Err ("cinch meta query: " <> msg)
+    Ok [DFun _ _ [([], body)]] ->
+      if expr-has-insert body then
+        Err "cinch meta query: queries are read-only; `insert` is not permitted"
+      else case body of
+        EDo _ stmts -> case eval-q-stmts insp [[]] (exprs-of stmts) of
+          Err msg -> Err ("cinch meta query: " <> msg)
+          Ok (cols, rows) -> Ok (case fmt of
+            "json" -> render-q-json cols rows
+            "csv" -> render-q-csv cols rows
+            _ -> render-q-table cols rows)
+        _ ->
+          let cols = cols-of-yield body
+              row = vals-of-yield insp [] body
+          in Ok (case fmt of
+            "json" -> render-q-json cols [row]
+            "csv" -> render-q-csv cols [row]
+            _ -> render-q-table cols [row])
+    Ok _ -> Err "cinch meta query: expected a single expression"
+
+run-meta-inspect-render: MetaInspection -> String -> Option String -> Result String String
+run-meta-inspect-render insp table-name flt-opt =
+  case resolve-meta-schema insp table-name of
+    None -> Err ("unknown meta table or lattice `" <> table-name <> "`")
+    Some sch ->
+      let rows0 = case hash-map-lookup sch.ms-canonical insp.mi-rows of
+            Some rs -> rs
+            None -> []
+      in case validate-and-filter sch flt-opt rows0 of
+        Err msg -> Err msg
+        Ok rows ->
+          let header = sch.ms-canonical <> " (" <> nat-to-string (list-count rows) <> " rows)"
+              body = map (\r -> "  " <> format-meta-row-plain r) rows
+          in Ok (string-join "\n" (header : body))
+
+has-col: String -> List MetaColumn -> Bool
+has-col want cols = case cols of
+  [] -> False
+  c : rest -> c.mc-name == want || has-col want rest
+
+validate-and-filter: MetaSchema -> Option String -> List (List (String, MetaVal)) -> Result String (List (List (String, MetaVal)))
+validate-and-filter sch flt-opt rows = case flt-opt of
+  None -> Ok rows
+  Some flt -> case string-split-on "=" flt of
+    [k-raw, v-raw] ->
+      let k = string-strip k-raw
+          v = string-strip v-raw
+      in if not (has-col k sch.ms-columns) then
+        Err ("table `" <> sch.ms-canonical <> "` has no column `" <> k <> "`")
+      else Ok (filter-inspect-rows k v rows [])
+    _ -> Err ("invalid --filter `" <> flt <> "`: expected col=val")
+
+filter-inspect-rows: String -> String -> List (List (String, MetaVal)) -> List (List (String, MetaVal)) -> List (List (String, MetaVal))
+filter-inspect-rows k want rows acc = case rows of
+  [] -> reverse acc
+  r : rest -> case lookup k r of
+    Some mv | meta-val-render mv == want || format-meta-val mv == want ->
+      filter-inspect-rows k want rest (r : acc)
+    _ -> filter-inspect-rows k want rest acc

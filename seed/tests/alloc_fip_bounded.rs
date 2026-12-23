@@ -226,3 +226,27 @@ fn no_alloc_accepts_checked_static_constructors_and_rejects_heap_construction() 
     expect_ok("static-nullary-constructors", common::cinch_corpus::source("alloc_fip_bounded", "no_alloc_accepts_checked_static_constructors_and_rejects_heap_construction"), 0);
     expect_err("heap-constructor-still-allocates", common::cinch_corpus::source("alloc_fip_bounded", "no_alloc_accepts_checked_static_constructors_and_rejects_heap_construction_2"), &["no-allocation", "Payload"]);
 }
+
+#[test]
+fn issue_328_in_place_call_site_uniqueness_and_bounded_alloc() {
+    expect_err(
+        "issue-328-shared-arg-in-place-grow",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_shared_arg_in_place_grow"),
+        &["aliased"],
+    );
+    expect_err(
+        "issue-328-bounded-shared-local-in-place",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_bounded_shared_local_in_place"),
+        &["shared"],
+    );
+    expect_err(
+        "issue-328-bounded-unrestricted-param-in-place",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_bounded_unrestricted_param_in_place"),
+        &["shared"],
+    );
+    expect_ok(
+        "issue-328-bounded-unique-fresh-in-place",
+        common::cinch_corpus::source("alloc_fip_bounded", "issue_328_bounded_unique_fresh_in_place"),
+        0,
+    );
+}

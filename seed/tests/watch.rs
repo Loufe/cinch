@@ -13,7 +13,7 @@ use std::time::Duration;
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn cinch_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_cinch"))
+    common::stage3_cli::stage3_compiler()
 }
 
 fn temp_project(label: &str) -> PathBuf {
@@ -152,7 +152,7 @@ fn effect_watch_stdlib_runs_natively_in_cinch_program() {
     let source = common::cinch_corpus::fill(&common::cinch_corpus::source("watch", "effect_watch_stdlib_runs_natively_in_cinch_program"), &[("_n_watched_escaped", &(watched_escaped).to_string())]);
     fs::write(&prog_path, source).unwrap();
 
-    let out = Command::new(cinch_bin())
+    let out = Command::new(env!("CARGO_BIN_EXE_cinch"))
         .args(["run", prog_path.to_str().unwrap()])
         .output()
         .expect("run Effect.Watch Cinch program");

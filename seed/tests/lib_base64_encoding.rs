@@ -283,7 +283,7 @@ fn base64_encoding_declarations_have_canonical_documentation() {
             include_str!("../../packages/stdlib/effect/base64.cinch"),
         ),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(
             parsed.diagnostics.is_empty(),
@@ -292,7 +292,7 @@ fn base64_encoding_declarations_have_canonical_documentation() {
         );
         assert!(parsed.orphans.is_empty(), "{name}: {:?}", parsed.orphans);
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc

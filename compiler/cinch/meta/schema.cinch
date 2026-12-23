@@ -1,0 +1,897 @@
+-- | cinch/meta/schema: schema extraction, source attribute parsing, stratified
+-- indexed fixpoint evaluation with row provenance, and `schema`/`stats` output.
+
+import algebra/semigroup ((<>))
+import cinch/ast (DGeneratedGroup, DMeta, Decl, EApp, EBind, ECon, EDo, EDoLet, ELet, EProject, ERecord, ERecordField, ERecordInit, EVar, Expr, FactCell, FactRow, MetaAttr, MetaFact, MetaLattice, MetaRule, MetaTable, Module, Program, TypeParam, decls-of, exprs-of, module-decls)
+import cinch/document (Json, JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, ordered-json-bytes)
+import cinch/meta/eval (MetaEvalState, MetaFnEnv, build-fn-env, eval-meta-expr)
+import cinch/meta/tables (populate-reflection-tables)
+import cinch/meta/types (MetaSiteCtx, MetaTableStore, MetaVal, MVBool, MVChar, MVInt, MVModulePath, MVNat, MVRecord, MVString, MVSymbol, empty-table-store, meta-val-cmp, meta-val-eq, meta-val-render, normalize-table-name, render-type-expr, table-insert-row, table-replace-rows, table-rows)
+import cinch/soa/index (u64-to-nat-clamped)
+import cinch/parallel (parse-nat-word)
+import data/bool (not)
+import data/hash-map (HashMap, hash-map-empty, hash-map-insert, hash-map-lookup, hash-map-to-list)
+import data/list (List, elem, find, foldl, lookup, map, reverse)
+import data/nat (nat-to-int)
+import data/option (Option, None, Some)
+import data/ordering (Ordering, LT, EQ, GT)
+import data/string (string-compare, string-from-bytes)
+import prim/machine (le-i64)
+import text/lex (span-line)
+import text/lex/token (Span)
+import text/scan (string-contains, string-drop, string-join, string-lines, string-split-on, string-starts-with, string-strip)
+import text/show (int-to-string, nat-to-string)
+
+export MetaColumn (..), MetaCheck (..), MetaSchema (..), MetaRuleInfo (..)
+export MetaStratum (..), Derivation (..), MetaInspection (..)
+export run-meta-engine, resolve-meta-schema, sorted-meta-schemas
+export canonical-table-name, format-meta-val, format-meta-row-plain
+export render-schema-text, render-schema-json, render-stats-text, render-rule-plan
+export row-key-string, find-matching-row
+
+-- ---------------------------------------------------------------------------
+-- Data contracts
+-- ---------------------------------------------------------------------------
+
+data MetaColumn = {
+  mc-name: String,
+  mc-type: String,
+  mc-index: Nat,
+  mc-indexed: Bool,
+}
+
+data MetaCheck = {
+  mchk-expr: String,
+  mchk-message: String,
+}
+
+data MetaSchema = {
+  ms-short: String,
+  ms-canonical: String,
+  ms-module: String,
+  ms-kind: String,        -- "Table" | "Lattice"
+  ms-columns: List MetaColumn,
+  ms-key-cols: List String,
+  ms-lattice-join: Option String,
+  ms-checks: List MetaCheck,
+  ms-badge: Option String,
+  ms-decl-line: Nat,
+}
+
+data RulePremise = {
+  rp-binder: String,
+  rp-table: String,       -- short or normalized name as written
+  rp-canonical: String,   -- canonical `user/Mod/Table`
+  rp-filters: List (String, String), -- col -> binder.field or literal
+}
+
+data MetaRuleInfo = {
+  mr-name: String,
+  mr-module: String,
+  mr-full: String,        -- `Mod/rule`
+  mr-dot: String,         -- `Mod.rule`
+  mr-limit: Nat,
+  mr-head: String,        -- canonical target table
+  mr-premises: List RulePremise,
+  mr-body: Expr,
+  mr-line: Nat,
+  mr-iters: Nat,
+  mr-derived: Nat,
+}
+
+data MetaStratum = {
+  st-index: Nat,
+  st-tables: List String,
+  st-rules: List String,
+  st-recursive: Bool,
+  st-iters: Nat,
+}
+
+data Derivation
+  | FactOrigin: Derivation
+  | RuleOrigin: String -> Nat -> Nat -> List (String, String, List (String, MetaVal)) -> Derivation
+  -- rule-name, stratum-idx, iter-num, premise rows [(canonical-table, row-key, row)]
+
+data MetaInspection = {
+  mi-program: Program,
+  mi-schemas: List MetaSchema,
+  mi-schema-map: HashMap String MetaSchema,
+  mi-store: MetaTableStore,
+  mi-rows: HashMap String (List (List (String, MetaVal))),
+  mi-traces: HashMap String Derivation,
+  mi-rules: List MetaRuleInfo,
+  mi-strata: List MetaStratum,
+}
+
+-- ---------------------------------------------------------------------------
+-- Small helpers
+-- ---------------------------------------------------------------------------
+
+list-count: forall a. List a -> Nat
+list-count xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + list-count rest
+
+u64-to-nat-s: U64 -> Nat
+u64-to-nat-s u = u64-to-nat-clamped u
+
+canonical-table-name: String -> String -> String
+canonical-table-name mname raw =
+  let norm = normalize-table-name raw in
+  if string-contains "/" norm then norm
+  else "user/" <> mname <> "/" <> norm
+
+short-name-of: String -> String
+short-name-of raw =
+  let parts = string-split-on "/" (normalize-table-name raw)
+  in last-str parts ""
+
+last-str: List String -> String -> String
+last-str xs best = case xs of
+  [] -> best
+  x : rest -> last-str rest x
+
+format-meta-val: MetaVal -> String
+format-meta-val v = case v of
+  MVString s -> "\"" <> s <> "\""
+  MVSymbol s -> "'" <> s
+  MVNat n -> nat-to-string n
+  MVInt n -> int-to-string n
+  MVBool b -> if b then "True" else "False"
+  _ -> meta-val-render v
+
+format-meta-row-plain: List (String, MetaVal) -> String
+format-meta-row-plain row =
+  string-join ", " (map (\(_, v) -> format-meta-val v) row)
+
+row-key-string: String -> List (String, MetaVal) -> String
+row-key-string canon row = canon <> "::" <> string-join "|" (map (\(k, v) -> k <> "=" <> format-meta-val v) row)
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+jobj-of: List (String, Json) -> Json
+jobj-of xs = case xs of
+  [] -> JObjEnd
+  (k, v) : rest -> JObj k v (jobj-of rest)
+
+json-str: Json -> String
+json-str doc = case string-from-bytes (ordered-json-bytes doc) of
+  Some s -> s
+  None -> "{}"
+
+-- ---------------------------------------------------------------------------
+-- Source attribute scanning (for `#[key]`, `#[check]`, `#[meta-limit]`, `#[lsp-badge]`)
+-- ---------------------------------------------------------------------------
+
+data RawDeclAttrs = {
+  ra-keys: List String,
+  ra-checks: List MetaCheck,
+  ra-limit: Nat,
+  ra-badge: Option String,
+}
+
+empty-raw-attrs: RawDeclAttrs
+empty-raw-attrs = RawDeclAttrs [] [] 64 None
+
+parse-key-attr: String -> List String
+parse-key-attr ln = case string-split-on "#[key(" ln of
+  _ : after : _ -> case string-split-on ")" after of
+    inner : _ -> map string-strip (string-split-on "," inner)
+    _ -> []
+  _ -> []
+
+parse-check-attr: String -> Option MetaCheck
+parse-check-attr ln = case string-split-on "#[check(" ln of
+  _ : after : _ -> case string-split-on ", \"" after of
+    expr-s : msg-tail : _ ->
+      let msg = case string-split-on "\"" msg-tail of m : _ -> m; _ -> ""
+      in Some (MetaCheck (string-strip expr-s) msg)
+    _ -> None
+  _ -> None
+
+parse-limit-attr: String -> Option Nat
+parse-limit-attr ln =
+  if string-contains "meta-limit" ln && string-contains "iterations" ln then
+    case string-split-on "iterations" ln of
+      _ : after : _ -> case string-split-on "=" after of
+        _ : rhs : _ ->
+          let tok = case string-split-on ")" (string-strip rhs) of a : _ -> string-strip a; _ -> ""
+          in parse-nat-word tok
+        _ -> None
+      _ -> None
+  else None
+
+parse-badge-attr: String -> Option String
+parse-badge-attr ln =
+  if string-contains "lsp-badge" ln then
+    case string-split-on "lsp-badge(" ln of
+      _ : after : _ -> case string-split-on ")" after of
+        inner : _ -> Some (string-strip inner)
+        _ -> Some "badge"
+      _ -> Some "badge"
+  else None
+
+scan-preceding-attrs: List String -> Nat -> RawDeclAttrs
+scan-preceding-attrs all-lines decl-line =
+  let above = take-lines-before all-lines decl-line 1 []
+  in collect-attrs-up above empty-raw-attrs
+
+take-lines-before: List String -> Nat -> Nat -> List String -> List String
+take-lines-before lines target cur acc = case lines of
+  [] -> acc
+  ln : rest ->
+    if cur >= target then acc
+    else take-lines-before rest target (cur + 1) (ln : acc)
+
+collect-attrs-up: List String -> RawDeclAttrs -> RawDeclAttrs
+collect-attrs-up rev-lines acc = case rev-lines of
+  [] -> acc
+  ln : rest ->
+    let t = string-strip ln in
+    if string-starts-with "#[" t then
+      let k1 = case parse-key-attr t of [] -> acc.ra-keys; ks -> ks <> acc.ra-keys
+          c1 = case parse-check-attr t of Some c -> c : acc.ra-checks; None -> acc.ra-checks
+          l1 = case parse-limit-attr t of Some n -> n; None -> acc.ra-limit
+          b1 = case parse-badge-attr t of Some b -> Some b; None -> acc.ra-badge
+      in collect-attrs-up rest (RawDeclAttrs k1 c1 l1 b1)
+    else if t == "" || string-starts-with "--" t then
+      collect-attrs-up rest acc
+    else acc
+
+-- ---------------------------------------------------------------------------
+-- Schema and rule collection
+-- ---------------------------------------------------------------------------
+
+build-columns: List (String, String) -> List String -> Nat -> List MetaColumn
+build-columns pairs keys idx = case pairs of
+  [] -> []
+  (cname, ctype) : rest ->
+    let is-k = elem cname keys
+    in MetaColumn cname ctype idx is-k : build-columns rest keys (idx + 1)
+
+merge-raw-attr: String -> RawDeclAttrs -> RawDeclAttrs
+merge-raw-attr raw acc =
+  let t = if string-starts-with "#[" raw then raw else "#[" <> raw <> "]"
+      k1 = case parse-key-attr t of [] -> acc.ra-keys; ks -> ks <> acc.ra-keys
+      c1 = case parse-check-attr t of Some c -> c : acc.ra-checks; None -> acc.ra-checks
+      l1 = case parse-limit-attr t of Some n -> n; None -> acc.ra-limit
+      b1 = case parse-badge-attr t of Some b -> Some b; None -> acc.ra-badge
+  in RawDeclAttrs k1 c1 l1 b1
+
+#[diverges]
+collect-schemas-in-mod: String -> List String -> RawDeclAttrs -> List Decl -> List MetaSchema -> List MetaSchema
+collect-schemas-in-mod mname src-lines cur-attrs ds acc = case ds of
+  [] -> reverse acc
+  d : rest -> case d of
+    DGeneratedGroup _ owner attr-text inner ->
+      let inner-attrs = if owner == "__cinch_meta_attr__" then merge-raw-attr attr-text cur-attrs else cur-attrs
+          inner-res = reverse (collect-schemas-in-mod mname src-lines inner-attrs (decls-of inner) [])
+      in collect-schemas-in-mod mname src-lines cur-attrs rest (inner-res <> acc)
+    DMeta sp (MetaTable _ tname fields) ->
+      let ln = u64-to-nat-s (span-line sp)
+          src-attrs = scan-preceding-attrs src-lines ln
+          k-final = case cur-attrs.ra-keys of [] -> src-attrs.ra-keys; ks -> ks
+          c-final = case cur-attrs.ra-checks of [] -> src-attrs.ra-checks; cs -> cs
+          b-final = case cur-attrs.ra-badge of Some b -> Some b; None -> src-attrs.ra-badge
+          canon = canonical-table-name mname tname
+          fstrs = map (\(fn, ft) -> (fn, render-type-expr ft)) fields
+          cols = build-columns fstrs k-final 0
+          sch = MetaSchema tname canon mname "Table" cols k-final None c-final b-final ln
+      in collect-schemas-in-mod mname src-lines empty-raw-attrs rest (sch : acc)
+    DMeta sp (MetaLattice _ tname params val-ty) ->
+      let ln = u64-to-nat-s (span-line sp)
+          src-attrs = scan-preceding-attrs src-lines ln
+          c-final = case cur-attrs.ra-checks of [] -> src-attrs.ra-checks; cs -> cs
+          b-final = case cur-attrs.ra-badge of Some b -> Some b; None -> src-attrs.ra-badge
+          canon = canonical-table-name mname tname
+          kparams = map (\(TypeParam _ pn pkind _) -> (pn, case pkind of Some kt -> render-type-expr kt; None -> "Unknown")) params
+          knames = map (\(pn, _) -> pn) kparams
+          join-str = render-type-expr val-ty
+          all-f = kparams <> [("value", join-str)]
+          cols = build-columns all-f knames 0
+          sch = MetaSchema tname canon mname "Lattice" cols knames (Some join-str) c-final b-final ln
+      in collect-schemas-in-mod mname src-lines empty-raw-attrs rest (sch : acc)
+    _ -> collect-schemas-in-mod mname src-lines cur-attrs rest acc
+
+extract-filter-pairs: Expr -> List (String, String)
+extract-filter-pairs fields = case fields of
+  ERecordField _ k rhs rest ->
+    let vdesc = case rhs of
+          EProject _ (EVar _ b) fld -> b <> "." <> fld
+          EVar _ v -> v
+          _ -> ""
+    in (k, vdesc) : extract-filter-pairs rest
+  ERecordInit _ [k] (Some rhs) rest ->
+    let vdesc = case rhs of
+          EProject _ (EVar _ b) fld -> b <> "." <> fld
+          EVar _ v -> v
+          _ -> ""
+    in (k, vdesc) : extract-filter-pairs rest
+  _ -> []
+
+analyze-rule-body: String -> Expr -> (String, List RulePremise)
+analyze-rule-body mname body = case body of
+  EDo _ stmts -> analyze-rule-stmts mname (exprs-of stmts) "" []
+  _ -> ("", [])
+
+analyze-rule-stmts: String -> List Expr -> String -> List RulePremise -> (String, List RulePremise)
+analyze-rule-stmts mname stmts head-tbl prems = case stmts of
+  [] -> (head-tbl, reverse prems)
+  stmt : rest -> case stmt of
+    EBind _ binder rhs ->
+      let p = case rhs of
+            ECon _ tname _ -> Some (RulePremise binder tname (canonical-table-name mname tname) [])
+            EVar _ tname -> Some (RulePremise binder tname (canonical-table-name mname tname) [])
+            ERecord _ tname fields -> Some (RulePremise binder tname (canonical-table-name mname tname) (extract-filter-pairs fields))
+            _ -> None
+      in case p of
+        Some pr -> analyze-rule-stmts mname rest head-tbl (pr : prems)
+        None -> analyze-rule-stmts mname rest head-tbl prems
+    EApp _ (EVar _ iname) (ERecord _ rname _) | short-name-of iname == "insert" ->
+      analyze-rule-stmts mname rest (canonical-table-name mname rname) prems
+    EApp _ (EApp _ (EVar _ iname) tgt) _ | short-name-of iname == "insert" ->
+      let tname = case tgt of ECon _ n _ -> n; EVar _ n -> n; _ -> ""
+      in analyze-rule-stmts mname rest (canonical-table-name mname tname) prems
+    _ -> analyze-rule-stmts mname rest head-tbl prems
+
+#[diverges]
+collect-rules-in-mod: String -> List String -> RawDeclAttrs -> List Decl -> List MetaRuleInfo -> List MetaRuleInfo
+collect-rules-in-mod mname src-lines cur-attrs ds acc = case ds of
+  [] -> reverse acc
+  d : rest -> case d of
+    DGeneratedGroup _ owner attr-text inner ->
+      let inner-attrs = if owner == "__cinch_meta_attr__" then merge-raw-attr attr-text cur-attrs else cur-attrs
+          inner-res = reverse (collect-rules-in-mod mname src-lines inner-attrs (decls-of inner) [])
+      in collect-rules-in-mod mname src-lines cur-attrs rest (inner-res <> acc)
+    DMeta sp (MetaRule _ _ rname _ body) ->
+      let ln = u64-to-nat-s (span-line sp)
+          src-attrs = scan-preceding-attrs src-lines ln
+          lim = if cur-attrs.ra-limit > src-attrs.ra-limit then cur-attrs.ra-limit else src-attrs.ra-limit
+          (head-tbl, prems) = analyze-rule-body mname body
+          info = MetaRuleInfo rname mname (mname <> "/" <> rname) (mname <> "." <> rname) lim head-tbl prems body ln 0 0
+      in collect-rules-in-mod mname src-lines empty-raw-attrs rest (info : acc)
+    _ -> collect-rules-in-mod mname src-lines cur-attrs rest acc
+
+-- ---------------------------------------------------------------------------
+-- Fact seeding (including lattice join semantics)
+-- ---------------------------------------------------------------------------
+
+eval-fact-row-fields: MetaEvalState -> List (String, Expr) -> List (String, MetaVal) -> List (String, MetaVal)
+eval-fact-row-fields st fs acc = case fs of
+  [] -> reverse acc
+  (k, expr) : rest ->
+    let (v, _) = eval-meta-expr 8000 st [] expr
+    in eval-fact-row-fields st rest ((k, v) : acc)
+
+join-lat: String -> MetaVal -> MetaVal -> MetaVal
+join-lat jkind prev nxt = case (prev, nxt) of
+  (MVNat a, MVNat b) ->
+    if string-starts-with "Min" jkind then (if a <= b then MVNat a else MVNat b)
+    else if string-starts-with "Sum" jkind then MVNat (a + b)
+    else (if a >= b then MVNat a else MVNat b)
+  (MVInt a, MVInt b) ->
+    if string-starts-with "Min" jkind then (if a <= b then MVInt a else MVInt b)
+    else if string-starts-with "Sum" jkind then MVInt (a + b)
+    else (if a >= b then MVInt a else MVInt b)
+  _ -> nxt
+
+zip-kv: List String -> List MetaVal -> List (String, MetaVal)
+zip-kv ks vs = case (ks, vs) of
+  (k : kr, v : vr) -> (k, v) : zip-kv kr vr
+  _ -> []
+
+row-has-keys: List (String, MetaVal) -> List (String, MetaVal) -> Bool
+row-has-keys kvs row = case kvs of
+  [] -> True
+  (k, want) : rest -> case lookup k row of
+    Some actual -> meta-val-eq actual want && row-has-keys rest row
+    None -> False
+
+merge-lat-row: List (List (String, MetaVal)) -> List (String, MetaVal) -> String -> MetaVal -> Bool -> List (List (String, MetaVal)) -> List (List (String, MetaVal))
+merge-lat-row rows kvs jkind nv found acc = case rows of
+  [] -> if found then reverse acc else reverse ((kvs <> [("value", nv)]) : acc)
+  r : rest ->
+    if not found && row-has-keys kvs r then
+      let old = case lookup "value" r of Some v -> v; None -> nv
+      in merge-lat-row rest kvs jkind nv True ((kvs <> [("value", join-lat jkind old nv)]) : acc)
+    else merge-lat-row rest kvs jkind nv found (r : acc)
+
+#[diverges]
+seed-facts-in-mod: MetaFnEnv -> HashMap String MetaSchema -> String -> List Decl -> MetaTableStore -> HashMap String Derivation -> (MetaTableStore, HashMap String Derivation)
+seed-facts-in-mod fn-env smap mname ds store traces = case ds of
+  [] -> (store, traces)
+  d : rest -> case d of
+    DGeneratedGroup _ _ _ inner ->
+      let (s1, t1) = seed-facts-in-mod fn-env smap mname (decls-of inner) store traces
+      in seed-facts-in-mod fn-env smap mname rest s1 t1
+    DMeta sp (MetaFact _ _ tbl payload) ->
+      let canon = canonical-table-name mname tbl
+          st = MetaEvalState fn-env store (MetaSiteCtx mname sp)
+      in case payload of
+        FactRow fs ->
+          let row = eval-fact-row-fields st fs []
+              rk = row-key-string canon row
+              store1 = table-insert-row canon row store
+              traces1 = hash-map-insert rk FactOrigin traces
+          in seed-facts-in-mod fn-env smap mname rest store1 traces1
+        FactCell kexprs vexpr ->
+          let kvals = map (\ke -> case eval-meta-expr 8000 st [] ke of (v, _) -> v) kexprs
+              (val, _) = eval-meta-expr 8000 st [] vexpr
+              (knames, jkind) = case hash-map-lookup canon smap of
+                Some sch -> (sch.ms-key-cols, case sch.ms-lattice-join of Some j -> j; None -> "Max")
+                None -> (["key"], "Max")
+              kvs = zip-kv knames kvals
+              existing = table-rows canon store
+              merged = merge-lat-row existing kvs jkind val False []
+              store1 = table-replace-rows canon merged store
+              traces1 = foldl (\tr r -> hash-map-insert (row-key-string canon r) FactOrigin tr) traces merged
+          in seed-facts-in-mod fn-env smap mname rest store1 traces1
+    _ -> seed-facts-in-mod fn-env smap mname rest store traces
+
+-- ---------------------------------------------------------------------------
+-- Indexed provenance-recording fixpoint engine
+-- ---------------------------------------------------------------------------
+
+data EngineState = {
+  es-rows: HashMap String (List (List (String, MetaVal))),
+  es-seen: HashMap String Bool,
+  es-traces: HashMap String Derivation,
+  es-index: HashMap String (List (List (String, MetaVal))),
+  es-fn-env: MetaFnEnv,
+  es-store: MetaTableStore,
+}
+
+idx-key: String -> String -> MetaVal -> String
+idx-key canon col val = canon <> "|" <> col <> "|" <> format-meta-val val
+
+add-row-to-state: String -> List (String, MetaVal) -> Derivation -> EngineState -> (Bool, EngineState)
+add-row-to-state canon row deriv es =
+  let rk = row-key-string canon row
+  in case hash-map-lookup rk es.es-seen of
+    Some True -> (False, es)
+    _ ->
+      let prev = case hash-map-lookup canon es.es-rows of Some rs -> rs; None -> []
+          rows1 = hash-map-insert canon (row : prev) es.es-rows
+          seen1 = hash-map-insert rk True es.es-seen
+          traces1 = hash-map-insert rk deriv es.es-traces
+          idx1 = foldl (\im (c, v) ->
+            let ik = idx-key canon c v
+                cur = case hash-map-lookup ik im of Some xs -> xs; None -> []
+            in hash-map-insert ik (row : cur) im) es.es-index row
+      in (True, EngineState rows1 seen1 traces1 idx1 es.es-fn-env es.es-store)
+
+init-engine-state: List MetaSchema -> MetaFnEnv -> MetaTableStore -> HashMap String Derivation -> EngineState
+init-engine-state schemas fn-env store traces =
+  foldl (\es sch ->
+    let rows = table-rows sch.ms-canonical store
+    in foldl (\s r -> case add-row-to-state sch.ms-canonical r FactOrigin s of (_, s1) -> s1) es rows
+  ) (EngineState hash-map-empty hash-map-empty traces hash-map-empty fn-env store) schemas
+
+-- Fast binary/unary rule firing with delta-driven lookup for recursive rules
+extract-insert-expr: Expr -> Option (String, Expr)
+extract-insert-expr body = case body of
+  EDo _ stmts -> find-insert-in-stmts (exprs-of stmts)
+  _ -> None
+
+extract-guard-exprs: Expr -> List Expr
+extract-guard-exprs body = case body of
+  EDo _ stmts -> find-guards-in-stmts (exprs-of stmts) []
+  _ -> []
+
+find-guards-in-stmts: List Expr -> List Expr -> List Expr
+find-guards-in-stmts stmts acc = case stmts of
+  [] -> reverse acc
+  EApp _ (EVar _ g) cond : rest | short-name-of g == "guard" ->
+    find-guards-in-stmts rest (cond : acc)
+  _ : rest -> find-guards-in-stmts rest acc
+
+all-guards-pass: MetaFnEnv -> MetaTableStore -> List (String, List (String, MetaVal)) -> List Expr -> Bool
+all-guards-pass fn-env store env guards = case guards of
+  [] -> True
+  _ ->
+    let eval-env = map (\(b, row) -> (b, MVRecord row)) env
+        st = MetaEvalState fn-env store (MetaSiteCtx "Main" (Span 0 0 1 1))
+    in eval-guards-loop st eval-env guards
+
+eval-guards-loop: MetaEvalState -> List (String, MetaVal) -> List Expr -> Bool
+eval-guards-loop st eval-env guards = case guards of
+  [] -> True
+  g : rest -> case eval-meta-expr 8000 st eval-env g of
+    (MVBool True, _) -> eval-guards-loop st eval-env rest
+    _ -> False
+
+find-insert-in-stmts: List Expr -> Option (String, Expr)
+find-insert-in-stmts stmts = case stmts of
+  [] -> None
+  EApp _ (EVar _ iname) (ERecord _ rname fields) : _ | short-name-of iname == "insert" ->
+    Some (rname, fields)
+  _ : rest -> find-insert-in-stmts rest
+
+eval-field-expr: List (String, List (String, MetaVal)) -> Expr -> MetaVal
+eval-field-expr env expr = case expr of
+  EProject _ (EVar _ b) fld -> case lookup b env of
+    Some row -> case lookup fld row of Some v -> v; None -> MVNat 0
+    None -> MVNat 0
+  EVar _ v -> case lookup v env of
+    Some row -> MVRecord row
+    None -> MVSymbol v
+  _ -> MVNat 0
+
+eval-record-fields: List (String, List (String, MetaVal)) -> Expr -> List (String, MetaVal) -> List (String, MetaVal)
+eval-record-fields env fields acc = case fields of
+  ERecordField _ k rhs rest ->
+    eval-record-fields env rest ((k, eval-field-expr env rhs) : acc)
+  ERecordInit _ [k] (Some rhs) rest ->
+    eval-record-fields env rest ((k, eval-field-expr env rhs) : acc)
+  _ -> reverse acc
+
+resolve-premise-rows: EngineState -> List (String, List (String, MetaVal)) -> RulePremise -> Option (List (List (String, MetaVal))) -> List (List (String, MetaVal))
+resolve-premise-rows es env p delta-override = case delta-override of
+  Some drows -> filter-prem-rows env p.rp-filters drows
+  None -> case p.rp-filters of
+    (col, ref) : more -> case string-split-on "." ref of
+      [b, fld] -> case lookup b env of
+        Some brow -> case lookup fld brow of
+          Some want ->
+            let bucket = case hash-map-lookup (idx-key p.rp-canonical col want) es.es-index of Some rs -> rs; None -> []
+            in filter-prem-rows env more bucket
+          None -> []
+        None -> []
+      _ ->
+        let all-r = case hash-map-lookup p.rp-canonical es.es-rows of Some rs -> rs; None -> []
+        in filter-prem-rows env p.rp-filters all-r
+    [] -> case hash-map-lookup p.rp-canonical es.es-rows of Some rs -> rs; None -> []
+
+filter-prem-rows: List (String, List (String, MetaVal)) -> List (String, String) -> List (List (String, MetaVal)) -> List (List (String, MetaVal))
+filter-prem-rows env filters rows = case filters of
+  [] -> rows
+  _ -> filter-prem-loop env filters rows []
+
+filter-prem-loop: List (String, List (String, MetaVal)) -> List (String, String) -> List (List (String, MetaVal)) -> List (List (String, MetaVal)) -> List (List (String, MetaVal))
+filter-prem-loop env filters rows acc = case rows of
+  [] -> reverse acc
+  r : rest ->
+    if matches-prem-filters env filters r then filter-prem-loop env filters rest (r : acc)
+    else filter-prem-loop env filters rest acc
+
+matches-prem-filters: List (String, List (String, MetaVal)) -> List (String, String) -> List (String, MetaVal) -> Bool
+matches-prem-filters env filters row = case filters of
+  [] -> True
+  (col, ref) : rest -> case string-split-on "." ref of
+    [b, fld] -> case (lookup b env, lookup col row) of
+      (Some brow, Some actual) -> case lookup fld brow of
+        Some want -> meta-val-eq actual want && matches-prem-filters env rest row
+        None -> False
+      _ -> False
+    _ -> True
+
+#[diverges]
+fire-rule-prems:
+  String -> Nat -> Nat ->
+  EngineState ->
+  String -> Expr -> List Expr ->
+  List RulePremise ->
+  Option (List (List (String, MetaVal))) ->
+  List (String, List (String, MetaVal)) ->
+  List (String, String, List (String, MetaVal)) ->
+  (EngineState, List (List (String, MetaVal))) ->
+  (EngineState, List (List (String, MetaVal)))
+fire-rule-prems rname sidx iter es head-canon rec-fields guards prems first-delta env used (cur-es, new-rows) = case prems of
+  [] ->
+    if not (all-guards-pass es.es-fn-env es.es-store env guards) then (cur-es, new-rows)
+    else
+      let out-row = eval-record-fields env rec-fields []
+          deriv = RuleOrigin rname sidx iter (reverse used)
+          (added, next-es) = add-row-to-state head-canon out-row deriv cur-es
+      in if added then (next-es, out-row : new-rows) else (next-es, new-rows)
+  p : rest ->
+    let candidates = resolve-premise-rows es env p first-delta
+    in fire-rule-over-rows rname sidx iter es head-canon rec-fields guards p rest env used candidates (cur-es, new-rows)
+
+#[diverges]
+fire-rule-over-rows:
+  String -> Nat -> Nat ->
+  EngineState ->
+  String -> Expr -> List Expr ->
+  RulePremise -> List RulePremise ->
+  List (String, List (String, MetaVal)) ->
+  List (String, String, List (String, MetaVal)) ->
+  List (List (String, MetaVal)) ->
+  (EngineState, List (List (String, MetaVal))) ->
+  (EngineState, List (List (String, MetaVal)))
+fire-rule-over-rows rname sidx iter es head-canon rec-fields guards p rest env used rows state = case rows of
+  [] -> state
+  r : more ->
+    let env1 = (p.rp-binder, r) : env
+        rk = row-key-string p.rp-canonical r
+        used1 = (p.rp-canonical, rk, r) : used
+        state1 = fire-rule-prems rname sidx iter es head-canon rec-fields guards rest None env1 used1 state
+    in fire-rule-over-rows rname sidx iter es head-canon rec-fields guards p rest env used more state1
+
+is-rule-recursive: MetaRuleInfo -> Bool
+is-rule-recursive r = elem r.mr-head (map (\p -> p.rp-canonical) r.mr-premises)
+
+fire-one-rule: Nat -> Nat -> Bool -> List (List (String, MetaVal)) -> MetaRuleInfo -> EngineState -> EngineState -> (EngineState, List (List (String, MetaVal)), Bool)
+fire-one-rule sidx iter use-delta delta r es-read es-write = case extract-insert-expr r.mr-body of
+  None -> (es-write, [], False)
+  Some (_, rec-fields) ->
+    let first-d = if use-delta then Some delta else None
+        guards = extract-guard-exprs r.mr-body
+        (es1, added) = fire-rule-prems r.mr-name sidx iter es-read r.mr-head rec-fields guards r.mr-premises first-d [] [] (es-write, [])
+    in (es1, reverse added, case added of [] -> False; _ -> True)
+
+-- Group rules by their head table so recursive strata run semi-naively.
+group-strata: List MetaRuleInfo -> Nat -> List (String, List MetaRuleInfo) -> List (String, List MetaRuleInfo)
+group-strata rules _ acc = case rules of
+  [] -> reverse acc
+  r : rest ->
+    let updated = insert-stratum-rule r.mr-head r acc
+    in group-strata rest 0 updated
+
+insert-stratum-rule: String -> MetaRuleInfo -> List (String, List MetaRuleInfo) -> List (String, List MetaRuleInfo)
+insert-stratum-rule head r groups = case groups of
+  [] -> [(head, [r])]
+  (h, rs) : rest ->
+    if h == head then (h, rs <> [r]) : rest
+    else (h, rs) : insert-stratum-rule head r rest
+
+max-limit-of: List MetaRuleInfo -> Nat
+max-limit-of rules = foldl (\best r -> if r.mr-limit > best then r.mr-limit else best) 64 rules
+
+#[diverges]
+run-stratum-loop:
+  Nat -> Nat -> Nat ->
+  List MetaRuleInfo ->
+  List (List (String, MetaVal)) ->
+  EngineState ->
+  (EngineState, Nat, List MetaRuleInfo)
+run-stratum-loop sidx iter limit rules delta es =
+  if iter > limit then (es, iter - 1, rules)
+  else
+    let use-delta = iter > 1
+        (es1, next-delta, any-new, stats1) = run-stratum-rules sidx iter use-delta delta rules es es [] False []
+    in if not any-new then (es1, iter, stats1)
+       else run-stratum-loop sidx (iter + 1) limit stats1 next-delta es1
+
+run-stratum-rules:
+  Nat -> Nat -> Bool -> List (List (String, MetaVal)) ->
+  List MetaRuleInfo -> EngineState -> EngineState ->
+  List (List (String, MetaVal)) -> Bool ->
+  List MetaRuleInfo ->
+  (EngineState, List (List (String, MetaVal)), Bool, List MetaRuleInfo)
+run-stratum-rules sidx iter use-delta delta rules es-read es-write acc-delta changed stats-acc = case rules of
+  [] -> (es-write, acc-delta, changed, reverse stats-acc)
+  r : rest ->
+    let use-d = use-delta && is-rule-recursive r
+        (es1, added, did-change) =
+          if use-d && (case delta of [] -> True; _ -> False) then (es-write, [], False)
+          else fire-one-rule sidx iter use-d delta r es-read es-write
+        added-n = list-count added
+        r1 = MetaRuleInfo r.mr-name r.mr-module r.mr-full r.mr-dot r.mr-limit r.mr-head r.mr-premises r.mr-body r.mr-line (r.mr-iters + 1) (r.mr-derived + added-n)
+    in if use-delta && not (is-rule-recursive r) then
+      -- Non-recursive base rule already ran on iter 1.
+      run-stratum-rules sidx iter use-delta delta rest es-read es-write acc-delta changed (r : stats-acc)
+    else
+      run-stratum-rules sidx iter use-delta delta rest es-read es1 (acc-delta <> added) (changed || did-change) (r1 : stats-acc)
+
+run-all-strata: List (String, List MetaRuleInfo) -> Nat -> EngineState -> List MetaStratum -> List MetaRuleInfo -> (EngineState, List MetaStratum, List MetaRuleInfo)
+run-all-strata groups sidx es st-acc r-acc = case groups of
+  [] -> (es, reverse st-acc, r-acc)
+  (head-tbl, rs) : rest ->
+    let rec = any-recursive rs
+        limit = max-limit-of rs
+        (es1, iters, rs1) = run-stratum-loop sidx 1 limit rs [] es
+        st = MetaStratum sidx [head-tbl] (map (\r -> r.mr-full) rs) rec iters
+    in run-all-strata rest (sidx + 1) es1 (st : st-acc) (r-acc <> rs1)
+
+any-recursive: List MetaRuleInfo -> Bool
+any-recursive rs = case rs of
+  [] -> False
+  r : rest -> is-rule-recursive r || any-recursive rest
+
+-- ---------------------------------------------------------------------------
+-- Public entry point
+-- ---------------------------------------------------------------------------
+
+builtin-reflection-schema: String -> MetaSchema
+builtin-reflection-schema nm =
+  MetaSchema nm nm "meta" "Table" [] [] None [] None 0
+
+builtin-reflection-schemas: List MetaSchema
+builtin-reflection-schemas =
+  map builtin-reflection-schema
+    [ "meta/modules"
+    , "meta/types"
+    , "meta/fields"
+    , "meta/ctors"
+    , "meta/functions"
+    , "meta/instances"
+    , "meta/attrs"
+    ]
+
+#[diverges]
+collect-attr-schemas-in-mod: String -> List Decl -> List MetaSchema -> List MetaSchema
+collect-attr-schemas-in-mod mname ds acc = case ds of
+  [] -> reverse acc
+  DGeneratedGroup _ _ _ inner : rest ->
+    let inner-res = reverse (collect-attr-schemas-in-mod mname (decls-of inner) [])
+    in collect-attr-schemas-in-mod mname rest (inner-res <> acc)
+  DMeta sp (MetaAttr _ aname _ _ _) : rest ->
+    let ln = u64-to-nat-s (span-line sp)
+        tname = "attr/" <> aname
+        cols = build-columns [("target", "Symbol"), ("module", "ModulePath"), ("span", "Span"), ("field", "Option String"), ("value", "List MetaVal")] [] 0
+        sch = MetaSchema tname tname mname "Table" cols [] None [] None ln
+    in collect-attr-schemas-in-mod mname rest (sch : acc)
+  _ : rest -> collect-attr-schemas-in-mod mname rest acc
+
+collect-all-attr-schemas: List Module -> List MetaSchema -> List MetaSchema
+collect-all-attr-schemas mods acc = case mods of
+  [] -> acc
+  m : rest -> collect-all-attr-schemas rest (acc <> collect-attr-schemas-in-mod m.name (module-decls m) [])
+
+run-meta-engine: Program -> String -> MetaInspection
+run-meta-engine prog src-text =
+  let src-lines = string-lines src-text
+      schemas = collect-all-schemas prog.modules src-lines []
+      attr-schemas = collect-all-attr-schemas prog.modules []
+      all-schemas = builtin-reflection-schemas <> attr-schemas <> schemas
+      smap = foldl (\m s -> hash-map-insert s.ms-canonical s (hash-map-insert s.ms-short s m)) hash-map-empty all-schemas
+      rules0 = collect-all-rules prog.modules src-lines []
+      fn-env = build-fn-env prog
+      refl-store = populate-reflection-tables prog empty-table-store
+      (store0, traces0) = seed-all-facts fn-env smap prog.modules refl-store hash-map-empty
+      es0 = init-engine-state all-schemas fn-env store0 traces0
+      groups = group-strata rules0 0 []
+      (es1, strata, rules1) = run-all-strata groups 0 es0 [] []
+      final-store = foldl (\st (k, rs) -> table-replace-rows k (reverse rs) st) store0 (hash-map-to-list es1.es-rows)
+      sorted-rows = foldl (\m (k, rs) -> hash-map-insert k (sort-meta-rows rs) m) hash-map-empty (hash-map-to-list es1.es-rows)
+  in MetaInspection prog schemas smap final-store sorted-rows es1.es-traces rules1 strata
+
+collect-all-schemas: List Module -> List String -> List MetaSchema -> List MetaSchema
+collect-all-schemas mods src-lines acc = case mods of
+  [] -> acc
+  m : rest -> collect-all-schemas rest src-lines (acc <> collect-schemas-in-mod m.name src-lines empty-raw-attrs (module-decls m) [])
+
+collect-all-rules: List Module -> List String -> List MetaRuleInfo -> List MetaRuleInfo
+collect-all-rules mods src-lines acc = case mods of
+  [] -> acc
+  m : rest -> collect-all-rules rest src-lines (acc <> collect-rules-in-mod m.name src-lines empty-raw-attrs (module-decls m) [])
+
+seed-all-facts: MetaFnEnv -> HashMap String MetaSchema -> List Module -> MetaTableStore -> HashMap String Derivation -> (MetaTableStore, HashMap String Derivation)
+seed-all-facts fn-env smap mods store traces = case mods of
+  [] -> (store, traces)
+  m : rest ->
+    let (s1, t1) = seed-facts-in-mod fn-env smap m.name (module-decls m) store traces
+    in seed-all-facts fn-env smap rest s1 t1
+
+-- Insertion sort for canonical row order (total via `meta-val-cmp`).
+sort-meta-rows: List (List (String, MetaVal)) -> List (List (String, MetaVal))
+sort-meta-rows rows = foldl insert-sorted-row [] rows
+
+insert-sorted-row: List (List (String, MetaVal)) -> List (String, MetaVal) -> List (List (String, MetaVal))
+insert-sorted-row sorted r = case sorted of
+  [] -> [r]
+  x : rest -> case cmp-meta-row r x of
+    GT -> x : insert-sorted-row rest r
+    _ -> r : sorted
+
+cmp-meta-row: List (String, MetaVal) -> List (String, MetaVal) -> Ordering
+cmp-meta-row a b = case (a, b) of
+  ([], []) -> EQ
+  ([], _ : _) -> LT
+  (_ : _, []) -> GT
+  ((_, va) : ra, (_, vb) : rb) -> case meta-val-cmp va vb of
+    EQ -> cmp-meta-row ra rb
+    ord -> ord
+
+resolve-meta-schema: MetaInspection -> String -> Option MetaSchema
+resolve-meta-schema insp raw =
+  let norm = normalize-table-name raw
+  in case hash-map-lookup norm insp.mi-schema-map of
+    Some s -> Some s
+    None -> hash-map-lookup (short-name-of norm) insp.mi-schema-map
+
+sorted-meta-schemas: MetaInspection -> List MetaSchema
+sorted-meta-schemas insp = foldl insert-sorted-schema [] insp.mi-schemas
+
+insert-sorted-schema: List MetaSchema -> MetaSchema -> List MetaSchema
+insert-sorted-schema sorted s = case sorted of
+  [] -> [s]
+  x : rest -> if le-i64 (string-compare s.ms-canonical x.ms-canonical) 0 then s : sorted else x : insert-sorted-schema rest s
+
+find-matching-row: MetaInspection -> MetaSchema -> String -> Option (List (String, MetaVal))
+find-matching-row insp sch key-str =
+  let rows = case hash-map-lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> []
+      parts = map string-strip (string-split-on "," key-str)
+  in find-row-by-parts parts rows
+
+find-row-by-parts: List String -> List (List (String, MetaVal)) -> Option (List (String, MetaVal))
+find-row-by-parts parts rows = case rows of
+  [] -> None
+  r : rest ->
+    if row-matches-key-parts parts r then Some r
+    else find-row-by-parts parts rest
+
+row-matches-key-parts: List String -> List (String, MetaVal) -> Bool
+row-matches-key-parts parts row = case (parts, row) of
+  ([], _) -> True
+  (p : pr, (_, v) : rr) -> (meta-val-render v == p || format-meta-val v == p) && row-matches-key-parts pr rr
+  _ -> False
+
+-- ---------------------------------------------------------------------------
+-- `schema` and `stats` renderers (matching `meta_cli.rs`)
+-- ---------------------------------------------------------------------------
+
+render-schema-text: MetaInspection -> String
+render-schema-text insp =
+  string-join "\n" (map render-one-schema-text (sorted-meta-schemas insp))
+
+render-one-schema-text: MetaSchema -> String
+render-one-schema-text sch =
+  let header = sch.ms-canonical <> " (" <> sch.ms-kind <> ", user-defined, step 1)"
+      col-lines = map (\c ->
+        "  " <> c.mc-name <> (if c.mc-indexed then " [key]" else "") <> ": " <> c.mc-type) sch.ms-columns
+      join-lines = case sch.ms-lattice-join of
+        Some j -> ["  join: " <> j]
+        None -> []
+      chk-lines = map (\ck -> "  check (" <> ck.mchk-expr <> "): " <> ck.mchk-message) sch.ms-checks
+      badge-lines = case sch.ms-badge of
+        Some b -> ["  lsp-badge: " <> b]
+        None -> []
+  in string-join "\n" ((header : col-lines) <> join-lines <> chk-lines <> badge-lines)
+
+render-schema-json: MetaInspection -> String
+render-schema-json insp =
+  let tables = map (\sch -> jobj-of
+        [ ("name", JStr sch.ms-canonical)
+        , ("kind", JStr sch.ms-kind)
+        , ("key_columns", jarr-of (map JStr sch.ms-key-cols))
+        , ("columns", jarr-of (map (\c -> jobj-of
+            [ ("name", JStr c.mc-name)
+            , ("type", JStr c.mc-type)
+            , ("index", JNum (nat-to-int c.mc-index))
+            , ("indexed", JBool c.mc-indexed)
+            ]) sch.ms-columns))
+        ]) (sorted-meta-schemas insp)
+  in json-str (jobj-of [("tables", jarr-of tables)])
+
+render-stats-text: MetaInspection -> String
+render-stats-text insp =
+  let s-head = "Strata (" <> nat-to-string (list-count insp.mi-strata) <> "):"
+      s-lines = map (\st ->
+        "  stratum " <> nat-to-string st.st-index
+        <> (if st.st-recursive then " [recursive]" else "")
+        <> " tables=" <> string-join "," st.st-tables
+        <> " rules=" <> nat-to-string (list-count st.st-rules)
+        <> " iters=" <> nat-to-string st.st-iters) insp.mi-strata
+      r-head = "Rules (" <> nat-to-string (list-count insp.mi-rules) <> "):"
+      r-lines = map (\r ->
+        "  " <> r.mr-full <> ": iters=" <> nat-to-string r.mr-iters <> " derived=" <> nat-to-string r.mr-derived) insp.mi-rules
+      t-head = "Tables (" <> nat-to-string (list-count insp.mi-schemas) <> "):"
+      t-lines = map (\sch ->
+        let n = list-count (case hash-map-lookup sch.ms-canonical insp.mi-rows of Some rs -> rs; None -> [])
+        in "  " <> sch.ms-canonical <> "=" <> nat-to-string n) (sorted-meta-schemas insp)
+  in string-join "\n" ((s-head : s-lines) <> (r-head : r-lines) <> (t-head : t-lines))
+
+render-rule-plan: MetaInspection -> String -> Result String String
+render-rule-plan insp want =
+  case find-rule-by-name want insp.mi-rules of
+    None -> Err ("unknown meta rule `" <> want <> "`")
+    Some r ->
+      let head-line = "rule " <> r.mr-dot <> " -> " <> r.mr-head
+          prem-lines = map (\p ->
+            "  scan " <> p.rp-canonical
+            <> (case p.rp-filters of
+                  [] -> " (full scan)"
+                  fs -> " (index on " <> string-join ", " (map (\(c, v) -> c <> "=" <> v) fs) <> ")")) r.mr-premises
+      in Ok (string-join "\n" (head-line : prem-lines))
+
+find-rule-by-name: String -> List MetaRuleInfo -> Option MetaRuleInfo
+find-rule-by-name want rs = case rs of
+  [] -> None
+  r : rest ->
+    if r.mr-dot == want || r.mr-full == want || r.mr-name == want then Some r
+    else find-rule-by-name want rest

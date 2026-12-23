@@ -49,27 +49,33 @@ fn dump_via_command(scratch: &Path, name: &str, src: &Path, stage: Stage) -> Str
     std::fs::copy(src, &entry).expect("copy corpus source");
     let out = work.join(format!("{name}.core"));
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"));
-    command.arg("core").arg("emit").arg(&entry).arg("-o").arg(&out);
-    command.args(["--target", GOLDEN_TARGET]);
     match stage {
         Stage::Checked => {
-            command.arg("--stage=checked");
+            command.arg("check").arg("--dump-core=checked").arg(&entry);
         }
         _ => {
+            command.arg("emit-ir").arg("--dump-core=lowered");
             // The corpus pins the case-of-case rule on one fixture; every
             // other golden runs the shipped defaults.
             if name.starts_with("joins") {
                 command.arg("--case-of-case");
             }
+            command.arg("-o").arg(work.join(format!("{name}.ll"))).arg(&entry);
         }
     }
-    let output = command.output().expect("run cinch core emit");
+    let output = command.output().expect("run seed dump-core");
     assert!(
         output.status.success(),
-        "{name}: core emit failed: {}",
+        "{name}: dump-core failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    std::fs::read_to_string(&out).expect("emitted corpus dump")
+    let dumped = match stage {
+        Stage::Checked => work.join(format!("build/{name}.checked.core")),
+        _ => work.join(format!("build/{name}.core")),
+    };
+    let text = std::fs::read_to_string(&dumped).expect("emitted corpus dump");
+    let _ = std::fs::write(&out, &text);
+    text
 }
 
 #[test]
@@ -619,46 +625,123 @@ fn core_emit_writes_the_golden_file() {
     let dir = std::env::temp_dir().join(format!("cinch_core_emit_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let name = "ownership";
-    // The compile writes its artifacts beside the entry file, so the entry is
-    // a copy in the scratch directory: the corpus directory stays clean.
-    let src = dir.join(format!("{name}.cinch"));
-    std::fs::copy(core_dir().join(format!("{name}.cinch")), &src).expect("copy source");
+    let stage3 = common::stage3_cli::stage3_compiler();
+    let name = "main";
+    let src = dir.join("Main.cinch");
+    std::fs::write(
+        &src,
+        common::cinch_corpus::source("core_output", "checked_sources_helper_is_reachable"),
+    )
+    .expect("write source");
     let out = dir.join(format!("{name}.core"));
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"))
-        .arg("core")
-        .arg("emit")
-        .arg(&src)
-        .arg("-o")
-        .arg(&out)
-        .args(["--target", GOLDEN_TARGET])
-        .output()
-        .expect("run cinch core emit");
-    assert!(
-        output.status.success(),
-        "core emit failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let out_again = dir.join(format!("{name}.again.core"));
+    for target in [&out, &out_again] {
+        let output = std::process::Command::new(&stage3)
+            .arg("core")
+            .arg("emit")
+            .arg(&src)
+            .arg("-o")
+            .arg(target)
+            .args(["--target", GOLDEN_TARGET])
+            .output()
+            .expect("run stage3 cinch core emit");
+        assert!(
+            output.status.success(),
+            "stage3 core emit failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
     let emitted = std::fs::read_to_string(&out).expect("emitted dump");
-    let golden = std::fs::read_to_string(core_dir().join(format!("{name}.core"))).expect("golden");
-    assert_eq!(emitted, golden, "core emit and the test harness disagree");
-    // `verify` and `diff` are the reader's command line surface.
-    let verify = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"))
-        .arg("core")
-        .arg("verify")
+    let emitted_again = std::fs::read_to_string(&out_again).expect("second emitted dump");
+    assert_eq!(emitted, emitted_again, "stage3 core emit must be deterministic");
+    assert!(emitted.starts_with("core 1\n"), "expected core 1 header:\n{emitted}");
+    assert!(emitted.contains(&format!("target {GOLDEN_TARGET}")), "lowered dump names target:\n{emitted}");
+    // Checked dump omits target line and stays target-independent.
+    let chk_arm = dir.join("checked_arm.core");
+    let chk_x86 = dir.join("checked_x86.core");
+    for (triple, target) in [("aarch64-apple-darwin", &chk_arm), ("x86_64-unknown-linux-gnu", &chk_x86)] {
+        let o = std::process::Command::new(&stage3)
+            .args(["core", "emit"])
+            .arg(&src)
+            .arg("-o")
+            .arg(target)
+            .args(["--stage=checked", "--target", triple])
+            .output()
+            .expect("stage3 core emit checked");
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+    let arm_txt = std::fs::read_to_string(&chk_arm).unwrap();
+    let x86_txt = std::fs::read_to_string(&chk_x86).unwrap();
+    assert!(!arm_txt.contains("target "), "checked dump omits target:\n{arm_txt}");
+    assert_eq!(arm_txt, x86_txt, "checked dump is target-independent");
+    // Stage 3 `core verify` accepts its own emitted dump and ALL 10 seed golden `.core` files.
+    let verify_emitted = std::process::Command::new(&stage3)
+        .args(["core", "verify"])
         .arg(&out)
         .output()
-        .expect("run cinch core verify");
-    assert!(verify.status.success(), "{}", String::from_utf8_lossy(&verify.stderr));
-    let diff = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"))
-        .arg("core")
-        .arg("diff")
+        .expect("run stage3 core verify on emitted");
+    assert!(
+        verify_emitted.status.success(),
+        "stage3 core verify rejected its own dump: stdout={} stderr={}\n{emitted}",
+        String::from_utf8_lossy(&verify_emitted.stdout),
+        String::from_utf8_lossy(&verify_emitted.stderr)
+    );
+    // Also verify the emitted dump is accepted by seed `coretext::verify`.
+    coretext::verify(&emitted).expect("seed coretext::verify accepts stage3 core emit");
+    for entry in std::fs::read_dir(core_dir()).expect("read tests/core") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("core") {
+            let verify_golden = std::process::Command::new(&stage3)
+                .args(["core", "verify"])
+                .arg(&path)
+                .output()
+                .expect("run stage3 core verify on golden");
+            assert!(
+                verify_golden.status.success(),
+                "stage3 core verify rejected {}: stdout={} stderr={}",
+                path.display(),
+                String::from_utf8_lossy(&verify_golden.stdout),
+                String::from_utf8_lossy(&verify_golden.stderr)
+            );
+        }
+    }
+    // Stage 3 `core diff` reports empty exit 0 on identical files and structural path on diffs.
+    let diff = std::process::Command::new(&stage3)
+        .args(["core", "diff"])
         .arg(&out)
         .arg(&out)
         .output()
-        .expect("run cinch core diff");
+        .expect("run stage3 cinch core diff");
     assert_eq!(diff.status.code(), Some(0));
     assert!(diff.stdout.is_empty(), "identical files print nothing");
+    let left_diff = dir.join("left.core");
+    let right_diff = dir.join("right.core");
+    let base_l = BASE.replace("  body (local t0)", "  body (case (local t0)\n    ((con 0) (int 1))\n    ((int 1) (int 0)))");
+    let base_r = base_l.replace("((int 1) (int 0))", "((int 2) (int 0))");
+    std::fs::write(&left_diff, &base_l).unwrap();
+    std::fs::write(&right_diff, &base_r).unwrap();
+    let diff_ne = std::process::Command::new(&stage3)
+        .args(["core", "diff"])
+        .arg(&left_diff)
+        .arg(&right_diff)
+        .output()
+        .expect("run stage3 cinch core diff differing");
+    assert_eq!(diff_ne.status.code(), Some(1));
+    let diff_out = String::from_utf8_lossy(&diff_ne.stdout);
+    assert!(
+        diff_out.contains("Main.small:body:alt 2:field 1: left (int 1) right (int 2)"),
+        "unexpected stage3 diff output: {diff_out}"
+    );
+    // Stage 3 `core verify` rejects an out-of-scope local.
+    let bad_path = dir.join("bad.core");
+    std::fs::write(&bad_path, BASE.replace("body (local t0)", "body (local t7)")).unwrap();
+    let verify_bad = std::process::Command::new(&stage3)
+        .args(["core", "verify"])
+        .arg(&bad_path)
+        .output()
+        .expect("run stage3 core verify bad");
+    assert!(!verify_bad.status.success(), "stage3 core verify must reject unbound local");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -493,17 +493,11 @@ fn fields_complete_adapter_compiles_for_wasm_arm_and_big_endian() {
 /// Every new module declaration has a canonical Cinch-owned documentation comment.
 #[test]
 fn fields_have_complete_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        FIELDS,
-        Some("Data.Bytes.Fields"),
-        "Data.Bytes.Fields",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(FIELDS, Some("Data.Bytes.Fields"), "Data.Bytes.Fields")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     assert!(declarations.len() >= 31);
     for declaration in declarations {
         let doc = declaration

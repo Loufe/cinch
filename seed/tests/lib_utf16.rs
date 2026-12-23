@@ -151,13 +151,13 @@ fn utf16_byte_codecs_match_text_and_reject_odd_lengths() {
 fn utf16_declarations_have_canonical_documentation() {
     let source = include_str!("../../packages/stdlib/text/utf16.cinch");
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Text.Utf16"), "Text.Utf16", None, false)
+        common::stage3_cli::doc_extract(source, Some("Text.Utf16"), "Text.Utf16")
             .unwrap();
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
     assert!(!source.to_lowercase().contains("golang"));
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

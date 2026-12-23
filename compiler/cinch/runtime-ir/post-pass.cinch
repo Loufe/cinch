@@ -573,7 +573,7 @@ inline-name-map names acc = foldl (\acc first -> hash-map-insert first () acc) a
 inline-plan: Bool -> List CoreDefinition -> ProgramInfo -> InlinePlan
 inline-plan enabled definitions info = if enabled then InlinePlan True (inline-name-map (inline-admitted-names definitions) hash-map-empty) [] else NoInline
 with-inline: InlinePlan -> Writer -> Writer
-with-inline plan w = case w of Writer next globals code errors layouts context blk -> Writer next globals code errors layouts (context-inline plan context) blk
+with-inline plan w = case w of Writer next globals code errors layouts context blk ptrs ibounds -> Writer next globals code errors layouts (context-inline plan context) blk ptrs ibounds
 context-inline: InlinePlan -> RuntimeContext -> RuntimeContext
 context-inline plan context = case context of RuntimeContext info bounds rigids queue current -> RuntimeContext info bounds rigids queue plan
 program-arm-aes: ProgramInfo -> Bool
@@ -727,9 +727,9 @@ emit-one-demand definitions info plan demand =
   let base-version-count = list-length (info.versions) in
   let emitted-dict = case plain-demand demand of DictionaryDemand name classes -> is-source-dict-name name && not (is-published-monomorphic-dict info name classes); other -> False in
   let unit-writer = Writer 0 (GlobalOutput (sb-with-capacity 256) hash-map-empty [] (runtime-source-trace info)) (sb-with-capacity 512) [] (LayoutPlan [])
-        (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map-empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" in
+        (RuntimeContext info [] [] (WorkerQueue arraylist-empty hash-map-empty emitted-dict (llvm-data-bytes key) 0 True (0, "", [])) plan) "entry" [] hash-map-empty in
   case dispatch-demand definitions demand unit-writer of
-    Writer next (GlobalOutput own-globals defined shared source-trace) code errors (LayoutPlan layouts) (RuntimeContext after-info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) after-plan) blk ->
+    Writer next (GlobalOutput own-globals defined shared source-trace) code errors (LayoutPlan layouts) (RuntimeContext after-info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) after-plan) blk ptrs ibounds ->
       let new-versions = drop-prefix-versions base-version-count (after-info.versions) in
       EmittedUnit key (sb-finish own-globals) (reverse shared) (finalize-unit-ir (sb-finish code)) serial (reverse errors) (reverse layouts) (arraylist-to-list pending) new-versions dict source-trace
 
@@ -897,21 +897,24 @@ workers-frontier-loop tuning definitions plan cache dirty-names frontier state =
             [] -> []
             [only] -> [emit-one-demand definitions info plan only]
             many ->
-              let width = tuning-chunk-size tuning (list-length many) in
-              if width == 1 then parMap (emit-one-demand definitions info plan) many
-              else flatten-lists (parMap (\batch -> map (emit-one-demand definitions info plan) batch) (chunk-list width many)) in
+              let count = list-length many in
+              if count < 16 || tuning.workers == 1 then map (emit-one-demand definitions info plan) many
+              else
+                let width = tuning-chunk-size tuning count in
+                if width == 1 then parMap (emit-one-demand definitions info plan) many
+                else flatten-lists (parMap (\batch -> map (emit-one-demand definitions info plan) batch) (chunk-list width many)) in
       case merge-frontier-ordered hits fresh-units (state, []) of
         (next-state, next-frontier) ->
           workers-frontier-loop tuning definitions plan cache dirty-names next-frontier next-state
 
 workers-frontier-tuned: Bool -> CompileTuning -> List CoreDefinition -> HashMap String EmittedUnit -> HashMap String Nat -> Writer -> (Writer, Option (HashMap String EmittedUnit), Nat, Nat)
 workers-frontier-tuned retain tuning definitions cache dirty-names w = case w of
-  Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ->
+  Writer next globals code errors (LayoutPlan layouts) (RuntimeContext info bounds rigids (WorkerQueue pending keys dict scope serial unit-mode _) plan) blk ptrs ibounds ->
     let initial-frontier = arraylist-to-list pending
         start = FrontierState globals code errors layouts keys dict serial info (if retain then Some hash-map-empty else None) hash-map-empty 0 0
     in case workers-frontier-loop tuning definitions plan cache dirty-names initial-frontier start of
       FrontierState fg fc fe fl fs fd fserial finfo collected fdirty emitted-n reused-n ->
-        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False (0, "", [])) plan) "entry", collected, emitted-n, reused-n)
+        (Writer 0 fg fc fe (LayoutPlan fl) (RuntimeContext finfo [] [] (WorkerQueue arraylist-empty fs fd "" fserial False (0, "", [])) plan) "entry" [] hash-map-empty, collected, emitted-n, reused-n)
 declarations: String
 declarations = declarations-counting False False True
 -- The four pooled parallel entries (runtime ABI 8). They are declared
@@ -1501,7 +1504,7 @@ empty-writer: ProgramInfo -> Writer
 empty-writer info = empty-writer-with-plan info NoInline
 empty-writer-with-plan: ProgramInfo -> InlinePlan -> Writer
 empty-writer-with-plan info plan =
-  Writer 0 (GlobalOutput (sb-with-capacity 1024) hash-map-empty [] (runtime-source-trace info)) (sb-with-capacity 4096) [] (LayoutPlan []) (RuntimeContext info [] [] empty-queue plan) "entry"
+  Writer 0 (GlobalOutput (sb-with-capacity 1024) hash-map-empty [] (runtime-source-trace info)) (sb-with-capacity 4096) [] (LayoutPlan []) (RuntimeContext info [] [] empty-queue plan) "entry" [] hash-map-empty
 -- Reached method vectors grow monotonically in a finite Raw/Obj/TObj
 -- space. Plan to a fixed point before emitting dictionary layouts, so
 -- every instance and every indirect projection uses one class slot table.
@@ -1695,8 +1698,8 @@ emit-runtime-library-with-object-mode inlining checked provider roots =
       plan = inline-plan inlining definitions info
       exports = checked-c-exports (elaboration-bindings typed)
   in case workers definitions (foreign-export-bridges exports (settled-workers-with-plan plan definitions (roots <> foreign-export-roots exports) info)) of
-    Writer next globals code [] layouts datas blk -> Ok (assemble-ir-module "" declarations (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage False "internal ") code "")
-    Writer next globals code errors layouts datas blk -> Err errors
+    Writer next globals code [] layouts datas blk ptrs ibounds -> Ok (assemble-ir-module "" declarations (par-preamble info definitions) (render-globals globals) (apply-entry-with-linkage False "internal ") code "")
+    Writer next globals code errors layouts datas blk ptrs ibounds -> Err errors
 -- Public ABI bridges and their metadata share this checked physical plan.
 -- The parameter prefix includes eager method values, dictionaries and
 -- quantified value indices; a proof stage returns an owned continuation.

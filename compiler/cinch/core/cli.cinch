@@ -1,0 +1,166 @@
+-- | cinch/core/cli: self-hosted `cinch core emit|verify|diff` subcommand.
+--
+-- Keeps `cinch/core/*` free of parser/pipeline inversions: `verify` and `diff`
+-- delegate to `cinch/core/verify`, while `emit` invokes a caller-supplied
+-- hook from `Run.Pipeline.cinch`.
+
+import algebra/semigroup ((<>))
+import cinch/core/verify (CoreVerifyError, CoreVerifyReport, diff-core-documents, format-verify-error, verify-core-document)
+import data/list (List, map)
+import data/option (Option, None, Some)
+import data/path (path-from-string)
+import data/string (string-from-bytes, string-to-bytes)
+import effect/fs (fs-read)
+import text/scan (string-drop, string-join, string-starts-with)
+import text/show (nat-to-string)
+
+export run-core-cli, verify-core-text, diff-core-text
+
+core-usage: String
+core-usage =
+  "cinch core: the annotated Core dump (design/core-output.md)\n\n"
+  <> "usage:\n"
+  <> "  cinch core emit <file.cinch> [--stage=<name>] [--target <triple>] [-o <out.core>]\n"
+  <> "  cinch core verify <file.core>\n"
+  <> "  cinch core diff <a.core> <b.core>\n\n"
+  <> "stages: checked, solved, elaborated (aliases), owned, lowered (the default)\n"
+
+write-msg: String -> [IO] Unit
+write-msg msg = case ioWrite (string-to-bytes msg) of _ -> ()
+
+-- | Validate a `.core` document using the full recursive-descent verifier.
+verify-core-text: String -> Result (List String) String
+verify-core-text text = case verify-core-document text of
+  Ok rep ->
+    let stage-desc = case rep.vr-stage of Some s -> s; None -> "lowered"
+    in Ok ("core ok: " <> nat-to-string rep.vr-units <> " unit(s), " <> nat-to-string rep.vr-expressions <> " expr(s), stage=" <> stage-desc)
+  Err errs -> Err (map format-verify-error errs)
+
+-- | Report the first structural AST divergence between two `.core` documents.
+diff-core-text: String -> String -> Option String
+diff-core-text left right = diff-core-documents left right
+
+data CoreEmitArgs = {
+  ce-file: Option String,
+  ce-out: Option String,
+  ce-stage: String,
+  ce-target: Option String,
+}
+
+parse-core-emit-args: List String -> CoreEmitArgs -> Result String CoreEmitArgs
+parse-core-emit-args args acc = case args of
+  [] -> case acc.ce-file of
+    Some _ -> Ok acc
+    None -> Err ("cinch core emit: needs a source file\n" <> core-usage)
+  "-o" : path : rest -> parse-core-emit-args rest (CoreEmitArgs { ..acc, ce-out = Some path })
+  "-o" : [] -> Err "cinch core emit: -o needs a path"
+  "--target" : triple : rest -> parse-core-emit-args rest (CoreEmitArgs { ..acc, ce-target = Some triple })
+  "--target" : [] -> Err "cinch core emit: --target needs a triple such as aarch64-apple-darwin"
+  w : rest ->
+    if string-starts-with "--stage=" w then
+      let st = string-drop 8 w in
+      if valid-core-stage st then
+        parse-core-emit-args rest (CoreEmitArgs { ..acc, ce-stage = st })
+      else Err ("cinch core emit: unknown stage `" <> st <> "` (expected checked, solved, elaborated, owned, or lowered)")
+    else if w == "--no-direct-dict-calls" || w == "--known-ctor-computed" || w == "--no-late-known-ctor"
+            || w == "--no-projection" || w == "--no-saturate-partial" || w == "--no-inline"
+            || w == "--no-contify" || w == "--no-specialise-arguments" || w == "--case-of-case"
+            || w == "--no-stack-alloc" || w == "--no-reclaim" || w == "--no-runtime-dispatch"
+            || w == "--target-cpu=native" || w == "--escape-report" then
+      parse-core-emit-args rest acc
+    else if w == "--max-simplifier-iterations" || w == "--inline-model" || w == "--stack-frame-limit" || w == "--target-version" then
+      case rest of
+        _ : more -> parse-core-emit-args more acc
+        [] -> Err ("cinch core emit: " <> w <> " needs a value")
+    else if string-starts-with "--" w then
+      Err ("cinch core emit: unknown flag " <> w)
+    else case acc.ce-file of
+      Some _ -> Err "cinch core emit: takes one source file"
+      None -> parse-core-emit-args rest (CoreEmitArgs { ..acc, ce-file = Some w })
+
+valid-core-stage: String -> Bool
+valid-core-stage st = case st of
+  "checked" -> True
+  "solved" -> True
+  "elaborated" -> True
+  "owned" -> True
+  "lowered" -> True
+  _ -> False
+
+read-file-text: String -> [IO] Result String String
+read-file-text path = case fs-read (path-from-string path) of
+  Err _ -> Err ("cannot read `" <> path <> "`")
+  Ok bs -> case string-from-bytes bs of
+    Some s -> Ok s
+    None -> Err ("invalid UTF-8 in `" <> path <> "`")
+
+-- | Entry point for `cinch core <emit|verify|diff> ...`.
+-- `emit-hook` receives `(source, out-path, stage, target-override)`.
+run-core-cli: (String -> String -> String -> Option String -> [IO] Int) -> List String -> [IO] Int
+run-core-cli emit-hook args = case args of
+  "emit" : rest -> case parse-core-emit-args rest (CoreEmitArgs { ce-file = None, ce-out = None, ce-stage = "lowered", ce-target = None }) of
+    Err msg -> do
+      _ <- write-msg (msg <> "\n")
+      2
+    Ok parsed -> case parsed.ce-file of
+      None -> 2
+      Some src ->
+        let out = case parsed.ce-out of
+              Some o -> o
+              None -> src <> ".core"
+        in emit-hook src out parsed.ce-stage parsed.ce-target
+  "verify" : rest -> case first-pos rest of
+    None -> do
+      _ <- write-msg ("cinch core verify: needs a `.core` file\n" <> core-usage)
+      2
+    Some path -> case read-file-text path of
+      Err msg -> do
+        _ <- write-msg ("cinch core verify: " <> msg <> "\n")
+        1
+      Ok text -> case verify-core-text text of
+        Ok report -> do
+          _ <- write-msg (report <> "\n")
+          0
+        Err errs -> do
+          _ <- write-msg (string-join "\n" (map (\e -> path <> ": " <> e) errs) <> "\n")
+          _ <- write-msg ("cinch core verify: " <> nat-to-string (count-list errs) <> " error(s)\n")
+          1
+  "diff" : rest -> case two-pos rest of
+    None -> do
+      _ <- write-msg ("cinch core diff: needs two `.core` files\n" <> core-usage)
+      2
+    Some (left-path, right-path) ->
+      case (read-file-text left-path, read-file-text right-path) of
+        (Err msg, _) -> do
+          _ <- write-msg ("cinch core diff: " <> msg <> "\n")
+          1
+        (_, Err msg) -> do
+          _ <- write-msg ("cinch core diff: " <> msg <> "\n")
+          1
+        (Ok left, Ok right) -> case diff-core-text left right of
+          None -> 0
+          Some d -> do
+            _ <- write-msg (d <> "\n")
+            1
+  _ -> do
+    _ <- write-msg core-usage
+    2
+
+first-pos: List String -> Option String
+first-pos xs = case xs of
+  [] -> None
+  w : rest -> if string-starts-with "--" w then first-pos rest else Some w
+
+two-pos: List String -> Option (String, String)
+two-pos xs = case xs of
+  [] -> None
+  w : rest ->
+    if string-starts-with "--" w then two-pos rest
+    else case first-pos rest of
+      Some second -> Some (w, second)
+      None -> None
+
+count-list: forall a. List a -> Nat
+count-list xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + count-list rest

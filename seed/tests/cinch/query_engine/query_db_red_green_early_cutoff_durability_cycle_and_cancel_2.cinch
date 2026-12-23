@@ -1,0 +1,61 @@
+-- expect: skip
+import cinch/query/types (DurLow, QueryKey, QCustom, QueryOutcome, QueryHitFast, QueryHitGreen, QueryBackdated, QueryRecomputed)
+import cinch/query/db (QueryDb, query-db-new, query-db-eval)
+import data/result (Result, Ok, Err)
+import effect/concurrent/atomic (Atomic, SeqCst, atomic-new, atomic-load, atomic-fetch-add)
+
+burn: Nat -> Nat
+burn n = if n == 0 then 0 else burn (n - 1) + n
+
+run-four-way-singleflight: forall r. QueryDb String -> Atomic U64 -> QueryKey -> [Async r, IO, Cancel r, MVar] Result String (String, String, String, String)
+run-four-way-singleflight qdb sf-checks sf-key =
+  withScope (\sc -> do
+    h1 <- spawn sc (case query-db-eval qdb [] sf-key (do
+             let _ = burn 2000
+             _ <- atomic-fetch-add sf-checks (1: U64) SeqCst
+             ("shared-ok", "h-shared", [], DurLow)) of
+        QueryRecomputed v -> Ok v
+        QueryHitFast v -> Ok v
+        QueryHitGreen v -> Ok v
+        QueryBackdated v -> Ok v
+        _ -> Err "unexpected")
+    h2 <- spawn sc (case query-db-eval qdb [] sf-key (do
+             let _ = burn 2000
+             _ <- atomic-fetch-add sf-checks (1: U64) SeqCst
+             ("shared-ok", "h-shared", [], DurLow)) of
+        QueryRecomputed v -> Ok v
+        QueryHitFast v -> Ok v
+        QueryHitGreen v -> Ok v
+        QueryBackdated v -> Ok v
+        _ -> Err "unexpected")
+    h3 <- spawn sc (case query-db-eval qdb [] sf-key (do
+             let _ = burn 2000
+             _ <- atomic-fetch-add sf-checks (1: U64) SeqCst
+             ("shared-ok", "h-shared", [], DurLow)) of
+        QueryRecomputed v -> Ok v
+        QueryHitFast v -> Ok v
+        QueryHitGreen v -> Ok v
+        QueryBackdated v -> Ok v
+        _ -> Err "unexpected")
+    h4 <- spawn sc (case query-db-eval qdb [] sf-key (do
+             let _ = burn 2000
+             _ <- atomic-fetch-add sf-checks (1: U64) SeqCst
+             ("shared-ok", "h-shared", [], DurLow)) of
+        QueryRecomputed v -> Ok v
+        QueryHitFast v -> Ok v
+        QueryHitGreen v -> Ok v
+        QueryBackdated v -> Ok v
+        _ -> Err "unexpected")
+    joinAllOrCancel sc h1 h2 h3 h4)
+
+main: forall r. [Async r, IO, Cancel r, MVar] Int
+main = do
+  qdb <- query-db-new 64
+  sf-checks <- atomic-new (0: U64)
+  let sf-key = QCustom "check" "Shared"
+  all4 <- run-four-way-singleflight qdb sf-checks sf-key
+  case all4 of
+    Err _ -> 40
+    Ok _ ->
+      if atomic-load sf-checks SeqCst /= (1: U64) then 41
+      else 0

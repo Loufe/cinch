@@ -143,18 +143,12 @@ fn hexadecimal_small_reads_keep_bounded_surplus_and_release_buffers() {
 /// Adapter declarations and private callbacks carry canonical language-owned documentation.
 #[test]
 fn hexadecimal_stream_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        include_str!("../../packages/stdlib/effect/hex.cinch"),
-        Some("Effect.Hex"),
-        "Effect.Hex",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(include_str!("../../packages/stdlib/effect/hex.cinch"), Some("Effect.Hex"), "Effect.Hex")
     .unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for item in declarations {
         let doc = item
             .doc

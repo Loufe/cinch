@@ -99,17 +99,11 @@ fn constant_time_ordering_rejects_out_of_domain_inputs() {
 /// Every public and private declaration has canonical documentation owned by this library.
 #[test]
 fn constant_time_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        LIBRARY,
-        Some("Crypto.ConstantTime"),
-        "Crypto.ConstantTime",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(LIBRARY, Some("Crypto.ConstantTime"), "Crypto.ConstantTime")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     assert!(declarations.len() >= 24);
     for declaration in declarations {
         let doc = declaration

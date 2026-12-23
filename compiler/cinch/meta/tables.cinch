@@ -44,7 +44,7 @@ collect-snapshot-specs: Program -> List SnapshotSpec
 collect-snapshot-specs prog = concat-map (\m -> collect-decl-snaps ((m: Module).name) (module-decls m)) (prog.modules)
 
 is-derive-req-stub: String -> Bool
-is-derive-req-stub owner = owner == "__cinch_derive_req__" || owner == "__cinch_attr__"
+is-derive-req-stub owner = owner == "__cinch_derive_req__" || owner == "__cinch_attr__" || owner == "__cinch_mod_attr__"
 
 #[diverges]
 collect-decl-snaps: String -> List Decl -> List SnapshotSpec
@@ -990,6 +990,15 @@ insert-type-attr-rows attr-schemas mname sym items store = case items of
         s2 = table-insert-row ("attr/" <> aname) arow s1
     in insert-type-attr-rows attr-schemas mname sym rest s2
 
+collect-mod-attrs: List Decl -> List (Span, String, List MetaVal)
+collect-mod-attrs ds = case ds of
+  [] -> []
+  DGeneratedGroup sp owner payload _ : rest | owner == "__cinch_mod_attr__" ->
+    let (aname, aargs) = parse-attr-spec payload in
+    if aname == "" then collect-mod-attrs rest
+    else (sp, aname, aargs) : collect-mod-attrs rest
+  _ : rest -> collect-mod-attrs rest
+
 populate-mods: HashMap String (List String) -> HashMap String String -> HashMap String String -> List Module -> MetaTableStore -> MetaTableStore
 populate-mods attr-schemas class-map type-owners ms store = case ms of
   [] -> store
@@ -997,12 +1006,16 @@ populate-mods attr-schemas class-map type-owners ms store = case ms of
     let mname = m.name in
     let ds = module-decls m in
     let tattrs = collect-type-attrs-map mname ds hash-map-empty in
+    let mattrs = collect-mod-attrs ds in
+    let mattr-mvs = map (\(_, an, aa) -> attr-record-mv an aa) mattrs in
     let mod-row =
           [ ("path", MVModulePath mname)
           , ("name", MVString mname)
+          , ("attrs", MVList mattr-mvs)
           , ("span", span-to-mv (m.span))
           ] in
-    let s1 = table-insert-row "meta/modules" mod-row store
+    let s0 = table-insert-row "meta/modules" mod-row store
+        s1 = insert-type-attr-rows attr-schemas mname mname mattrs s0
         -- Local type names shadow equally named types in sibling modules.
         local-owners = collect-mod-type-owners mname ds type-owners
         s2 = populate-mod-decls attr-schemas class-map local-owners tattrs mname ds s1

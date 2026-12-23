@@ -429,8 +429,17 @@ fn stdlib_modules_import_directly_without_copying_source_files() {
 
 #[test]
 fn pkg_info_reports_cinch_stdlib() {
-    let args = vec!["info".to_string(), "cinch/stdlib".to_string()];
-    assert_eq!(cinch::pkg::cli(&args), 0, "cinch pkg info cinch/stdlib should succeed");
+    let out = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .args(["pkg", "info", "cinch/stdlib"])
+        .output()
+        .expect("run stage3 pkg info");
+    assert!(
+        out.status.success(),
+        "cinch pkg info cinch/stdlib should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("cinch/stdlib"), "{stdout}");
 }
 
 #[test]

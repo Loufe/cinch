@@ -29,7 +29,7 @@ import cinch/ownership (term-uses-id, arm-has-reuse-alloc)
 import cinch/document
 import data/hash-map (HashMap, hash-map-lookup, hash-map-is-empty)
 import cinch/runtime-ir/plan (move-scope-safe, tail-move-call, tail-move-call-args, program-word-bits, CallableBindings, ProgramInfo, RuntimeContext, Writer, arguments, arity, base, call, cat, checked-string-word, class-bindings, constructor, count-boxed-ctor-arms, data-declaration, decision-word-type, definition-context, definition-parameters, definition-uses-ev, definition-value-dependencies, display-global-name, emit-lines, entry, ev-in-ev-function, exposed-worker, field-owner, fresh, global-parts, head, insn-parts, insn2, insn4, insn5, insn6, is-operation-head, is-value-type, join, line-label, list-non-empty, list-null, named, number, pattern-type, program-has-view-proxies, program-ownership, proof-stage-arities, raw-integer, refuse, row-can-yield, runtime-givens, runtime-parameters, scheme-supported, source-scheme-classes, strict-value-field, symbol, term-can-yield, term-local-use, term-uses-ev, type-head, value-llvms, wide-type, with-representations, word-class, word-type, worker-definition, writer-program)
-import cinch/runtime-ir/llvm (external-binding, all-i64-llvms, any-arm-guarded, class-methods-of, class-owner, class-vector, constructor-context, constructor-tag, count-op, data-descriptor, description-escaped, flat-field-ids, handler-largest, handler-local-id, handler-term-id, handler-terms-id, has-strict-values, instance-binding, instance-named, load-word, method-at, method-own-classes, method-reference, pattern-binds, program-callable-bindings, request-data, runtime-source-constant, same-classes, scheme-classes, scoped-callable-arity, scoped-function-alias, shape-description, store-fields, string-bytes, term-is-field-id, typed-words, unsupported, val-code, value-live-in-body, wide-code)
+import cinch/runtime-ir/llvm (arm-has-heap-reuse-alloc, external-binding, all-i64-llvms, any-arm-guarded, class-methods-of, class-owner, class-vector, constructor-context, constructor-tag, count-op, data-descriptor, description-escaped, flat-field-ids, handler-largest, handler-local-id, handler-term-id, handler-terms-id, has-strict-values, instance-binding, instance-named, load-word, method-at, method-own-classes, method-reference, pattern-binds, program-callable-bindings, request-data, runtime-source-constant, same-classes, scheme-classes, scoped-callable-arity, scoped-function-alias, shape-description, store-fields, string-bytes, term-is-field-id, typed-words, unsupported, val-code, value-live-in-body, wide-code)
 import cinch/runtime-ir/ownership (apply-word-batch, call-spine, count-line, erased-constructor-call, field-words, inline-body-shape, request-layout, term-fields, term-types, wide-refusal)
 import cinch/runtime-ir/array (self-tail-present, TrmcStep, array-list-abi, cpr-emit-insert, inline-admitted, runtime-source-result, same-nat-list, trmc-step-parts, unboxed-flat-bindings)
 
@@ -52,9 +52,9 @@ version-present owner slot classes versions = case versions of
   (MethodVersion name index actual) : rest -> (owner == name && slot == index && same-classes classes actual) || version-present owner slot classes rest
 note-version: String -> Nat -> List Nat -> Writer -> Writer
 note-version owner slot classes w = case w of
-  Writer next globals code errors layouts (RuntimeContext info bounds rigids queue inlining) blk ->
+  Writer next globals code errors layouts (RuntimeContext info bounds rigids queue inlining) blk ptrs ibounds ->
     if list-null classes || version-present owner slot classes (info.versions) then w else
-      Writer next globals code errors layouts (RuntimeContext (with-versions (info.versions <> [MethodVersion owner slot classes]) info) bounds rigids queue inlining) blk
+      Writer next globals code errors layouts (RuntimeContext (with-versions (info.versions <> [MethodVersion owner slot classes]) info) bounds rigids queue inlining) blk ptrs ibounds
 method-physical-slot: Nat -> List Nat -> List MethodSlot -> Option Nat
 method-physical-slot slot own-codes plans = case plans of
   [] -> None
@@ -706,8 +706,8 @@ writer-rigids: Writer -> List (Nat, Nat)
 writer-rigids w = case w.context of RuntimeContext info bounds rigids queue inlining -> rigids
 with-writer-rigids: List (Nat, Nat) -> Writer -> Writer
 with-writer-rigids rigids w = case w of
-  Writer next globals code errors layouts (RuntimeContext info bounds old queue inlining) blk ->
-    Writer next globals code errors layouts (RuntimeContext info bounds rigids queue inlining) blk
+  Writer next globals code errors layouts (RuntimeContext info bounds old queue inlining) blk ptrs ibounds ->
+    Writer next globals code errors layouts (RuntimeContext info bounds rigids queue inlining) blk ptrs ibounds
 request-class-layout: Span -> List Nat -> Writer -> (Writer, BlockShape)
 request-class-layout sp classes w = if wide-code classes then (refuse w sp wide-refusal, InlineShape 0) else if list-length classes > 16 then (refuse w sp "polymorphic bundle layout needs an extended runtime descriptor", InlineShape 0)
   else (w, shape-description 1 0 classes)
@@ -1477,7 +1477,7 @@ trmc-alts-can-sink-reset-reuse w self classes arity locals flat value old-arity 
   CAlternative sp pat body rest ->
     let direct = not (value-live-in-body locals value body)
           && (trmc-step-ok w self classes arity old-arity body
-              || arm-has-reuse-alloc old-arity body) in
+              || arm-has-heap-reuse-alloc w old-arity body) in
     (direct || trmc-can-sink-reset-reuse w self classes arity locals flat value old-arity body)
       || trmc-alts-can-sink-reset-reuse w self classes arity locals flat value old-arity rest
   other -> False
@@ -1495,10 +1495,10 @@ trmc-can-sink-reset-reuse w self classes arity locals flat value old-arity term 
     not (value-live-in-body locals value test)
       && ((not (value-live-in-body locals value yes)
             && (trmc-step-ok w self classes arity old-arity yes
-                || arm-has-reuse-alloc old-arity yes))
+                || arm-has-heap-reuse-alloc w old-arity yes))
           || (not (value-live-in-body locals value no)
               && (trmc-step-ok w self classes arity old-arity no
-                  || arm-has-reuse-alloc old-arity no))
+                  || arm-has-heap-reuse-alloc w old-arity no))
           || trmc-can-sink-reset-reuse w self classes arity locals flat value old-arity yes
           || trmc-can-sink-reset-reuse w self classes arity locals flat value old-arity no)
   CCase sp ty scrut alts ->
