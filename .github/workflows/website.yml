@@ -8,7 +8,19 @@ on:
     workflows: ["Integration release train"]
     types: [completed]
     branches: [main]
+  schedule:
+    - cron: "17 6 * * *"
   workflow_dispatch:
+    inputs:
+      vm:
+        description: Boot a disposable NixOS forum guest on a KVM runner
+        type: boolean
+        default: false
+      refresh:
+        description: Trigger the production catalogue refresh
+        type: boolean
+        default: false
+
   pull_request:
     paths:
       - ".buckconfig"
@@ -16,6 +28,7 @@ on:
       - "ci/**"
       - "flake.nix"
       - "flake.lock"
+      - "registry/**"
       - "infra/**"
       - "website/**"
       - "!website/design/**"
@@ -38,10 +51,11 @@ jobs:
   check-and-build:
     name: Buck2 website build and audits
     if: >-
-      github.event_name != 'workflow_run' ||
+      github.event_name != 'schedule' && inputs.refresh != true && inputs.vm != true &&
+      (github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_repository.full_name == github.repository &&
-       github.event.workflow_run.head_sha != github.sha)
+       github.event.workflow_run.head_sha != github.sha))
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     outputs:
@@ -62,7 +76,7 @@ jobs:
         env:
           CINCH_CATALOGUE_OFFLINE: "1"
         run: |
-          ci/buck website
+          ci/buck web
           bash infra/pack-site.sh site.tar.gz
           echo "digest=$(sha256sum site.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -131,3 +145,27 @@ jobs:
           for page in / /install.sh /documentation/; do
             curl -fsS --max-time 20 --retry 2 -o /dev/null "https://cinch.systems$page"
           done
+
+  community-vm:
+    if: github.event_name == 'workflow_dispatch' && inputs.vm && !inputs.refresh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086
+      - run: ci/buck hosting-vm
+
+  rebuild:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.refresh == true)
+    runs-on: ubuntu-latest
+    env:
+      VERCEL_DEPLOY_HOOK_URL: ${{ secrets.VERCEL_DEPLOY_HOOK_URL }}
+    steps:
+      - name: Trigger the Vercel production build
+        if: env.VERCEL_DEPLOY_HOOK_URL != ''
+        run: curl -fsS -X POST "$VERCEL_DEPLOY_HOOK_URL"
+      - name: Explain the missing hook
+        if: env.VERCEL_DEPLOY_HOOK_URL == ''
+        run: echo "Set the VERCEL_DEPLOY_HOOK_URL repository secret to refresh the live catalogue."

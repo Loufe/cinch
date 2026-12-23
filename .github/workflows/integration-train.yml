@@ -113,13 +113,6 @@ jobs:
         with:
           ref: ${{ needs.assemble.outputs.train_sha }}
           persist-credentials: false
-      - name: Check compiler layout and bootstrap diagnostics
-        run: |
-          tooling/check-compiler-layout.sh
-          cargo test --offline --manifest-path tools/cinch-bootstrap/Cargo.toml -j 2 \
-            --lib --test bootstrap_tests --test concurrent_bootstrap_tests \
-            --test filter_tests --test nightly_tests --test shard_ir_tests \
-            --test stage_targets_tests --test isa_admission_tests
       - uses: cachix/install-nix-action@3dc140bfc76c49fbd4dd958429132e3746bcb086 # v31
       - name: Pull from Cachix and publish verified wave builds
         uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
@@ -127,38 +120,11 @@ jobs:
           name: cinch
           authToken: ${{ env.CACHIX_AUTH_TOKEN }}
           skipPush: ${{ env.CACHIX_AUTH_TOKEN == '' }}
-      - name: Check the native platform
-        shell: bash
-        env:
-          EXPECTED_SYSTEM: ${{ matrix.system }}
-        run: test "$(nix eval --impure --raw --expr builtins.currentSystem)" = "$EXPECTED_SYSTEM"
-      - name: Build pinned compilers and runtime
-        run: nix build -L --accept-flake-config .#cinch-pins --out-link result-pins
-      - name: Build and verify cold 4-stage self-hosted ladder
-        run: nix build -L --accept-flake-config .#cinch-ladder --out-link result-ladder
-      - name: Check native tooling against checked Stage 3
-        shell: bash
-        run: |
-          export CINCH_BOOTSTRAP_BUILD="$(readlink -f result-ladder)"
-          # Runner Clang can predate the range attributes in Stage 3 IR.
-          clang_dir=$(nix build --accept-flake-config --no-link --print-out-paths .#cinch-clang)
-          export CINCH_CLANG="$clang_dir/bin/clang"
-          "$CINCH_CLANG" --version
-          export CINCH_ROOT="$PWD"
-          for crate in cinch-bootstrap cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable cinch-unicode-tools cinch-base32-bench; do
-            cargo test --offline --manifest-path "tools/$crate/Cargo.toml" -j 2
-          done
-          sh tooling/tests/run_stage3_lsp.sh
-          sh tooling/tests/run_stage3_model_cli.sh
-      - name: Package and verify native Stage 3 binary
+      - name: Verify and package checked Stage 3 with Buck2
         env:
           CINCH_DIST_SYSTEM: ${{ matrix.system }}
-          TRAIN_SHA: ${{ needs.assemble.outputs.train_sha }}
-        run: |
-          cargo run --release --offline --manifest-path tools/cinch-bootstrap/Cargo.toml \
-            --bin cinch-nightly -- package --ladder result-ladder \
-            --system "$CINCH_DIST_SYSTEM" --revision "$TRAIN_SHA" --out dist
-          cp tooling/nightly-release.md dist/README.md
+          CINCH_REVISION: ${{ needs.assemble.outputs.train_sha }}
+        run: ci/buck package
       - name: Upload wave distribution artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

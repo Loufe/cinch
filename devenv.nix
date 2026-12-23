@@ -33,6 +33,7 @@ in
 
   # LLVM backend + Khronos registry headers + Rust cinch-gfx-gen package generator.
   packages = [
+    pkgs.buck2
     pkgs.clang
     pkgs.llvm
     pkgs.llvmPackages.bintools

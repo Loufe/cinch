@@ -275,4 +275,4 @@ sh tooling/tests/run_stage3_lsp.sh
 sh tooling/tests/run_stage3_model_cli.sh
 ```
 
-CI workflows under `.github/workflows/` run Nix binary-cache builds (`ladder-cache.yml`), nightly Stage 3 releases (`publish-nightly.yml`), website builds (`website.yml`), and registry catalogue refreshes (`catalogue-refresh.yml`).
+See [the Buck2 graph](../ci/README.md) for local and CI commands. Workflows under `.github/workflows/` run Nix binary-cache builds (`ladder-cache.yml`), nightly Stage 3 releases (`publish-nightly.yml`), website builds (`website.yml`), and registry catalogue refreshes (`website.yml`).

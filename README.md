@@ -147,6 +147,8 @@ tooling/bootstrap.sh check
 tooling/module-build.sh
 ```
 
+[Buck2 targets](ci/README.md) drive compiler, website, registry and [hosting](infra/README.md) checks.
+
 [tooling/README.md](tooling/README.md) covers per-module builds, the shared bootstrap cache, PGO, nightly publishing, and CI tooling. Compiler internals are in [compiler/README.md](compiler/README.md) and [seed/README.md](seed/README.md); website development is in [website/README.md](website/README.md).
 
 ## License

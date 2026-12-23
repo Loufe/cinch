@@ -97,6 +97,13 @@
         };
     in
     {
+      checks.x86_64-linux.community-vm = import ./infra/ovh/vm.nix {
+        pkgs = nixpkgs.legacyPackages.x86_64-linux;
+      };
+      hostingCheck = {
+        base = import ./infra/ovh/check.nix { nixpkgs = nixpkgs.outPath; };
+        community = import ./infra/check.nix { nixpkgs = nixpkgs.outPath; };
+      };
       packages = each (pkgs:
         let
           ladder = import ./tooling/nix { inherit pkgs; src = ./.; };
@@ -104,6 +111,7 @@
           vm = mkVmTools pkgs;
         in
         {
+          inherit (pkgs) buck2;
           cinch-clang = ladder.cinch-clang;
           cinch-bootstrap-tools = ladder.cinch-bootstrap-tools;
           cinch-gates-bench = ladder.cinch-gates-bench;
@@ -164,6 +172,7 @@
         {
           default = pkgs.mkShell {
             packages = [
+              pkgs.buck2
               pkgs.rustc
               pkgs.cargo
               pkgs.clang
