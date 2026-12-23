@@ -1,42 +1,18 @@
 # 1. Build and run your first program
 
-Cinch is a strict functional language: every top-level declaration carries an explicit type, and the compiler verifies types before generating machine code. In this chapter you install the compiler, write a small program in `main.cinch`, and run the commands the rest of the book uses:
-
-```sh
-cinch check main.cinch && \
-  cinch run main.cinch && \
-  cinch build main.cinch -o answer
-```
-
-Prerequisites: a terminal, a text editor, and `clang` on `PATH` to link native executables. Every chapter after this one assumes `cinch` is on `PATH`.
+Write a small program and check it with the standalone compiler. To run it as a native executable, you will also need the matching runtime and library files from a source build.
 
 # Install the compiler
 
-Install the latest prebuilt compiler binary on Apple Silicon macOS or Linux (x86-64, ARM64):
+On Apple Silicon macOS or Linux (x86-64 or ARM64), install the latest nightly and add its directory to your path.
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+cinch --version
 ```
 
-This verifies the download's SHA-256 checksum and installs `cinch` to `~/.local/bin/cinch` (manual downloads are also available on the [downloads page](https://cinch.systems/downloads/)).
-
-If you prefer to build from a checkout of the repository instead, build the self-hosted Stage 3 compiler and add it to `PATH`:
-
-```sh
-tooling/bootstrap.sh build --stage 3 && \
-  export PATH="$PWD/build/bootstrap/stage3:$PATH" && \
-  cinch --help
-```
-
-`cinch --help` prints the available commands. This tutorial relies on `check` (typechecks without linking), `run` (compiles and executes in one step), `build` (writes an executable you start yourself), and `emit ir` (prints the generated LLVM IR).
-
-`clang` must be on `PATH` for `build` and `run`, because Cinch emits LLVM IR and links it against the runtime. `check` never invokes the linker. If `clang` is missing or broken, `check` still succeeds while `build` reports:
-
-```
-cinch: failed to run /nonexistent/clang: No such file or directory (os error 2)
-```
-
-Set `CINCH_CLANG` when you want to point the compiler at a specific `clang` binary.
+The installer verifies the SHA-256 checksum. You can also use the [manual downloads](https://cinch.systems/downloads/).
 
 # A complete program
 
@@ -51,20 +27,38 @@ main: Int
 main = if double 21 == 42 then 0 else 1
 ```
 
-# Check, run, and build
+# Check with the nightly
 
 ```sh
-cinch check main.cinch
-cinch run main.cinch
-cinch build main.cinch -o answer
-./answer
+cinch --check main.cinch check
+echo "$?"
+cinch --emit-ir-only main.cinch main.ll
 ```
 
-`check` prints nothing and exits 0. `run` runs the compiled program and exits with its status. `build` writes the executable to the `-o` path (`answer`), and `./answer` exits 0.
+A successful check exits 0. The last command writes LLVM IR. Linking it with Clang alone leaves the Cinch runtime symbols unresolved. If you have only the nightly, you can continue reading and checking examples now.
 
-This program prints nothing because it has no I/O permission yet. Until [chapter 10](10-effects-and-io.md) introduces effects, programs report their outcome through their exit status.
+# Build and run with a local toolchain
 
-Without `-o`, `build` names the executable after the entry file (`./main`, with `main.ll` beside it). The `build/` directory next to the source holds the packed binary interface archive (`main.cpk`), a build manifest, and any compile-time snapshots. See [using the compiler](../reference/01-using-the-compiler.md) for the full command surface and artifacts.
+Start in a [Cinch source checkout](https://github.com/iand675/cinch) with the [bootstrap prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md) and Python 3 installed. The bootstrap check builds the compiler and matching native dependencies. The Python command locates the runtime beside the library object.
+
+```sh
+tooling/bootstrap.sh check
+stage="$PWD/build/bootstrap/stage3"
+objects="$stage/base-objects.json"
+runtime=$(python3 -c 'import json, pathlib, sys
+print(pathlib.Path(json.load(open(sys.argv[1]))["object"]).with_name("libcinchruntime.a"))' "$objects")
+```
+
+In that same shell, change to your program directory. Keep the bootstrap files together so the paths in the object configuration still resolve.
+
+```sh
+"$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" build "$runtime" answer main.cinch
+./answer.exe
+echo "$?"
+"$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" run "$runtime" answer main.cinch
+```
+
+`answer` is the output prefix. The compiler writes `answer.ll` and `answer.exe`. The program prints nothing and exits 0 when the comparison succeeds. The final command builds and runs it in one step. Use `--clang PATH` immediately after `build` or `run` to select a specific Clang executable.
 
 # Read the program in source order
 

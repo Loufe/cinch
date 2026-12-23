@@ -108,3 +108,23 @@ fn missing_source_fails_before_loading_interfaces() {
     );
     p_invalid.code(7);
 }
+
+#[test]
+fn native_help_and_first_program_use_the_same_stage_inputs() {
+    let s = Suite::new();
+    let chapter = fs::read_to_string(s.root.join("learn/01-first-program.md")).unwrap();
+    let example = chapter.split_once("```cinch\n").unwrap().1.split_once("```").unwrap().0;
+    let src = s.source("main.cinch", example);
+    bare_run(&s.compiler, s.temp.path(), &["--check", "main.cinch", "check"]).code(0);
+    for command in ["build", "run"] {
+        for args in [[command, "--help"], ["help", command]] {
+            let help = bare_run(&s.compiler, s.temp.path(), &args);
+            help.code(0);
+            help.has(&format!("--objects CONFIG {command}"));
+            help.has("libcinchruntime.a");
+            help.has("PREFIX.exe");
+        }
+        s.run(&[], command, &["--clang", &clang()], &src, "answer").code(0);
+        assert!(Command::new(s.path("answer.exe")).status().unwrap().success());
+    }
+}

@@ -12,15 +12,24 @@ curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
 
 The installer verifies the SHA-256 checksum and places `cinch` in `~/.local/bin/cinch`. Standalone nightly binaries and checksums are also published on the [downloads page](/downloads/).
 
-To build the self-hosted Stage 3 compiler from a source checkout:
+The nightly supports `cinch --check SOURCE PREFIX` and `cinch --emit-ir-only SOURCE OUT.ll` without native dependencies. For native builds use a source checkout with the [bootstrap prerequisites](https://github.com/iand675/cinch/blob/main/compiler/README.md) and Python 3. Read the runtime path from the same build's configuration.
 
 ```sh
-tooling/bootstrap.sh build --stage 3 && \
-  export PATH="$PWD/build/bootstrap/stage3:$PATH" && \
-  cinch check examples/compiler/fib.cinch
+tooling/bootstrap.sh check
+stage="$PWD/build/bootstrap/stage3"
+objects="$stage/base-objects.json"
+runtime=$(python3 -c 'import json, pathlib, sys
+print(pathlib.Path(json.load(open(sys.argv[1]))["object"]).with_name("libcinchruntime.a"))' "$objects")
 ```
 
-Building from source requires Rust, `clang` 19 or newer on `PATH` (or via `CINCH_CLANG`), and `tree-sitter`. Always use the bootstrapped binary at `build/bootstrap/stage3/cinch`—the Rust compiler in `seed/` is only an internal bootstrap seed and is not intended for direct user consumption. Native `build` and `run` commands link against `libcinchruntime.a` automatically.
+In that same shell, change to your program directory. Keep the bootstrap files together so the paths in the object configuration still resolve.
+
+```sh
+"$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" build "$runtime" answer main.cinch
+./answer.exe
+echo "$?"
+"$stage/cinch" --interfaces "$stage/base.cpk" --objects "$objects" run "$runtime" answer main.cinch
+```
 
 # Commands
 
@@ -33,8 +42,8 @@ Commands are grouped into everyday single-word verbs (`check`, `build`, `run`, `
 | Command | Purpose | Primary outputs |
 | --- | --- | --- |
 | `cinch check [-w\|--watch] [--lint] <file.cinch>` | Typecheck and verify a program without building a binary (`--lint` also runs lints; `--format sarif` exports SARIF for editors and CI). | `build/` interfaces & manifest |
-| `cinch build [-w\|--watch] <file.cinch> [-o out]` | Compile and link an executable, WebAssembly module, or `--shared` library (`--backend llvm\|fast`). | `<out>`, `<out>.ll`, `build/` artifacts |
-| `cinch run [-w\|--watch] <file.cinch> [-- args...]` | Compile and run `<file.cinch>` in a temporary directory, returning its exit code (`--backend llvm\|fast\|jit`). | `build/` artifacts (temp binary removed) |
+| `cinch --interfaces BASE --objects CONFIG build [--clang PATH] RUNTIME PREFIX SOURCE` | Link a native executable. | `PREFIX.exe`, `PREFIX.ll` |
+| `cinch --interfaces BASE --objects CONFIG run [--clang PATH] RUNTIME PREFIX SOURCE [-- ARGS...]` | Build and execute the program, returning its exit code. | `PREFIX.exe`, `PREFIX.ll` |
 | `cinch test [-w\|--watch] [--doc] [--mutate]` | Run unit tests, property tests, doctests (`--doc`), compile-time `meta` tests, or mutation tests (`--mutate`). | Test report |
 | `cinch bench` | Run statistical benchmarks. | Benchmark report |
 | `cinch fmt [paths...] [--check] [--diff [<rev>]] [--stdin]` | Format Cinch source files into the standard layout. | Formatted `.cinch` files |
@@ -64,7 +73,7 @@ Commands are grouped into everyday single-word verbs (`check`, `build`, `run`, `
 
 Running `cinch` with no arguments or an unknown subcommand prints usage to stderr and exits `2` (`--help`/`-h` and `cinch help <topic>` print help and exit `0`). Older single-word aliases (`emit-ir`, `emit-object`, `core emit`, `model`, `proof-state`, `watch`, `cxx`) remain accepted for existing scripts.
 
-Without `-o`, `build` and `emit object` name outputs after the entry file stem (for example, `main.cinch` produces `main` and `main.ll`) and always place `build/` beside the entry source. Single-file commands such as `cinch run hello.cinch` derive the module name from the filename automatically without a module header.
+The native output prefix is required. The source filename supplies the module name.
 
 Commands that produce executables (`build` without `--shared`, `emit ir`, and `run`) require a `main` entry point. Library commands (`check` and `emit object`) do not, and `emit object` rejects modules that define an entry point.
 
